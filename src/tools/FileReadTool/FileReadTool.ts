@@ -96,6 +96,7 @@ export const readFileTool: Tool = {
       }
     }
 
+    context.noteMemoryFile?.(absolute, 'read')
     const body = numberLines(window.lines, window.start)
     const truncated = window.start > 1 || window.end < totalLines
     const notice = truncated

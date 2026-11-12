@@ -33,6 +33,7 @@ import { initialPermissionMode, sessionRoleOf } from './sessionRole.js'
  */
 export interface SessionScopeDeps {
   cwd: string
+  memoryRevisions?: Map<string, number>
   config: ConfigService
   store: SessionStore
   getSettings: () => HanekawaSettings
@@ -120,6 +121,7 @@ export async function createSessionScope(
     getAgentDefinitions: deps.getAgentDefinitions,
     getProjectEntries: deps.getProjectEntries,
     ...(memoryDir ? { memoryDir } : {}),
+    memoryRevisions: deps.memoryRevisions,
     toolRegistry: deps.toolRegistry,
     promptSections,
     permissionGate,

@@ -7,30 +7,42 @@ import { readMemoryIndex } from './memoryPrompt.js'
  * snapshot, then every delivered change — so another session's edit reaches
  * it as a diff instead of a rewritten prefix.
  */
-export function createMemoryIndexWatch(memoryDir: string, opening: string): MemoryIndexWatch {
+export function createMemoryIndexWatch(memoryDir: string, opening: string, revisions = new Map<string, number>()): MemoryIndexWatch {
   const indexPath = path.join(memoryDir, 'MEMORY.md')
+  const seen = new Map<string, number>()
+  const notified = new Map<string, number>()
   let known = opening
-  let ownWrite = false
-  const take = (header: string): string | undefined => {
+  function update(previous: string, restore: boolean) {
     const current = readMemoryIndex(memoryDir)
-    const previous = known
-    known = current
-    return formatMemoryIndexChange(indexPath, header, previous, current)
+    const header = restore ? 'has changed since the conversation began.' : 'changed since you last saw it.'
+    const index = formatMemoryIndexChange(indexPath, header, previous, current)
+    const changed = new Map<string, number>()
+    for (const [file, readVersion] of seen) {
+      const version = revisions.get(file) ?? 0
+      if (version !== readVersion && (restore || notified.get(file) !== version)) changed.set(file, version)
+    }
+    const files = changed.size ? 'Previously read memory files changed or were deleted. Read again before relying on them:\n'
+      + [...changed.keys()].join('\n') : undefined
+    const content = [index, files].filter(Boolean).join('\n\n')
+    if (!content) return undefined
+    return {
+      content,
+      ack() {
+        known = current
+        for (const [file, version] of changed) notified.set(file, version)
+      },
+    }
   }
   return {
-    take() {
-      if (!ownWrite) return take(`changed in another session since you last saw it.`)
-      ownWrite = false
-      known = readMemoryIndex(memoryDir)
-      return undefined
-    },
-    takeSinceOpening() {
-      ownWrite = false
-      known = opening
-      return take(`has changed since the conversation began.`)
-    },
-    noteWrite(filePath) {
-      if (path.resolve(filePath) === indexPath) ownWrite = true
+    peek: () => update(known, false),
+    sinceOpening: () => update(opening, true)?.content,
+    noteFile(file, op) {
+      if (path.dirname(file) !== memoryDir || file === indexPath || !file.endsWith('.md')) return
+      let version = revisions.get(file) ?? 0
+      if (op !== 'read') revisions.set(file, ++version)
+      notified.delete(file)
+      if (op === 'delete') seen.delete(file)
+      else seen.set(file, version)
     },
   }
 }

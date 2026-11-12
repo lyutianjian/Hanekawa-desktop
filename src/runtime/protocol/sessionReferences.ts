@@ -32,6 +32,7 @@ export interface SessionReadInput {
   anchorMessageId?: string
   limit?: number
   includeTools?: boolean
+  memoryReview?: string
 }
 
 export type ReadSessionInput = SessionSearchInput | SessionReadInput

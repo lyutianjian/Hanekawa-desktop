@@ -49,7 +49,7 @@ test('ReadSession publishes an object schema in all provider requests while runt
     assert.equal(JSON.stringify(published).includes('"$ref"'), false)
   }
   assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), [
-    'action', 'anchorMessageId', 'cursor', 'from', 'includeTools', 'limit',
+    'action', 'anchorMessageId', 'cursor', 'from', 'includeTools', 'limit', 'memoryReview',
     'projectRoot', 'query', 'ref', 'scope', 'updatedAfter', 'updatedBefore',
   ])
   assert.equal(schema.properties?.limit?.maximum, 50)

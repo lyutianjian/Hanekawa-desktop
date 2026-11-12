@@ -15,6 +15,7 @@ test('isMemoryCall: file tools on a file directly in the memory dir, searches ro
     ['MultiEdit', { filePath: inMemory }, true],
     ['Delete', { filePath: inMemory }, true],
     ['Grep', { pattern: 'x', path: memoryDir }, true],
+    ['Grep', { pattern: 'x', path: inMemory }, true],
     ['Glob', { pattern: '*.md', path: `${memoryDir}${path.sep}` }, true],
     ['Read', { filePath: path.join(memoryDir, 'sub', 'a.md') }, false],
     ['Read', { filePath: path.resolve('/scratch/project/a.md') }, false],
@@ -23,6 +24,7 @@ test('isMemoryCall: file tools on a file directly in the memory dir, searches ro
     ['Bash', { command: `cat ${inMemory}` }, false],
     ['Read', null, false],
   ]
+  assert.equal(isMemoryCall('Read', { filePath: '../data/memory/user-role.md' }, memoryDir, '/scratch/project'), true)
   for (const [tool, input, expected] of cases) {
     assert.equal(isMemoryCall(tool, input, memoryDir), expected, `${tool} ${JSON.stringify(input)}`)
   }

@@ -63,6 +63,8 @@ export interface ChatMessage {
   id: string
   role: ChatRole
   content: string
+  /** Whether this assistant response ended without a tool call (absent in older records). */
+  completesStepWithoutTools?: boolean
   displayContent?: string
   createdAt: string
   turnId?: string
@@ -237,12 +239,9 @@ export interface MemoryUpdateRecord {
 
 /** What the model has seen of `MEMORY.md`, which other sessions may change. */
 export interface MemoryIndexWatch {
-  /** The index's changes since the model last saw it; undefined when none, or when this session made them. */
-  take(): string | undefined
-  /** The index's changes since the opening snapshot, for the post-compact restore. */
-  takeSinceOpening(): string | undefined
-  /** Called before this session's tools write `filePath`. */
-  noteWrite(filePath: string): void
+  peek(): { content: string; ack(): void } | undefined
+  sinceOpening(): string | undefined
+  noteFile(path: string, op: 'read' | 'write' | 'delete'): void
 }
 
 export interface ToolUseSummaryRecord {
@@ -677,6 +676,7 @@ export interface ToolContext {
    * refuse.
    */
   approvedWriteTarget?: string | null
+  noteMemoryFile?: (path: string, op: 'read' | 'write' | 'delete') => void
   readFileState?: Map<string, ReadFileState>
   invokedSkills?: Map<string, { content: string; timestamp: number }>
   taskState?: Map<string, TaskItem>

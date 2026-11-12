@@ -805,25 +805,25 @@ export class AgentLoop {
 
   /** Another session's change to the memory index, appended at a step boundary like a coordination update. */
   private async takeMemoryUpdate(turnId: string): Promise<void> {
-    let content: string | undefined
     try {
-      content = this.options.memoryIndexWatch?.take()
+      const update = this.options.memoryIndexWatch?.peek()
+      if (!update) return
+      await this.appendRecord({
+        type: 'memory_update',
+        id: randomUUID(),
+        content: update.content,
+        turnId,
+        createdAt: new Date().toISOString(),
+      })
+      update.ack()
     } catch {
-      return
+      // The next step retries against the last delivered snapshot.
     }
-    if (!content) return
-    await this.appendRecord({
-      type: 'memory_update',
-      id: randomUUID(),
-      content,
-      turnId,
-      createdAt: new Date().toISOString(),
-    }).catch(() => {})
   }
 
   private memoryRestore(): string | undefined {
     try {
-      return this.options.memoryIndexWatch?.takeSinceOpening()
+      return this.options.memoryIndexWatch?.sinceOpening()
     } catch {
       return undefined
     }
@@ -1087,6 +1087,7 @@ export class AgentLoop {
         id: randomUUID(),
         role: 'assistant',
         content: response.content,
+        completesStepWithoutTools: response.toolCalls.length === 0,
         turnId,
         createdAt: new Date().toISOString(),
         model: this.activeModel.model,

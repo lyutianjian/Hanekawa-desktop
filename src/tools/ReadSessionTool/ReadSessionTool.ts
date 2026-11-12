@@ -25,6 +25,7 @@ export const readSessionInputSchema = z.discriminatedUnion('action', [
     from: z.enum(['latest', 'start']).optional().describe('First page direction, default latest; excludes anchorMessageId.'),
     anchorMessageId: z.string().min(1).optional().describe('Read near a message ID returned by search.'),
     limit: z.number().int().min(1).max(50).optional().describe('Maximum displayed items; default 20.'),
+    memoryReview: timestamp.optional().describe('For a project memory review, read completed turns in the current project through this ISO time.'),
     includeTools: z.boolean().optional().describe('Include historical visible tool calls/results without executing them.'),
   }).strict(),
 ]).superRefine((input, context) => {

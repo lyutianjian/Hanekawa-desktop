@@ -1546,9 +1546,11 @@ export class ShellHost<
         const cwd = await this.requireCwdForRoot(command.projectRoot)
         const thread = (await coordination.threadInfos(cwd)).threads.find((info) => info.threadId === command.threadId)
         if (!thread) throw new Error(`No thread ${command.threadId} in ${command.projectRoot}`)
-        const read = await new SessionStore(cwd).loadRecordsIfChanged(thread.sessionId, command.since)
+        const store = new SessionStore(cwd)
+        const read = await store.loadRecordsIfChanged(thread.sessionId, command.since)
         if (read.records === undefined) return { unchanged: true, token: read.token } satisfies WireShellThreadTranscriptResult
-        const toolDisplays = projectToolDisplays(read.records, getProjectMemoryDir(cwd))
+        const session = await store.resolve(thread.sessionId)
+        const toolDisplays = projectToolDisplays(read.records, getProjectMemoryDir(cwd), session?.coordination?.workingDir ?? getDefaultWorkingDir(cwd))
         return {
           unchanged: false,
           token: read.token,

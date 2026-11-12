@@ -15,12 +15,12 @@ async function memoryDir(t: test.TestContext, index: string): Promise<string> {
 test("another session's index change arrives once, as added and removed lines", async (t) => {
   const dir = await memoryDir(t, '- [A](a.md) — one\n- [B](b.md) — two')
   const watch = createMemoryIndexWatch(dir, '- [A](a.md) — one\n- [B](b.md) — two')
-  assert.equal(watch.take(), undefined)
+  assert.equal(watch.peek(), undefined)
 
   await writeFile(path.join(dir, 'MEMORY.md'), '- [A](a.md) — one\n- [C](c.md) — three\n', 'utf8')
-  const update = watch.take()
-  assert.equal(update, [
-    `${path.join(dir, 'MEMORY.md')} changed in another session since you last saw it.`,
+  const update = watch.peek()
+  assert.equal(update?.content, [
+    `${path.join(dir, 'MEMORY.md')} changed since you last saw it.`,
     '',
     'Added:',
     '- [C](c.md) — three',
@@ -28,28 +28,49 @@ test("another session's index change arrives once, as added and removed lines", 
     'Removed:',
     '- [B](b.md) — two',
   ].join('\n'))
-  assert.equal(watch.take(), undefined)
+  update?.ack()
+  assert.equal(watch.peek(), undefined)
 })
 
-test("this session's own index write is not reported back", async (t) => {
-  const dir = await memoryDir(t, '- [A](a.md) — one')
-  const watch = createMemoryIndexWatch(dir, '- [A](a.md) — one')
-  watch.noteWrite(path.join(dir, 'a.md'))
-  watch.noteWrite(path.join(dir, 'MEMORY.md'))
-  await writeFile(path.join(dir, 'MEMORY.md'), '- [A](a.md) — one\n- [B](b.md) — two', 'utf8')
-  assert.equal(watch.take(), undefined)
+test('only a delivered snapshot is acknowledged when writers interleave', async (t) => {
+  const dir = await memoryDir(t, 'A')
+  const file = path.join(dir, 'MEMORY.md')
+  const watch = createMemoryIndexWatch(dir, 'A')
+  await writeFile(file, 'A\nB')
+  const first = watch.peek()!
+  assert.equal(watch.peek()?.content, first.content)
+  await writeFile(file, 'A\nB\nC')
+  first.ack()
+  assert.match(watch.peek()!.content, /Added:\nC$/)
+})
 
-  await writeFile(path.join(dir, 'MEMORY.md'), '- [B](b.md) — two', 'utf8')
-  assert.match(watch.take() ?? '', /Removed:\n- \[A\]\(a\.md\) — one$/)
+test('only readers of a changed note get a reminder, including on deletion', async (t) => {
+  const dir = await memoryDir(t, '')
+  const versions = new Map<string, number>()
+  const reader = createMemoryIndexWatch(dir, '', versions)
+  const writer = createMemoryIndexWatch(dir, '', versions)
+  const file = path.join(dir, 'packaging.md')
+  writer.noteFile(file, 'write')
+  assert.equal(reader.peek(), undefined)
+  reader.noteFile(file, 'read')
+  writer.noteFile(file, 'write')
+  const changed = reader.peek()!
+  assert.ok(changed.content.includes(file))
+  writer.noteFile(file, 'delete')
+  changed.ack()
+  assert.ok(reader.peek()?.content.includes(file))
+  reader.peek()?.ack()
+  assert.equal(reader.peek(), undefined)
+  assert.equal(writer.peek(), undefined)
 })
 
 test('after compaction every change since the opening snapshot is restated', async (t) => {
   const dir = await memoryDir(t, '- [A](a.md) — one')
   const watch = createMemoryIndexWatch(dir, '- [A](a.md) — one')
   await writeFile(path.join(dir, 'MEMORY.md'), '- [A](a.md) — one\n- [B](b.md) — two', 'utf8')
-  assert.ok(watch.take())
+  watch.peek()!.ack()
 
-  const restore = watch.takeSinceOpening()
+  const restore = watch.sinceOpening()
   assert.match(restore ?? '', /has changed since the conversation began\.\n\nAdded:\n- \[B\]\(b\.md\) — two$/)
-  assert.equal(watch.take(), undefined)
+  assert.equal(watch.peek(), undefined)
 })

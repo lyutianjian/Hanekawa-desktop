@@ -45,6 +45,7 @@ export const deleteFileTool: Tool = {
     // Unlinking the parent-resolved path removes that final component, so a
     // deleted symlink is the link itself, as `rm` on the addressed path was.
     await rm(resolved.target.canonical, { force: false })
+    context.noteMemoryFile?.(absolute, 'delete')
     context.readFiles.delete(absolute)
     context.readFileState?.delete(absolute)
     return {
