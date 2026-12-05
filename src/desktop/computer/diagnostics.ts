@@ -22,7 +22,7 @@ export class ComputerTrace {
       if (typeof result?.snapshotId === 'string') this.data.snapshotId = result.snapshotId
       if (typeof result?.text === 'string') this.data.textChars = result.text.length
       if (result?.mode === 'full' || result?.mode === 'diff') this.data.mode = result.mode
-      this.data.imageBytes = response.image?.bytes.length ?? 0
+      this.data.imageBytes = (response.image?.bytes.length ?? 0) + (response.stepImages?.reduce((sum, image) => sum + image.bytes.length, 0) ?? 0)
       const action = result?.action as { delivery?: string; verified?: boolean } | undefined
       if (action) { this.data.delivery = action.delivery; this.data.verified = action.verified }
     }

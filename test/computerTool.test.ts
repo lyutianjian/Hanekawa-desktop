@@ -136,3 +136,88 @@ test('desktop interruption preserves delivery and explains user-controlled recov
     assert.equal(result.content.includes('may already have happened'), delivery !== 'not_delivered')
   }
 })
+
+test('bind forwards per-app approval through askUserQuestionBridge, honors bypass, and refuses unapproved non-UI runs', async () => {
+  const { tool, calls, context } = fixture({ envelope: { ok: true, data: { appId, complete: true, text: 'Full AX tree' } } })
+  const asked: string[] = []
+  context.getPermissionMode = () => 'auto'
+  context.askUserQuestionBridge = {
+    ask: async ({ questions }) => {
+      const q = questions[0]!
+      asked.push(q.question)
+      return { kind: 'answers', answers: { [q.question]: '允许' } }
+    },
+  }
+  assert.equal(tool.isReadOnlyInput?.({ operation: 'bind', app: 'Finder' }), false)
+  assert.equal((await tool.execute({ operation: 'bind', app: 'Finder' }, context)).ok, true)
+  assert.equal(typeof calls[0]?.approveApp, 'function')
+  assert.equal(await calls[0]!.approveApp!({ name: 'Finder', bundleId: 'com.apple.finder', processId: 100 }), true)
+  assert.deepEqual(asked, ['允许 Hanekawa 在当前会话中访问「Finder (com.apple.finder)」吗？'])
+
+  context.askUserQuestionBridge = { ask: async () => ({ kind: 'rejected' }) }
+  await tool.execute({ operation: 'bind', app: 'Finder' }, context)
+  assert.equal(await calls[1]!.approveApp!({ name: 'com.apple.finder', bundleId: 'com.apple.finder', processId: 100 }), false)
+
+  context.getPermissionMode = () => 'bypass'
+  context.askUserQuestionBridge = { ask: async () => { throw new Error('bypass must never ask') } }
+  await tool.execute({ operation: 'bind', app: 'Finder' }, context)
+  assert.equal(calls[2]?.approveApp, undefined)
+
+  context.getPermissionMode = () => 'auto'
+  delete context.askUserQuestionBridge
+  await tool.execute({ operation: 'bind', app: 'Finder' }, context)
+  assert.equal(await calls[3]!.approveApp!({ name: 'Finder', bundleId: 'com.apple.finder', processId: 100 }), false)
+
+  const deniedTool = createComputerTool({ run: async () => { throw Object.assign(new Error('Application access to Finder (com.apple.finder) was declined.'), { code: 'APP_ACCESS_DENIED', delivery: 'not_delivered' }) } })
+  const denied = await deniedTool.execute({ operation: 'bind', app: 'Finder' }, context)
+  assert.equal(denied.ok, false)
+  assert.equal(denied.errorCode, 'permission_denied')
+  assert.match(denied.content, /Do not retry binding this application/)
+})
+
+test('batch validates each inherited step before approval and grades the strongest operation', async () => {
+  const { tool, calls, context } = fixture()
+  const read = { operation: 'get_state' }
+  const click = { operation: 'click', ref }
+  const run = (steps: unknown[]) => ({ operation: 'batch', appId, snapshotId, steps })
+  for (const steps of [[], Array(9).fill(click), [{ operation: 'batch', steps: [click] }], [{ ...click, appId: appId.replace('11', 'aa') }],
+    [{ operation: 'scroll', direction: 'up', pages: 2, amount: 2 }], [{ operation: 'release' }]]) {
+    assert.equal(tool.validateInput?.(run(steps)).ok, false)
+  }
+  assert.equal(tool.validateInput?.({ operation: 'launch', app: 'test', arguments: ['argument'] }).ok, false)
+  const risk = { cwd: '/scratch', home: '/scratch', workspaceRoots: [], configFiles: [], tempRoots: [] }
+  assert.equal(tool.classifyRisk?.(run([read]), risk), 'readonly')
+  assert.equal(tool.classifyRisk?.(run([click]), risk), 'normal')
+  assert.equal(tool.classifyRisk?.(run([click, { operation: 'paste', text: 'private' }]), risk), 'risky')
+  assert.equal(tool.getToolUseSummary?.(run([click, click])), '2 steps')
+  context.currentTurnId = 'turn'
+  await tool.execute(run([click, { operation: 'press_key', key: 'Return' }]), context)
+  assert.equal(calls[0]?.turnId, 'turn')
+  assert.deepEqual(calls[0]?.input, { ...run([]), steps: [{ ...click, appId }, { operation: 'press_key', key: 'Return', appId, snapshotId }] })
+})
+test('Computer aliases normalize operation names and nested directed input fields', async () => {
+  const { normalizeToolInput } = await import('../src/tools/inputAliases.js')
+  assert.deepEqual(normalizeToolInput('Computer', { action_type: 'get_app_state', app_id: appId }), { operation: 'get_state', appId })
+  assert.deepEqual(normalizeToolInput('Computer', { operation: 'batch', actions: [
+    { action_type: 'perform_secondary_action', element_index: ref }, { operation: 'drag', from_x: '1', to_x: '8', duration_ms: '500' }] }),
+  { operation: 'batch', steps: [{ operation: 'perform_action', ref }, { operation: 'drag', fromX: 1, toX: 8, durationMs: 500 }] })
+  assert.deepEqual(normalizeToolInput('Computer', { operation: 'type_text', background_only: 'true' }),
+    { operation: 'type_text', backgroundOnly: true })
+})
+test('background-only keyboard input reaches the driver and forbids a conflicting foreground request', async () => {
+  const { tool, calls, context } = fixture()
+  const input = { operation: 'type_text', appId, snapshotId, ref, text: 'sample', backgroundOnly: true }
+  const rejected = await tool.execute({ ...input, foreground: true }, context)
+  assert.equal(rejected.errorCode, 'invalid_input')
+  assert.match(rejected.content, /backgroundOnly/)
+  assert.equal(calls.length, 0)
+  assert.equal((await tool.execute(input, context)).ok, true)
+  assert.deepEqual(calls[0]?.input, input)
+})
+test('takeover forbids retry even when the rejected call never dispatched', async () => {
+  const { tool, context } = fixture({ envelope: { ok: false, error: { code: 'USER_TAKEOVER', disposition: { delivery: 'not_delivered' } } } })
+  const result = await tool.execute({ operation: 'status' }, context)
+  assert.equal(result.errorCode, 'precondition_failed')
+  assert.match(result.content, /Stop calling Computer in this turn/)
+  assert.equal((result.errorDetails as { disposition: { retry: string } }).disposition.retry, 'unsafe')
+})

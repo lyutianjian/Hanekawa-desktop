@@ -33,18 +33,18 @@ const q=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({pid:process.pid,.
 const send=result=>process.stdout.write(JSON.stringify({id:q.id,result})+'\\n');
 const fail=(code,delivery='not_delivered')=>process.stdout.write(JSON.stringify({id:q.id,error:{code,message:code,delivery}})+'\\n');
 ${options.hooks ?? ''}
-if(q.method==='bind'){bundleId=q.app;send({protocol:'hanekawa-computer/4',bundleId,name:'Example',processId:q.app==='other'?456:123,windows});}
+if(q.method==='bind'){bundleId=q.app;send({protocol:'hanekawa-computer/5',bundleId,name:'Example',processId:q.app==='other'?456:123,windows});}
 else if(q.method==='list_windows')send(windows);
 else if(q.method==='observe'){send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId:bundleId==='other'?456:123,windowId:q.windowId,windows,bounds:q.scope==='application'?undefined:bounds,nodes:[{...${JSON.stringify(node)},value:String(value)}],truncated:false});}
 else if(q.method==='screenshot')send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds,windowNumber:9,width:8,height:6,png});
-else if(q.method==='status')send({protocol:'hanekawa-computer/4',accessibility:true,screenRecording:true,screenshotSupported:true});
-else if(q.method==='list_apps')send([{bundleId:'example.app',name:'Example',processId:123}]);
+else if(q.method==='status')send({protocol:'hanekawa-computer/5',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
+else if(q.method==='list_apps')send([{bundleId:'example.app',name:'Example',processId:123,isRunning:true}]);
 else {value++;send({performed:true,observeRequired:true});}
 });`
   await writeFile(executable, `#!${process.execPath}\n${source}`, { mode: 0o755 })
   const host = new DesktopComputerHost({ executable, platform: 'darwin', laneForSession: options.laneForSession })
   t.after(async () => { await host.dispose(); await rm(root, { recursive: true, force: true }) })
-  const run = async (input: ComputerOperation, sessionId = 'chat-1', extra: { signal?: AbortSignal; timeoutMs?: number } = {}) => host.run({ sessionId, input, timeoutMs: 5000, ...extra })
+  const run = async (input: ComputerOperation, sessionId = 'chat-1', extra: { signal?: AbortSignal; timeoutMs?: number; approveApp?: (target: { name: string; bundleId: string; processId?: number }) => Promise<boolean> } = {}) => host.run({ sessionId, input, timeoutMs: 5000, ...extra })
   const events = async (): Promise<Array<{ pid: number; method: string; index?: number; revision?: number }>> => (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
   const bind = async (app = 'example.app', sessionId = 'chat-1') => (await run({ operation: 'bind', app }, sessionId)).envelope.data as ComputerState
   return { root, executable, host, run, events, bind }
@@ -682,7 +682,7 @@ nativeTest('full refresh, subtree, window change and screenshot declare the righ
 })
 
 nativeTest('old protocol, duplicate identities and non-advancing revisions are rejected', async t => {
-  const old = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/3',accessibility:true,screenRecording:true,screenshotSupported:true});return;}" })
+  const old = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/3',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
   await assert.rejects(old.run({ operation: 'status' }), /Incompatible Computer helper.*npm run build:desktop/)
   for (const invalid of [
     `send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId:123,windowId:q.windowId,windows,bounds:q.scope==='application'?undefined:bounds,nodes:[${JSON.stringify(node)},{...${JSON.stringify(node)},index:1}],truncated:false});return;`,
@@ -798,4 +798,148 @@ nativeTest('diagnostics record numeric stages, observation cost and failure disp
   assert.notEqual(other.diagnostics?.requestId, bound.diagnostics?.requestId)
   assert.equal(other.diagnostics?.sessionId, 'chat-2')
   assert.equal(other.diagnostics?.appId, undefined)
+})
+
+nativeTest('status reports ready from accessibility state alongside OS permission links', async t => {
+  const readyHost = await fixture(t)
+  const ready = (await readyHost.run({ operation: 'status' })).envelope.data as Record<string, unknown>
+  assert.equal(ready.ready, true)
+  assert.equal(ready.accessibility, true)
+  assert.equal(ready.screenRecording, true)
+
+  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/5',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
+  const unready = (await unreadyHost.run({ operation: 'status' })).envelope.data as Record<string, unknown>
+  assert.equal(unready.ready, false)
+  assert.equal(unready.accessibility, false)
+})
+
+nativeTest('bind enforces per-session first-time approval, pauses native deadline during human consent, and isolates sessions', async t => {
+  let activeSession = 'chat-1'
+  const f = await fixture(t, { laneForSession: sessionId => sessionId === activeSession ? 'lane-1' : sessionId === 'chat-2' ? 'lane-2' : undefined })
+  const prompts: Array<{ session: string; bundleId: string; name: string; processId?: number }> = []
+
+  // Declining drops the helper before reading AX tree and leaves no lease behind.
+  await assert.rejects(f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', {
+    approveApp: async target => { prompts.push({ session: 'chat-1', ...target }); return false },
+  }), { code: 'APP_ACCESS_DENIED', delivery: 'not_delivered' })
+  assert.equal((await f.events()).filter(e => e.method === 'observe').length, 0, 'declined bind never observes AX tree')
+
+  // First approved bind pauses the short native timeoutMs while waiting on the human, then returns binding + initial AX observation.
+  const firstResponse = await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', {
+    timeoutMs: 120,
+    approveApp: async target => {
+      prompts.push({ session: 'chat-1', ...target })
+      await sleep(220)
+      return true
+    },
+  })
+  const first = data(firstResponse)
+  assert.match(first.appId, /^app-/)
+  assert.match(first.snapshotId, /^s/)
+  assert.match(first.text, /Full AX tree/)
+  assert.ok(firstResponse.diagnostics?.stages.app_approval)
+  assert.equal(prompts.length, 2)
+
+  // Releasing and re-binding the same bundleId in the same live chat does not prompt again.
+  await f.run({ operation: 'release', appId: first.appId }, 'chat-1')
+  const rebound = data(await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', {
+    approveApp: async () => { throw new Error('already approved in chat-1') },
+  }))
+  assert.match(rebound.snapshotId, /^s/)
+
+  // Binding a different app in chat-1 still prompts once.
+  const otherApp = data(await f.run({ operation: 'bind', app: 'other' }, 'chat-1', {
+    approveApp: async target => { prompts.push({ session: 'chat-1', ...target }); return true },
+  }))
+  assert.equal(prompts.at(-1)?.bundleId, 'other')
+  await f.run({ operation: 'release', appId: rebound.appId }, 'chat-1')
+  await f.run({ operation: 'release', appId: otherApp.appId }, 'chat-1')
+
+  // Another chat must approve independently.
+  await f.run({ operation: 'bind', app: 'example.app' }, 'chat-2', {
+    approveApp: async target => { prompts.push({ session: 'chat-2', ...target }); return true },
+  })
+  assert.equal(prompts.at(-1)?.session, 'chat-2')
+
+  // Closing a lane / switching session clears remembered app approvals.
+  f.host.closeLane('lane-2')
+  activeSession = 'chat-3'
+  await f.host.reapClosedSessions()
+  activeSession = 'chat-1'
+  let reaskedAfterSwitch = false
+  await f.run({ operation: 'bind', app: 'other' }, 'chat-1', {
+    approveApp: async () => { reaskedAfterSwitch = true; return true },
+  })
+  assert.equal(reaskedAfterSwitch, true)
+})
+
+nativeTest('cancelling or closing the lane while awaiting bind approval settles as not_delivered and cleans up helper', async t => {
+  const f = await fixture(t, { laneForSession: () => 'lane-1' })
+  const abort = new AbortController()
+  const pending = f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', {
+    signal: abort.signal,
+    approveApp: async () => {
+      setTimeout(() => abort.abort(), 20)
+      await sleep(5000)
+      return true
+    },
+  })
+  await assert.rejects(pending, { code: 'ABORTED', delivery: 'not_delivered' })
+  await f.run({ operation: 'status' })
+  const pid = (await f.events())[0]!.pid
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  assert.equal((await f.events()).filter(e => e.method === 'observe').length, 0)
+})
+
+nativeTest('four batch actions retain one snapshot and settle once; a third-step failure skips the fourth', async t => {
+  for (const interrupt of [false, true]) {
+    const f = await fixture(t, interrupt ? { hooks: "if(q.method==='click' && value===2){fail('STALE_SNAPSHOT');return;}" } : {})
+    const bound = await f.bind()
+    const steps = Array.from({ length: 4 }, () => ({ operation: 'click' as const, appId: bound.appId, ref: `${bound.snapshotId}:e0` }))
+    const response = await f.run({ operation: 'batch', appId: bound.appId, steps })
+    const events = await f.events()
+    const clicks = events.filter(e => e.method === 'click')
+    assert.equal(clicks.length, interrupt ? 3 : 4)
+    assert.ok(clicks.every(e => e.revision === bound.revision))
+    assert.equal(events.slice(events.indexOf(clicks[0]!), events.indexOf(clicks.at(-1)!)).some(e => e.method === 'observe'), false)
+    if (interrupt) {
+      assert.equal(response.envelope.ok, false)
+      assert.deepEqual((response.envelope.error as { disposition: object }).disposition, { delivery: 'delivered_unverified' })
+      assert.equal((response.envelope.batch as { completedSteps: number }).completedSteps, 2)
+      assert.equal((response.envelope.batch as { skippedSteps: number }).skippedSteps, 1)
+      assert.ok(data(response).snapshotId)
+    } else {
+      assert.equal(response.diagnostics?.stages.stability_wait?.count, 1)
+      assert.notEqual(data(response).snapshotId, bound.snapshotId)
+    }
+  }
+})
+
+nativeTest('native intervention blocks the current turn and queued work until the next turn', async t => {
+  const f = await fixture(t, { hooks: "if(q.method==='click'){fail('USER_TAKEOVER','delivered_unverified');return;}" })
+  const bound = await f.bind()
+  const run = (turnId: string, input: ComputerOperation) => f.host.run({ sessionId: 'chat-1', input, turnId, timeoutMs: 3000 })
+  await assert.rejects(run('t1', { operation: 'click', appId: bound.appId, ref: `${bound.snapshotId}:e0` }), { code: 'USER_TAKEOVER', delivery: 'delivered_unverified' })
+  await assert.rejects(run('t1', { operation: 'status' }), { code: 'USER_TAKEOVER', delivery: 'not_delivered' })
+  assert.ok(f.host.listActiveBindings()[0]?.takenOver)
+  assert.equal((await f.events()).some(e => e.method === 'status'), false)
+  await run('t2', { operation: 'status' })
+  assert.equal(f.host.listActiveBindings()[0]?.takenOver, false)
+  f.host.turnEnded('chat-1')
+  assert.equal(f.host.listActiveBindings()[0]?.active, false)
+})
+
+nativeTest('launch resolves one target and waits for consent before starting the app', async t => {
+  const f = await fixture(t, { hooks: `
+if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/5',bundleId:q.bundleId,name:'Example',processId:123,windows});return;}` })
+  const input = { operation: 'launch' as const, app: 'Example' }
+  await assert.rejects(f.run(input, 'chat', { approveApp: async () => false }), { code: 'APP_ACCESS_DENIED' })
+  const approved = await f.run(input, 'chat', { approveApp: async target => {
+    assert.equal(target.bundleId, 'example.app')
+    assert.equal((await f.events()).some(e => e.method === 'launch'), false)
+    return true
+  } })
+  assert.ok(data(approved).snapshotId)
+  assert.equal((await f.events()).filter(e => e.method === 'launch').length, 1)
 })

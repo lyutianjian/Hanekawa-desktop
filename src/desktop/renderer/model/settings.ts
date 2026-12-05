@@ -1,3 +1,4 @@
+import type { WireMacOSPermissions, ComputerPermissionTarget } from '../../shellProtocol.js'
 import {
   CONTEXT_MANAGEMENT_FIELDS,
   USER_INSTRUCTIONS_MAX_CHARS,
@@ -183,6 +184,7 @@ export interface SettingsProbeRequest {
 }
 
 export interface SettingsState {
+  readonly macOSPermissions?: WireMacOSPermissions
   readonly open: boolean
   readonly category: SettingsCategory
   /** A command is in flight; the screen keeps drawing and still takes input. */
@@ -725,7 +727,7 @@ function categoryMatches(category: SettingsCategory, state: SettingsState, query
     category === 'appearance'
       ? appearanceCards(state.themePref)
       : state.snapshot
-        ? cardsFor(category, state.snapshot)
+        ? cardsFor(category, state.snapshot, undefined, state.macOSPermissions)
         : []
   return cards.some((card) => cardMatches(card, query))
 }
@@ -1163,7 +1165,7 @@ export function settingsView(state: SettingsState): SettingsViewModel {
   const projected = projectSnapshot(state.snapshot, state.pending)
   const cards = markSaved(
     markPending(
-      cardsFor(state.category, projected, state.skillDetail),
+      cardsFor(state.category, projected, state.skillDetail, state.macOSPermissions),
       pendingRowIds(state.pending),
       pendingKinds(state.pending),
     ),
@@ -1330,6 +1332,7 @@ function cardsFor(
   category: HostCategory,
   snapshot: WireSettingsSnapshot,
   skillDetail?: string,
+  macOSPermissions?: WireMacOSPermissions,
 ): SettingsCard[] {
   switch (category) {
     case 'provider':
@@ -1337,7 +1340,7 @@ function cardsFor(
     case 'extensions':
       return extensionsCards(snapshot, skillDetail)
     case 'permissions':
-      return permissionCards(snapshot)
+      return permissionCards(snapshot, macOSPermissions)
     case 'general':
       return generalCards(snapshot)
     case 'personalization':
@@ -1621,7 +1624,7 @@ function asStartupMode(value: string): 'default' | 'auto' | 'bypass' {
   return value === 'auto' || value === 'bypass' ? value : 'default'
 }
 
-function permissionCards(snapshot: WireSettingsSnapshot): SettingsCard[] {
+function permissionCards(snapshot: WireSettingsSnapshot, mac?: WireMacOSPermissions): SettingsCard[] {
   const { permissions } = snapshot
   const modeCard: SettingsCard = {
     id: 'permission-mode',
@@ -1653,7 +1656,21 @@ function permissionCards(snapshot: WireSettingsSnapshot): SettingsCard[] {
     ],
   }
   const personal = snapshot.permissionsScope === 'personal'
-  return [...(personal ? [modeCard] : []), ...permissions.groups.map((group) => permissionGroupCard(group, permissions.localPath, personal))]
+  const macCards: SettingsCard[] = personal && mac ? [{
+    id: 'macos-computer', title: 'macOS 桌面控制权限',
+    ...(mac.accessibility ? {} : { note: '覆盖升级后若权限失效，在系统设置中先用 − 移除 Hanekawa，再用 + 重新添加。' }),
+    rows: ([
+      ['accessibility', '辅助功能', mac.accessibility],
+      ['screenRecording', '屏幕录制', mac.screenRecording],
+      ['inputMonitoring', '输入监控', mac.listenEvent],
+    ] as const).map(([target, label, granted]) => ({
+      id: `macos:${target}`, label, badge: granted ? '已授权' : '未授权',
+      ...(target === 'inputMonitoring' ? { detail: '可选，用于检测键鼠接管。' } : {}),
+      control: { kind: 'buttons', buttons: [{ label: granted ? '打开系统设置' : '授权', title: `打开${label}设置`,
+        intent: { kind: 'computer-permission', target, prompt: !granted && target === 'accessibility' } }] },
+    })),
+  }] : []
+  return [...macCards, ...(personal ? [modeCard] : []), ...permissions.groups.map((group) => permissionGroupCard(group, permissions.localPath, personal))]
 }
 
 /**
@@ -2927,6 +2944,7 @@ export function settingsKeyToIntent(chord: SettingsChord, state: SettingsState):
 // --- intents and transitions -------------------------------------------------
 
 export type SettingsIntent =
+  | { kind: 'computer-permission'; target: ComputerPermissionTarget; prompt: boolean }
   /** `category` is the page to land on; absent means "wherever we left off". */
   | { kind: 'open'; category?: SettingsCategory; setup?: boolean }
   | { kind: 'close' }
@@ -3106,6 +3124,7 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
     discardArmed: undefined,
   }
   switch (intent.kind) {
+    case 'computer-permission':
     case 'none':
       return { state }
     case 'open': {

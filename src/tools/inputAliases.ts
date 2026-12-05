@@ -31,6 +31,7 @@ interface AliasSpec {
   arrays?: string[]
   /** canonical key -> alias value -> canonical value, for enum-like strings */
   values?: Record<string, Record<string, string>>
+  objects?: Record<string, AliasSpec>
   /** array-valued key whose items get their own spec */
   nested?: { key: string; spec: AliasSpec }
   /** array key a call without it is taken as the single item of */
@@ -107,6 +108,49 @@ const BROWSER_SPEC: AliasSpec = {
   booleans: ['interactiveOnly', 'visibleOnly', 'includeBounds', 'clear', 'submit', 'checked', 'mobile', 'reset', 'settle'],
 }
 
+const COMPUTER_SPEC: AliasSpec = {
+  objects: { selection: { rename: { selection_type: 'selectionType' } } },
+  rename: {
+    action_type: 'operation',
+    launch_if_needed: 'launchIfNeeded',
+    include_launchable: 'includeLaunchable',
+    app_id: 'appId',
+    window_id: 'windowId',
+    snapshot_id: 'snapshotId',
+    element_index: 'ref',
+    element: 'ref',
+    element_ref: 'ref',
+    disable_diff: 'disableDiffing',
+    disable_diffing: 'disableDiffing',
+    include_screenshot: 'includeScreenshot',
+    root_ref: 'rootRef',
+    wait_ms: 'waitMs',
+    timeout_ms: 'timeoutMs',
+    mouse_button: 'button',
+    click_count: 'clickCount',
+    hold_key: 'holdKey',
+    duration_ms: 'durationMs',
+    background_only: 'backgroundOnly',
+    from_x: 'fromX',
+    from_y: 'fromY',
+    to_x: 'toX',
+    to_y: 'toY',
+    selection_type: 'selectionType',
+    actions: 'steps',
+  },
+  values: {
+    operation: {
+      get_app_state: 'get_state',
+      perform_secondary_action: 'perform_action',
+      launch_app: 'launch',
+    },
+    button: { l: 'left', r: 'right', m: 'middle' },
+    direction: { u: 'up', d: 'down', l: 'left', r: 'right' },
+  },
+  numbers: ['timeoutMs', 'waitMs', 'x', 'y', 'fromX', 'fromY', 'toX', 'toY', 'clickCount', 'durationMs', 'amount', 'pages'],
+  booleans: ['disableDiffing', 'includeScreenshot', 'includeLaunchable', 'launchIfNeeded', 'activate', 'foreground', 'backgroundOnly', 'confirm'],
+}
+
 const SPECS: Record<string, AliasSpec> = {
   Read: {
     rename: { ...FILE_PATH_ALIASES },
@@ -165,6 +209,7 @@ const SPECS: Record<string, AliasSpec> = {
   // The model's prior for a message body is `message` or `content`.
   MessageThread: { rename: { message: 'text', content: 'text' } },
   AskCoordinator: { rename: { prompt: 'question', message: 'question', text: 'question', content: 'question' } },
+  Computer: { ...COMPUTER_SPEC, nested: { key: 'steps', spec: COMPUTER_SPEC } },
   Browser: { ...BROWSER_SPEC, nested: { key: 'steps', spec: BROWSER_SPEC } },
   // The prior creates one task per call, with the task's fields at the top level.
   TaskCreate: { rename: { todos: 'tasks', items: 'tasks' }, wrap: 'tasks' },
@@ -237,6 +282,13 @@ function applySpec(input: Record<string, unknown>, spec: AliasSpec): Record<stri
     if (key in next && typeof next[key] === 'string') next[key] = [next[key]]
   }
 
+  for (const [key, itemSpec] of Object.entries(spec.objects ?? {})) {
+    const item = next[key]
+    if (isPlainObject(item)) {
+      const normalized = applySpec(item, itemSpec)
+      if (!sameShape(item, normalized)) next[key] = normalized
+    }
+  }
   const nested = spec.nested
   if (nested && Array.isArray(next[nested.key])) {
     next[nested.key] = (next[nested.key] as unknown[]).map((item) =>

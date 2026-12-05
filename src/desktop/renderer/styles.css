@@ -9357,3 +9357,17 @@ body.projects-open #browser-resizer,
 }
 .session-drag-preview > .icon { flex: 0 0 auto; }
 .session-drag-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+#computer-bar { display: grid; gap: var(--space-1); }
+.computer-binding {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-3);
+  background: var(--surface-hover);
+  border-radius: var(--radius-row);
+  font-size: var(--type-meta);
+}
+.computer-release { color: var(--text-secondary); background: transparent; border: 0; cursor: pointer; }
+.computer-release:hover { color: var(--text-primary); }

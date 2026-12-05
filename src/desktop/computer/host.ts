@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod/v3'
-import type { ComputerHost, ComputerRequest, ComputerResponse, ComputerOperation, ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
+import type { ComputerAppTarget, ComputerHost, ComputerRequest, ComputerResponse, ComputerOperation, ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
 import { ComputerClient } from './client.js'
 import { ComputerTrace } from './diagnostics.js'
+import type { WireComputerBinding } from '../shellProtocol.js'
+import { ComputerOwnership } from './ownership.js'
 import { ComputerError } from './errors.js'
-import { appSchema, helloSchema, observationSchema, screenshotSchema, statusSchema, windowSchema, type ComputerNode, type ComputerObservation } from './nativeSchema.js'
+import { listedAppSchema, launchTargetSchema, helloSchema, observationSchema, screenshotSchema, statusSchema, windowSchema, type ComputerNode, type ComputerObservation } from './nativeSchema.js'
 import { renderObservation, type ObservationBaseline } from './observation.js'
 import { checkCondition, pollObservation, stableObservation, type ObservationSample } from './wait.js'
 
@@ -13,8 +15,15 @@ interface Binding {
   app?: z.infer<typeof helloSchema>; windowId?: string
   lastRevision?: number
   snapshot?: { id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope }
+  approved?: boolean
   previousScope?: ComputerObservationScope
   previous?: ObservationBaseline
+}
+interface ExecutionControls {
+  approvalSignal: AbortSignal
+  pauseDeadline(): void
+  armDeadline(): void
+  markAbortedDuringApproval(): void
 }
 export interface DesktopComputerOptions {
   executable: string
@@ -25,11 +34,42 @@ export interface DesktopComputerOptions {
 
 /** One desktop queue, private persistent helpers and references per app/chat. */
 export class DesktopComputerHost implements ComputerHost {
+  private sessionLanes = new Map<string, string>()
+  private ownership = new ComputerOwnership()
+  private listeners = new Set<() => void>()
+  async permissions() {
+    const client = this.client('__permissions')
+    try {
+      const { accessibility, screenRecording, listenEvent } = statusSchema.parse(await client.request('status', {}, AbortSignal.timeout(5000)))
+      return { accessibility, screenRecording, listenEvent }
+    } finally { await this.close(client) }
+  }
+  listActiveBindings(): WireComputerBinding[] {
+    return [...this.bindings.values()].flatMap(b => b.app && b.approved ? [{ appId: b.id, lane: b.lane, appName: b.app.name,
+      bundleId: b.app.bundleId, takenOver: this.ownership.driver(b.sessionId) === 'user', active: this.ownership.driver(b.sessionId) === 'agent' }] : [])
+  }
+  onStateChange(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
+  private changed() { for (const listener of this.listeners) listener() }
+  turnEnded(sessionId: string) { this.ownership.turnEnded(sessionId); this.changed() }
+  async releaseByUser(appId: string) {
+    const binding = this.bindings.get(appId)
+    if (!binding) return
+    this.takeOver(binding.sessionId)
+    this.drop(binding)
+    await this.close(binding.client)
+  }
+  private takeOver(sessionId: string) {
+    this.ownership.markTakenOver(sessionId)
+    for (const binding of this.bindings.values()) if (binding.sessionId === sessionId) binding.snapshot = undefined
+    this.changed()
+  }
   private tail: Promise<unknown> = Promise.resolve()
   private lifetime = new AbortController()
   private desktop = new AbortController()
   private unavailable = new Set<'suspended' | 'locked'>()
   private bindings = new Map<string, Binding>()
+  private approvedApps = new Map<string, { lane: string; bundles: Set<string> }>()
+  private lanes = new Map<string, AbortController>()
   private clients = new Map<ComputerClient, string>()
   private closing = new Map<ComputerClient, Promise<void>>()
   private queued = 0
@@ -41,12 +81,36 @@ export class DesktopComputerHost implements ComputerHost {
     if (this.queued >= 64) throw new ComputerError('TARGET_BUSY', 'Too many queued desktop calls.')
     const trace = new ComputerTrace(request)
     const lane = this.lane(request.sessionId)
+    this.sessionLanes.set(request.sessionId, lane)
+    const release = request.input.operation === 'release'
+    const turn = this.ownership.observeTurn(request.sessionId, request.turnId)
+    const revision = turn.revision
+    if (!release) this.ownership.assertAllowed(request.sessionId, revision)
+    this.changed()
+    const laneController = this.lanes.get(lane) ?? new AbortController()
+    this.lanes.set(lane, laneController)
     const deadline = new AbortController()
-    const timer = setTimeout(() => deadline.abort(new ComputerError('ETIMEDOUT', 'Computer deadline expired. Bind again and observe before repeating input.', 'unknown')), request.timeoutMs)
-    const signal = AbortSignal.any([this.lifetime.signal, this.desktop.signal, deadline.signal, ...(request.signal ? [request.signal] : [])])
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const pauseDeadline = () => {
+      if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+    }
+    const armDeadline = () => {
+      pauseDeadline()
+      timer = setTimeout(() => deadline.abort(new ComputerError('ETIMEDOUT', 'Computer deadline expired. Bind again and observe before repeating input.', 'unknown')), request.timeoutMs)
+    }
+    armDeadline()
+    const approvalSignal = AbortSignal.any([this.lifetime.signal, this.desktop.signal, laneController.signal, ...(release ? [] : [turn.controller.signal]), ...(request.signal ? [request.signal] : [])])
+    const signal = AbortSignal.any([approvalSignal, deadline.signal])
     this.queued++
     let started = false
+    let abortedDuringApproval = false
     let actionDelivered = false
+    const controls: ExecutionControls = {
+      approvalSignal,
+      pauseDeadline,
+      armDeadline,
+      markAbortedDuringApproval: () => { abortedDuringApproval = true },
+    }
     const pending = this.tail.then(async () => {
       signal.throwIfAborted()
       await this.reapClosedSessions()
@@ -57,7 +121,14 @@ export class DesktopComputerHost implements ComputerHost {
       this.trace = trace
       started = true
       if ((this.options.platform ?? process.platform) !== 'darwin') throw new ComputerError('UNSUPPORTED', 'The native Computer backend currently supports macOS only. Browser remains available.')
-      return this.execute(request, lane, signal, () => { actionDelivered = true })
+      try {
+        const response = await this.execute(request, lane, signal, controls, () => { actionDelivered = true })
+        if ((response.envelope.error as ComputerError | undefined)?.code === 'USER_TAKEOVER') this.takeOver(request.sessionId)
+        return response
+      } catch (error) {
+        if ((error as ComputerError).code === 'USER_TAKEOVER') this.takeOver(request.sessionId)
+        throw error
+      }
     }).finally(() => { this.queued--; if (this.trace === trace) this.trace = undefined })
     // The queue waits for process cleanup, even when a caller aborts promptly.
     this.tail = pending.catch(() => {})
@@ -67,23 +138,55 @@ export class DesktopComputerHost implements ComputerHost {
     }
     catch (error) {
       if (!started) trace.data.queueMs = Math.round(performance.now() - trace.started)
+      if (started && signal.aborted && (request.input.operation === 'batch' || (signal.reason as ComputerError)?.code === 'USER_TAKEOVER')) {
+        try {
+          const response = await pending
+          return { ...response, diagnostics: trace.finish(response) }
+        } catch (nativeError) {
+          if ((nativeError as ComputerError).code === 'USER_TAKEOVER') {
+            const takeover = nativeError as ComputerError
+            takeover.diagnostics = trace.finish(undefined, takeover)
+            throw takeover
+          }
+        }
+      }
       let failure = error
       if (signal.aborted) {
         const reason = signal.reason as { code?: string; message?: string }
-        failure = new ComputerError(typeof reason?.code === 'string' ? reason.code : 'ABORTED', reason?.message ?? 'Computer operation cancelled.', actionDelivered ? 'delivered_unverified' : started ? 'unknown' : 'not_delivered')
+        const delivery = actionDelivered ? 'delivered_unverified' : (!started || abortedDuringApproval) ? 'not_delivered' : 'unknown'
+        failure = new ComputerError(typeof reason?.code === 'string' ? reason.code : 'ABORTED', reason?.message ?? 'Computer operation cancelled.', delivery)
       }
       const result = failure instanceof ComputerError ? failure : new ComputerError('DRIVER_LOST', message(failure), 'unknown')
       result.diagnostics = trace.finish(undefined, result)
       throw result
-    } finally { clearTimeout(timer) }
+    } finally { pauseDeadline() }
   }
   async reapClosedSessions(): Promise<void> {
     const laneForSession = this.options.laneForSession
+    if (laneForSession) {
+      for (const [sessionId, lane] of this.sessionLanes) if (laneForSession(sessionId) !== lane) {
+        this.ownership.forget(sessionId)
+        this.sessionLanes.delete(sessionId)
+      }
+      for (const [sessionId, approved] of this.approvedApps) {
+        if (laneForSession(sessionId) !== approved.lane) this.approvedApps.delete(sessionId)
+      }
+    }
     const stale = [...this.bindings.values()].filter(binding => binding.client.isBroken || (laneForSession && laneForSession(binding.sessionId) !== binding.lane))
     for (const binding of stale) { this.bindings.delete(binding.id); binding.snapshot = undefined }
+    if (stale.length) this.changed()
     await Promise.all(stale.map(binding => this.close(binding.client)))
   }
   closeLane(lane: string): void {
+    this.lanes.get(lane)?.abort(new ComputerError('SESSION_CLOSED', 'The calling pane has closed.', 'not_delivered'))
+    this.lanes.delete(lane)
+    for (const [sessionId, owner] of this.sessionLanes) if (owner === lane) {
+      this.ownership.forget(sessionId)
+      this.sessionLanes.delete(sessionId)
+    }
+    for (const [sessionId, approved] of this.approvedApps) {
+      if (approved.lane === lane) this.approvedApps.delete(sessionId)
+    }
     for (const binding of this.bindings.values()) if (binding.lane === lane) this.drop(binding)
     for (const [client, owner] of this.clients) if (owner === lane) void this.close(client)
   }
@@ -95,6 +198,7 @@ export class DesktopComputerHost implements ComputerHost {
     const old = this.desktop
     this.desktop = new AbortController()
     old.abort(new ComputerError('DESKTOP_UNAVAILABLE', 'Desktop availability changed. Wake and unlock it, then bind again and observe before continuing.', 'unknown'))
+    this.approvedApps.clear()
     for (const binding of this.bindings.values()) this.drop(binding)
     for (const client of this.clients.keys()) void this.close(client)
   }
@@ -102,6 +206,10 @@ export class DesktopComputerHost implements ComputerHost {
     this.lifetime.abort(new ComputerError('ABORTED', 'Computer host has closed.', 'unknown'))
     const clients = [...this.clients.keys()]
     this.bindings.clear()
+    this.approvedApps.clear()
+    this.lanes.clear()
+    this.sessionLanes.clear()
+    this.listeners.clear()
     await Promise.all(clients.map(client => this.close(client)))
     await this.tail
   }
@@ -131,6 +239,7 @@ export class DesktopComputerHost implements ComputerHost {
     binding.snapshot = undefined
     this.bindings.delete(binding.id)
     void this.close(binding.client)
+    this.changed()
   }
   private async native(client: ComputerClient, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     const trace = this.trace
@@ -139,27 +248,34 @@ export class DesktopComputerHost implements ComputerHost {
     try { return await client.request(method, params, signal) }
     finally { trace?.stage(method, performance.now() - start) }
   }
-  private async execute(request: ComputerRequest, lane: string, signal: AbortSignal, onActionDelivered: () => void): Promise<ComputerResponse> {
+  private async execute(request: ComputerRequest, lane: string, signal: AbortSignal, controls: ExecutionControls, onActionDelivered: () => void, batchStep?: { last: boolean }): Promise<ComputerResponse> {
     const input = request.input
     if (input.operation === 'status' || input.operation === 'list_apps') {
       const client = this.client(lane)
       try {
-        const raw = await this.native(client, input.operation, {}, signal)
-        const data = input.operation === 'status'
-          ? { ...statusSchema.parse(raw), permissionSettings: {
-            accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
-            screenRecording: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
-          } }
-          : z.array(appSchema).max(500).parse(raw)
-        return ok(data)
+        const raw = await this.native(client, input.operation, input.operation === 'list_apps' ? { includeLaunchable: input.includeLaunchable } : {}, signal)
+        if (input.operation === 'status') {
+          const parsed = statusSchema.parse(raw)
+          return ok({
+            ...parsed,
+            ready: parsed.accessibility,
+            permissionSettings: {
+              accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+              screenRecording: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+            },
+          })
+        }
+        return ok(z.array(listedAppSchema).max(500).parse(raw))
       } finally { await this.close(client) }
     }
-    if (input.operation === 'bind') return this.bind(request.sessionId, lane, input, signal)
+    if (input.operation === 'bind' || input.operation === 'launch') return this.bind(request, lane, input, signal, controls)
     const binding = this.bindings.get(input.appId)
     if (!binding || binding.sessionId !== request.sessionId || binding.lane !== lane) throw new ComputerError('SESSION_CLOSED', 'App binding is missing or belongs to another chat. Bind again.')
     try {
+      if (input.operation === 'batch') return await this.executeBatch(binding, request, input, lane, signal, controls, onActionDelivered)
       if (input.operation === 'release') {
         this.bindings.delete(binding.id)
+        this.changed()
         await this.close(binding.client)
         return ok({ appId: binding.id, released: true })
       }
@@ -197,25 +313,25 @@ export class DesktopComputerHost implements ComputerHost {
       const snapshot = binding.snapshot
       binding.snapshot = undefined
       if (!snapshot) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
-      if (snapshot.scope === 'application' && ['click_at', 'press_key', 'type_text', 'scroll'].includes(input.operation)) throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
-      const params: Record<string, unknown> = { revision: snapshot.revision }
+      if (snapshot.scope === 'application' && ['click_at', 'drag', 'paste', 'press_key', 'type_text', 'scroll'].includes(input.operation)) throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
+      const { operation, appId: _, ...fields } = input
+      const params: Record<string, unknown> = { ...fields, revision: snapshot.revision }
       if ('snapshotId' in input && input.snapshotId !== snapshot.id) throw new ComputerError('STALE_SNAPSHOT', 'Snapshot expired. Read the app again.')
+      delete params.snapshotId
       if ('ref' in input && input.ref !== undefined) params.index = this.index(snapshot, input.ref)
-      switch (input.operation) {
-        case 'click': case 'focus': break
-        case 'select_text': params.selection = input.selection; break
-        case 'set_value': params.value = input.value; break
-        case 'perform_action': params.action = input.action; break
-        case 'click_at': Object.assign(params, { x: input.x, y: input.y, button: input.button ?? 'left', clickCount: input.clickCount ?? 1 }); break
-        case 'press_key': params.key = input.key; break
-        case 'type_text': params.text = input.text; break
-        case 'scroll': Object.assign(params, { direction: input.direction, amount: input.amount ?? 400 }); break
-      }
-      z.object({ performed: z.literal(true), observeRequired: z.literal(true) }).strict().parse(await this.native(binding.client, input.operation, params, signal))
+      delete params.ref
+      if (operation === 'click_at') { params.button ??= 'left'; params.clickCount ??= 1 }
+      if (operation === 'scroll' && input.pages === undefined) params.amount ??= 400
+      if (batchStep && !batchStep.last) params.keepSnapshot = true
+      z.object({ performed: z.literal(true), observeRequired: z.literal(true) }).strict().parse(await this.native(binding.client, operation, params, signal))
       onActionDelivered()
+      if (batchStep && !batchStep.last) {
+        binding.snapshot = snapshot
+        return ok({ performed: true })
+      }
       try {
         const start = performance.now()
-        const result = await pollObservation(() => this.sampleAfterAction(binding, snapshot.scope, signal), stableObservation(), 1000, signal)
+        const result = await pollObservation(() => this.sampleAfterAction(binding, snapshot.scope, signal), stableObservation(), 1000, signal, 2500)
         this.trace?.stage('stability_wait', performance.now() - start)
         return ok({ ...this.publish(binding, result.sample.observation), wait: result.wait, action: { performed: true, delivery: 'delivered_unverified', verified: false } })
       } catch (error) {
@@ -228,11 +344,49 @@ export class DesktopComputerHost implements ComputerHost {
       const code = (error as ComputerError).code
       if (signal.aborted || ['DRIVER_LOST', 'TARGET_CHANGED', 'PERMISSION_REQUIRED'].includes(code) || error instanceof z.ZodError) {
         this.bindings.delete(binding.id)
+        this.changed()
         await this.close(binding.client)
       }
       if (error instanceof z.ZodError) throw new ComputerError('DRIVER_LOST', 'Invalid computer helper response. Bind again.', 'unknown')
       throw error
     }
+  }
+  private async executeBatch(binding: Binding, request: ComputerRequest, input: Extract<ComputerOperation, { operation: 'batch' }>,
+    lane: string, signal: AbortSignal, controls: ExecutionControls, onActionDelivered: () => void): Promise<ComputerResponse> {
+    if (!input.steps.length || input.steps.length > 8 || input.steps.some(s => s.appId !== binding.id ||
+      ['status', 'list_apps', 'bind', 'release', 'launch', 'batch'].includes(s.operation))) throw new ComputerError('INVALID_INPUT', 'Expected 1–8 steps on the selected binding.')
+    if ((input.windowId && !['get_state', 'screenshot', 'wait_for'].includes(input.steps[0]!.operation) && input.windowId !== binding.windowId) || (input.snapshotId && input.snapshotId !== binding.snapshot?.id))
+      throw new ComputerError('STALE_SNAPSHOT', 'Batch window or snapshot expired.')
+    const steps: { index: number; operation: string; ok: boolean; wait?: unknown; imageIndex?: number }[] = []
+    const stepImages: NonNullable<ComputerResponse['stepImages']> = []
+    let delivered = false
+    let last: ComputerResponse = ok({})
+    for (const [index, step] of input.steps.entries()) {
+      try {
+        signal.throwIfAborted()
+        const final = index === input.steps.length - 1
+        last = await this.execute({ ...request, input: step }, lane, signal, controls, () => { delivered = true; onActionDelivered() }, { last: final })
+        const data = last.envelope.data as Record<string, unknown>
+        if (last.image && !final) stepImages.push({ ...last.image, step: index })
+        steps.push({ index, operation: step.operation, ok: true, ...(data.wait ? { wait: data.wait } : {}),
+          ...(last.image ? { imageIndex: stepImages.length + (final ? 1 : 0) } : {}) })
+        // An intermediate observation is never a published diff baseline.
+        if (!final && ['get_state', 'wait_for', 'screenshot'].includes(step.operation)) binding.previous = undefined
+      } catch (error) {
+        binding.snapshot = undefined
+        const e = error instanceof ComputerError ? error : new ComputerError('DRIVER_LOST', message(error), 'unknown')
+        const delivery = delivered ? 'delivered_unverified' : e.delivery
+        let live: Record<string, unknown> | undefined
+        if (e.code !== 'USER_TAKEOVER' && !signal.aborted && this.bindings.has(binding.id) && !binding.client.isBroken) {
+          try { live = await this.observe(binding, { disableDiffing: true }, signal) } catch { this.drop(binding) }
+        }
+        return { stepImages, envelope: { ok: false, error: { code: e.code, message: e.message, disposition: { delivery } },
+          batch: { completedSteps: index, failedStepIndex: index, skippedSteps: input.steps.length - index - 1,
+            ...(live?.snapshotId ? { liveSnapshotId: live.snapshotId } : {}), steps: [...steps, { index, operation: step.operation, ok: false }] }, data: live } }
+      }
+    }
+    return { ...last, stepImages, envelope: { ok: true, data: { ...last.envelope.data as object, batch: { totalSteps: steps.length, completedSteps: steps.length,
+      steps, delivery: delivered ? 'delivered_unverified' : 'not_delivered', verified: false } } } }
   }
   private async observeWithScreenshot(binding: Binding, input: Extract<ComputerOperation, { operation: 'get_state' }>, signal: AbortSignal): Promise<ComputerResponse> {
     binding.snapshot = undefined; binding.previous = undefined
@@ -252,23 +406,71 @@ export class DesktopComputerHost implements ComputerHost {
       screenshot: { revision: shot.revision, sampledAt: shot.sampledAt, windowId: shot.windowId, processId: shot.processId, windowNumber: shot.windowNumber },
       atomic: false, imageSizeInPixels: { width: shot.width, height: shot.height } } }, image: { bytes, name: 'computer-window.png' } }
   }
-  private async bind(sessionId: string, lane: string, input: Extract<ComputerOperation, { operation: 'bind' }>, signal: AbortSignal): Promise<ComputerResponse> {
+  private isAppApproved(sessionId: string, lane: string, bundleId: string): boolean {
+    const entry = this.approvedApps.get(sessionId)
+    return entry?.lane === lane && entry.bundles.has(bundleId)
+  }
+  private rememberAppApproval(sessionId: string, lane: string, bundleId: string): void {
+    const existing = this.approvedApps.get(sessionId)
+    if (existing && existing.lane === lane) {
+      existing.bundles.add(bundleId)
+      return
+    }
+    this.approvedApps.set(sessionId, { lane, bundles: new Set([bundleId]) })
+  }
+  private async bind(request: ComputerRequest, lane: string, input: Extract<ComputerOperation, { operation: 'bind' | 'launch' }>, signal: AbortSignal, controls: ExecutionControls): Promise<ComputerResponse> {
+    const { sessionId } = request
     if (this.bindings.size >= 32 || [...this.bindings.values()].filter(b => b.sessionId === sessionId).length >= 8) throw new ComputerError('TARGET_BUSY', 'Release unused app bindings before opening more.')
     const binding: Binding = { id: `app-${randomUUID()}`, sessionId, lane, client: this.client(lane) }
     this.bindings.set(binding.id, binding)
     try {
-      binding.app = helloSchema.parse(await this.native(binding.client, 'bind', { app: input.app }, signal))
-      signal.throwIfAborted()
-      if (this.lane(sessionId) !== lane || !this.bindings.has(binding.id)) throw new ComputerError('SESSION_CLOSED', 'The calling pane has closed.')
-      const held = [...this.bindings.values()].find(b => b !== binding && b.app?.processId === binding.app!.processId)
+      let launchTarget: z.infer<typeof launchTargetSchema> | undefined
+      if (input.operation === 'bind') {
+        try { binding.app = helloSchema.parse(await this.native(binding.client, 'bind', { app: input.app }, signal)) }
+        catch (error) { if (!input.launchIfNeeded || (error as ComputerError).code !== 'TARGET_CHANGED') throw error }
+      }
+      if (!binding.app) launchTarget = launchTargetSchema.parse(await this.native(binding.client, 'resolve_launch', { app: input.app }, signal))
+      const target = binding.app ?? launchTarget!
+      const { bundleId, name } = target
+      const held = [...this.bindings.values()].find(b => b !== binding && b.app && (binding.app ? b.app.processId === binding.app.processId : b.app.bundleId === bundleId))
       if (held) {
         if (held.sessionId !== sessionId) throw new ComputerError('TARGET_BUSY', 'This app is controlled by another chat. Release it there first.')
         this.bindings.delete(binding.id); await this.close(binding.client)
         return ok(await this.observe(held, { windowId: input.windowId, disableDiffing: true }, signal))
       }
+      if (request.approveApp && !this.isAppApproved(sessionId, lane, bundleId)) {
+        const target: ComputerAppTarget = { name, bundleId, ...(binding.app ? { processId: binding.app.processId } : {}) }
+        const approvalStart = performance.now()
+        controls.pauseDeadline()
+        let allowed = false
+        try {
+          allowed = await abortable(request.approveApp(target), controls.approvalSignal)
+        } finally {
+          if (controls.approvalSignal.aborted) controls.markAbortedDuringApproval()
+          else controls.armDeadline()
+          this.trace?.stage('app_approval', performance.now() - approvalStart)
+        }
+        signal.throwIfAborted()
+        if (this.lane(sessionId) !== lane || !this.bindings.has(binding.id)) throw new ComputerError('SESSION_CLOSED', 'The calling pane has closed.')
+        if (!allowed) {
+          const label = name && name !== bundleId ? `${name} (${bundleId})` : bundleId
+          throw new ComputerError('APP_ACCESS_DENIED', `Application access to ${label} was declined.`, 'not_delivered')
+        }
+        this.rememberAppApproval(sessionId, lane, bundleId)
+      }
+      signal.throwIfAborted()
+      if (this.lane(sessionId) !== lane || !this.bindings.has(binding.id)) throw new ComputerError('SESSION_CLOSED', 'The calling pane has closed.')
+      if (launchTarget) {
+        binding.app = helloSchema.parse(await this.native(binding.client, 'launch', { app: launchTarget.appPath, bundleId,
+          ...(input.operation === 'launch' ? { activate: input.activate, waitMs: input.waitMs } : {}) }, signal))
+        if (binding.app.bundleId !== bundleId) throw new ComputerError('TARGET_CHANGED', 'Approved application changed.')
+      }
+      binding.approved = true
+      this.changed()
       return ok(await this.observe(binding, { windowId: input.windowId, disableDiffing: true }, signal))
     } catch (error) {
       this.bindings.delete(binding.id)
+      this.changed()
       await this.close(binding.client)
       throw error
     }
@@ -345,7 +547,7 @@ export class DesktopComputerHost implements ComputerHost {
     return data
   }
   private publish(binding: Binding, data: ComputerObservation | undefined, full = false, subtree = false): Record<string, unknown> {
-    if (!data) return { ...this.describe(binding), complete: false, text: 'Select windowId from windows, or open a window in the target application, then call get_state.' }
+    if (!data) return { ...this.describe(binding), complete: false, text: 'Select windowId from windows, open a window in the target application, or call get_state with scope:"application".' }
     const id = `s${randomUUID()}`
     const rendered = renderObservation(id, data.revision, data.nodes, full || data.truncated ? undefined : binding.previous)
     binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope }

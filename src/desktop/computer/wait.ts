@@ -14,34 +14,44 @@ export function checkCondition(condition: ComputerWaitCondition, sample: Observa
     present = sample.windows.some(window => condition.windowId !== undefined
       ? window.id === condition.windowId : window.title.includes(condition.titleIncludes))
   } else {
-    if (!sample.observation || sample.observation.truncated) return 'unsupported'
+    if (!sample.observation) return 'unsupported'
     present = sample.observation.nodes.some(node =>
       (condition.role === undefined || node.role === condition.role)
       && (condition.labelIncludes === undefined || node.label.includes(condition.labelIncludes))
       && (condition.valueIncludes === undefined || node.value.includes(condition.valueIncludes)))
+    if (sample.observation.truncated && condition.state === 'absent') return 'unsupported'
   }
   return present === (condition.state === 'present') ? 'matched' : undefined
 }
 
 /** One local polling budget; native reads also share the request's hard deadline. */
 export async function pollObservation(read: () => Promise<ObservationSample>, check: (sample: ObservationSample) => Exclude<WaitStatus, 'timed_out'> | undefined,
-  waitMs: number, signal: AbortSignal): Promise<{ sample: ObservationSample; wait: { status: WaitStatus; elapsedMs: number } }> {
+  waitMs: number, signal: AbortSignal, busyBudgetMs?: number): Promise<{ sample: ObservationSample; wait: { status: WaitStatus; elapsedMs: number } }> {
   const start = performance.now()
-  const end = start + waitMs
+  let end = start + waitMs
   signal.throwIfAborted()
+  if (busyBudgetMs !== undefined) await delay(40, undefined, { signal })
   let sample = await read()
   while (true) {
     signal.throwIfAborted()
+    if (busyBudgetMs && isBusy(sample)) end = start + busyBudgetMs
     const status = check(sample)
     const elapsedMs = Math.round(performance.now() - start)
     if (status) return { sample, wait: { status, elapsedMs } }
     const remaining = end - performance.now()
     if (remaining <= 0) return { sample, wait: { status: 'timed_out', elapsedMs } }
-    await delay(Math.min(100, remaining), undefined, { signal })
+    await delay(Math.min(busyBudgetMs === undefined ? 100 : 80, remaining), undefined, { signal })
     signal.throwIfAborted()
     if (performance.now() >= end) return { sample, wait: { status: 'timed_out', elapsedMs: Math.round(performance.now() - start) } }
     sample = await read()
   }
+}
+
+function isBusy(sample: ObservationSample) {
+  return sample.observation?.nodes.some(node => node.enabled && (
+    (node.role === 'AXBusyIndicator' && node.value !== '0' && node.value !== 'false') ||
+    (node.role === 'AXProgressIndicator' && (node.value === '' || Number(node.value) < 1))
+  ))
 }
 
 export function stableObservation(): (sample: ObservationSample) => 'settled' | 'unsupported' | undefined {
@@ -50,6 +60,7 @@ export function stableObservation(): (sample: ObservationSample) => 'settled' | 
   return sample => {
     const data = sample.observation
     if (!data || data.truncated) return 'unsupported'
+    if (isBusy(sample)) { previous = undefined; return undefined }
     const current = JSON.stringify([data.scope, data.windowId, data.bounds, data.nodes])
     const now = performance.now()
     if (current !== previous) { previous = current; unchangedSince = now }

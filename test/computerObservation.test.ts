@@ -84,3 +84,11 @@ test('long list descendants cannot hide later shallow controls or subtree entry 
   assert.ok(indices.length < nodes.length)
   assert.match(result.text, /rootRef/)
 })
+
+test('a value change on a hosted panel node keeps its identity and yields one modification', () => {
+  const initial = { ...make('n1', 0), hostedBy: 'open_save_panel' as const }
+  const result = renderObservation(next, 2, [{ ...initial, value: 'updated' }], { snapshotId: first, revision: 1, nodes: [initial] })
+  assert.match(result.text, /^~ .*updated.*hostedBy=open_save_panel|^~ .*hostedBy=open_save_panel.*updated/m)
+  assert.doesNotMatch(result.text, /^[+-] /m)
+  assert.equal(result.truncated, false)
+})

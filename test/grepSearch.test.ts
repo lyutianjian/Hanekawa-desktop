@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import type { ReadFileState } from '../src/harness/types.js'
 import { globTool } from '../src/tools/GlobTool/GlobTool.js'
 import { grepTool } from '../src/tools/GrepTool/GrepTool.js'
-import { getProjectPlansDir, userHome } from '../src/utils/paths.js'
+import { getProjectPlansDir } from '../src/utils/paths.js'
 
 function context(cwd: string) {
   return { cwd, sessionId: 's1', readFiles: new Set<string>(), readFileState: new Map<string, ReadFileState>() }
@@ -188,28 +188,31 @@ test('a match set past the old 10 MiB stdout ceiling no longer fails', async () 
   })
 })
 
-test('a broad search from the workspace root skips Hanekawa\'s own runtime data', async () => {
-  const home = userHome()
+test('a broad search from the workspace root skips Hanekawa\'s own runtime data', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-search-home-'))
+  const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  t.after(async () => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    await rm(home, { recursive: true, force: true })
+  })
   const data = path.join(home, '.hanekawa', 'projects', 'demo-key')
   const worktree = path.join(home, '.hanekawa-worktrees', 'demo-key', 'thr_1')
   const project = path.join(home, 'src', 'demo')
-  try {
-    await mkdir(path.join(data, 'sessions'), { recursive: true })
-    await mkdir(worktree, { recursive: true })
-    await mkdir(project, { recursive: true })
-    await writeFile(path.join(data, 'sessions', 's1.jsonl'), 'const needle = 1\n', 'utf8')
-    await writeFile(path.join(worktree, 'work.ts'), 'const needle = 2\n', 'utf8')
-    await writeFile(path.join(project, 'app.ts'), 'const needle = 3\n', 'utf8')
+  await mkdir(path.join(data, 'sessions'), { recursive: true })
+  await mkdir(worktree, { recursive: true })
+  await mkdir(project, { recursive: true })
+  await writeFile(path.join(data, 'sessions', 's1.jsonl'), 'const needle = 1\n', 'utf8')
+  await writeFile(path.join(worktree, 'work.ts'), 'const needle = 2\n', 'utf8')
+  await writeFile(path.join(project, 'app.ts'), 'const needle = 3\n', 'utf8')
 
-    const result = await grepTool.execute({ pattern: 'needle', outputMode: 'files_with_matches' }, context(home))
-    assert.equal(result.ok, true, result.content)
-    const rows = result.content.split('\n').sort()
-    assert.deepEqual(rows, ['src/demo/app.ts'])
-  } finally {
-    await rm(path.join(home, '.hanekawa-worktrees'), { recursive: true, force: true })
-    await rm(path.join(home, '.hanekawa', 'projects', 'demo-key'), { recursive: true, force: true })
-    await rm(path.join(home, 'src'), { recursive: true, force: true })
-  }
+  const result = await grepTool.execute({ pattern: 'needle', outputMode: 'files_with_matches' }, context(home))
+  assert.equal(result.ok, true, result.content)
+  assert.deepEqual(result.content.split('\n'), ['src/demo/app.ts'])
 })
 
 test('home aliases and both search backends exclude runtime data while explicit allowed roots remain searchable', async () => {

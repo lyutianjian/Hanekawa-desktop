@@ -150,9 +150,11 @@ import { bindWindowChrome, type WindowControlsOverlay } from './dom/windowChrome
 import { REDUCED_MOTION_QUERY } from './model/reducedMotion.js'
 import { RELATIVE_TIME_REFRESH_MS } from './model/timeLabel.js'
 import { finishPresenceWithin } from './dom/presence.js'
-import type { WireCoordinationThreads, WireThreadMerge, WireThreadStatus } from '../shellProtocol.js'
+import type { WireComputerBinding, WireCoordinationThreads, WireThreadMerge, WireThreadStatus } from '../shellProtocol.js'
 import { THREAD_STATUS_LABEL, coordinationCounts, threadBySession, threadFinished, threadTone } from './model/coordinationStatus.js'
 import { nextThreadSeen, threadPanelView, type ThreadGroup, type ThreadPanelIntent } from './model/threadPanel.js'
+import { computerBarView } from './model/computerBar.js'
+import { createComputerBarView } from './dom/computerBarView.js'
 import { mergeBarView, type MergeBarIntent } from './model/mergeBar.js'
 import {
   PANEL_CLOSED_STORAGE_KEY,
@@ -1277,6 +1279,18 @@ function runThreadPanelIntent(intent: ThreadPanelIntent): void {
 
 // --- the merge bar ------------------------------------------------------------------
 
+let computerBindings: WireComputerBinding[] = []
+const pendingComputerRelease = new Set<string>()
+const paintComputer = createComputerBarView(required('computer-bar'), async id => {
+  pendingComputerRelease.add(id)
+  renderComputerBar()
+  try { await shellClient.releaseComputer(id) }
+  catch (error) { reportError({ action: '释放桌面控制' }, error) }
+  finally { pendingComputerRelease.delete(id); renderComputerBar() }
+})
+function renderComputerBar() { paintComputer(computerBarView(activeLane, computerBindings, pendingComputerRelease)) }
+shellClient.onComputerState(bindings => { computerBindings = bindings; renderComputerBar() })
+
 const mergeBarNode = required('merge-bar')
 /** The active project's pending branches, as last pulled, and the root they belong to. */
 let merges: readonly WireThreadMerge[] = []
@@ -1325,6 +1339,7 @@ async function pullMerges(): Promise<void> {
 }
 
 function renderMergeBar(): void {
+  renderComputerBar()
   const info = activeLaneInfo()
   const role = info?.coordinationRole
   const view = !info || role === undefined || mergesRoot !== info.projectRoot
@@ -1661,7 +1676,21 @@ function leaveSettings(): void {
   runSettingsIntent({ kind: 'close' })
 }
 
+async function refreshComputerPermissions() {
+  if (platform !== 'darwin' || !settingsState.open || settingsState.category !== 'permissions' || settingsState.snapshot?.permissionsScope !== 'personal') return
+  try {
+    const macOSPermissions = await shellClient.computerPermissions()
+    settingsState = { ...settingsState, macOSPermissions }
+    renderSettings()
+  } catch (error) { reportError({ action: '读取桌面控制权限' }, error) }
+}
+window.addEventListener('focus', () => void refreshComputerPermissions())
+
 function runSettingsIntent(intent: SettingsIntent): void {
+  if (intent.kind === 'computer-permission') {
+    void shellClient.openComputerPermission(intent.target, intent.prompt).catch(error => reportError({ action: '打开系统设置' }, error))
+    return
+  }
   const wasOpen = settingsState.open
   const outcome = applySettingsIntent(settingsState, intent)
   settingsState = outcome.state
@@ -1679,6 +1708,7 @@ function runSettingsIntent(intent: SettingsIntent): void {
     applyResolvedTheme(themePreference)
   }
   if (outcome.load) void loadSettingsNow()
+  else if (intent.kind === 'select-category' || intent.kind === 'open') void refreshComputerPermissions()
   if (outcome.probe) void runProbeNow(outcome.probe)
   if (outcome.skillAction) void runSkillAction(outcome.skillAction)
   // The pending batch, not the raw changes: the rows are already drawn as though
@@ -1700,6 +1730,7 @@ async function runProbeNow({ seq, ...request }: SettingsProbeRequest): Promise<v
 
 async function loadSettingsNow(): Promise<void> {
   settingsState = await loadSettings(shellClient, settingsState, () => settingsState)
+  void refreshComputerPermissions()
   if (settingsState.snapshot) setModelNames(settingsState.snapshot.models)
   renderSettings()
 }

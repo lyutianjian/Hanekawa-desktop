@@ -65,7 +65,7 @@ import {
   powerMonitor,
   powerSaveBlocker,
   screen,
-  shell as electronShell,
+  shell as electronShell, systemPreferences,
   Tray,
   type MessageBoxOptions,
   type OpenDialogOptions,
@@ -1180,6 +1180,7 @@ async function createShell(): Promise<Shell> {
         if (event.type !== 'turn-end') return
         const session = attach.pane.getSession()
         browserHost.turnEnded(session.id)
+        computerHost.turnEnded(session.id)
         systemNotifications.turnEnded(event, session.title ?? '新会话', () => activateNotificationSession(session.id))
       })
       const sessionHost = new SessionHost({
@@ -1343,6 +1344,12 @@ async function createShell(): Promise<Shell> {
     },
     browser: browserTabs,
     computer: computerHost,
+    openComputerPermission: async (target, prompt) => {
+      if (process.platform !== 'darwin') throw new Error('桌面控制权限设置仅适用于 macOS')
+      if (target === 'accessibility' && prompt) systemPreferences.isTrustedAccessibilityClient(true)
+      const pane = { accessibility: 'Accessibility', screenRecording: 'ScreenCapture', inputMonitoring: 'ListenEvent' }[target]
+      await electronShell.openExternal(`x-apple.systempreferences:com.apple.preference.security?Privacy_${pane}`)
+    },
     coordination,
     coordinationMigrationFindings: () => coordinationMigrationFindings,
     isQuitting: () => isExiting(),

@@ -3,7 +3,7 @@ import { z } from 'zod/v3'
 import { ComputerError } from './errors.js'
 
 const LIMIT = 24 * 1024 * 1024
-const errorSchema = z.object({ code: z.enum(['PERMISSION_REQUIRED', 'TARGET_CHANGED', 'STALE_SNAPSHOT', 'UNSUPPORTED', 'INVALID_INPUT', 'NATIVE_ERROR']), message: z.string().max(2000), delivery: z.enum(['not_delivered', 'unknown']) }).strict()
+const errorSchema = z.object({ code: z.enum(['PERMISSION_REQUIRED', 'TARGET_CHANGED', 'STALE_SNAPSHOT', 'UNSUPPORTED', 'INVALID_INPUT', 'NATIVE_ERROR', 'USER_TAKEOVER']), message: z.string().max(2000), delivery: z.enum(['not_delivered', 'unknown', 'delivered_unverified']) }).strict()
 const envelopeSchema = z.union([
   z.object({ id: z.number().int().positive(), result: z.unknown() }).strict().refine(v => Object.hasOwn(v, 'result')),
   z.object({ id: z.number().int().positive(), error: errorSchema }).strict(),
@@ -50,7 +50,7 @@ export class ComputerClient {
     if (this.pending) return Promise.reject(new ComputerError('TARGET_BUSY', 'Native requests must be serialized.'))
     const id = this.nextId++
     const bytes = Buffer.from(JSON.stringify({ ...params, id, method }) + '\n')
-    if (bytes.length > 64 * 1024) return Promise.reject(new ComputerError('INVALID_INPUT', 'Computer request is too large.'))
+    if (bytes.length > 512 * 1024) return Promise.reject(new ComputerError('INVALID_INPUT', 'Computer request is too large.'))
     return new Promise((resolve, reject) => {
       const aborted = () => this.fail(signal.reason)
       this.pending = { id, resolve, reject, detach: () => signal.removeEventListener('abort', aborted) }

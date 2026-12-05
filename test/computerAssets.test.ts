@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -20,9 +20,10 @@ function fixture(t: test.TestContext) {
 macTest('only a compiled helper that passes its self-test becomes a build artifact', t => {
   const { root, dest } = fixture(t)
   const executable = join(dest, 'hanekawa-computer')
+  writeFileSync(executable, 'current helper', { mode: 0o755 })
   let staged = ''
   copyComputerAssets(root, (command: string, args: string[]) => {
-    assert.equal(existsSync(executable), false, 'no final helper before validation')
+    assert.equal(readFileSync(executable, 'utf8'), 'current helper', 'the live helper stays available through validation')
     if (command === '/usr/bin/xcrun') {
       staged = args[args.indexOf('-o') + 1]!
       assert.notEqual(staged, executable)
@@ -35,6 +36,7 @@ macTest('only a compiled helper that passes its self-test becomes a build artifa
     return passed
   })
   assert.deepEqual(readdirSync(dest), ['hanekawa-computer'])
+  assert.equal(readFileSync(executable, 'utf8'), 'compiled helper')
   assert.equal(statSync(executable).mode & 0o777, 0o755)
   assert.equal(existsSync(dirname(staged)), false, 'compiler cache removed')
 })
@@ -42,6 +44,7 @@ macTest('only a compiled helper that passes its self-test becomes a build artifa
 macTest('compiler and self-test failures leave neither old nor partial native assets', async t => {
   for (const stage of ['compiler', 'self-test', 'malformed', 'failed', 'wrong-scope']) await t.test(stage, t => {
     const { root, dest } = fixture(t)
+    writeFileSync(join(dest, 'hanekawa-computer'), 'current helper', { mode: 0o755 })
     let staged = ''
     assert.throws(() => copyComputerAssets(root, (command: string, args: string[]) => {
       if (command === '/usr/bin/xcrun') {

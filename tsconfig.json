@@ -36,6 +36,7 @@
     "test/rendererFailureFeedback.test.ts",
     "test/rendererFullAccessConfirm.test.ts",
     "test/rendererMergeBarView.test.ts",
+    "test/rendererComputerBarView.test.ts",
     "test/rendererThreadPanelView.test.ts",
     "test/rendererThreadDetailView.test.ts",
     "test/rendererTitleBarView.test.ts",

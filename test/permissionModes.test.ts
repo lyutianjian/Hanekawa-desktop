@@ -45,7 +45,7 @@ test('Computer structured reads, semantic actions and physical input follow perm
   const cases = [
     [{ operation: 'get_state', appId }, ['allow', 'allow', 'allow', 'allow', 'allow']],
     [{ operation: 'wait_for', appId, condition: { kind: 'element', state: 'present', labelIncludes: 'Ready' } }, ['allow', 'allow', 'allow', 'allow', 'allow']],
-    [{ operation: 'bind', app: 'Finder' }, ['allow', 'allow', 'allow', 'allow', 'allow']],
+    [{ operation: 'bind', app: 'Finder' }, ['allow', 'allow', 'allow', 'allow', 'deny']],
     [{ operation: 'click', appId, ref }, ['ask', 'ask', 'allow', 'allow', 'deny']],
     [{ operation: 'focus', appId, ref }, ['ask', 'ask', 'allow', 'allow', 'deny']],
     [{ operation: 'select_text', appId, ref, selection: { text: 'hello' } }, ['ask', 'ask', 'allow', 'allow', 'deny']],

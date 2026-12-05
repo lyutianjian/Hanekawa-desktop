@@ -3,7 +3,7 @@ import { app } from 'electron'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -84,6 +84,7 @@ app.whenReady().then(async () => {
       return JSON.parse(result.content).data
     }
     report.permissions = await call({ operation: 'status' })
+    assert.equal(report.permissions.ready, report.permissions.accessibility)
     passed('production Computer status')
 
     const bundleId = `com.hanekawa.computerfixture.r${randomUUID().replaceAll('-', '')}`
@@ -128,7 +129,7 @@ app.whenReady().then(async () => {
         assert.equal(ready.windows[name].secureLength, 'FIXTURE_SECRET_DO_NOT_LOG_9X'.length)
         assert.equal(ready.windows[name].pendingSheet, false)
         assert.equal(ready.windows[name].sheetVisible, false)
-        assert.deepEqual(ready.windows[name].controls, ['busy', 'close', 'delay', 'increment', 'insert', 'move', 'replace', 'reverse', 'sheet'])
+        assert.deepEqual(ready.windows[name].controls, ['busy', 'close', 'delay', 'increment', 'insert', 'move', 'panel', 'replace', 'reverse', 'sheet'])
       }
       await until(() => call({ operation: 'list_apps' }), apps => apps.some(a => a.bundleId === bundleId && a.processId === child.pid),
         'fixture registration in production app discovery')
@@ -200,7 +201,10 @@ app.whenReady().then(async () => {
       assert.equal(unchanged.baseRevision, initial.revision)
       passed('native diff declares its published baseline revision')
     } else {
-      report.unverified = ['Initial AX output incomplete; native diff baseline assertion skipped']
+      assert.ok(initial.truncated || unchanged.truncated)
+      assert.equal(unchanged.mode, 'full')
+      assert.equal(unchanged.baseRevision, null)
+      passed('large AX tree reports truncation and withholds the incomplete diff baseline')
     }
     const refreshed = await observe()
     assert.notEqual(refreshed.snapshotId, initial.snapshotId)
@@ -231,11 +235,12 @@ app.whenReady().then(async () => {
     const beforeAmbiguous = await observe()
     const ambiguous = await execute({ operation: 'select_text', appId, ref: ref(beforeAmbiguous, 'Editable text', 'AXTextArea'), selection: { text: 'same' } })
     assert.equal(ambiguous.errorDetails?.code, 'INVALID_INPUT')
-    assert.equal((await state()).windows.A.text, 'same / same')
+    await until(state, s => s.windows.A.text === 'same / same', 'ambiguous selection preserves the field value')
     passed('AX text selection with adjacent context; ambiguous text refused without content change')
     // Distinguish setting AXValue from actual Unicode keyboard event delivery.
     const beforeTyping = await observe()
     await call({ operation: 'set_value', appId, ref: ref(beforeTyping, 'Editable text', 'AXTextArea'), value: '' })
+    await until(state, s => s.windows.A.text === '', 'AXValue cleared before keyboard delivery')
     const keyboardState = await observe()
     await call({ operation: 'type_text', appId, snapshotId: keyboardState.snapshotId,
       ref: ref(keyboardState, 'Editable text', 'AXTextArea'), text: mixed })
@@ -346,6 +351,40 @@ app.whenReady().then(async () => {
       report.unverified.push('Combined native screenshot/coordinate path unavailable under current screen permission/OS')
     }
 
+    const baseline = await observe()
+    const countBefore = (await state()).windows.A.count
+    const batch = await call({ operation: 'batch', appId, steps: Array.from({ length: 4 }, () =>
+      ({ operation: 'click', ref: ref(baseline, 'Increment', 'AXButton') })) })
+    assert.equal(batch.batch.completedSteps, 4)
+    await until(state, s => s.windows.A.count === countBefore + 4 && s.windows.B.count === 0, 'batch targets one window')
+    passed('four clicks reuse one AX snapshot')
+
+    const dragText = 'drag me across the fixture'
+    const editorState = await observe()
+    await call({ operation: 'set_value', appId, ref: ref(editorState, 'Editable text', 'AXTextArea'), value: dragText })
+    await until(state, s => s.windows.A.text === dragText, 'fixture lays out drag target')
+    const caret = await observe()
+    await call({ operation: 'select_text', appId, ref: ref(caret, 'Editable text', 'AXTextArea'), selection: { start: 0, length: 0 } })
+    await until(state, s => s.windows.A.selection.length === 0, 'drag begins with an empty selection')
+    const dragState = await observe()
+    const editorRow = dragState.text.split('\n').find(line => line.includes('Editable text') && line.includes('AXTextArea'))
+    const frame = JSON.parse(editorRow.match(/bounds=(\{.*\})$/)[1])
+    const fromX = frame.x - dragState.boundsInPoints.x + 6, fromY = frame.y - dragState.boundsInPoints.y + 8
+    await call({ operation: 'drag', appId, snapshotId: dragState.snapshotId, fromX, fromY, toX: fromX + 90, toY: fromY })
+    await until(state, s => s.windows.A.selection.length > 0 && s.windows.A.text === dragText, 'drag selects fixture text')
+    passed('window-local drag changes the fixture selection')
+
+    await click('Open fixture folder')
+    const panel = await call({ operation: 'wait_for', appId, windowId: a.id, waitMs: 3000,
+      condition: { kind: 'element', state: 'present', role: 'AXButton', labelIncludes: 'Choose fixture' } })
+    assert.equal(panel.wait.status, 'matched')
+    const panelTree = await observe()
+    assert.match(panelTree.text, /hostedBy=open_save_panel/)
+    const cancel = panelTree.text.split('\n').find(line => line.includes('AXButton') && /cancel|取消/i.test(line))
+    assert.ok(cancel, 'fixture panel exposes Cancel')
+    await call({ operation: 'click', appId, ref: cancel.match(/s[a-f0-9-]{36}:e[0-9]+/)[0] })
+    passed('system open panel attached to fixture window exposes hosted controls')
+
     const abort = new AbortController()
     const busyState = await observe()
     const pending = execute({ operation: 'click', appId, ref: ref(busyState, 'Block AX for two seconds', 'AXButton') }, abort.signal)
@@ -358,6 +397,21 @@ app.whenReady().then(async () => {
     assert.equal(dead.errorDetails?.code, 'SESSION_CLOSED')
     await until(state, s => !s.windows.A.busy, 'fixture recovers from deliberate stall')
     passed('active cancellation drops binding without retry')
+
+    const nativeDir = join(repo, 'native/computer')
+    const pasteHelper = join(environment.root, 'paste-fixture-bridge')
+    execFileSync('/usr/bin/xcrun', ['swiftc', '-parse-as-library', '-D', 'COMPUTER_FIXTURE', '-module-cache-path', join(environment.root, 'swift-cache'),
+      ...readdirSync(nativeDir).filter(n => n.endsWith('.swift')).map(n => join(nativeDir, n)), join(repo, 'test/fixtures/computer/PasteFixtureBridge.swift'), '-o', pasteHelper],
+      { timeout: 120000, env: environment.env })
+    const pasteHost = new DesktopComputerHost({ executable: pasteHelper })
+    try {
+      const run = async input => (await pasteHost.run({ input, sessionId: 'paste-fixture', timeoutMs: 5000 })).envelope.data
+      const target = await run({ operation: 'bind', app: bundleId })
+      const selected = await run({ operation: 'get_state', appId: target.appId, windowId: fixtureWindows(target).a.id })
+      await run({ operation: 'paste', appId: target.appId, snapshotId: selected.snapshotId, text: 'fixture-paste', format: 'html', ref: ref(selected, 'Editable text', 'AXTextArea') })
+      await until(state, s => s.windows.A.text.includes('fixture-paste') && s.windows.B.text === '', 'fixture paste received')
+    } finally { await pasteHost.dispose() }
+    passed('foreground paste through the driver and fixture menu using a private pasteboard')
 
     const rebound = await call({ operation: 'bind', app: bundleId })
     await stopFixture()
@@ -372,9 +426,11 @@ app.whenReady().then(async () => {
     report.status = 'failed'
     report.error = error?.stack ?? String(error)
     if (error?.stderr) report.compilerError = String(error.stderr)
+    if (fixture) report.fixtureExit = { code: fixture.child.exitCode, signal: fixture.child.signalCode }
     const last = await state()
     if (last) report.failureState = Object.fromEntries(Object.entries(last.windows).map(([name, window]) =>
-      [name, { count: window.count, textUnits: window.text.length, sheetVisible: window.sheetVisible, sheetTextUnits: window.sheetText.length }]))
+      [name, { count: window.count, textUnits: window.text.length,
+        containsAmbiguousFixtureText: window.text.includes('same / same'), containsMixedFixtureText: window.text.includes('中文 English'), sheetVisible: window.sheetVisible, sheetTextUnits: window.sheetText.length }]))
     exitCode = 1
   } finally {
     try { await host?.dispose() }

@@ -512,16 +512,17 @@ test('the scrims are positioned against the canvas and stack above every popover
   assert.equal(decl('#rewind', 'position'), 'absolute', '#rewind is not absolute')
   assert.equal(decl('#rewind', 'inset'), '0', '#rewind does not fill the canvas')
   const fixed = blocks.filter((block) => block.decls.some((d) => d.prop === 'position' && d.value === 'fixed'))
-  // The five that resolve against the viewport, and the reason each does: the
+  // The screens and detached surfaces that use viewport coordinates: the
   // settings page replaces the window's work area, its form dialog's scrim
   // covers the title bar above that area too, the image viewer covers the
   // window because a picture at full size belongs to no single lane, and a
   // project heading's menu hangs off a row inside the sidebar's scroller, whose
   // `overflow` would crop an absolutely positioned popover, and a thread row's
-  // menu does the same inside the side panel's thread list.
+  // menu does the same inside the side panel's thread list. The temporary
+  // session drag image is attached to the body for DataTransfer.setDragImage.
   assert.deepEqual(
     fixed.map((block) => block.selector).sort(),
-    ['#lightbox', '#settings', '.project-menu', '.settings-dialog-layer', '.thread-menu', 'body.browser-maximized #browser-panel'],
+    ['#lightbox', '#settings', '.project-menu', '.session-drag-preview', '.settings-dialog-layer', '.thread-menu', 'body.browser-maximized #browser-panel'],
     'only the window-wide screens use the viewport',
   )
 
@@ -551,8 +552,9 @@ test('the scrims are positioned against the canvas and stack above every popover
   // dialog that caused it, and the viewer still covers it.
   const toasts = at('#toasts')
   assert.ok(toasts !== undefined && toasts > rewind && toasts < lightbox, `#toasts ${toasts} sits between #rewind and #lightbox`)
+  assert.equal(at('#permission-confirm'), rewind, 'lane permission confirmation shares the modal layer')
   for (const layer of layers) {
-    if (layer.selector === '#rewind' || layer.selector === '#lightbox' || layer.selector === '#toasts') continue
+    if (layer.selector === '#permission-confirm' || layer.selector === '#rewind' || layer.selector === '#lightbox' || layer.selector === '#toasts') continue
     assert.ok(layer.value < rewind, `${layer.selector} (${layer.value}) would draw over a modal`)
   }
   // `#canvas` deliberately declares no z-index: that would make it a stacking

@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import ApplicationServices
 
 func ownerWindow(_ element: AXUIElement) -> AXUIElement? {
@@ -8,7 +9,7 @@ func ownerWindow(_ element: AXUIElement) -> AXUIElement? {
 
 func hasSecureAncestor(_ element: AXUIElement) -> Bool {
     var current = element
-    for _ in 0..<24 {
+    for _ in 0..<40 {
         if secure(current) { return true }
         guard let parent = attribute(current, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
         let next = unsafeBitCast(parent, to: AXUIElement.self)
@@ -18,8 +19,96 @@ func hasSecureAncestor(_ element: AXUIElement) -> Bool {
     return true
 }
 
+private let coreNames = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, "AXDOMIdentifier",
+    kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXEnabledAttribute, kAXWindowAttribute,
+    kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXChildrenAttribute]
+private let coreAttributes = coreNames as CFArray
+
+struct NodeAttributes {
+    private let values: [CFTypeRef]
+    init(_ element: AXUIElement) throws {
+        var result: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, coreAttributes, [], &result) == .success,
+              let values = result as? [CFTypeRef], values.count == coreNames.count else {
+            throw failure("TARGET_CHANGED", "AX node disappeared during observation.")
+        }
+        self.values = values
+    }
+    subscript(_ name: String) -> CFTypeRef { values[coreNames.firstIndex(of: name)!] }
+    func text(_ name: String) -> String {
+        let value = self[name]
+        guard CFGetTypeID(value) == CFStringGetTypeID() || CFGetTypeID(value) == CFNumberGetTypeID() else { return "" }
+        return String(describing: value)
+    }
+    var secure: Bool { text(kAXSubroleAttribute) == "AXSecureTextField" }
+    var structuralKey: [String] {
+        let key = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, "AXDOMIdentifier"].map(text)
+        return key[0] == "AXButton" && key[2].isEmpty && key[3].isEmpty ? key + [text(kAXTitleAttribute)] : key
+    }
+    var staticFingerprint: [String] { secure ? structuralKey : structuralKey + [kAXTitleAttribute, kAXDescriptionAttribute].map(text) }
+    var contentFingerprint: [String] { secure ? staticFingerprint : staticFingerprint + [text(kAXValueAttribute)] }
+    var bounds: CGRect? {
+        var point = CGPoint.zero, size = CGSize.zero
+        let p = self[kAXPositionAttribute], s = self[kAXSizeAttribute]
+        guard CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
+              AXValueGetValue(unsafeBitCast(p, to: AXValue.self), .cgPoint, &point),
+              AXValueGetValue(unsafeBitCast(s, to: AXValue.self), .cgSize, &size),
+              size.width > 0, size.height > 0 else { return nil }
+        return CGRect(origin: point, size: size)
+    }
+}
+
+func panelService(_ pid: pid_t) -> Bool {
+    NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.appkit.xpc.openAndSavePanelService"
+}
+
+func isAttached(_ element: AXUIElement, to ancestor: AXUIElement) -> Bool {
+    var current = element
+    for _ in 0..<40 {
+        if CFEqual(current, ancestor) { return true }
+        guard let parent = attribute(current, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+        current = unsafeBitCast(parent, to: AXUIElement.self)
+    }
+    return false
+}
+
+private func probeWindow(_ window: AXUIElement, pid: pid_t, limit: Int, depthLimit: Int) -> (web: Bool, count: Int) {
+    var stack = [(window, 0)], count = 0, web = false
+    while count < limit, let (element, depth) = stack.popLast() {
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == pid, !secure(element) else { continue }
+        count += 1
+        if stringAttribute(element, kAXRoleAttribute) == "AXWebArea" { web = true }
+        if depth < depthLimit, let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
+            stack += children.prefix(limit).map { ($0, depth + 1) }
+        }
+    }
+    return (web, count)
+}
+
 @MainActor extension AppSession {
-    func observe(_ input: [String: Any]) throws -> [String: Any] {
+    func ensureAccessibilityAwakeIfNeeded(appRoot: AXUIElement, window: AXUIElement, pid: pid_t) async throws {
+        guard !manualAXRequested else { return }
+        var names: CFArray?
+        guard AXUIElementCopyAttributeNames(appRoot, &names) == .success,
+              (names as? [String])?.contains("AXManualAccessibility") == true else { return }
+        let shell = probeWindow(window, pid: pid, limit: 32, depthLimit: 4)
+        guard !shell.web, shell.count <= 24 else { return }
+        manualAXRequested = true
+        guard AXUIElementSetAttributeValue(appRoot, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success else { return }
+        let end = ProcessInfo.processInfo.systemUptime + 2.5
+        var previous = 0, stable = 0
+        while ProcessInfo.processInfo.systemUptime < end {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            let result = probeWindow(window, pid: pid, limit: 256, depthLimit: 36)
+            stable = result.web && result.count == previous ? stable + 1 : 0
+            if stable >= 2 { return }
+            previous = result.count
+        }
+    }
+
+    func observe(_ input: [String: Any]) async throws -> [String: Any] {
+        let priorSheets = panelSheets
         let priorElements = elements; let priorFingerprints = fingerprints
         let priorWindow = observedWindow; let priorScope = observedScope
         let rootIndex = integer(input["rootIndex"])
@@ -39,6 +128,7 @@ func hasSecureAncestor(_ element: AXUIElement) -> Bool {
             let window = try self.window(id)
             guard let frame = rect(window) else { throw failure("TARGET_CHANGED", "Window bounds unavailable.") }
             selected = window; bounds = frame; root = window
+            try await ensureAccessibilityAwakeIfNeeded(appRoot: appRoot, window: window, pid: pid)
         } else {
             guard id == nil else { throw failure("INVALID_INPUT", "Application scope does not select a window.") }
             _ = try listWindows()
@@ -46,7 +136,13 @@ func hasSecureAncestor(_ element: AXUIElement) -> Bool {
         if let index = rootIndex {
             guard oldRevision == revision, priorScope == scope, priorElements.indices.contains(index),
                   (scope == "application" || (priorWindow != nil && selected != nil && CFEqual(priorWindow!, selected!))),
-                  priorFingerprints[index] == fingerprint(priorElements[index]) else { throw failure("STALE_SNAPSHOT", "Subtree reference expired.") }
+                  priorFingerprints[index] == (try? NodeAttributes(priorElements[index]).contentFingerprint) else { throw failure("STALE_SNAPSHOT", "Subtree reference expired.") }
+            if let sheet = priorSheets[index] {
+                guard let selected, isAttached(sheet, to: selected), isAttached(priorElements[index], to: sheet) else {
+                    throw failure("TARGET_CHANGED", "Panel detached before subtree observation.")
+                }
+            }
+            guard !hasSecureAncestor(priorElements[index]) else { throw failure("UNSUPPORTED", "Secure subtree cannot be expanded.") }
             root = priorElements[index]
         }
         revision += 1
@@ -58,50 +154,72 @@ func hasSecureAncestor(_ element: AXUIElement) -> Bool {
         defer { identities.finish(complete: succeeded && !truncated && rootIndex == nil) }
         let start = ProcessInfo.processInfo.systemUptime
         var seen: [CFHashCode: [AXUIElement]] = [:]
-        func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?) {
-            guard depth <= 24, elements.count < 1000, ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
+        var foreignOwners: [pid_t: Bool] = [:]
+        var hasWebArea = false
+        func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, sheet: AXUIElement?) {
+            guard depth <= 36, elements.count < 1500, ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
             let hash = CFHash(element)
             guard !(seen[hash] ?? []).contains(where: { CFEqual($0, element) }) else { return }
             seen[hash, default: []].append(element)
             var ownerPID: pid_t = 0
-            guard AXUIElementGetPid(element, &ownerPID) == .success, ownerPID == pid else { truncated = true; return }
+            guard AXUIElementGetPid(element, &ownerPID) == .success else { truncated = true; return }
+            let hosted = ownerPID != pid
+            if hosted {
+                guard selected != nil, sheet != nil else { return }
+                if foreignOwners[ownerPID] == nil { foreignOwners[ownerPID] = panelService(ownerPID) }
+                guard foreignOwners[ownerPID] == true else { return }
+            }
             AXUIElementSetMessagingTimeout(element, 0.25)
-            let owner = ownerWindow(element)
-            if let selected, let owner, !CFEqual(selected, owner) { truncated = true; return }
-            let index = elements.count; elements.append(element)
-            let key = fingerprint(element)
-            fingerprints.append(key)
-            elementWindows.append(owner); elementBounds.append(owner.flatMap { rect($0) })
-            let identity = identities.identify(element, fingerprint: key, parent: parent)
-            let password = secure(element)
-            let role = stringAttribute(element, kAXRoleAttribute, limit: 50)
-            let label = password ? "[secure field]" : [stringAttribute(element, kAXTitleAttribute, limit: 100), stringAttribute(element, kAXDescriptionAttribute, limit: 100)].filter { !$0.isEmpty }.joined(separator: " ")
+            guard let attrs = try? NodeAttributes(element) else { truncated = true; return }
+            let rawOwner = attrs[kAXWindowAttribute]
+            let owner = CFGetTypeID(rawOwner) == AXUIElementGetTypeID() ? unsafeBitCast(rawOwner, to: AXUIElement.self) : nil
+            let role = boundedText(attrs.text(kAXRoleAttribute), limit: 50)
+            if role == "AXWebArea" { hasWebArea = true }
+            let attachedSheet = !hosted && role == "AXSheet" && selected != nil ? element : sheet
+            if let selected, let owner, attachedSheet == nil, !CFEqual(selected, owner) { return }
+            let index = elements.count
+            elements.append(element)
+            staticFingerprints.append(attrs.staticFingerprint)
+            fingerprints.append(attrs.contentFingerprint)
+            panelSheets.append(attachedSheet)
+            elementWindows.append(owner)
+            elementBounds.append(owner.flatMap { current in
+                if let selected, CFEqual(selected, current) { return bounds }
+                return rect(current)
+            })
+            let identity = identities.identify(element, structuralKey: attrs.structuralKey, parent: parent)
+            let password = attrs.secure
+            let label = password ? "[secure field]" : [kAXTitleAttribute, kAXDescriptionAttribute].map {
+                boundedText(attrs.text($0), limit: 100)
+            }.filter { !$0.isEmpty }.joined(separator: " ")
             var writable: [String] = []
-            if !password {
+            if !password && !["AXStaticText", "AXGroup"].contains(role) {
                 for name in [kAXValueAttribute, kAXFocusedAttribute, kAXSelectedTextRangeAttribute] {
                     var settable: DarwinBoolean = false
                     if AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success, settable.boolValue { writable.append(name) }
                 }
             }
             var node: [String: Any] = ["index": index, "identity": identity, "depth": depth, "role": role, "label": label,
-                "value": password ? "[redacted]" : stringAttribute(element, kAXValueAttribute),
+                "value": password ? "[redacted]" : boundedText(attrs.text(kAXValueAttribute), limit: 200),
                 "actions": password ? [] : actionNames(element), "settable": writable.contains(kAXValueAttribute), "writableAttributes": writable,
-                "enabled": (attribute(element, kAXEnabledAttribute) as? Bool) ?? true]
-            if !password, let value = attribute(element, kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID() {
+                "enabled": (attrs[kAXEnabledAttribute] as? Bool) ?? true]
+            let value = attrs[kAXSelectedTextRangeAttribute]
+            if !password, CFGetTypeID(value) == AXValueGetTypeID() {
                 var range = CFRange()
                 if AXValueGetValue(unsafeBitCast(value, to: AXValue.self), .cfRange, &range), range.location >= 0, range.length >= 0 {
                     node["selectedTextRange"] = ["start": range.location, "length": range.length]
                 }
             }
             if let owner, let handle = windows.first(where: { CFEqual($0.1, owner) })?.0 { node["windowId"] = handle }
-            if let b = rect(element) { node["bounds"] = jsonRect(b) }
+            if hosted { node["hostedBy"] = "open_save_panel" }
+            if let b = attrs.bounds { node["bounds"] = jsonRect(b) }
             nodes.append(node)
-            // Never traverse secure-field descendants or cross an app boundary.
+            // Secure descendants stay opaque, including within hosted sheets.
             guard !password else { return }
-            var children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            var children = attrs[kAXChildrenAttribute] as? [AXUIElement] ?? []
             if CFEqual(element, appRoot) {
                 var extras: [AXUIElement] = []
-                for name in [kAXMenuBarAttribute, kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute] {
+                for name in [kAXFocusedUIElementAttribute, kAXFocusedWindowAttribute, "AXExtrasMenuBar", kAXMenuBarAttribute] {
                     if let extra = attribute(element, name), CFGetTypeID(extra) == AXUIElementGetTypeID() {
                         let child = unsafeBitCast(extra, to: AXUIElement.self)
                         if !hasSecureAncestor(child) { extras.append(child) }
@@ -109,12 +227,33 @@ func hasSecureAncestor(_ element: AXUIElement) -> Bool {
                 }
                 children = extras + windows.map { $0.1 } + children
             }
+            if rootIndex == nil, children.count > 80, ["AXTable", "AXOutline", "AXList", "AXGrid", "AXBrowser"].contains(role) {
+                // AXTable also exposes columns/header controls. Limit actual
+                // rows and preserve those siblings in the original AX order.
+                let rows = (attribute(element, kAXRowsAttribute) as? [AXUIElement]) ?? children
+                if rows.count > 80 {
+                    let selectedRows = (attribute(element, "AXSelectedRows") as? [AXUIElement]) ?? []
+                    var visible = (attribute(element, "AXVisibleRows") as? [AXUIElement]) ?? []
+                    if visible.isEmpty, let viewport = attrs.bounds {
+                        for row in rows {
+                            if visible.count == 60 || ProcessInfo.processInfo.systemUptime - start >= 3 { break }
+                            if let frame = rect(row), viewport.intersects(frame) { visible.append(row) }
+                        }
+                    }
+                    let subset = Set(rows.prefix(5) + (selectedRows + visible).prefix(60) + rows.suffix(5))
+                    let allRows = Set(rows)
+                    children = children.filter { !allRows.contains($0) || subset.contains($0) }
+                    nodes[index]["value"] = "[rows: \(rows.count), subset shown; pass rootRef to inspect more]"
+                    truncated = true
+                }
+            }
             for child in children {
-                if elements.count >= 1000 || ProcessInfo.processInfo.systemUptime - start >= 3 { truncated = true; break }
-                walk(child, depth + 1, identity)
+                if elements.count >= 1500 || ProcessInfo.processInfo.systemUptime - start >= 3 { truncated = true; break }
+                walk(child, depth + 1, identity, sheet: attachedSheet)
             }
         }
-        walk(root, 0, nil)
+        walk(root, 0, nil, sheet: rootIndex.flatMap { priorSheets[$0] })
+        backgroundKeyboardEligible = selected != nil && rootIndex == nil && !truncated && !hasWebArea && !manualAXRequested
         let liveWindows = try listWindows()
         if let selected, let initial = bounds, let id {
             guard let live = windows.first(where: { $0.0 == id })?.1, CFEqual(selected, live),
@@ -136,7 +275,7 @@ func hasSecureAncestor(_ element: AXUIElement) -> Bool {
         // Separate public API samples, deliberately not advertised as atomic.
         let shot = try await screenshot(input)
         guard let selected = observedWindow, let bounds = observedBounds else { throw failure("TARGET_CHANGED", "Captured window is unavailable.") }
-        let observation = try observe(input)
+        let observation = try await observe(input)
         guard let current = observedWindow, CFEqual(current, selected), let now = observedBounds, sameRect(bounds, now) else {
             invalidate()
             throw failure("TARGET_CHANGED", "Window changed between screenshot and AX sampling.")

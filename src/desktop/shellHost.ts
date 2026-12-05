@@ -79,7 +79,7 @@ import {
   type WireShellSetWindowThemeResult,
   type WireShellProbeEndpointResult,
   type WireShellPickImagesResult,
-  type WireBrowserRect,
+  type WireBrowserRect, type WireComputerBinding, type WireMacOSPermissions, type ComputerPermissionTarget,
   type WireBrowserTabInfo,
   type WireShellBrowserCreateTabResult,
   type WireShellBrowserOkResult,
@@ -477,7 +477,14 @@ export interface ShellHostDeps<
     setBounds(tabId: string, rect: WireBrowserRect, visible: boolean): void
   }
   /** Native computer bindings share the lane lifecycle with browser tabs. */
-  computer?: { closeLane(lane: string): void }
+  computer?: {
+    closeLane(lane: string): void
+    listActiveBindings?(): WireComputerBinding[]
+    onStateChange?(listener: () => void): () => void
+    releaseByUser?(appId: string): Promise<void>
+    permissions?(): Promise<WireMacOSPermissions>
+  }
+  openComputerPermission?: (target: ComputerPermissionTarget, prompt?: boolean) => Promise<void>
   /** Project coordination. Without it the coordination commands reject. */
   coordination?: ShellCoordination
 }
@@ -742,6 +749,9 @@ const settingsChangeSchema = z.discriminatedUnion(
 )
 
 const SHELL_COMMAND_SCHEMAS = {
+  'computer-release': z.object({ type: z.literal('computer-release'), id: commandId, appId: z.string().regex(/^app-[a-f0-9-]{36}$/) }).strict(),
+  'computer-permissions': z.object({ type: z.literal('computer-permissions'), id: commandId }).strict(),
+  'computer-open-permission': z.object({ type: z.literal('computer-open-permission'), id: commandId, target: z.enum(['accessibility', 'screenRecording', 'inputMonitoring']), prompt: z.boolean().optional() }).strict(),
   panes: z.object({ type: z.literal('panes'), id: commandId }).strict(),
   'open-session': z
     .object({
@@ -1062,9 +1072,11 @@ export class ShellHost<
   }
 
 
+  private unwatchComputer?: () => void
   constructor(private readonly deps: ShellHostDeps<P, PaneT, W>) {
     this.channel = deps.mux.lane(SHELL_LANE)
     this.channel.onMessage(this.handleMessage)
+    this.unwatchComputer = deps.computer?.onStateChange?.(() => this.broadcastComputer())
     // No `onClose`: a dead shell lane means the renderer is gone, and window
     // teardown — not this class — owns what happens then.
   }
@@ -1325,6 +1337,10 @@ export class ShellHost<
   }
 
   /** Pushes the current topology on the shell lane. Fired on every change. */
+  private broadcastComputer(): void {
+    const bindings = this.deps.computer?.listActiveBindings?.()
+    if (bindings) this.post({ type: 'computer-state', bindings })
+  }
   broadcastLanes(): void {
     this.post({ type: 'lanes', lanes: this.describeLanes() })
   }
@@ -1370,7 +1386,19 @@ export class ShellHost<
       case 'file-quit-result':
         if (this.fileQuit?.id === command.requestId) this.fileQuit.settle(command.approved)
         return { ok: true }
+      case 'computer-release':
+        if (!this.deps.computer?.releaseByUser) throw new Error('桌面控制不可用')
+        await this.deps.computer.releaseByUser(command.appId)
+        return { ok: true }
+      case 'computer-permissions':
+        if (!this.deps.computer?.permissions) throw new Error('无法读取桌面控制权限')
+        return this.deps.computer.permissions()
+      case 'computer-open-permission':
+        if (!this.deps.openComputerPermission) throw new Error('无法打开系统设置')
+        await this.deps.openComputerPermission(command.target, command.prompt)
+        return { ok: true }
       case 'panes':
+        this.broadcastComputer()
         return { lanes: this.describeLanes() } satisfies WireShellPanesResult
       case 'open-session': {
         const entry = await this.resolveProjectEntry(command.projectRoot, command.sessionId)
@@ -2399,6 +2427,7 @@ export class ShellHost<
 
   /** Drops the pending pushes; the window (and its renderer) is gone. */
   dispose(): void {
+    this.unwatchComputer?.()
     this.fileQuit?.settle(false)
     this.disposed = true
     for (const timer of this.threadBroadcasts.values()) clearTimeout(timer)

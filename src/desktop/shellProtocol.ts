@@ -68,7 +68,14 @@ export interface WireEditorTarget {
 
 // --- renderer → main ---------------------------------------------------------
 
+export interface WireComputerBinding { appId: string; lane: string; appName: string; bundleId: string; takenOver?: boolean; active?: boolean }
+export interface WireMacOSPermissions { accessibility: boolean; screenRecording: boolean; listenEvent: boolean }
+export type ComputerPermissionTarget = 'accessibility' | 'screenRecording' | 'inputMonitoring'
+
 export type ShellCommand =
+  | { type: 'computer-release'; id: string; appId: string }
+  | { type: 'computer-permissions'; id: string }
+  | { type: 'computer-open-permission'; id: string; target: ComputerPermissionTarget; prompt?: boolean }
   | { type: 'file-quit-result'; id: string; requestId: string; approved: boolean }
   /** The full lane topology, across every open project. */
   | { type: 'panes'; id: string }
@@ -741,6 +748,7 @@ export type SettingsChange =
 // --- main → renderer ---------------------------------------------------------
 
 export type ShellEvent =
+  | { type: 'computer-state'; bindings: WireComputerBinding[] }
   | { type: 'prepare-file-quit'; requestId: string }
   /**
    * The lane topology changed. Pushed on every open, close and session switch

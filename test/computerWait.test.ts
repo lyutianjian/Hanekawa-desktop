@@ -27,3 +27,20 @@ test('window conditions work without a selected AX window, including closed hand
   assert.equal(checkCondition({ kind: 'window', state: 'absent', windowId: 'w1' }, { windows: [] }), 'matched')
   assert.equal(checkCondition({ kind: 'window', state: 'absent', windowId: 'w2' }, { windows }), undefined)
 })
+
+test('a visible match in a truncated tree proves presence', () => {
+  const incomplete = { windows, observation: { ...sample.observation!, truncated: true } }
+  assert.equal(checkCondition({ kind: 'element', state: 'present', labelIncludes: 'Save' }, incomplete), 'matched')
+  assert.equal(checkCondition({ kind: 'element', state: 'absent', labelIncludes: 'Other' }, incomplete), 'unsupported')
+})
+
+test('an active loading indicator extends settling until a normal quiet window', async () => {
+  const { pollObservation, stableObservation } = await import('../src/desktop/computer/wait.js')
+  const start = performance.now()
+  const result = await pollObservation(async () => {
+    if (performance.now() - start > 1050) return sample
+    return { windows, observation: { ...sample.observation!, nodes: [{ ...button, role: 'AXBusyIndicator', value: '1' }] } }
+  }, stableObservation(), 1000, new AbortController().signal, 2500)
+  assert.equal(result.wait.status, 'settled')
+  assert.ok(result.wait.elapsedMs > 1000)
+})

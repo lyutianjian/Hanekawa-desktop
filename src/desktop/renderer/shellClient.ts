@@ -35,7 +35,7 @@ import type {
   WireShellThreadMergeResult,
   WireShellThreadMergesResult,
   WireShellThreadTranscriptResult,
-  WireCoordinationThreads,
+  WireCoordinationThreads, WireComputerBinding, WireMacOSPermissions, ComputerPermissionTarget,
 } from '../shellProtocol.js'
 
 /**
@@ -63,6 +63,7 @@ export class ShellClient {
   private readonly laneListeners = new Set<(lanes: readonly WireLaneInfo[]) => void>()
   private readonly activateListeners = new Set<(lane: string) => void>()
   private readonly browserListeners = new Set<(tabs: readonly WireBrowserTabInfo[]) => void>()
+  private readonly computerListeners = new Set<(bindings: WireComputerBinding[]) => void>()
   private readonly coordinationListeners = new Set<(state: WireCoordinationThreads) => void>()
   private readonly menuListeners = new Set<(action: WireMenuAction) => void>()
   private readonly focusListeners = new Set<(focused: boolean) => void>()
@@ -82,6 +83,15 @@ export class ShellClient {
   /** The most recent topology the host announced. Empty until the first event or `panes()`. */
   getLanes = (): readonly WireLaneInfo[] => this.lanes
 
+  onComputerState(listener: (bindings: WireComputerBinding[]) => void) {
+    this.computerListeners.add(listener)
+    return () => { this.computerListeners.delete(listener) }
+  }
+  releaseComputer(appId: string) { return this.send({ type: 'computer-release', id: crypto.randomUUID(), appId }) }
+  computerPermissions() { return this.send({ type: 'computer-permissions', id: crypto.randomUUID() }) as Promise<WireMacOSPermissions> }
+  openComputerPermission(target: ComputerPermissionTarget, prompt: boolean) {
+    return this.send({ type: 'computer-open-permission', id: crypto.randomUUID(), target, prompt })
+  }
   onLanes(listener: (lanes: readonly WireLaneInfo[]) => void): () => void {
     this.laneListeners.add(listener)
     return () => {
@@ -516,6 +526,7 @@ export class ShellClient {
     this.laneListeners.clear()
     this.activateListeners.clear()
     this.browserListeners.clear()
+    this.computerListeners.clear()
     this.coordinationThreadsByRoot.clear()
     this.coordinationListeners.clear()
     this.menuListeners.clear()
@@ -538,6 +549,9 @@ export class ShellClient {
         return
       case 'activate':
         for (const listener of [...this.activateListeners]) listener(event.lane)
+        return
+      case 'computer-state':
+        for (const listener of this.computerListeners) listener(event.bindings)
         return
       case 'browser-state':
         this.browserTabs = Object.freeze([...event.tabs])

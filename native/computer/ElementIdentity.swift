@@ -4,7 +4,7 @@ import ApplicationServices
 final class ElementIdentityRegistry {
     private struct Entry {
         let element: AXUIElement
-        let fingerprint: [String]
+        let structuralKey: [String]
         let parent: String?
         let identity: String
     }
@@ -19,15 +19,15 @@ final class ElementIdentityRegistry {
         current.removeAll()
     }
 
-    func identify(_ element: AXUIElement, fingerprint: [String], parent: String?) -> String {
+    func identify(_ element: AXUIElement, structuralKey: [String], parent: String?) -> String {
         let hash = CFHash(element)
         let matches = (committed[hash] ?? []).filter {
-            CFEqual($0.element, element) && $0.fingerprint == fingerprint && $0.parent == parent
+            CFEqual($0.element, element) && $0.structuralKey == structuralKey && $0.parent == parent
         }
         let identity: String
         if matches.count == 1 { identity = matches[0].identity }
         else { identity = "n\(nextIdentity)"; nextIdentity += 1 }
-        current[hash, default: []].append(Entry(element: element, fingerprint: fingerprint, parent: parent, identity: identity))
+        current[hash, default: []].append(Entry(element: element, structuralKey: structuralKey, parent: parent, identity: identity))
         return identity
     }
 
@@ -46,30 +46,30 @@ func testElementIdentities() {
     let window = AXUIElementCreateApplication(3)
     let registry = ElementIdentityRegistry()
     registry.begin(window: window)
-    let first = registry.identify(a, fingerprint: ["same label"], parent: nil)
-    let second = registry.identify(b, fingerprint: ["same label"], parent: nil)
+    let first = registry.identify(a, structuralKey: ["same label"], parent: nil)
+    let second = registry.identify(b, structuralKey: ["same label"], parent: nil)
     precondition(first != second)
     registry.finish(complete: true)
     registry.begin(window: window)
-    precondition(registry.identify(b, fingerprint: ["same label"], parent: nil) == second)
-    precondition(registry.identify(sameA, fingerprint: ["same label"], parent: nil) == first)
+    precondition(registry.identify(b, structuralKey: ["same label"], parent: nil) == second)
+    precondition(registry.identify(sameA, structuralKey: ["same label"], parent: nil) == first)
     registry.finish(complete: true)
     registry.begin(window: window)
-    let reused = registry.identify(a, fingerprint: ["new value"], parent: nil)
+    let reused = registry.identify(a, structuralKey: ["new identifier"], parent: nil)
     precondition(reused != first)
     registry.finish(complete: true)
     registry.begin(window: window)
-    precondition(registry.identify(a, fingerprint: ["new value"], parent: second) != reused)
+    precondition(registry.identify(a, structuralKey: ["new identifier"], parent: second) != reused)
     registry.finish(complete: false)
     registry.begin(window: window)
-    let afterIncomplete = registry.identify(a, fingerprint: ["new value"], parent: nil)
+    let afterIncomplete = registry.identify(a, structuralKey: ["new identifier"], parent: nil)
     precondition(afterIncomplete != reused)
     registry.finish(complete: true)
     registry.begin(window: b)
-    let afterWindow = registry.identify(a, fingerprint: ["new value"], parent: nil)
+    let afterWindow = registry.identify(a, structuralKey: ["new identifier"], parent: nil)
     precondition(afterWindow != afterIncomplete)
     registry.finish(complete: true)
     registry.begin(window: b, subtree: true)
-    precondition(registry.identify(a, fingerprint: ["new value"], parent: nil) != afterWindow)
+    precondition(registry.identify(a, structuralKey: ["new identifier"], parent: nil) != afterWindow)
     registry.finish(complete: false)
 }

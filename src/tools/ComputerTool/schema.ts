@@ -1,5 +1,6 @@
 import { z } from 'zod/v3'
-import { zodToJsonSchema } from 'zod-to-json-schema'
+import { mergeField } from '../mergeSchemaField.js'
+import type { ComputerBatchStep, ComputerOperation } from '../../runtime/protocol/computerHost.js'
 import type { JsonSchema } from '../../harness/toolValidation.js'
 
 const text = (max = 4096, min = 0) => z.string().min(min).max(max).refine(s => !s.includes('\0'), 'NUL is not allowed')
@@ -10,9 +11,15 @@ const ref = z.string().regex(/^s[a-f0-9-]{36}:e[0-9]+$/).describe('Element ref f
 const timeoutMs = z.number().int().min(100).max(120_000).default(30_000).describe('Total deadline including queueing, in milliseconds; default 30000.')
 const scope = z.enum(['window', 'application']).describe('AX observation scope. Defaults to window. Application includes app-owned windows, menu bar and focused popups; cannot authorize physical input.')
 const common = { appId, timeoutMs }
+export const BATCH_MAX_STEPS = 8
+const coordinate = z.number().finite().min(0).max(100000)
+const durationMs = z.number().int().min(0).max(30000).optional()
+const holdKey = text(100, 1).optional()
+const foreground = z.boolean().optional()
+const backgroundOnly = z.boolean().optional().describe('Require background keyboard delivery. Fail before focus or activation when unavailable.')
 const selection = z.union([
   z.object({ start: z.number().int().min(0).max(10_000_000), length: z.number().int().min(0).max(10_000_000) }).strict(),
-  z.object({ text: text(4096, 1), prefix: text(4096, 1).optional(), suffix: text(4096, 1).optional() }).strict(),
+  z.object({ text: text(4096, 1), selectionType: z.enum(['text', 'cursor_before', 'cursor_after']).optional(), prefix: text(4096, 1).optional(), suffix: text(4096, 1).optional() }).strict(),
 ]).describe('Set the AX text selection by UTF-16 start/length, or one exact text match with optional immediately adjacent prefix/suffix. Ambiguous matches fail; no keyboard fallback.')
 const condition = z.union([
   z.object({ kind: z.literal('element'), state: z.enum(['present', 'absent']), role: text(100, 1).optional(), labelIncludes: text(500, 1).optional(), valueIncludes: text(500, 1).optional() }).strict()
@@ -22,44 +29,92 @@ const condition = z.union([
 ]).describe('Wait for an element (all provided role/labelIncludes/valueIncludes match) or a window (windowId or titleIncludes). Substrings are case-sensitive and match only exposed AX text.')
 const computerInputUnion = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('status'), timeoutMs }).strict(),
-  z.object({ operation: z.literal('list_apps'), timeoutMs }).strict(),
-  z.object({ operation: z.literal('bind'), app: text(1024, 1).describe('Running app display name, bundle identifier or absolute .app path. Does not launch it.'), windowId: windowId.optional(), timeoutMs }).strict(),
+  z.object({ operation: z.literal('list_apps'), includeLaunchable: z.boolean().optional(), timeoutMs }).strict(),
+  z.object({ operation: z.literal('bind'), app: text(1024, 1), launchIfNeeded: z.boolean().optional(), windowId: windowId.optional(), timeoutMs }).strict(),
+  z.object({ operation: z.literal('launch'), app: text(1024, 1), activate: z.boolean().optional(), waitMs: z.number().int().min(500).max(30000).optional(), windowId: windowId.optional(), timeoutMs }).strict(),
   z.object({ operation: z.literal('get_state'), ...common, windowId: windowId.optional(), disableDiffing: z.boolean().optional(), rootRef: ref.optional().describe('Read this subtree from the current AX scope; omit to return to its root.'), scope: scope.optional(), includeScreenshot: z.boolean().optional().describe('Attach a window screenshot together with AX state. Requires window scope, no rootRef, and an image-capable model; samples are not atomic.') }).strict(),
   z.object({ operation: z.literal('wait_for'), ...common, windowId: windowId.optional(), scope: scope.optional(), condition, waitMs: z.number().int().min(100).max(60_000).default(5000).describe('Local polling budget, default 5000ms. In-flight native reads remain subject to the total timeoutMs deadline.') }).strict(),
   z.object({ operation: z.literal('screenshot'), ...common, windowId: windowId.optional() }).strict(),
   z.object({ operation: z.literal('click'), ...common, ref }).strict(),
   z.object({ operation: z.literal('focus'), ...common, ref }).strict(),
   z.object({ operation: z.literal('select_text'), ...common, ref, selection }).strict(),
-  z.object({ operation: z.literal('set_value'), ...common, ref, value: text() }).strict(),
+  z.object({ operation: z.literal('set_value'), ...common, ref, value: text(), confirm: z.boolean().optional() }).strict(),
   z.object({ operation: z.literal('perform_action'), ...common, ref, action: text(100, 1).describe('An AX action exposed by this element in the latest tree.') }).strict(),
-  z.object({ operation: z.literal('click_at'), ...common, snapshotId, x: z.number().finite().min(0).max(100000), y: z.number().finite().min(0).max(100000), button: z.enum(['left', 'right']).optional(), clickCount: z.number().int().min(1).max(3).optional() }).strict(),
-  z.object({ operation: z.literal('press_key'), ...common, snapshotId, ref: ref.optional(), key: text(100, 1) }).strict(),
-  z.object({ operation: z.literal('type_text'), ...common, snapshotId, ref: ref.optional(), text: text(4096, 1) }).strict(),
-  z.object({ operation: z.literal('scroll'), ...common, snapshotId, ref: ref.optional(), direction: z.enum(['up', 'down', 'left', 'right']), amount: z.number().int().min(1).max(2000).optional().describe('Scroll distance in points; default 400.') }).strict(),
+  z.object({ operation: z.literal('click_at'), ...common, snapshotId, x: coordinate, y: coordinate, holdKey, durationMs, button: z.enum(['left', 'right', 'middle']).optional(), clickCount: z.number().int().min(1).max(3).optional() }).strict(),
+  z.object({ operation: z.literal('press_key'), ...common, snapshotId, ref: ref.optional(), durationMs, foreground, backgroundOnly, key: text(100, 1) }).strict(),
+  z.object({ operation: z.literal('type_text'), ...common, snapshotId, ref: ref.optional(), foreground, backgroundOnly, text: text(4096, 1) }).strict(),
+  z.object({ operation: z.literal('drag'), ...common, snapshotId, fromX: coordinate, fromY: coordinate, toX: coordinate, toY: coordinate, durationMs: z.number().int().min(100).max(10000).optional(), holdKey }).strict(),
+  z.object({ operation: z.literal('paste'), ...common, snapshotId, ref: ref.optional(), text: text(65536, 1), format: z.enum(['text', 'md', 'html']).optional() }).strict(),
+  z.object({ operation: z.literal('scroll'), pages: z.number().finite().min(0.1).max(20).optional(), x: coordinate.optional(), y: coordinate.optional(), ...common, snapshotId, ref: ref.optional(), direction: z.enum(['up', 'down', 'left', 'right']), amount: z.number().int().min(1).max(2000).optional().describe('Scroll distance in points; default 400.') }).strict(),
   z.object({ operation: z.literal('release'), ...common }).strict(),
 ])
-export const computerInputSchema = computerInputUnion.superRefine((input, ctx) => {
+const singleInput = computerInputUnion.superRefine((input, ctx) => {
+  if ((input.operation === 'press_key' || input.operation === 'type_text') && input.foreground && input.backgroundOnly)
+    ctx.addIssue({ code: 'custom', path: ['backgroundOnly'], message: 'Choose foreground or backgroundOnly.' })
+  if (input.operation === 'scroll') {
+    if (input.pages !== undefined && input.amount !== undefined) ctx.addIssue({ code: 'custom', path: ['pages'], message: 'Choose pages or amount.' })
+    if ((input.x === undefined) !== (input.y === undefined)) ctx.addIssue({ code: 'custom', path: ['x'], message: 'Provide both x and y.' })
+  }
+  if (input.operation === 'drag' && Math.hypot(input.toX - input.fromX, input.toY - input.fromY) < 2)
+    ctx.addIssue({ code: 'custom', path: ['toX'], message: 'Drag distance must be at least two points.' })
   if ((input.operation === 'get_state' || input.operation === 'wait_for') && input.scope === 'application' && input.windowId !== undefined)
     ctx.addIssue({ code: 'custom', message: 'Application scope does not select a window', path: ['windowId'] })
   if (input.operation === 'get_state' && input.includeScreenshot && (input.scope === 'application' || input.rootRef !== undefined))
     ctx.addIssue({ code: 'custom', message: 'Combined screenshots require a complete window read', path: ['includeScreenshot'] })
 })
+const batch = z.object({ operation: z.literal('batch'), ...common, windowId: windowId.optional(), snapshotId: snapshotId.optional(),
+  steps: z.array(z.record(z.unknown())).min(1).max(BATCH_MAX_STEPS) }).strict()
+const physical = new Set(['click_at', 'drag', 'press_key', 'type_text', 'paste', 'scroll'])
+const reads = new Set(['status', 'list_apps', 'get_state', 'wait_for', 'screenshot', 'release'])
+const observation = new Set(['get_state', 'wait_for', 'screenshot'])
+
+export const computerInputSchema = z.discriminatedUnion('operation', [...computerInputUnion.options, batch]).transform((input, ctx) => {
+  if (input.operation !== 'batch') {
+    const result = singleInput.safeParse(input)
+    if (result.success) return result.data
+    for (const issue of result.error.issues) ctx.addIssue(issue)
+    return z.NEVER
+  }
+  const steps: ComputerBatchStep[] = []
+  for (const [index, raw] of input.steps.entries()) {
+    const path = ['steps', index]
+    if (raw.appId !== undefined && raw.appId !== input.appId) {
+      ctx.addIssue({ code: 'custom', path: [...path, 'appId'], message: 'Batch steps must address the same binding.' })
+      continue
+    }
+    if ('timeoutMs' in raw) ctx.addIssue({ code: 'custom', path: [...path, 'timeoutMs'], message: 'Use the batch deadline.' })
+    const op = String(raw.operation)
+    const result = singleInput.safeParse({ appId: input.appId,
+      ...(physical.has(op) && input.snapshotId ? { snapshotId: input.snapshotId } : {}),
+      ...(observation.has(op) && input.windowId ? { windowId: input.windowId } : {}), ...raw })
+    if (!result.success) {
+      for (const issue of result.error.issues) ctx.addIssue({ ...issue, path: [...path, ...issue.path] })
+      continue
+    }
+    const { timeoutMs: _, ...step } = result.data
+    switch (step.operation) {
+      case 'list_apps': case 'status': case 'bind': case 'launch': case 'release':
+        ctx.addIssue({ code: 'custom', path: [...path, 'operation'], message: 'A batch accepts observations and actions on one binding.' }); break
+      default: steps.push(step)
+    }
+  }
+  return { ...input, steps }
+})
 export type ComputerInput = z.infer<typeof computerInputSchema>
-const reads = new Set(['status', 'list_apps', 'bind', 'get_state', 'wait_for', 'screenshot', 'release'])
-export function isComputerRead(input: ComputerInput): boolean { return reads.has(input.operation) }
-export function isPhysicalInput(input: ComputerInput): boolean {
-  return ['click_at', 'press_key', 'type_text', 'scroll'].includes(input.operation)
+export function isComputerRead(input: ComputerOperation): boolean {
+  return input.operation === 'batch' ? input.steps.every(isComputerRead) : reads.has(input.operation)
+}
+export function isPhysicalInput(input: ComputerOperation): boolean {
+  return input.operation === 'batch' ? input.steps.some(isPhysicalInput) : physical.has(input.operation)
 }
 
-// Match Browser's API dialect: expose a flat object, enforce the strict union
-// before permissions and again at execution. Every field comes from the union.
-const properties: Record<string, JsonSchema> = {}
-for (const option of computerInputUnion.options) {
+const options = [...computerInputUnion.options, batch]
+const uses = new Map<string, { operation: string; field: z.ZodTypeAny }[]>()
+for (const option of options) {
   for (const [name, field] of Object.entries(option.shape)) {
-    const { $schema: _, ...schema } = zodToJsonSchema(field, { $refStrategy: 'none' })
-    if (name === 'operation') continue
-    properties[name] = schema as JsonSchema
+    if (name !== 'operation') uses.set(name, [...(uses.get(name) ?? []), { operation: option.shape.operation.value, field }])
   }
 }
-properties.operation = { type: 'string', enum: computerInputUnion.options.map(o => o.shape.operation.value) }
+const properties = Object.fromEntries([...uses].map(([name, fields]) => [name, mergeField(name, fields)]))
+properties.operation = { type: 'string', enum: options.map(o => o.shape.operation.value) }
 export const computerApiInputSchema: JsonSchema = { type: 'object', properties, required: ['operation'], additionalProperties: false }

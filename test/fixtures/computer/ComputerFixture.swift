@@ -25,6 +25,7 @@ let secureSentinel = "FIXTURE_SECRET_DO_NOT_LOG_9X"
     var generation = 0
     var items = (0..<80).map { "item-\($0)" }
     var insertions = 0
+    var openPanel: NSOpenPanel?
     var sheet: NSAlert?
     var pendingSheet = false
     var sheetInput: NSTextField?
@@ -53,6 +54,7 @@ let secureSentinel = "FIXTURE_SECRET_DO_NOT_LOG_9X"
                       frame: NSRect(x: 20 + (index % 3) * 210, y: 567 - (index / 3) * 38, width: 200, height: 30))
         }
 
+        addButton("panel", title: "Open fixture folder", frame: NSRect(x: 440, y: 608, width: 200, height: 30))
         let editor = NSScrollView(frame: NSRect(x: 20, y: 332, width: 620, height: 135))
         editor.hasVerticalScroller = true
         editor.borderType = .bezelBorder
@@ -115,6 +117,12 @@ let secureSentinel = "FIXTURE_SECRET_DO_NOT_LOG_9X"
                 self.delayed.stringValue = "Delayed: \(self.delayedCount)"
                 self.save?()
             }
+        case "panel":
+            let panel = NSOpenPanel()
+            panel.directoryURL = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent()
+            panel.prompt = "Choose fixture"
+            openPanel = panel
+            panel.beginSheetModal(for: window) { [weak self] _ in self?.openPanel = nil }
         case "sheet":
             guard sheet == nil, !pendingSheet else { return }
             pendingSheet = true
@@ -204,6 +212,8 @@ let secureSentinel = "FIXTURE_SECRET_DO_NOT_LOG_9X"
         let edit = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
         let editMenu = NSMenu(title: "Edit")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let paste = editMenu.addItem(withTitle: "Paste fixture", action: #selector(pasteFixture), keyEquivalent: "v")
+        paste.target = self
         edit.submenu = editMenu
         menu.addItem(edit)
         let tests = NSMenuItem(title: "Fixture tests", action: nil, keyEquivalent: "")
@@ -219,6 +229,12 @@ let secureSentinel = "FIXTURE_SECRET_DO_NOT_LOG_9X"
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.persist() }
         }
+    }
+    @objc func pasteFixture() {
+        let directory = stateURL.deletingLastPathComponent().lastPathComponent
+        let board = NSPasteboard(name: NSPasteboard.Name("org.hanekawa.fixture." + directory))
+        guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView, let text = board.string(forType: .string) else { return }
+        editor.insertText(text, replacementRange: editor.selectedRange())
     }
     @objc func menuSheet() { panels[0].buttons["sheet"]?.performClick(nil) }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

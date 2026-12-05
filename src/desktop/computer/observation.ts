@@ -11,7 +11,7 @@ export function renderObservation(snapshotId: string, revision: number, nodes: C
   for (const node of nodes) {
     const old = before.get(node.identity)
     if (old && JSON.stringify(old) === JSON.stringify(node)) continue
-    add(`${previous ? old ? '~ ' : '+ ' : ''}${'  '.repeat(node.depth)}${snapshotId}:e${node.index}${old && old.index !== node.index ? ` (from ${previous!.snapshotId}:e${old.index})` : ''} ${node.role} ${JSON.stringify(node.label)} value=${JSON.stringify(node.value)}${node.enabled ? '' : ' disabled'}${node.settable ? ' writable' : ''} actions=${JSON.stringify(node.actions)} writableAttributes=${JSON.stringify(node.writableAttributes)}${node.windowId ? ` windowId=${node.windowId}` : ''}${node.selectedTextRange ? ` selectedTextRange=${JSON.stringify(node.selectedTextRange)}` : ''}${node.bounds ? ` bounds=${JSON.stringify(node.bounds)}` : ''}`, node.depth)
+    add(`${previous ? old ? '~ ' : '+ ' : ''}${'  '.repeat(node.depth)}${snapshotId}:e${node.index}${old && old.index !== node.index ? ` (from ${previous!.snapshotId}:e${old.index})` : ''} ${node.role} ${JSON.stringify(node.label)}${node.hostedBy ? ' hostedBy=open_save_panel' : ''} value=${JSON.stringify(node.value)}${node.enabled ? '' : ' disabled'}${node.settable ? ' writable' : ''} actions=${JSON.stringify(node.actions)} writableAttributes=${JSON.stringify(node.writableAttributes)}${node.windowId ? ` windowId=${node.windowId}` : ''}${node.selectedTextRange ? ` selectedTextRange=${JSON.stringify(node.selectedTextRange)}` : ''}${node.bounds ? ` bounds=${JSON.stringify(node.bounds)}` : ''}`, node.depth)
   }
   if (previous) {
     const current = new Set(nodes.map(n => n.identity))
