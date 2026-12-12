@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { z } from 'zod/v3'
 import { AgentLoop, type AgentLoopOptions } from '../src/harness/loop.js'
+import { buildOpenAIPayload } from '../src/config/providers/openaiPayload.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import { PermissionGate } from '../src/harness/permissions.js'
 import { ToolRunner } from '../src/harness/toolRunner.js'
@@ -265,9 +266,9 @@ test('a memory index change joins the turn at the next step boundary', async () 
 
   await loopFor(provider, records, steerFrom([]), () => { pending = 'MEMORY.md changed: Added: - [B](b.md)' }, {
     memoryIndexWatch: {
-      take: () => { const content = pending; pending = undefined; return content },
-      takeSinceOpening: () => undefined,
-      noteWrite: () => {},
+      peek: () => pending ? { content: pending, ack: () => { pending = undefined } } : undefined,
+      sinceOpening: () => undefined,
+      noteFile: () => {},
     },
   }).run({ text: 'hi' })
 
@@ -277,4 +278,46 @@ test('a memory index change joins the turn at the next step boundary', async () 
   assert.ok(requests[1]?.includes('Added: - [B](b.md)'))
   assert.ok(!requests[0]?.includes('Added: - [B](b.md)'))
   assert.equal(records.filter((record) => record.type === 'memory_update').length, 1)
+})
+
+test('memory delivery retries a failed append without changing the opening reminder', async () => {
+  const records: SessionRecord[] = []
+  const requests: ReturnType<typeof buildOpenAIPayload>[] = []
+  const stream = recordStreamFor(records)
+  let attempts = 0
+  let delivered = false
+  const provider: ModelProvider = {
+    name: 'fake',
+    async createMessage(request) {
+      requests.push(buildOpenAIPayload(request))
+      return requests.length === 1
+        ? { content: '', toolCalls: [{ id: 'noop-1', name: 'noop', input: {} }] }
+        : { content: 'done', toolCalls: [] }
+    },
+  }
+  await loopFor(provider, records, steerFrom([]), () => {}, {
+    memoryIndex: 'opening memory index',
+    memoryIndexWatch: {
+      peek: () => delivered ? undefined : { content: 'changed', ack: () => { delivered = true } },
+      sinceOpening: () => undefined,
+      noteFile: () => {},
+    },
+    recordStream: {
+      ...stream,
+      append: async (record) => {
+        if (record.type === 'memory_update' && ++attempts === 1) throw new Error('append failed')
+        await stream.append(record)
+      },
+    },
+  }).run({ text: 'hi' })
+  assert.equal(attempts, 2)
+  assert.equal(delivered, true)
+  assert.equal(records.filter((r) => r.type === 'memory_update').length, 1)
+  const [before, after] = requests
+  assert.ok(before && after)
+  const index = before.messages.findIndex((message) => JSON.stringify(message).includes('opening memory index'))
+  assert.ok(index >= 0)
+  assert.deepEqual(before.tools, after.tools)
+  assert.deepEqual(before.messages.slice(0, index + 1), after.messages.slice(0, index + 1))
+  assert.ok(JSON.stringify(after.messages.slice(index + 1)).includes('changed'))
 })

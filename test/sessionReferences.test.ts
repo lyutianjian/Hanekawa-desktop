@@ -154,3 +154,32 @@ test('tool calls and results remain associated across separate read pages', asyn
     await assert.rejects(host.search({ action: 'search', query: 'x'.repeat(1025) }), /1024/)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('memory review reads completed project turns through the selected cutoff on every page', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'memory-review-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const other = join(root, 'other')
+  const { id, records, dir } = await fixture(root, 'packaging', ['question', 'verified result', 'unfinished', 'about to use a tool'])
+  const foreign = await fixture(other, 'other project', [])
+  const file = join(dir, id + '.jsonl')
+  const cutoff = '2026-10-31T01:00:00Z'
+  const history = records.map((entry, i) => ({
+    ...entry, turnId: i < 2 ? 'first' : 'second',
+    ...(i === 3 ? { completesStepWithoutTools: false } : {}),
+  }))
+  history.push({ ...history[3]!, id: 'child-summary', completesStepWithoutTools: undefined })
+  await writeFile(file, history.map((r) => JSON.stringify(r)).join('\n') + '\n')
+  const host = createSessionReferenceHost({ cwd: root, listProjectRoots: async () => [other] })
+  const request = { action: 'read' as const, ref: id, limit: 1, memoryReview: cutoff, includeTools: true }
+  const first = await host.read({ ...request, from: 'start' })
+  assert.deepEqual(first.items.map((item) => item.content), ['question'])
+  assert.ok(first.diagnostics.length)
+  const cursor = first.page.nextCursor
+  assert.ok(cursor)
+  await writeFile(file, JSON.stringify({ ...history[3], id: 'finished', content: 'later', completesStepWithoutTools: true, createdAt: '2026-11-01T00:00:00Z' }) + '\n', { flag: 'a' })
+  const second = await host.read({ ...request, cursor })
+  assert.deepEqual(second.items.map((item) => item.content), ['verified result'])
+  assert.equal(second.page.hasMore, false)
+  await assert.rejects(host.read({ ...request, cursor, memoryReview: undefined }), /游标/)
+  await assert.rejects(host.read({ ...request, ref: foreign.id }), /当前项目/)
+})

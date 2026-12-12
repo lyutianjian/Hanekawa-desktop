@@ -100,14 +100,14 @@ private let appActivationNotificationFlags = NSEvent.ModifierFlags(rawValue: 0xc
         try await Task.sleep(nanoseconds: 20_000_000)
     }
 
-    func deactivate(realFrontmost: pid_t? = nil) {
+    func deactivate(realFrontmost: pid_t? = nil, discard: Bool = false) {
         if let activationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
             self.activationObserver = nil
         }
         guard let focus else { return }
         self.focus = nil
-        if realFrontmost == focus.pid { syntheticFocusLedger.discard(focus.ledgerID) }
+        if discard || realFrontmost == focus.pid { syntheticFocusLedger.discard(focus.ledgerID) }
         else { syntheticFocusLedger.end(focus.ledgerID) }
     }
 

@@ -1056,3 +1056,58 @@ test('a priced provider attaches each response\'s cost to its usage', async () =
   const response = await provider.createMessage({ model: 'm', messages: [] } as never)
   assert.deepEqual(response.usage?.cost, { amounts: { CNY: 18 } })
 })
+
+test('a chat memory review keeps source pages in the analyst and applies a selected note through file tools', async (t) => {
+  const { cwd, store, session } = await createProject()
+  const source = await store.create('packaging')
+  const createdAt = '2026-01-01T12:00:00Z'
+  const messages = [
+    { id: 'question', role: 'user' as const, content: 'How does packaging work?' },
+    { id: 'answer', role: 'assistant' as const, content: 'Observed output: private transcript detail' },
+  ]
+  for (const message of messages) {
+    await store.appendRecord(source.id, { ...message, type: 'message', turnId: 'verified', createdAt })
+  }
+
+  const note = path.join(getProjectMemoryDir(cwd), 'packaging.md')
+  const reference = `hanekawa://session/${source.id}`
+  const cutoff = (await store.resolve(source.id))!.updatedAt
+  let analyzed = false
+  const proposal = `Packaging observation — ${reference} at answer`
+  t.mock.method(AnthropicProvider.prototype, 'createMessage', async (request: ModelRequest) => {
+    const items = request.contextItems ?? []
+    assert.ok(!items.some((item) => item.kind === 'tool_result' && !item.ok), JSON.stringify(items.filter((item) => item.kind === 'tool_result' && !item.ok)))
+    const hasResult = (id: string) => items.some((item) => item.kind === 'tool_result' && item.toolUseId === id && item.ok)
+    const call = (id: string, name: string, input: unknown) => ({ content: '', toolCalls: [{ id, name, input }] })
+    if (request.system?.includes('code exploration specialist')) {
+      if (!hasResult('source-page')) return call('source-page', 'ReadSession', {
+        action: 'read', ref: reference, memoryReview: cutoff, includeTools: true, from: 'start',
+      })
+      assert.match(JSON.stringify(items), /private transcript detail/)
+      analyzed = true
+      return { content: proposal, toolCalls: [] }
+    }
+    assert.doesNotMatch(JSON.stringify(items), /private transcript detail/)
+    if (!hasResult('sources')) return call('sources', 'ReadSession', { action: 'search', projectRoot: cwd, query: 'packaging' })
+    if (!hasResult('analysis')) return call('analysis', 'Agent', { subagent_type: 'explore', task: 'Review ' + reference })
+    if (!request.messages.some((message) => message.content === '应用')) return { content: proposal, toolCalls: [] }
+    if (!hasResult('note')) return call('note', 'Write', { filePath: note, content: proposal, expectedState: 'missing' })
+    if (!hasResult('index')) return call('index', 'Write', { filePath: path.join(getProjectMemoryDir(cwd), 'MEMORY.md'), content: '- [Packaging](packaging.md)', expectedState: 'missing' })
+    return { content: '已保存', toolCalls: [] }
+  })
+  const host = await bootstrap({ cwd, store, session, confirmMcpTrust: denyTrust })
+  const pane = createSessionPane(host, host)
+  const runtime = pane.runtimeSlot.requireCurrent()
+  try {
+    assert.equal((await runtime.run({ text: '整理最近的打包经验' })).content, proposal)
+    assert.ok(analyzed)
+    assert.equal(existsSync(note), false)
+    assert.equal((await runtime.run({ text: '应用' })).content, '已保存')
+    assert.equal(await readFile(note, 'utf8'), proposal)
+    const records = await store.loadRecords(session.id)
+    assert.equal(records.filter((r) => r.type === 'tool_result' && r.tool === 'Write' && r.ok).length, 2)
+  } finally {
+    await pane.close()
+    await host.shutdown('test over')
+  }
+})

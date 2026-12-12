@@ -24,6 +24,7 @@ interface ReadCursor {
   sessionId: string
   direction: 'earlier' | 'later'
   includeTools: boolean
+  memoryReview?: string
   messageId: string
   textOffset: number
   windowStart?: string
@@ -214,11 +215,12 @@ export function createSessionReferenceHost(options: SessionReferenceHostOptions)
       throw new Error('cursor、from 与 anchorMessageId 不能同时指定')
     }
     const session = await resolve(input.ref, signal)
+    if (input.memoryReview && session.projectRoot !== options.cwd) throw new Error('记忆整理仅限当前项目的会话')
     const includeTools = input.includeTools ?? false
     const cursor = input.cursor ? decodeCursor(input.cursor) : undefined
     if (cursor && (cursor.kind !== 'read' || cursor.sessionId !== session.sessionId
-      || cursor.includeTools !== includeTools || !['earlier', 'later'].includes(cursor.direction)
-      || !Number.isSafeInteger(cursor.textOffset) || cursor.textOffset < 0)) throw new Error('读取游标无效或 includeTools 已改变，请重新读取')
+      || cursor.includeTools !== includeTools || cursor.memoryReview !== input.memoryReview || !['earlier', 'later'].includes(cursor.direction)
+      || !Number.isSafeInteger(cursor.textOffset) || cursor.textOffset < 0)) throw new Error('读取游标无效或读取条件已改变，请重新读取')
     const direction = cursor?.kind === 'read' ? cursor.direction : input.from === 'start' || input.anchorMessageId ? 'later' : 'earlier'
     const limit = Math.max(1, Math.min(50, input.limit ?? 20))
     const source = await findSessionSource(session.projectRoot, session.sessionId)
@@ -226,11 +228,52 @@ export function createSessionReferenceHost(options: SessionReferenceHostOptions)
     // The first pass retains only descriptors. Even a very long conversation
     // keeps no historical message bodies alive while choosing a page.
     const descriptors: Array<{ messageId: string; length: number }> = []
+    // A review excludes unfinished turns. Older logs lack the explicit final-response
+    // marker; their last visible event must be an assistant reply on a settled turn.
+    const cutoff = input.memoryReview ? Date.parse(input.memoryReview) : undefined
+    let skipped = false
+    let turnStart = 0
+    let turnId: string | undefined
+    let complete = false
+    let explicitFinal = false
+    let markedTurn = false
+    const settleTurn = (last: boolean) => {
+      if ((!complete || (last && !explicitFinal && session.state === 'running')) && descriptors.length > turnStart) {
+        descriptors.length = turnStart
+        skipped = true
+      }
+      turnStart = descriptors.length
+      complete = false
+      explicitFinal = false
+      markedTurn = false
+    }
     for await (const entry of readSessionRecords(source, { signal })) {
       if (entry.diagnostic) { if (diagnostics.length < 20) diagnostics.push(entry.diagnostic); continue }
-      const item = entry.record && projectRecord(entry.record, includeTools)
+      const record = entry.record
+      if (!record) continue
+      if (cutoff !== undefined) {
+        if (record.type === 'message' && record.role === 'user' && (!record.turnId || record.turnId !== turnId)) {
+          settleTurn(false)
+          turnId = record.turnId
+        }
+        if (record.type === 'message' || record.type === 'tool_use' || record.type === 'tool_result'
+          || record.type === 'turn_interruption' || record.type === 'turn_failure') {
+          if (record.type === 'message' && record.completesStepWithoutTools !== undefined) markedTurn = true
+          complete = record.type === 'message' && record.role === 'assistant'
+            && (!markedTurn || record.completesStepWithoutTools === true) && Date.parse(record.createdAt) <= cutoff
+          explicitFinal = complete && record.type === 'message' && record.completesStepWithoutTools === true
+        }
+      }
+      if (cutoff !== undefined && Date.parse(record.createdAt) > cutoff) {
+        skipped = true
+        continue
+      }
+      const item = projectRecord(record, includeTools)
       if (item) descriptors.push({ messageId: item.messageId, length: redact(item.content).length })
     }
+    if (cutoff !== undefined) settleTurn(true)
+    if (skipped) diagnostics.push('已略过未完成或晚于整理截止时间的回合')
+    const eligible = cutoff === undefined ? undefined : new Set(descriptors.map((item) => item.messageId))
     const findIndex = (id: string): number => {
       const found = descriptors.findIndex((item) => item.messageId === id)
       if (found < 0) throw new Error('读取游标对应记录已改变或被 rewind 删除，请重新读取')
@@ -264,7 +307,7 @@ export function createSessionReferenceHost(options: SessionReferenceHostOptions)
     let descriptorIndex = 0
     for await (const entry of readSessionRecords(source, { signal })) {
       const projected = entry.record && projectRecord(entry.record, includeTools)
-      if (!projected) continue
+      if (!projected || (eligible && !eligible.has(projected.messageId))) continue
       const position = descriptorIndex++
       if (position < index) continue
       if (position >= end || items.length >= limit || chars >= 24_000) break
@@ -298,7 +341,7 @@ export function createSessionReferenceHost(options: SessionReferenceHostOptions)
     return {
       schemaVersion: 1, session,
       page: { direction, firstMessageId: items[0]?.messageId, lastMessageId: items.at(-1)?.messageId,
-        ...(continuation ? { nextCursor: encodeCursor(continuation) } : {}), hasMore: !!continuation, truncated },
+        ...(continuation ? { nextCursor: encodeCursor({ ...continuation, memoryReview: input.memoryReview }) } : {}), hasMore: !!continuation, truncated },
       items, diagnostics,
     } satisfies SessionReadResult
   }

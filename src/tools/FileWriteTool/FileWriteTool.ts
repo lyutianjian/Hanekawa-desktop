@@ -17,6 +17,7 @@ export const writeFileTool: Tool = {
   searchHint: 'create write new file',
   inputSchema: z.object({
     filePath: z.string().min(1).describe('Path to the file. Relative paths resolve against the working directory. Parent directories are created as needed.'),
+    expectedState: z.enum(['missing', 'existing']).optional().describe('Require the target to still be absent or present when applying a previewed change.'),
     content: z.string().describe('Full contents of the file. Use \\n for line breaks.'),
   }).strict(),
   riskLevel: 'confirm',
@@ -28,7 +29,7 @@ export const writeFileTool: Tool = {
     return filePath ? `Writing ${filePath}` : 'Writing file'
   },
   async execute(input, context) {
-    const { filePath, content: requestedContent } = input as { filePath: string; content: string }
+    const { filePath, content: requestedContent, expectedState } = input as { filePath: string; content: string; expectedState?: 'missing' | 'existing' }
     const absolute = resolveToolPath(context, filePath)
     const resolved = await resolveSafeTarget(absolute, filePath, { approvedTarget: context.approvedWriteTarget })
     if ('error' in resolved) {
@@ -40,6 +41,9 @@ export const writeFileTool: Tool = {
       return conflict
     }
     const exists = await fileExists(absolute)
+    if ((expectedState === 'missing' && exists) || (expectedState === 'existing' && !exists)) {
+      return { ok: false, errorCode: 'stale_file', content: `The target ${filePath} is now ${exists ? 'present' : 'missing'}. Review the change before applying it.` }
+    }
     if (exists) {
       const stale = await requireFreshRead(absolute, filePath, context)
       if (stale) {
@@ -67,6 +71,7 @@ export const writeFileTool: Tool = {
     }
     await mkdir(path.dirname(target.canonical), { recursive: true })
     await writeTextFile(target.canonical, content, meta)
+    context.noteMemoryFile?.(absolute, 'write')
     await rememberReadFile(absolute, content, context, meta)
     return {
       ok: true,

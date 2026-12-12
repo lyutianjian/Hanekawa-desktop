@@ -30,7 +30,8 @@ export function copyComputerAssets(destRoot, run = execFileSync) {
     const executable = join(scratch, name)
     run('/usr/bin/xcrun', ['swiftc', '-parse-as-library', '-O', '-target', `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macosx13.0`, '-module-cache-path', scratch,
       join(root, 'native/computer/ComputerBridge.swift'), join(root, 'native/computer/AppResolver.swift'), join(root, 'native/computer/ElementIdentity.swift'), join(root, 'native/computer/Observation.swift'), join(root, 'native/computer/TextSelection.swift'), join(root, 'native/computer/KeyboardInput.swift'),
-      join(root, 'native/computer/PointerInput.swift'), join(root, 'native/computer/SyntheticFocus.swift'),
+      join(root, 'native/computer/ProcessIdentity.swift'), join(root, 'native/computer/ApplicationBinding.swift'),
+      join(root, 'native/computer/MouseInput.swift'), join(root, 'native/computer/PointerInput.swift'), join(root, 'native/computer/SyntheticFocus.swift'),
       join(root, 'native/computer/TakeoverMonitor.swift'), join(root, 'native/computer/PasteboardGuard.swift'),
       join(root, 'native/computer/VirtualCursorWindow.swift'), join(root, 'native/computer/WindowPreviewStreamer.swift'),
       join(root, 'native/computer/ElectronDragRelay.swift'),

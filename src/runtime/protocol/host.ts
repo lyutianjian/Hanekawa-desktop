@@ -36,7 +36,7 @@ import { logSessionSelection } from '../sessionSelection.js'
 import { MISSING_MODEL_ISSUE } from '../errors.js'
 import { canPumpQueue, canWakeForNotifications, handOffQueuedMessage, notificationInput } from '../queuePump.js'
 import { projectDisplayName, projectRootKey } from '../projectDirectory.js'
-import { getProjectMemoryDir, isGlobalWorkspaceRoot } from '../../utils/paths.js'
+import { getDefaultWorkingDir, getProjectMemoryDir, isGlobalWorkspaceRoot } from '../../utils/paths.js'
 import { isSystemReminderBlock } from '../../harness/systemReminder.js'
 import { SessionRecordLedger } from '../recordLedger.js'
 import { buildRewindSummaryRewrite } from '../rewindSummary.js'
@@ -140,7 +140,7 @@ function toWireCommandInfo(command: CommandDefinition, isSkill: boolean): WireCo
  * turn and vanish on `/resume`. `undefined` rather than `{}` keeps the key off
  * the wire entirely for the common case, and gives a consumer one shape to test.
  */
-export function projectToolDisplays(records: Iterable<SessionRecord>, memoryDir?: string): ToolDisplays | undefined {
+export function projectToolDisplays(records: Iterable<SessionRecord>, memoryDir?: string, workingDir = process.cwd()): ToolDisplays | undefined {
   let displays: ToolDisplays | undefined
   for (const record of records) {
     if (record.type !== 'tool_use') continue
@@ -151,7 +151,7 @@ export function projectToolDisplays(records: Iterable<SessionRecord>, memoryDir?
       displayName: name,
       useSummary: summary,
       ...(activity ? { activityDescription: activity } : {}),
-      ...(memoryDir !== undefined && isMemoryCall(record.tool, record.input, memoryDir) ? { memory: true } : {}),
+      ...(memoryDir !== undefined && isMemoryCall(record.tool, record.input, memoryDir, workingDir) ? { memory: true } : {}),
     }
   }
   return displays
@@ -160,12 +160,15 @@ export function projectToolDisplays(records: Iterable<SessionRecord>, memoryDir?
 const MEMORY_FILE_TOOLS: ReadonlySet<string> = new Set(['Read', 'Write', 'Edit', 'MultiEdit', 'Delete'])
 
 /** A file tool on a file directly in `memoryDir`, or a search rooted at it. */
-export function isMemoryCall(tool: string, input: unknown, memoryDir: string): boolean {
+export function isMemoryCall(tool: string, input: unknown, memoryDir: string, workingDir = process.cwd()): boolean {
   if (typeof input !== 'object' || input === null) return false
   const { filePath, path: searchPath } = input as { filePath?: unknown; path?: unknown }
   const dir = path.resolve(memoryDir)
-  if (MEMORY_FILE_TOOLS.has(tool)) return typeof filePath === 'string' && path.dirname(path.resolve(filePath)) === dir
-  if (tool === 'Grep' || tool === 'Glob') return typeof searchPath === 'string' && path.resolve(searchPath) === dir
+  if (MEMORY_FILE_TOOLS.has(tool)) return typeof filePath === 'string' && path.dirname(path.resolve(workingDir, filePath)) === dir
+  if ((tool === 'Grep' || tool === 'Glob') && typeof searchPath === 'string') {
+    const target = path.resolve(workingDir, searchPath)
+    return target === dir || (tool === 'Grep' && path.dirname(target) === dir && target.endsWith('.md'))
+  }
   return false
 }
 
@@ -173,8 +176,9 @@ export function isMemoryCall(tool: string, input: unknown, memoryDir: string): b
 function withToolDisplays<T extends { records: readonly SessionRecord[] }>(
   payload: T,
   memoryDir: string,
+  workingDir: string,
 ): T & { toolDisplays?: ToolDisplays } {
-  const toolDisplays = projectToolDisplays(payload.records, memoryDir)
+  const toolDisplays = projectToolDisplays(payload.records, memoryDir, workingDir)
   return toolDisplays ? { ...payload, toolDisplays } : payload
 }
 
@@ -482,9 +486,9 @@ export class SessionHost implements CoordinationLaneControl {
    */
   private postSessionEvent(event: SessionEvent): void {
     const displays = event.type === 'record'
-      ? projectToolDisplays([event.record], this.memoryDir)
+      ? projectToolDisplays([event.record], this.memoryDir, this.scope.workingDir)
       : event.type === 'transcript-reset'
-        ? projectToolDisplays(event.records, this.memoryDir)
+        ? projectToolDisplays(event.records, this.memoryDir, this.scope.workingDir)
         : undefined
     this.post({ type: 'session-event', event, ...(displays ? { toolDisplays: displays } : {}) })
   }
@@ -892,7 +896,7 @@ export class SessionHost implements CoordinationLaneControl {
       }
       case 'hello': {
         const records = [...this.ledger.list()]
-        const toolDisplays = projectToolDisplays(records, this.memoryDir)
+        const toolDisplays = projectToolDisplays(records, this.memoryDir, this.scope.workingDir)
         this.postSnapshot()
         this.postRuntimeSnapshot()
         this.postBackgroundTasks()
@@ -945,7 +949,7 @@ export class SessionHost implements CoordinationLaneControl {
       case 'reload': {
         const records = await this.controller.reload()
         this.ledger.rebase(records)
-        return withToolDisplays({ records }, this.memoryDir) satisfies WireReloadResult
+        return withToolDisplays({ records }, this.memoryDir, this.scope.workingDir) satisfies WireReloadResult
       }
 
       case 'retarget':
@@ -1070,7 +1074,7 @@ export class SessionHost implements CoordinationLaneControl {
           if (target?.type === 'message' && target.role === 'user' && !isSystemReminderBlock(target.content)) {
             this.controller.restoreInput(target.displayContent ?? target.content, target.images)
           }
-          return withToolDisplays({ records: after }, this.memoryDir) satisfies WireRewindResult
+          return withToolDisplays({ records: after }, this.memoryDir, this.scope.workingDir) satisfies WireRewindResult
         })
 
       case 'summarize-rewind':
@@ -1092,7 +1096,7 @@ export class SessionHost implements CoordinationLaneControl {
           ])
           const after = await this.reloadRewound()
           queue.replace(replayMessageQueue(after))
-          return withToolDisplays({ records: after }, this.memoryDir) satisfies WireRewindResult
+          return withToolDisplays({ records: after }, this.memoryDir, this.scope.workingDir) satisfies WireRewindResult
         })
 
       case 'set-model': {
@@ -1585,7 +1589,7 @@ export class SessionHost implements CoordinationLaneControl {
       session: result.session,
       records: result.records,
       notices,
-    }, this.memoryDir) satisfies WireSessionSwitchResult
+    }, this.memoryDir, this.scope.workingDir) satisfies WireSessionSwitchResult
   }
 
   /**
@@ -1746,7 +1750,7 @@ export class SessionHost implements CoordinationLaneControl {
       session,
       records: records.records,
       notices: this.startupNotices(records.diagnostics),
-    }, this.memoryDir) satisfies WireOpenPaneResult
+    }, this.memoryDir, session.coordination?.workingDir ?? getDefaultWorkingDir(this.project.cwd)) satisfies WireOpenPaneResult
   }
 
   /**

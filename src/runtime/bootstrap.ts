@@ -316,6 +316,7 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
   const createActiveModelRuntime = createActiveModelRuntimeFactory(config, contextManagement)
 
   const scopeDeps: SessionScopeDeps = {
+    memoryRevisions: new Map(),
     cwd,
     config,
     store,

@@ -79,17 +79,8 @@ func requireAX() throws {
     guard AXIsProcessTrusted() else { throw failure("PERMISSION_REQUIRED", "Grant Accessibility to Hanekawa (or Electron/its launching terminal during development) in System Settings > Privacy & Security > Accessibility.") }
 }
 
-func processLaunchTimeMs(_ pid: pid_t) -> Double? {
-    // AppKit may omit launchDate for apps started directly from an executable.
-    var info = proc_bsdinfo()
-    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_start_tvsec > 0 else { return nil }
-    return Double(info.pbi_start_tvsec) * 1000 + Double(info.pbi_start_tvusec) / 1000
-}
-
 @MainActor final class AppSession {
-    var pinnedApp: NSRunningApplication?
-    var launchTimeMs: Double?
+    private var binding: ApplicationBinding<NSRunningApplication>?
     var windows: [(String, AXUIElement)] = []
     var nextWindow = 1
     var revision = 0
@@ -151,19 +142,42 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
         observedWindowID = nil
         observedCGWindowID = nil
     }
+
+    private func targetChanged(_ error: ApplicationBindingFailure, binding: ApplicationBinding<NSRunningApplication>,
+                               sample: ProcessIdentitySample, terminated: Bool, live: NSRunningApplication?) -> BridgeFailure {
+        invalidate()
+        windows.removeAll()
+        selectedWindowId = nil
+        // Discard focus bookkeeping without sending reset events to a reused PID.
+        finishElectronDrag()
+        syntheticFocus.deactivate(discard: true)
+        virtualCursor.hide()
+        var facts = sample.diagnostics(comparedWith: binding.identity)
+        facts["pinnedTerminated"] = terminated
+        facts["appKitRegistered"] = live != nil
+        if let live { facts["appKitTerminated"] = live.isTerminated }
+        let data = try? JSONSerialization.data(withJSONObject: facts, options: [.sortedKeys])
+        let detail = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return failure("PROCESS_CHANGED", error.rawValue + " Target identity diagnostics: " + detail)
+    }
     func app() throws -> NSRunningApplication {
-        guard let app = pinnedApp else { throw failure("PROCESS_CHANGED", "No target process is bound.") }
-        guard !app.isTerminated else { invalidate(); throw failure("PROCESS_CHANGED", "The pinned target process terminated. Bind it again.") }
-        guard let live = NSRunningApplication(processIdentifier: app.processIdentifier), !live.isTerminated else { invalidate(); throw failure("PROCESS_CHANGED", "The target process is no longer registered. Bind it again.") }
-        guard live.bundleIdentifier == app.bundleIdentifier else { invalidate(); throw failure("PROCESS_CHANGED", "The target bundle identity changed. Bind it again.") }
-        guard let launchTimeMs, processLaunchTimeMs(live.processIdentifier) == launchTimeMs else {
-            invalidate()
-            throw failure("PROCESS_CHANGED", "Target launch identity changed. Bind it again.")
+        guard let binding else { throw failure("PROCESS_CHANGED", "No target process is bound.") }
+        // AppKit supplies a usable activation object when available. Neither its
+        // registry presence, launchDate nor bundle metadata proves birth identity.
+        let live = NSRunningApplication(processIdentifier: binding.identity.pid)
+        let terminated = binding.application.isTerminated
+        let registered = live.map {
+            RegisteredApplication(application: $0, pid: $0.processIdentifier, bundleID: $0.bundleIdentifier, terminated: $0.isTerminated)
         }
-        return live
+        let sample = sampleProcessIdentity(binding.identity.pid)
+        do {
+            return try binding.validatedApplication(sample: sample, pinnedTerminated: terminated, registered: registered)
+        } catch let error as ApplicationBindingFailure {
+            throw targetChanged(error, binding: binding, sample: sample, terminated: terminated, live: live)
+        }
     }
     func bind(_ target: String, expectedProcessId: pid_t? = nil) throws -> [String: Any] {
-        guard pinnedApp == nil else { throw failure("INVALID_INPUT", "Application is already bound.") }
+        guard binding == nil else { throw failure("INVALID_INPUT", "Application is already bound.") }
         if let expectedProcessId {
             let expectedURL = AppResolver.canonical(URL(fileURLWithPath: target))
             guard let selected = NSRunningApplication(processIdentifier: expectedProcessId),
@@ -179,11 +193,23 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
     }
     func pin(_ selected: NSRunningApplication, name: String? = nil, expectedLaunchTimeMs: Double? = nil) throws -> [String: Any] {
         try requireAX()
-        guard !selected.isTerminated, let bundleID = selected.bundleIdentifier, let launched = processLaunchTimeMs(selected.processIdentifier),
-              expectedLaunchTimeMs == nil || launched == expectedLaunchTimeMs else {
+        guard binding == nil, !selected.isTerminated, let bundleID = selected.bundleIdentifier else {
+            throw failure("PROCESS_CHANGED", "Cannot verify the target application.")
+        }
+        let pid = selected.processIdentifier
+        let executable = canonicalExecutablePath(selected.executableURL?.path)
+        let candidate: ApplicationBinding<NSRunningApplication>
+        do {
+            candidate = try ApplicationBinding(application: selected, pid: pid, bundleID: bundleID,
+                                               executable: executable, sample: sampleProcessIdentity(pid))
+        } catch let error as ApplicationBindingFailure {
+            throw failure("PROCESS_CHANGED", error.rawValue)
+        }
+        let launched = candidate.identity.launchTimeMs
+        guard expectedLaunchTimeMs == nil || launched == expectedLaunchTimeMs else {
             throw failure("PROCESS_CHANGED", "Cannot verify the target process launch time.")
         }
-        pinnedApp = selected; launchTimeMs = launched
+        binding = candidate
         return ["protocol": protocolVersion, "bundleId": bundleID, "name": boundedText(name ?? selected.localizedName ?? bundleID, limit: 200),
                 "processId": selected.processIdentifier, "launchTimeMs": launched, "windows": [] as [[String: Any]]]
     }
@@ -193,7 +219,7 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
               let lastWindowId = integer(input["lastWindowId"]), let lastRevision = integer(input["revision"]) else {
             throw failure("INVALID_INPUT", "Missing bound application identity.")
         }
-        let replacing = pinnedApp == nil
+        let replacing = binding == nil
         let live = replacing ? NSRunningApplication(processIdentifier: pid) : try app()
         guard let live, !live.isTerminated, let launched = processLaunchTimeMs(pid),
               live.processIdentifier == pid, live.bundleIdentifier == bundleId, launched == launchTimeMs else {
@@ -236,7 +262,7 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
             throw failure("INVALID_INPUT", "Launch requires a resolved app path.")
         }
         let url = URL(fileURLWithPath: path)
-        guard pinnedApp == nil, let bundle = AppResolver.launchableBundle(url),
+        guard binding == nil, let bundle = AppResolver.launchableBundle(url),
               let id = bundle.bundleIdentifier, input["bundleId"] as? String == id else {
             throw failure("PROCESS_CHANGED", "Approved application changed.")
         }
@@ -394,7 +420,7 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
         if let id = selectedWindowId, let selected = windows.first(where: { $0.0 == id })?.1, CFEqual(selected, window) {
             emitWindowCursor(windowID: id, bounds: bounds, point: point, cue: cue)
         }
-        guard let app = pinnedApp, let id = windowID ?? cgWindowID(for: window, pid: app.processIdentifier, bounds: bounds) else { return }
+        guard let app = binding?.application, let id = windowID ?? cgWindowID(for: window, pid: app.processIdentifier, bounds: bounds) else { return }
         virtualCursor.present(at: point, in: window, ownedBy: app.processIdentifier, windowID: id, bounds: bounds, cue: cue)
     }
 
@@ -703,6 +729,7 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
                 : nil
             if route == .backgroundSyntheticFocus, let targetWindowID {
                 try monitor.check()
+                _ = try app()
                 let focusPID = pointerTarget?.pid ?? target.processIdentifier
                 let focusWindow = pointerTarget?.windowID ?? targetWindowID
                 try await syntheticFocus.activate(pid: focusPID, windowID: focusWindow, frame: pointerTarget?.frame ?? bounds,
@@ -717,6 +744,7 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
                     writeJSONLine(["event": "synthetic_focus_takeover"])
                 })
                 try monitor.check()
+                _ = try app()
             }
             if let element, keyboard && !topLevelEditor && route != .backgroundDirect {
                 if focusedElement().map({ CFEqual($0, element) }) != true {
@@ -740,9 +768,12 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
                 }
             }
             func checkState() throws {
+                // A matching window is not proof the original process is alive.
+                // Check every key, pointer pair and hold checkpoint on both routes.
+                try monitor.check()
+                _ = try app()
                 // A top-level rename field resizes as text arrives. Keyboard
                 // delivery follows its exact focus/identity, never coordinates.
-                try monitor.check()
                 if route == .foreground {
                     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier,
                           let live = rect(window), topLevelEditor || sameRect(bounds, live) else { throw failure("USER_TAKEOVER", "User changed the foreground app/window. Input stopped.", "unknown") }
@@ -807,8 +838,6 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
                     }
                     holdLedger.releaseAllSynchronously()
                 } else {
-                    let down: CGEventType = button == .right ? .rightMouseDown : button == .center ? .otherMouseDown : .leftMouseDown
-                    let up: CGEventType = button == .right ? .rightMouseUp : button == .center ? .otherMouseUp : .leftMouseUp
                     var heldFlags = CGEventFlags()
                     for (code, flag) in modifiers {
                         let previousFlags = heldFlags
@@ -816,13 +845,9 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
                         try holdKey(code, flags: heldFlags, releaseFlags: previousFlags, pid: nil)
                     }
                     let count = integer(input["clickCount"]) ?? 1
-                    for i in 1...count {
-                        try checkState()
-                        guard let d = CGEvent(mouseEventSource: inputSource, mouseType: down, mouseCursorPosition: point, mouseButton: button),
-                              let u = CGEvent(mouseEventSource: inputSource, mouseType: up, mouseCursorPosition: point, mouseButton: button) else { throw failure("NATIVE_ERROR", "Cannot create mouse events.") }
-                        d.flags = heldFlags; u.flags = heldFlags
-                        d.setIntegerValueField(.mouseEventClickState, value: Int64(i)); u.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-                        try holdLedger.hold(down: { postInput(d) }, release: { postInput(u) })
+                    try await dispatchMousePairs(count: count, checkTarget: checkState, makePair: {
+                        try foregroundMousePair(point: point, button: button, flags: heldFlags, index: $0)
+                    }, post: { postInput($0) }, whileHeld: { up in
                         if method == "drag" {
                             let steps = max(8, min(60, Int((Double(duration) / 16).rounded())))
                             for step in 1...steps {
@@ -831,21 +856,20 @@ func processLaunchTimeMs(_ pid: pid_t) -> Double? {
                                 let p = CGPoint(x: point.x + (destination.x - point.x) * t, y: point.y + (destination.y - point.y) * t)
                                 guard let move = CGEvent(mouseEventSource: inputSource, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) else { throw failure("NATIVE_ERROR", "Cannot continue drag.", "unknown") }
                                 try holdLedger.dragWhileHeld {
-                                    u.location = p
+                                    up.location = p
                                     move.flags = heldFlags
                                     postInput(move)
                                 }
                             }
                         } else { try await pauseChecking(duration, check: checkState) }
-                        holdLedger.releaseLast()
-                    }
+                    })
                     holdLedger.releaseAllSynchronously()
                 }
             } else if method == "press_key", let (code, flags) = key {
                 try keyboardFocus()
                 try holdKey(code, flags: flags, pid: directedPID, windowID: directedWindowID)
                 let holdDuration = route == .backgroundSyntheticFocus && flags.contains(.maskCommand) ? max(16, duration) : duration
-                try await pauseChecking(holdDuration, check: keyboardFocus)
+                try await pauseChecking(holdDuration) { try recheckAfterDispatch(keyboardFocus) }
                 holdLedger.releaseLast()
             } else if method == "type_text" {
                 try await sendUnicodeText(text, delayMs: route == .foreground ? 0 : 15, startBy: startBy, checkFocus: keyboardFocus, post: { event in
@@ -958,18 +982,22 @@ struct Main {
         precondition(boundedText("e\u{301}x", limit: 1).isEmpty)
         testElementIdentities()
         AppResolver.selfTest()
+        testProcessIdentity()
+        testApplicationBinding()
+        let mouseInputChecks: Int
         do {
             try testHoldLedger()
             try await testPasteboardGuard()
             testTextSelection()
             try await testKeyboardInput()
             testPointerInputHelpers()
+            mouseInputChecks = try await testMouseInput()
             try testSyntheticFocusHelpers()
         } catch {
             fputs("Computer helper self-test failed: \(error)\n", stderr)
             exit(1)
         }
-        print("{\"passed\":true,\"protocol\":\"\(protocolVersion)\",\"scope\":\"protocol helpers only; no GUI access\"}")
+        print("{\"passed\":true,\"protocol\":\"\(protocolVersion)\",\"scope\":\"protocol helpers only; no GUI access\",\"mouseInputChecks\":\(mouseInputChecks)}")
     }
 
     @MainActor static func run(_ makeSession: () -> AppSession) {

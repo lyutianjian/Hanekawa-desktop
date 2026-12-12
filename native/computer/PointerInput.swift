@@ -284,20 +284,17 @@ private func setDirectedLocation(_ event: CGEvent, _ point: CGPoint, in frame: C
     try await pauseChecking(8, check: check)
 
     let effectiveHold = holdMs > 0 ? holdMs : 16
-    for i in 1...clickCount {
-        try check()
+    try await dispatchMousePairs(count: clickCount, checkTarget: check, makePair: { i in
         let down = try makeDirectedMouseEvent(type: downType, buttonNumber: buttonNumber, screenPoint: screenPoint,
                                               target: target, modifiers: modifiers, clickCount: i, pressure: 1.0)
         let up = try makeDirectedMouseEvent(type: upType, buttonNumber: buttonNumber, screenPoint: screenPoint,
                                             target: target, modifiers: modifiers, clickCount: i, pressure: 0.0)
-        try holdLedger.hold(down: { postDirected(down, to: target.pid) },
-                            release: { postDirected(up, to: target.pid) })
+        return (down, up)
+    }, post: { postDirected($0, to: target.pid) }, whileHeld: { _ in
         try await pauseChecking(effectiveHold, check: check)
-        holdLedger.releaseLast()
-        if i < clickCount {
-            try await pauseChecking(16, check: check)
-        }
-    }
+    }, betweenClicks: {
+        try await pauseChecking(16, check: check)
+    })
 }
 
 @MainActor func performDirectedDrag(target: DirectedWindowTarget, from: CGPoint, to: CGPoint,
@@ -317,25 +314,24 @@ private func setDirectedLocation(_ event: CGEvent, _ point: CGPoint, in frame: C
                                           target: target, modifiers: modifiers, clickCount: 1, pressure: 1.0)
     let up = try makeDirectedMouseEvent(type: .leftMouseUp, buttonNumber: 0, screenPoint: from,
                                         target: target, modifiers: modifiers, clickCount: 1, pressure: 0.0)
-    try holdLedger.hold(down: { postDirected(down, to: target.pid) },
-                        release: { postDirected(up, to: target.pid) })
-
-    let steps = max(6, min(60, Int((Double(durationMs) / 16).rounded())))
-    var previous = from
-    for step in 1...steps {
-        try await pauseChecking(max(1, durationMs / steps), check: check)
-        let t = Double(step) / Double(steps)
-        let current = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-        let delta = CGPoint(x: current.x - previous.x, y: current.y - previous.y)
-        previous = current
-        let drag = try makeDirectedMouseEvent(type: .leftMouseDragged, buttonNumber: 0, screenPoint: current,
-                                              target: target, modifiers: modifiers, clickCount: 1, pressure: 1.0, delta: delta)
-        try holdLedger.dragWhileHeld {
-            setDirectedLocation(up, current, in: target.frame, setWindowLocation: setWindowLocation)
-            postDirected(drag, to: target.pid)
+    try await dispatchMousePairs(count: 1, checkTarget: check, makePair: { _ in (down, up) },
+                                 post: { postDirected($0, to: target.pid) }, whileHeld: { up in
+        let steps = max(6, min(60, Int((Double(durationMs) / 16).rounded())))
+        var previous = from
+        for step in 1...steps {
+            try await pauseChecking(max(1, durationMs / steps), check: check)
+            let t = Double(step) / Double(steps)
+            let current = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+            let delta = CGPoint(x: current.x - previous.x, y: current.y - previous.y)
+            previous = current
+            let drag = try makeDirectedMouseEvent(type: .leftMouseDragged, buttonNumber: 0, screenPoint: current,
+                                                  target: target, modifiers: modifiers, clickCount: 1, pressure: 1.0, delta: delta)
+            try holdLedger.dragWhileHeld {
+                setDirectedLocation(up, current, in: target.frame, setWindowLocation: setWindowLocation)
+                postDirected(drag, to: target.pid)
+            }
         }
-    }
-    holdLedger.releaseLast()
+    })
 }
 
 @MainActor func performDirectedScroll(target: DirectedWindowTarget, screenPoint: CGPoint, dx: Int, dy: Int,
@@ -348,11 +344,12 @@ private func setDirectedLocation(_ event: CGEvent, _ point: CGPoint, in frame: C
 
     let chunks = splitScrollDeltas(dx: dx, dy: dy)
     for (index, chunk) in chunks.enumerated() {
-        try check()
+        if index == 0 { try check() }
+        else { try recheckAfterDispatch(check) }
         let scroll = try makeDirectedScrollEvent(dx: chunk.0, dy: chunk.1, screenPoint: screenPoint, target: target)
         postDirected(scroll, to: target.pid)
         if index + 1 < chunks.count {
-            try await pauseChecking(12, check: check)
+            try await pauseChecking(12) { try recheckAfterDispatch(check) }
         }
     }
 }

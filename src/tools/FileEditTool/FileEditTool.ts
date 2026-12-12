@@ -76,6 +76,7 @@ export const editFileTool: Tool = {
       return changed
     }
     await writeTextFile(target.canonical, nextContent, file)
+    context.noteMemoryFile?.(absolute, 'write')
     await rememberReadFile(absolute, nextContent, context, file)
     const label = matches.length > 1
       ? `Edited ${filePath} (${matches.length} occurrences)`

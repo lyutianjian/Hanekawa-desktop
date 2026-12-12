@@ -134,6 +134,7 @@ export interface CreateRuntimeDeps {
   getProjectEntries: () => readonly string[]
   /** Set when auto memory is on for this scope; the index is read once per session id. */
   memoryDir?: string
+  memoryRevisions?: Map<string, number>
   toolRegistry: ToolRegistry
   promptSections: SystemPromptSectionCache
   permissionGate: PermissionGate
@@ -230,9 +231,9 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       sessionSnapshot = {
         sessionId,
         userInstructions,
-        memoryPrompt: buildMemoryPrompt(memoryDir, userInstructions),
+        memoryPrompt: buildMemoryPrompt(memoryDir, userInstructions, cwd),
         ...(memoryIndex ? { memoryIndex } : {}),
-        ...(memoryDir ? { memoryIndexWatch: createMemoryIndexWatch(memoryDir, index) } : {}),
+        ...(memoryDir ? { memoryIndexWatch: createMemoryIndexWatch(memoryDir, index, deps.memoryRevisions) } : {}),
       }
     }
     return sessionSnapshot
@@ -458,14 +459,8 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       exitPlanMode: () => permissionGate.exitPlanMode(),
       planModeBridge: planModeManager.buildBridge(),
       askUserQuestionBridge: bridges.askUserQuestion,
-      ...(trackFileEdit || watch
-        ? {
-            trackFileEdit: async (filePath: string) => {
-              watch?.noteWrite(filePath)
-              await trackFileEdit?.(filePath)
-            },
-          }
-        : {}),
+      ...(trackFileEdit ? { trackFileEdit } : {}),
+      ...(watch ? { noteMemoryFile: watch.noteFile } : {}),
       ...(imageAttachments ? { imageAttachments } : {}),
       // Model references belong to config.json, so the Config tool writes them
       // through ConfigService — the same owner the model picker uses — rather

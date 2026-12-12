@@ -568,6 +568,16 @@ nativeTest('failure after delivered input preserves unknown outcome and never re
   await assert.rejects(f.run({ operation: 'click', appId: first.appId, ref: `${first.snapshotId}:e0` }), { delivery: 'delivered_unverified' })
   assert.equal((await f.events()).filter(e => e.method === 'click').length, 1)
 })
+nativeTest('identity loss during a multi-click preserves partial delivery, retires the binding and never retries', async t => {
+  const f = await fixture(t, { hooks: "if(q.method==='click_at'){fail('PROCESS_CHANGED','unknown');return;}" })
+  const { appId, snapshotId } = await f.bind()
+  await assert.rejects(f.run({ operation: 'click_at', appId, snapshotId, x: 10, y: 20, clickCount: 3 }),
+    { code: 'PROCESS_CHANGED', delivery: 'unknown' })
+  await assert.rejects(f.run({ operation: 'get_state', appId }), { code: 'SESSION_CLOSED' })
+  const fresh = await f.bind('example.app', 'chat-2')
+  assert.notEqual(fresh.appId, appId)
+  assert.equal((await f.events()).filter(event => event.method === 'click_at').length, 1)
+})
 nativeTest('cancelling post-action observation preserves the acknowledged delivery receipt', async t => {
   const f = await fixture(t, { hooks: "if(q.method==='observe' && value>0){await new Promise(r=>setTimeout(r,30000));return;}" })
   const first = await f.bind()

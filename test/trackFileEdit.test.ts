@@ -105,3 +105,21 @@ test('write tools work without a track hook', async () => {
     assert.equal(result.ok, true, result.content)
   })
 })
+
+test('applying a preview preserves notes created, changed or deleted in the meantime', async () => {
+  await withTempDir(async (dir) => {
+    const ctx = context(dir, [])
+    const filePath = path.join(dir, 'packaging.md')
+    const write = (expectedState: 'missing' | 'existing') =>
+      writeFileTool.execute({ filePath, content: 'reviewed', expectedState }, ctx)
+    assert.ok((await write('missing')).ok)
+    assert.equal((await write('missing')).errorCode, 'stale_file')
+    await readFileTool.execute({ filePath }, ctx)
+    await writeFile(filePath, 'concurrent edit')
+    assert.equal((await write('existing')).errorCode, 'stale_file')
+    assert.equal(await readFile(filePath, 'utf8'), 'concurrent edit')
+    await rm(filePath)
+    assert.equal((await write('existing')).errorCode, 'stale_file')
+    assert.equal(existsSync(filePath), false)
+  })
+})

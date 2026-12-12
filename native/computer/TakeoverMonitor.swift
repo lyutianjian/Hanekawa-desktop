@@ -51,7 +51,26 @@ func installTerminationHandler() -> DispatchSourceSignal {
     return source
 }
 
+// A later identity check may fail before its next event, but cannot certify
+// that an earlier key down or scroll chunk never reached the application.
+func recheckAfterDispatch(_ check: () throws -> Void) throws {
+    do { try check() }
+    catch var error as BridgeFailure {
+        if error.delivery == "not_delivered" { error.delivery = "unknown" }
+        throw error
+    }
+}
+
 func testHoldLedger() throws {
+    for receipt in ["not_delivered", "unknown", "delivered_unverified"] {
+        do {
+            try recheckAfterDispatch { throw failure("PROCESS_CHANGED", "Identity lost after dispatch.", receipt) }
+            preconditionFailure("Target must be revalidated.")
+        } catch let error as BridgeFailure {
+            precondition(error.code == "PROCESS_CHANGED")
+            precondition(error.delivery == (receipt == "not_delivered" ? "unknown" : receipt))
+        }
+    }
     let ledger = InputHoldLedger()
     var log: [Int] = []
     for i in 1...3 { try ledger.hold(down: { log.append(i) }, release: { log.append(-i) }) }

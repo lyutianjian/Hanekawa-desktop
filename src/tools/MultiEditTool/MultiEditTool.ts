@@ -115,6 +115,7 @@ export const multiEditTool: Tool = {
       return changed
     }
     await writeTextFile(target.canonical, nextContent, file)
+    context.noteMemoryFile?.(absolute, 'write')
     await rememberReadFile(absolute, nextContent, context, file)
     return {
       ok: true,
