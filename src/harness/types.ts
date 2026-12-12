@@ -553,7 +553,8 @@ export interface PlanModeBridge {
 }
 
 export interface AskUserQuestionBridge {
-  ask(input: AskUserQuestionRequest): Promise<AskUserQuestionResult>
+  /** Abort withdraws this question only; it is never an affirmative answer. */
+  ask(input: AskUserQuestionRequest, signal?: AbortSignal): Promise<AskUserQuestionResult>
 }
 
 export interface AskUserQuestionOption {

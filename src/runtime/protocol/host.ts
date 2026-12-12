@@ -616,15 +616,28 @@ export class SessionHost implements CoordinationLaneControl {
       }
     })
 
-    bridges.askUserQuestion.setOpen(async (payload) => {
-      const response = await this.askUi({
-        kind: 'ask-user-question',
-        requestId: randomUUID(),
-        payload,
-      })
-      return response.kind === 'ask-user-question'
-        ? response.result
-        : { kind: 'rejected', feedback: 'The UI disconnected before answering.' }
+    bridges.askUserQuestion.setOpen(async (payload, signal) => {
+      if (signal?.aborted) return { kind: 'rejected' }
+      const requestId = randomUUID()
+      const pending = this.askUi({ kind: 'ask-user-question', requestId, payload })
+      const withdraw = () => {
+        // Settle through the same ledger as an answer: only the winner may
+        // close the card. askUi's finally releases the notification and pump.
+        if (this.pendingUi.settle(requestId, { kind: 'ask-user-question', result: { kind: 'rejected' } })) {
+          this.post({ type: 'ui-request-withdrawn', requestId })
+        }
+      }
+      // Posting the question can synchronously notify a listener that revokes it.
+      if (signal?.aborted) withdraw()
+      else signal?.addEventListener('abort', withdraw, { once: true })
+      try {
+        const response = await pending
+        return response.kind === 'ask-user-question'
+          ? response.result
+          : { kind: 'rejected', feedback: 'The UI disconnected before answering.' }
+      } finally {
+        signal?.removeEventListener('abort', withdraw)
+      }
     })
 
     bridges.enterPlan.setOpen(async () => {

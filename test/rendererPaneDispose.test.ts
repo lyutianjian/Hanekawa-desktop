@@ -542,6 +542,39 @@ test('closing the active pane takes the shell singletons down with it', async (t
   assert.deepEqual(answered[0]!.response, { kind: 'permission', approved: false })
 })
 
+test('withdrawing one app question drops its card and stale reply, not the next question', async t => {
+  const stub = installDomStub()
+  const remote = fakeChannel()
+  const pane = createPaneSession(depsOf('lane', remote.channel, stub.createContainer(), stubViews()))
+  t.after(() => { pane.dispose(); stub.uninstall() })
+  pane.activate()
+  const ask = (requestId: string) => remote.deliver({ type: 'ui-request', request: {
+    kind: 'ask-user-question', requestId, payload: { questions: [
+      { question: requestId, header: '选择', multiSelect: false, options: [{ label: '允许', description: '继续' }] },
+    ] },
+  } })
+  const withdraw = (requestId: string) => remote.deliver({ type: 'ui-request-withdrawn', requestId })
+  const answers = () => remote.posted.filter(message => message.type === 'ui-response')
+  ask('app')
+  ask('unrelated')
+  withdraw('app')
+  withdraw('app')
+  assert.equal(pane.shellState().hasOverlay, true)
+  pane.handleAskIntent({ kind: 'skip' })
+  await tick()
+  assert.equal(pane.shellState().hasOverlay, false)
+  assert.deepEqual(answers().map(answer => answer.requestId), ['unrelated'])
+
+  ask('aborted')
+  withdraw('aborted')
+  assert.equal(pane.shellState().hasOverlay, false)
+  ask('racing')
+  pane.handleAskIntent({ kind: 'skip' })
+  withdraw('racing')
+  await tick()
+  assert.deepEqual(answers().map(answer => answer.requestId), ['unrelated'], 'withdrawal wins before the response is posted')
+})
+
 test('each waiting kind gets its own fallback answer, not one blanket denial', async (t) => {
   const stub = installDomStub()
   const mount = stub.createContainer('transcript-area')

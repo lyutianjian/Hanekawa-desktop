@@ -69,7 +69,9 @@ const EMPTY_QUEUE: readonly PersistedQueuedMessage[] = Object.freeze([])
 /** Answers the four blocking questions a host can ask. */
 export interface SessionClientHandlers {
   permission?: (request: PermissionRequestDto) => Promise<{ approved: boolean; alwaysAllow?: boolean }>
-  askUserQuestion?: (request: AskUserQuestionRequest) => Promise<AskUserQuestionResult>
+  askUserQuestion?: (request: AskUserQuestionRequest, requestId: string) => Promise<AskUserQuestionResult>
+  /** Dismiss this question and settle its local handler; the host no longer needs an answer. */
+  withdrawQuestion?: (requestId: string) => void
   enterPlan?: () => Promise<boolean>
   exitPlan?: (input: ExitDialogInput) => Promise<ExitPlanDecision>
 }
@@ -127,6 +129,7 @@ export class SessionClient {
   private readonly paneListeners = new Set<(panes: readonly WirePaneInfo[]) => void>()
   private readonly queueListeners = new Set<(messages: readonly PersistedQueuedMessage[]) => void>()
   private readonly listeners = new Set<() => void>()
+  private readonly openQuestions = new Set<string>()
   private handlers: SessionClientHandlers = {}
 
   private snapshot: SessionControllerSnapshot = Object.freeze({
@@ -805,6 +808,9 @@ export class SessionClient {
       case 'ui-request':
         void this.answer(event.request)
         return
+      case 'ui-request-withdrawn':
+        if (this.openQuestions.delete(event.requestId)) this.handlers.withdrawQuestion?.(event.requestId)
+        return
       case 'reply':
         this.replies.settle(event.id, { ok: true, result: event.result })
         return
@@ -924,7 +930,7 @@ export class SessionClient {
   }
 
   /**
-   * Answers a host's blocking question, and *always* answers.
+   * Always answer a blocking request unless its host has already withdrawn it.
    *
    * The try/catch is load-bearing rather than defensive: `handleMessage` calls
    * this as `void this.answer(...)`, so a handler that throws would leave no
@@ -937,13 +943,17 @@ export class SessionClient {
    * reject a question, but *approve* entering plan mode.
    */
   private async answer(request: Extract<HostEvent, { type: 'ui-request' }>['request']): Promise<void> {
+    const { requestId } = request
+    if (request.kind === 'ask-user-question') this.openQuestions.add(requestId)
     let response: UiResponse
     try {
       response = await this.resolveUiRequest(request)
     } catch {
       response = UI_REQUEST_FALLBACKS[request.kind]()
     }
-    this.channel.post({ type: 'ui-response', requestId: request.requestId, response } satisfies HostCommand)
+    // Withdrawal may have raced a click or a fallback; never reply twice.
+    if (request.kind === 'ask-user-question' && !this.openQuestions.delete(requestId)) return
+    this.channel.post({ type: 'ui-response', requestId, response } satisfies HostCommand)
   }
 
   /**
@@ -967,7 +977,7 @@ export class SessionClient {
             result: { kind: 'rejected', feedback: 'AskUserQuestion UI is not mounted.' },
           }
         }
-        return { kind: 'ask-user-question', result: await this.handlers.askUserQuestion(request.payload) }
+        return { kind: 'ask-user-question', result: await this.handlers.askUserQuestion(request.payload, request.requestId) }
       }
       case 'enter-plan':
         return { kind: 'enter-plan', approved: this.handlers.enterPlan ? await this.handlers.enterPlan() : true }

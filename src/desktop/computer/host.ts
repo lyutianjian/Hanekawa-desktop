@@ -329,6 +329,8 @@ export class DesktopComputerHost implements ComputerHost {
   constructor(private readonly options: DesktopComputerOptions) {}
 
   async run(request: ComputerRequest): Promise<ComputerResponse> {
+    // Even observing a new turn revokes the previous owner's pending work.
+    if (request.signal?.aborted) throw new ComputerError('ABORTED', 'Computer operation cancelled before dispatch.')
     if (this.unavailable.has('suspended')) throw desktopSuspended()
     if (this.unavailable.has('locked')) throw desktopLocked()
     if (this.queued >= 64) throw new ComputerError('TARGET_BUSY', 'Too many queued desktop calls.')
@@ -446,25 +448,23 @@ export class DesktopComputerHost implements ComputerHost {
     }
     catch (error) {
       if (queuedAt !== undefined) trace.data.queueMs += Math.round(performance.now() - queuedAt)
-      if (started && signal.aborted && (request.input.operation === 'batch' || (signal.reason as ComputerError)?.code === 'USER_TAKEOVER')) {
-        try {
-          const response = await pending
-          return { ...response, diagnostics: trace.finish(response) }
-        } catch (nativeError) {
-          if ((nativeError as ComputerError).code === 'USER_TAKEOVER') {
-            const takeover = nativeError as ComputerError
-            takeover.diagnostics = trace.finish(undefined, takeover)
-            throw takeover
-          }
-        }
-      }
       let failure = error
       if (signal.aborted) {
         const reason = signal.reason as { code?: string; message?: string }
         const disposition = !started ? 'not_delivered' : delivery === 'not_delivered' ? 'unknown' : delivery
         failure = new ComputerError(typeof reason?.code === 'string' ? reason.code : 'ABORTED', reason?.message ?? 'Computer operation cancelled.', disposition)
+        if (started && (request.input.operation === 'batch' || reason?.code === 'USER_TAKEOVER')) {
+          // A batch may still report partial progress; takeover may have a
+          // definitive native receipt. Prefer either to the cancellation alone.
+          try {
+            const response = await pending
+            return { ...response, diagnostics: trace.finish(response) }
+          } catch (nativeError) {
+            if (nativeError instanceof ComputerError && nativeError.code === 'USER_TAKEOVER') failure = nativeError
+          }
+        }
       }
-      const result = failure instanceof ComputerError ? failure : new ComputerError('DRIVER_LOST', message(failure), 'unknown')
+      const result = requestFailure(failure, delivery)
       result.diagnostics = trace.finish(undefined, result)
       throw result
     } finally { pauseDeadline() }
@@ -1032,8 +1032,7 @@ export class DesktopComputerHost implements ComputerHost {
     const drag = new ElectronDrag(this.options.executable, target.appPath, target.bundleId)
     binding.electronDrag = drag
     try {
-      const processId = await drag.ready(ready)
-      controls.markDelivered()
+      const processId = await drag.ready(ready, controls.markDelivered)
       const call = { signal: ready, assertCurrent: controls.assertCurrent }
       let app: z.infer<typeof helloSchema>
       while (true) {
@@ -1053,7 +1052,7 @@ export class DesktopComputerHost implements ComputerHost {
       }
       return app
     } catch (error) {
-      if (ready.aborted && !signal.aborted) throw new ComputerError('ETIMEDOUT', 'Electron did not expose a supported window before the launch deadline.')
+      if (ready.aborted && !signal.aborted) throw new ComputerError('ETIMEDOUT', 'Electron did not expose a supported window before the launch deadline.', 'unknown')
       throw error
     }
   }
@@ -1192,10 +1191,20 @@ export class DesktopComputerHost implements ComputerHost {
       complete: !data.truncated && !rendered.truncated, truncated: data.truncated || rendered.truncated, text: rendered.text }
   }
 }
+
+/** A later read may fail before its own dispatch, but it cannot undo an
+ * acknowledged side effect. Mere dispatch must not override a native refusal. */
+function requestFailure(error: unknown, receipt: Delivery): ComputerError {
+  const failure = error instanceof ComputerError ? error : new ComputerError('DRIVER_LOST', message(error), 'unknown')
+  if (receipt !== 'delivered_unverified' || failure.delivery === receipt) return failure
+  return new ComputerError(failure.code, failure.message, receipt, failure.candidates)
+}
+
 async function askForConsent({ target, ask }: PendingConsent, signal: AbortSignal): Promise<void> {
   const { name, bundleId } = target
   const app: ComputerAppTarget = { name, bundleId, ...('processId' in target ? { processId: target.processId } : {}) }
-  if (!await abortable(ask(app), signal)) {
+  signal.throwIfAborted()
+  if (!await abortable(ask(app, signal), signal)) {
     const label = name && name !== bundleId ? `${name} (${bundleId})` : bundleId
     throw new ComputerError('APP_ACCESS_DENIED', `Application access to ${label} was declined.`)
   }
@@ -1239,8 +1248,9 @@ function message(error: unknown): string { return error instanceof Error ? error
 function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
     const aborted = () => reject(signal.reason)
-    if (signal.aborted) { aborted(); return }
-    signal.addEventListener('abort', aborted, { once: true })
+    if (signal.aborted) aborted()
+    else signal.addEventListener('abort', aborted, { once: true })
+    // Even an already-aborted caller must observe the work it started.
     pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', aborted))
   })
 }

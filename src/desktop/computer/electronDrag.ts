@@ -61,8 +61,11 @@ export class ElectronDrag {
     void this.identity.promise.catch(() => {})
   }
 
-  async ready(signal: AbortSignal): Promise<number> {
+  async ready(signal: AbortSignal, onLaunched: () => void): Promise<number> {
     const pid = await untilAbort(this.identity.promise, signal)
+    // The relay sends a PID only after spawning the app. A later connection
+    // failure says nothing about whether it is safe to launch the app again.
+    onLaunched()
     await this.send('Browser.getVersion', {}, signal)
     return pid
   }

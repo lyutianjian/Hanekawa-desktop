@@ -1,7 +1,6 @@
 import type { PermissionPrompt, PermissionRequest } from '../harness/permissions.js'
 import type {
-  AskUserQuestionRequest,
-  AskUserQuestionResult,
+  AskUserQuestionBridge,
   ModelStreamEvent,
   SessionRecord,
   SteerSource,
@@ -191,18 +190,17 @@ export function createEnterPlanProxy(): EnterPlanPromptProxy {
  * Before the UI installs a handler the proxy auto-rejects so the tool surfaces
  * a clean error instead of hanging.
  */
-export interface AskUserQuestionProxy {
-  ask(request: AskUserQuestionRequest): Promise<AskUserQuestionResult>
-  setOpen(fn: (request: AskUserQuestionRequest) => Promise<AskUserQuestionResult>): void
+export interface AskUserQuestionProxy extends AskUserQuestionBridge {
+  setOpen(fn: AskUserQuestionBridge['ask']): void
 }
 
 export function createAskUserQuestionProxy(): AskUserQuestionProxy {
-  let currentOpen: (request: AskUserQuestionRequest) => Promise<AskUserQuestionResult> = async () => ({
+  let currentOpen: AskUserQuestionBridge['ask'] = async () => ({
     kind: 'rejected',
     feedback: 'AskUserQuestion UI is not mounted.',
   })
   return {
-    ask: (request) => currentOpen(request),
+    ask: (request, signal) => currentOpen(request, signal),
     setOpen: (fn) => { currentOpen = fn },
   }
 }

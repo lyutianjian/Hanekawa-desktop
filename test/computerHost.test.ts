@@ -1642,6 +1642,51 @@ nativeTest('real activation during a reply stops the turn without poisoning the 
   assert.equal(events.filter(event => event.method === 'end_turn').length, 1)
 })
 
+nativeTest('launch and reopen receipts survive a later failure without replay', async t => {
+  const launch = "if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const failedList = "if(q.method==='list_windows'){fail('NATIVE_ERROR');return;}"
+  const cases = [
+    { name: 'confirmed launch', operation: 'launch', hooks: launch +
+      "if(q.method==='launch'){send({protocol:'hanekawa-computer/11',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
+      effects: ['launch'], delivery: 'delivered_unverified' },
+    { name: 'confirmed reopen', operation: 'bind', hooks:
+      "if(q.method==='list_windows'){send([]);return;}if(q.method==='set_target_window'){fail('NATIVE_ERROR');return;}",
+      effects: ['reopen_windows'], delivery: 'delivered_unverified' },
+    { name: 'read only', operation: 'bind', hooks: failedList, effects: [], delivery: 'not_delivered' },
+    { name: 'native refusal', operation: 'launch', hooks: launch +
+      "if(q.method==='launch'){fail('NATIVE_ERROR');return;}", effects: ['launch'], delivery: 'not_delivered' },
+    { name: 'lost launch receipt', operation: 'launch', hooks: launch +
+      "if(q.method==='launch')process.exit(0);", effects: ['launch'], delivery: 'unknown' },
+  ]
+  for (const { name, operation, hooks, effects, delivery } of cases) await t.test(name, async t => {
+    const f = await fixture(t, { hooks })
+    const result = await createComputerTool(f.host).execute({ operation, app: 'example.app' },
+      { cwd: f.root, sessionId: 'chat-1', readFiles: new Set() })
+    assert.equal(result.ok, false)
+    const details = result.errorDetails as { code: string; diagnostics: { errorCode: string }; disposition: unknown }
+    assert.equal(details.code, delivery === 'unknown' ? 'DRIVER_LOST' : 'NATIVE_ERROR')
+    assert.equal(details.diagnostics.errorCode, details.code)
+    assert.deepEqual(details.disposition, { delivery, retry: delivery === 'not_delivered' ? 'safe' : 'unsafe' })
+    assert.deepEqual((await f.events()).map(e => e.method).filter(m => m === 'launch' || m === 'reopen_windows'), effects)
+  })
+})
+
+nativeTest('Electron launch is acknowledged by the relay PID, before its readiness check', async t => {
+  const hooks = "if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const input = { operation: 'launch' as const, app: 'Example', backgroundDrag: true }
+  // Both helper and relay are the fixture executable. Simulate a launched
+  // process whose connection closes during the first readiness probe.
+  const confirmed = await fixture(t, { hooks, prelude: `
+if(process.argv[2]==='--electron-drag-relay'){
+  process.stdout.write(JSON.stringify({processId:123})+'\\n');
+  process.stdin.once('data',()=>process.exit(0));
+}` })
+  await assert.rejects(confirmed.run(input), { code: 'UNSUPPORTED', delivery: 'delivered_unverified' })
+
+  const silent = await fixture(t, { hooks })
+  await assert.rejects(silent.run({ ...input, waitMs: 500 }), { code: 'ETIMEDOUT', delivery: 'unknown' })
+})
+
 nativeTest('launch resolves one target and waits for consent before starting the app', async t => {
   const f = await fixture(t, { hooks: `
 if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
@@ -1744,6 +1789,68 @@ async function takeOver(f: Awaited<ReturnType<typeof fixture>>) {
     await sleep(5)
   }
 }
+
+nativeTest('a pre-cancelled direct call never starts a helper or displaces the active turn', async t => {
+  const f = await fixture(t)
+  const cancelled = () => assert.rejects(
+    f.run({ operation: 'status' }, 'chat-1', { turnId: 'cancelled', signal: AbortSignal.abort() }),
+    { code: 'ABORTED', delivery: 'not_delivered' })
+  await cancelled()
+  // Give node:test a turn to detect orphaned rejections from the dispatch chain.
+  await sleep(0)
+  await assert.rejects(readFile(join(f.root, 'events')), { code: 'ENOENT' })
+  const prompted = deferred<void>(), approval = deferred<boolean>()
+  const pending = f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', {
+    turnId: 'active', approveApp: () => { prompted.resolve(); return approval.promise },
+  })
+  await prompted.promise
+  await cancelled()
+  approval.resolve(true)
+  assert.ok(data(await pending).snapshotId)
+  assert.equal((await f.run({ operation: 'status' }, 'chat-1', { turnId: 'active' })).envelope.ok, true)
+  assert.equal((await f.events()).filter(e => e.method === 'status').length, 1)
+})
+
+nativeTest('a consent callback that cancels synchronously cannot leak its own later rejection', async t => {
+  const f = await fixture(t)
+  const controller = new AbortController()
+  await assert.rejects(f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', {
+    signal: controller.signal,
+    approveApp: async () => {
+      controller.abort()
+      throw new Error('dialog closed during setup')
+    },
+  }), { code: 'ABORTED', delivery: 'not_delivered' })
+  await sleep(0)
+  assert.deepEqual((await f.events()).map(e => e.method), ['bind'])
+})
+
+nativeTest('app approval receives the lifetime of this consent, including soft takeover', async t => {
+  for (const code of ['USER_TAKEOVER', 'DESKTOP_LOCKED_PAUSED', 'ABORTED']) await t.test(code, async t => {
+    const f = await fixture(t, { hooks: announceTakeover })
+    const { monitor } = desktop(t, f.host)
+    const controller = new AbortController()
+    const prompted = deferred<AbortSignal | undefined>()
+    const approval = deferred<void>()
+    await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { turnId: 'one' })
+    const pending = createComputerTool(f.host).execute({ operation: 'bind', app: 'other' }, {
+      cwd: f.root, sessionId: 'chat-1', currentTurnId: 'one', readFiles: new Set(), abortSignal: controller.signal,
+      askUserQuestionBridge: { ask: async (request, signal) => {
+        prompted.resolve(signal)
+        await approval.promise
+        return { kind: 'answers', answers: { [request.questions[0]!.question]: '允许' } }
+      } },
+    })
+    const signal = await prompted.promise
+    if (code === 'USER_TAKEOVER') await takeOver(f)
+    else if (code === 'DESKTOP_LOCKED_PAUSED') monitor.emit('lock-screen')
+    else controller.abort()
+    approval.resolve()
+    assert.equal(((await pending).errorDetails as { code: string }).code, code)
+    assert.equal(signal?.aborted, true)
+    assert.equal((await f.events()).filter(e => e.method === 'bind').length, 2, 'late approval did not resume binding')
+  })
+})
 
 nativeTest('activation while app consent is open revokes the request, not the original binding', async t => {
   for (const running of [false, true]) await t.test(running ? 'running app without a window' : 'stopped app', async t => {

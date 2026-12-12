@@ -79,7 +79,8 @@ export interface ComputerRequest {
   input: ComputerOperation
   timeoutMs: number
   signal?: AbortSignal
-  approveApp?: (target: ComputerAppTarget) => Promise<boolean>
+  /** In-process only. The host can revoke a single prompt without aborting the tool's entire turn. */
+  approveApp?: (target: ComputerAppTarget, signal?: AbortSignal) => Promise<boolean>
   /** In-process tool calls defer AX diff publication until the result is recorded.
    * A standalone host consumer receives the complete envelope directly. */
   afterResultRecorded?: (acknowledge: () => void) => void

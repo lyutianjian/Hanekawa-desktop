@@ -95,8 +95,10 @@ export type HostEvent =
    * produced them.
    */
   | { type: 'command-effect'; effect: CommandEffect }
-  /** A blocking question for the UI. The client must eventually answer it. */
+  /** The client must answer every blocking request unless withdrawn by the host. */
   | { type: 'ui-request'; request: UiRequest }
+  /** An ask-user-question was revoked and already settled by the host. */
+  | { type: 'ui-request-withdrawn'; requestId: string }
   | { type: 'pane-list'; panes: WirePaneInfo[] }
   /**
    * The messages waiting behind the running turn.

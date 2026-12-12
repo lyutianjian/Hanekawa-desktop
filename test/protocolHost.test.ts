@@ -2801,6 +2801,60 @@ test('state flips while a permission prompt is open', async () => {
   harness.dispose()
 })
 
+test('withdrawing a question releases its notification and unblocks the idle message pump', async t => {
+  const harness = await createHarness()
+  t.after(() => harness.dispose())
+  const cancel = new AbortController()
+  const pending = harness.bridges.askUserQuestion.ask({ questions: [] }, cancel.signal)
+  await settle()
+  const request = harness.received.find(event => event.type === 'ui-request')
+  assert.ok(request)
+  const { requestId } = request.request
+  assert.deepEqual(harness.host.pendingNotificationRequests(), [{ id: requestId, kind: 'question' }])
+  assert.equal(harness.host.state().pendingDialog, true)
+  harness.notifyParent('queued during approval')
+  await settle()
+  assert.equal(harness.calls.submits.length, 0)
+
+  cancel.abort()
+  await settle()
+  assert.equal(harness.host.state().pendingDialog, false)
+  assert.deepEqual(harness.host.pendingNotificationRequests(), [])
+  assert.equal((await pending).kind, 'rejected')
+  assert.deepEqual(harness.received.filter(event => event.type === 'ui-request-withdrawn'),
+    [{ type: 'ui-request-withdrawn', requestId }])
+  await waitFor(() => harness.calls.submits.length === 1 || undefined, 'the queued message')
+  harness.send({ type: 'ui-response', requestId, response: { kind: 'ask-user-question', result: { kind: 'answers', answers: {} } } })
+  await settle()
+  assert.equal(harness.calls.submits.length, 1, 'late answer cannot pump the same message twice')
+})
+
+test('question cancellation is per request; an answer wins over a later cancellation', async t => {
+  const harness = await createHarness()
+  t.after(() => harness.dispose())
+  const first = new AbortController(), second = new AbortController()
+  const ask = (signal: AbortSignal) => harness.bridges.askUserQuestion.ask({ questions: [] }, signal)
+  const cancelled = ask(AbortSignal.abort())
+  const one = ask(first.signal), two = ask(second.signal)
+  await settle()
+  const requests = harness.received.filter(event => event.type === 'ui-request')
+  assert.equal(requests.length, 2, 'pre-cancelled questions must not be posted')
+  assert.equal((await cancelled).kind, 'rejected')
+  const secondId = requests[1]!.request.requestId
+  first.abort()
+  assert.equal((await one).kind, 'rejected')
+  assert.deepEqual(harness.host.pendingNotificationRequests(), [{ id: secondId, kind: 'question' }])
+  assert.equal(harness.host.state().pendingDialog, true)
+  harness.send({ type: 'ui-response', requestId: secondId,
+    response: { kind: 'ask-user-question', result: { kind: 'answers', answers: { example: 'yes' } } } })
+  assert.deepEqual(await two, { kind: 'answers', answers: { example: 'yes' } })
+  second.abort()
+  await settle()
+  assert.deepEqual(harness.received.filter(event => event.type === 'ui-request-withdrawn'),
+    [{ type: 'ui-request-withdrawn', requestId: requests[0]!.request.requestId }])
+  assert.equal(harness.host.state().pendingDialog, false)
+})
+
 test('pending notification requests distinguish questions from plan permission dialogs and clear on disposal', async () => {
   const harness = await createHarness()
   const enter = harness.bridges.enterPlan.open()

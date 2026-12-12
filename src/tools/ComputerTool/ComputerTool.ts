@@ -1,6 +1,6 @@
 import type { Tool, ToolContext, ToolResult } from '../../harness/types.js'
 import { validateComputerInput } from './validate.js'
-import type { ComputerAppCandidate, ComputerAppTarget, ComputerHost, ComputerResponse, ComputerDiagnostics } from '../../runtime/protocol/computerHost.js'
+import type { ComputerAppCandidate, ComputerAppTarget, ComputerHost, ComputerRequest, ComputerResponse, ComputerDiagnostics } from '../../runtime/protocol/computerHost.js'
 import { computerActionLabel, computerObject } from '../../runtime/computerPresentation.js'
 import { formatImageCaption } from '../imageFile.js'
 import { COMPUTER_TOOL_NAME, DESCRIPTION } from './prompt.js'
@@ -61,20 +61,20 @@ export function createComputerTool(host: ComputerHost): Tool {
   }
 }
 
-function appApproverFor(context: ToolContext): ((target: ComputerAppTarget) => Promise<boolean>) | undefined {
+function appApproverFor(context: ToolContext): ComputerRequest['approveApp'] {
   if (context.planModeBridge && context.planModeBridge.parentSessionId !== context.sessionId) {
     return async () => false
   }
   const mode = context.getPermissionMode?.()
   if (mode === 'bypass') return undefined
   if (mode === 'readonly') return async () => false
-  if (context.askUserQuestionBridge) return target => confirmApp(target, context)
+  if (context.askUserQuestionBridge) return (target, signal) => confirmApp(target, context, signal)
   if (mode !== undefined) return async () => false
   return undefined
 }
 
-async function confirmApp(target: ComputerAppTarget, context: ToolContext): Promise<boolean> {
-  if (!context.askUserQuestionBridge || context.abortSignal?.aborted) return false
+async function confirmApp(target: ComputerAppTarget, context: ToolContext, signal = context.abortSignal): Promise<boolean> {
+  if (!context.askUserQuestionBridge || signal?.aborted || context.abortSignal?.aborted) return false
   const label = target.name && target.name !== target.bundleId
     ? `${target.name} (${target.bundleId})`
     : target.bundleId
@@ -90,8 +90,8 @@ async function confirmApp(target: ComputerAppTarget, context: ToolContext): Prom
         { label: '拒绝', description: '拒绝此次应用访问请求并结束绑定。' },
       ],
     }],
-  })
-  return result.kind === 'answers' && result.answers[question] === allow && !context.abortSignal?.aborted
+  }, signal)
+  return result.kind === 'answers' && result.answers[question] === allow && !signal?.aborted && !context.abortSignal?.aborted
 }
 
 function failed(code: string, message: string, delivery: string, diagnostics?: ComputerDiagnostics, candidates?: ComputerAppCandidate[]): ToolResult {

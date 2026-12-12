@@ -1825,12 +1825,11 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
         requestId: crypto.randomUUID(),
         payload: request,
       }),
-    askUserQuestion: (request: AskUserQuestionRequest) =>
-      enqueue<AskUserQuestionResult>({
-        kind: 'ask-user-question',
-        requestId: crypto.randomUUID(),
-        payload: request,
-      }),
+    askUserQuestion: (request: AskUserQuestionRequest, requestId) =>
+      enqueue<AskUserQuestionResult>({ kind: 'ask-user-question', requestId, payload: request }),
+    withdrawQuestion: requestId => {
+      if (resolvers.has(requestId)) settle(requestId, { kind: 'rejected' } satisfies AskUserQuestionResult)
+    },
     enterPlan: () => enqueue<boolean>({ kind: 'enter-plan', requestId: crypto.randomUUID() }),
     exitPlan: (input: ExitDialogInput) =>
       enqueue<ExitPlanDecision>({
