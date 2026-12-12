@@ -44,6 +44,11 @@ const buildRoot = mkdtempSync(join(tmpdir(), 'hanekawa-renderer-boot-'))
 const bundle = join(buildRoot, 'app.js')
 
 before(async () => {
+  // The boot suite has no layout engine. Real resize delivery is covered in Electron.
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    configurable: true,
+    value: class { observe() {} },
+  })
   writeFileSync(join(buildRoot, 'package.json'), JSON.stringify({ type: 'module' }))
   // The same invocation `package.json`'s `build:desktop` ships, so what boots
   // here is what boots in Electron rather than a tsx-transpiled approximation.
@@ -63,6 +68,7 @@ before(async () => {
 })
 
 after(() => {
+  Reflect.deleteProperty(globalThis, 'ResizeObserver')
   rmSync(buildRoot, { recursive: true, force: true })
 })
 

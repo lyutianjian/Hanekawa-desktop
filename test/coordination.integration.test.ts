@@ -341,7 +341,7 @@ test('six concurrent StartThread calls survive pane eviction while their kickoff
       active: lane.sessionId === h.coordinatorId,
       streaming: lane.client.getSnapshot().isStreaming,
       pending: !lane.client.getSession() || lane.client.getQueuedMessages().length > 0,
-      blocked: false, processes: false, tabs: false, draft: false,
+      blocked: false, processes: false, tabs: false, computer: false, draft: false,
       coordinator: lane.sessionId === h.coordinatorId,
       lastActiveTick: index,
     }))

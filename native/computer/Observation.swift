@@ -30,7 +30,7 @@ struct NodeAttributes {
         var result: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, coreAttributes, [], &result) == .success,
               let values = result as? [CFTypeRef], values.count == coreNames.count else {
-            throw failure("TARGET_CHANGED", "AX node disappeared during observation.")
+            throw failure("WINDOW_CHANGED", "AX node disappeared during observation.")
         }
         self.values = values
     }
@@ -86,12 +86,15 @@ private func probeWindow(_ window: AXUIElement, pid: pid_t, limit: Int, depthLim
     return (web, count)
 }
 
+func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
+    var names: CFArray?
+    return AXUIElementCopyAttributeNames(app, &names) == .success &&
+        (names as? [String])?.contains("AXManualAccessibility") == true
+}
+
 @MainActor extension AppSession {
     func ensureAccessibilityAwakeIfNeeded(appRoot: AXUIElement, window: AXUIElement, pid: pid_t) async throws {
-        guard !manualAXRequested else { return }
-        var names: CFArray?
-        guard AXUIElementCopyAttributeNames(appRoot, &names) == .success,
-              (names as? [String])?.contains("AXManualAccessibility") == true else { return }
+        guard !manualAXRequested, supportsChromiumAccessibility(appRoot) else { return }
         let shell = probeWindow(window, pid: pid, limit: 32, depthLimit: 4)
         guard !shell.web, shell.count <= 24 else { return }
         manualAXRequested = true
@@ -126,7 +129,7 @@ private func probeWindow(_ window: AXUIElement, pid: pid_t, limit: Int, depthLim
         if scope == "window" {
             guard let id else { throw failure("INVALID_INPUT", "windowId is required.") }
             let window = try self.window(id)
-            guard let frame = rect(window) else { throw failure("TARGET_CHANGED", "Window bounds unavailable.") }
+            guard let frame = rect(window) else { throw failure("WINDOW_CHANGED", "Window bounds unavailable.") }
             selected = window; bounds = frame; root = window
             try await ensureAccessibilityAwakeIfNeeded(appRoot: appRoot, window: window, pid: pid)
         } else {
@@ -139,14 +142,14 @@ private func probeWindow(_ window: AXUIElement, pid: pid_t, limit: Int, depthLim
                   priorFingerprints[index] == (try? NodeAttributes(priorElements[index]).contentFingerprint) else { throw failure("STALE_SNAPSHOT", "Subtree reference expired.") }
             if let sheet = priorSheets[index] {
                 guard let selected, isAttached(sheet, to: selected), isAttached(priorElements[index], to: sheet) else {
-                    throw failure("TARGET_CHANGED", "Panel detached before subtree observation.")
+                    throw failure("WINDOW_CHANGED", "Panel detached before subtree observation.")
                 }
             }
             guard !hasSecureAncestor(priorElements[index]) else { throw failure("UNSUPPORTED", "Secure subtree cannot be expanded.") }
             root = priorElements[index]
         }
         revision += 1
-        observedScope = scope; observedWindow = selected; observedBounds = bounds; observedWindowID = id
+        observedScope = scope; observedWindow = selected; observedBounds = bounds; observedWindowID = id; observedCGWindowID = nil
         var nodes: [[String: Any]] = []
         var truncated = false
         var succeeded = false
@@ -253,11 +256,14 @@ private func probeWindow(_ window: AXUIElement, pid: pid_t, limit: Int, depthLim
             }
         }
         walk(root, 0, nil, sheet: rootIndex.flatMap { priorSheets[$0] })
-        backgroundKeyboardEligible = selected != nil && rootIndex == nil && !truncated && !hasWebArea && !manualAXRequested
+        // Tier 1 direct postToPid (without synthetic focus) stays limited to
+        // complete non-Web native windows; Web/Electron and complex targets use
+        // turn-scoped synthetic focus in ComputerBridge.
+        directKeyboardEligible = selected != nil && rootIndex == nil && !truncated && !hasWebArea && !manualAXRequested
         let liveWindows = try listWindows()
         if let selected, let initial = bounds, let id {
             guard let live = windows.first(where: { $0.0 == id })?.1, CFEqual(selected, live),
-                  let frame = rect(live), sameRect(initial, frame) || stringAttribute(live, kAXRoleAttribute) == kAXTextFieldRole else { throw failure("TARGET_CHANGED", "Window changed during AX sampling.") }
+                  let frame = rect(live), sameRect(initial, frame) || stringAttribute(live, kAXRoleAttribute) == kAXTextFieldRole else { throw failure("WINDOW_CHANGED", "Window changed during AX sampling.") }
             // Top-level editors grow with their content; they authorize keyboard
             // input only. Publish their latest bounds without retaining old ones.
             bounds = frame
@@ -274,12 +280,15 @@ private func probeWindow(_ window: AXUIElement, pid: pid_t, limit: Int, depthLim
     func observeWithScreenshot(_ input: [String: Any]) async throws -> [String: Any] {
         // Separate public API samples, deliberately not advertised as atomic.
         let shot = try await screenshot(input)
-        guard let selected = observedWindow, let bounds = observedBounds else { throw failure("TARGET_CHANGED", "Captured window is unavailable.") }
+        guard let selected = observedWindow, let bounds = observedBounds, let capturedWindowID = observedCGWindowID else {
+            throw failure("WINDOW_CHANGED", "Captured window is unavailable.")
+        }
         let observation = try await observe(input)
         guard let current = observedWindow, CFEqual(current, selected), let now = observedBounds, sameRect(bounds, now) else {
             invalidate()
-            throw failure("TARGET_CHANGED", "Window changed between screenshot and AX sampling.")
+            throw failure("WINDOW_CHANGED", "Window changed between screenshot and AX sampling.")
         }
+        observedCGWindowID = capturedWindowID
         return ["screenshot": shot, "observation": observation]
     }
 }

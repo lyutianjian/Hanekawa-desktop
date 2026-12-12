@@ -1,9 +1,12 @@
 import type { Tool, ToolContext, ToolResult } from '../../harness/types.js'
 import { validateComputerInput } from './validate.js'
-import type { ComputerAppTarget, ComputerHost, ComputerResponse, ComputerDiagnostics } from '../../runtime/protocol/computerHost.js'
+import type { ComputerAppCandidate, ComputerAppTarget, ComputerHost, ComputerResponse, ComputerDiagnostics } from '../../runtime/protocol/computerHost.js'
+import { computerActionLabel, computerObject } from '../../runtime/computerPresentation.js'
 import { formatImageCaption } from '../imageFile.js'
 import { COMPUTER_TOOL_NAME, DESCRIPTION } from './prompt.js'
-import { computerApiInputSchema, computerInputSchema, isComputerRead, isPhysicalInput, type ComputerInput } from './schema.js'
+import { computerApiInputSchema, computerInputSchema, isComputerRead, requiresComputerInputApproval, usesOnlyBackgroundWindowInput, type ComputerInput } from './schema.js'
+
+const RESULT_BUDGET = 40_000
 
 export function createComputerTool(host: ComputerHost): Tool {
   return {
@@ -11,16 +14,26 @@ export function createComputerTool(host: ComputerHost): Tool {
     searchHint: 'computer use native desktop apps accessibility keyboard mouse screenshot 电脑 桌面操作',
     inputSchema: computerInputSchema, apiInputSchema: computerApiInputSchema,
     validateInput: validateComputerInput,
-    riskLevel: 'confirm', shouldDefer: true, maxResultSizeChars: 40_000, isConcurrencySafe: false,
+    riskLevel: 'confirm', shouldDefer: true, maxResultSizeChars: RESULT_BUDGET, isConcurrencySafe: false,
     isReadOnlyInput: raw => { const p = computerInputSchema.safeParse(raw); return p.success && isComputerRead(p.data) },
     classifyRisk: raw => {
       const p = computerInputSchema.safeParse(raw)
       if (!p.success) return 'normal'
-      if ((p.data.operation === 'bind' && !p.data.launchIfNeeded) || isComputerRead(p.data)) return 'readonly'
-      return isPhysicalInput(p.data) ? 'risky' : 'normal'
+      // The host asks for app approval before a bind can read, launch, or reopen it.
+      if (p.data.operation === 'bind' || isComputerRead(p.data)) return 'readonly'
+      return requiresComputerInputApproval(p.data) ? 'risky' : 'normal'
+    },
+    hasDefaultApproval(raw, sessionId) {
+      const parsed = computerInputSchema.safeParse(raw)
+      return parsed.success && 'appId' in parsed.data && usesOnlyBackgroundWindowInput(parsed.data) &&
+        host.hasApprovedBinding?.(sessionId, parsed.data.appId) === true
     },
     userFacingName: () => 'Computer',
-    getToolUseSummary: raw => { const p = computerInputSchema.safeParse(raw); return p.success ? (p.data.operation === 'batch' ? `${p.data.steps.length} steps` : p.data.operation) : null },
+    getToolUseSummary: raw => {
+      const parsed = computerInputSchema.safeParse(raw)
+      if (!parsed.success) return null
+      return computerSummary(parsed.data)
+    },
     getActivityDescription: () => '正在操作电脑', shouldDisplayResult: () => true,
     async execute(raw, context) {
       const parsed = computerInputSchema.safeParse(raw)
@@ -37,11 +50,12 @@ export function createComputerTool(host: ComputerHost): Tool {
           ...(context.currentTurnId ? { turnId: context.currentTurnId } : {}),
           ...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }),
           ...(approveApp === undefined ? {} : { approveApp }),
+          ...(context.afterResultRecorded ? { afterResultRecorded: context.afterResultRecorded } : {}),
         }), parsed.data, context)
       } catch (error) {
-        const e = error as { code?: string; delivery?: string; diagnostics?: ComputerDiagnostics }
+        const e = error as { code?: string; delivery?: string; diagnostics?: ComputerDiagnostics; candidates?: ComputerAppCandidate[] }
         return failed(e?.code ?? (context.abortSignal?.aborted ? 'ABORTED' : 'DRIVER_LOST'),
-          error instanceof Error ? error.message : String(error), e?.delivery ?? 'unknown', e?.diagnostics)
+          error instanceof Error ? error.message : String(error), e?.delivery ?? 'unknown', e?.diagnostics, e?.candidates)
       }
     },
   }
@@ -72,7 +86,7 @@ async function confirmApp(target: ComputerAppTarget, context: ToolContext): Prom
       question,
       multiSelect: false,
       options: [
-        { label: allow, description: '允许当前会话绑定并读取该应用的窗口与无障碍界面；后续动作仍按权限模式受控。' },
+        { label: allow, description: '允许当前会话读取该应用、在后台启动或打开窗口，并执行常规后台键鼠操作。前台输入按权限模式审批。' },
         { label: '拒绝', description: '拒绝此次应用访问请求并结束绑定。' },
       ],
     }],
@@ -80,34 +94,50 @@ async function confirmApp(target: ComputerAppTarget, context: ToolContext): Prom
   return result.kind === 'answers' && result.answers[question] === allow && !context.abortSignal?.aborted
 }
 
-function failed(code: string, message: string, delivery: string, diagnostics?: ComputerDiagnostics): ToolResult {
+function failed(code: string, message: string, delivery: string, diagnostics?: ComputerDiagnostics, candidates?: ComputerAppCandidate[]): ToolResult {
   if (code === 'USER_TAKEOVER') return {
     ok: false, errorCode: 'precondition_failed',
-    content: `User intervened with keyboard, mouse, or window focus during desktop control (USER_TAKEOVER). All held keys/buttons have been released and remaining steps were cancelled.\nDelivery: ${delivery}. Stop calling Computer in this turn, tell the user what was completed before they took over, and ask how they want to proceed. Control returns on the user's next message.`,
+    content: `User intervened during desktop control (USER_TAKEOVER). ${message} All held keys/buttons have been released and remaining steps were cancelled.\nDelivery: ${delivery}. Stop calling Computer in this turn, tell the user what was completed before they took over, and ask how they want to proceed. Control returns on the user's next message.`,
     errorDetails: { code, reason: 'user_keyboard_or_pointer_input', detail: message, disposition: { delivery, retry: 'unsafe' }, ...(diagnostics ? { diagnostics } : {}) },
   }
   const codes: Record<string, ToolResult['errorCode']> = {
-    ABORTED: 'aborted', ETIMEDOUT: 'timeout', INVALID_INPUT: 'invalid_input',
+    ABORTED: 'aborted', ETIMEDOUT: 'timeout', INPUT_BUDGET: 'precondition_failed', INVALID_INPUT: 'invalid_input',
     PERMISSION_REQUIRED: 'permission_denied', APP_ACCESS_DENIED: 'permission_denied',
-    STALE_SNAPSHOT: 'not_found', TARGET_CHANGED: 'not_found',
-    UNSUPPORTED: 'precondition_failed', TARGET_BUSY: 'precondition_failed', SESSION_CLOSED: 'precondition_failed', DESKTOP_UNAVAILABLE: 'precondition_failed',
+    STALE_SNAPSHOT: 'not_found', WINDOW_CHANGED: 'not_found', PROCESS_CHANGED: 'not_found', APP_NOT_FOUND: 'not_found',
+    AMBIGUOUS_APP: 'invalid_input', APP_NOT_RUNNING: 'precondition_failed',
+    UNSUPPORTED: 'precondition_failed', TARGET_BUSY: 'precondition_failed', SESSION_CLOSED: 'precondition_failed',
+    DESKTOP_UNAVAILABLE: 'precondition_failed', DESKTOP_LOCKED_PAUSED: 'precondition_failed',
   }
   const recovery: Record<string, string> = {
     PERMISSION_REQUIRED: 'Use status to check OS permissions and System Settings links; the user must grant the missing permission, then bind again.',
     APP_ACCESS_DENIED: 'Do not retry binding this application unless the user explicitly asks to allow it.',
-    STALE_SNAPSHOT: 'Read get_state again and use its new snapshot/ref.',
-    TARGET_CHANGED: 'Bind the live app again and explicitly select the intended window.',
+    STALE_SNAPSHOT: 'Call get_state with the same appId and use its new snapshot/ref.',
+    WINDOW_CHANGED: 'Call get_state with the same appId to refresh windows and refs.',
+    PROCESS_CHANGED: 'Bind the live app again to obtain a new appId.',
+    APP_NOT_FOUND: 'Pass the intended candidate’s bundleId, or use list_apps with includeLaunchable:true.',
+    AMBIGUOUS_APP: 'Pass the intended candidate’s bundleId or its .app path if bundle IDs coincide.',
+    APP_NOT_RUNNING: 'Allow background launch by omitting launchIfNeeded or setting it to true.',
     UNSUPPORTED: 'Inspect the exposed actions/writableAttributes and use a supported operation. Physical input follows the current permission mode and requires a window snapshot.',
+    INPUT_BUDGET: 'Observe the current state before using a longer deadline or smaller input. Never automatically retry or switch to paste.',
     INVALID_INPUT: 'Correct the parameters. For ambiguous text, provide adjacent prefix/suffix or an explicit UTF-16 range.',
     SESSION_CLOSED: 'Create a fresh binding from the current chat.',
     DESKTOP_UNAVAILABLE: 'Wait for the user to wake and unlock the desktop, then create a fresh binding and observe. Old queued calls have been cancelled; do not automatically replay them.',
+    DESKTOP_LOCKED_PAUSED: 'After the user unlocks the screen, read get_state on the same appId before deciding whether to continue. Do not automatically replay interrupted input.',
   }
   const next = recovery[code] ?? 'Bind again and observe the live UI before deciding whether to repeat an action.'
-  return { ok: false, content: `${message}\nDelivery: ${delivery}. ${next}${delivery === 'not_delivered' ? '' : ' The action may already have happened; do not blindly repeat it.'}`,
-    errorCode: codes[code] ?? 'execution_failed', errorDetails: { code, ...(diagnostics ? { diagnostics } : {}), disposition: { delivery, retry: delivery === 'not_delivered' ? 'safe' : 'unsafe' } } }
+  const suggestions = candidates?.length ? '\nCandidates\n' + candidates.map(candidate =>
+    `- ${candidate.name} (${candidate.bundleId}, ${candidate.isRunning ? 'running' : 'installed'})${candidate.appPath ? ` — ${candidate.appPath}` : ''}`).join('\n') : ''
+  return { ok: false, content: `${message}${suggestions}\nDelivery: ${delivery}. ${next}${delivery === 'not_delivered' ? '' : ' The action may already have happened; do not blindly repeat it.'}`,
+    errorCode: codes[code] ?? 'execution_failed', errorDetails: { code, ...(candidates?.length ? { candidates } : {}), ...(diagnostics ? { diagnostics } : {}), disposition: { delivery, retry: delivery === 'not_delivered' && code !== 'DESKTOP_LOCKED_PAUSED' && code !== 'INPUT_BUDGET' ? 'safe' : 'unsafe' } } }
 }
+function computerSummary(input: ComputerInput): string {
+  const { operation, ...fields } = input
+  const { verb, target } = computerActionLabel({ operation, input: { ...fields, text: undefined, value: undefined, selection: undefined } })
+  return target ? `${verb} ${target}` : verb
+}
+
 async function renderResponse(response: ComputerResponse, input: ComputerInput, context: ToolContext): Promise<ToolResult> {
-  const metadata = { display: { summary: input.operation } }
+  const metadata = { display: { summary: computerSummary(input) } }
   let result: ToolResult
   if (!response.envelope.ok) {
     const e = response.envelope.error as { code?: string; message?: string; disposition?: { delivery?: string } } | undefined
@@ -115,7 +145,7 @@ async function renderResponse(response: ComputerResponse, input: ComputerInput, 
     const batch = response.envelope.batch as Record<string, unknown> | undefined
     if (batch) {
       result.errorDetails = { ...(result.errorDetails as Record<string, unknown>), ...batch }
-      result.content += '\n' + JSON.stringify({ batch, data: response.envelope.data })
+      result.content += '\n' + serializeReceipt({ batch, data: response.envelope.data }, RESULT_BUDGET - result.content.length - 1)
     }
   } else {
     result = { ok: true, content: '', metadata }
@@ -139,7 +169,30 @@ async function renderResponse(response: ComputerResponse, input: ComputerInput, 
     captions.push(`${caption}\nAttached size: ${ref.width}×${ref.height}. click_at uses window-local points: multiply image x/y by boundsInPoints.width/${ref.width} and boundsInPoints.height/${ref.height}.`)
   }
   if (images.length && response.diagnostics) response.diagnostics.stages.attachment_import = { count: images.length, elapsedMs: Math.round(performance.now() - start) }
-  if (result.ok) result.content = JSON.stringify({ ...response.envelope, ...(response.diagnostics ? { diagnostics: response.diagnostics } : {}) })
-  if (images.length) { result.images = images; result.content += '\n' + captions.join('\n') }
+  const suffix = images.length ? '\n' + captions.join('\n') : ''
+  if (result.ok) result.content = serializeReceipt({ ...response.envelope, ...(response.diagnostics ? { diagnostics: response.diagnostics } : {}) }, RESULT_BUDGET - suffix.length)
+  if (images.length) { result.images = images; result.content += suffix }
   return result
+}
+
+/** Budget the serialized receipt (not just AX rows). Keep every window handle;
+ * callers can request any omitted title/geometry with get_state(windowId).
+ * The AX text is already bounded to 28k, but JSON escaping it a second time
+ * can nearly double it. In that case keep a JSON header and the plain rows. */
+function serializeReceipt(envelope: Record<string, unknown>, budget: number): string {
+  const full = JSON.stringify(envelope)
+  if (full.length <= budget) return full
+  const data = computerObject(envelope.data)
+  if (!data || !Array.isArray(data.windows)) return full
+  const windows = data.windows.map(window => {
+    const item = computerObject(window)
+    return item?.id === data.windowId ? window : { id: item?.id, role: item?.role }
+  })
+  const compact = { ...data, windows, windowDetails: 'For omitted titles and bounds use get_state with the corresponding windowId.' }
+  const reduced = JSON.stringify({ ...envelope, data: compact })
+  if (reduced.length <= budget || typeof data.text !== 'string') return reduced
+
+  const header = JSON.stringify({ ...envelope, data: { ...compact, text: undefined,
+    axTextLines: data.text.split('\n').length, windows: windows.map(window => ({ id: window.id })) } })
+  return header + '\n' + data.text
 }

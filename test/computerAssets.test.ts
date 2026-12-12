@@ -4,9 +4,16 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-const { copyComputerAssets } = await import(new URL('../scripts/copy-computer-assets.mjs', import.meta.url).href)
+const { checkComputerProtocolDocs, copyComputerAssets } = await import(new URL('../scripts/copy-computer-assets.mjs', import.meta.url).href)
 const macTest = process.platform === 'darwin' ? test : test.skip
-const passed = JSON.stringify({ passed: true, scope: 'protocol helpers only; no GUI access' })
+const passed = JSON.stringify({ passed: true, protocol: 'hanekawa-computer/11', scope: 'protocol helpers only; no GUI access' })
+
+test('the documented Computer protocol must agree with the host schema', () => {
+  checkComputerProtocolDocs('Current: `hanekawa-computer/11`')
+  for (const text of ['', 'hanekawa-computer/10', 'hanekawa-computer/10 and hanekawa-computer/11']) {
+    assert.throws(() => checkComputerProtocolDocs(text), /protocol mismatch/)
+  }
+})
 
 function fixture(t: test.TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'computer-assets-'))
@@ -42,7 +49,7 @@ macTest('only a compiled helper that passes its self-test becomes a build artifa
 })
 
 macTest('compiler and self-test failures leave neither old nor partial native assets', async t => {
-  for (const stage of ['compiler', 'self-test', 'malformed', 'failed', 'wrong-scope']) await t.test(stage, t => {
+  for (const stage of ['compiler', 'self-test', 'malformed', 'failed', 'wrong-scope', 'old-protocol', 'missing-protocol']) await t.test(stage, t => {
     const { root, dest } = fixture(t)
     writeFileSync(join(dest, 'hanekawa-computer'), 'current helper', { mode: 0o755 })
     let staged = ''
@@ -55,7 +62,9 @@ macTest('compiler and self-test failures leave neither old nor partial native as
       }
       if (stage === 'self-test') throw new Error('Self-test crashed')
       if (stage === 'malformed') return '{invalid'
-      return JSON.stringify({ passed: stage !== 'failed', scope: stage === 'wrong-scope' ? 'GUI' : 'protocol helpers only; no GUI access' })
+      return JSON.stringify({ passed: stage !== 'failed',
+        protocol: stage === 'old-protocol' ? 'hanekawa-computer/10' : stage === 'missing-protocol' ? undefined : 'hanekawa-computer/11',
+        scope: stage === 'wrong-scope' ? 'GUI' : 'protocol helpers only; no GUI access' })
     }))
     assert.equal(existsSync(dest), false)
     assert.equal(existsSync(dirname(staged)), false)

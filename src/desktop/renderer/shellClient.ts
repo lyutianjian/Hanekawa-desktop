@@ -35,7 +35,7 @@ import type {
   WireShellThreadMergeResult,
   WireShellThreadMergesResult,
   WireShellThreadTranscriptResult,
-  WireCoordinationThreads, WireComputerBinding, WireMacOSPermissions, ComputerPermissionTarget,
+  WireCoordinationThreads, WireComputerBinding, WireComputerPreview, WireMacOSPermissions, ComputerPermissionTarget,
 } from '../shellProtocol.js'
 
 /**
@@ -63,6 +63,7 @@ export class ShellClient {
   private readonly laneListeners = new Set<(lanes: readonly WireLaneInfo[]) => void>()
   private readonly activateListeners = new Set<(lane: string) => void>()
   private readonly browserListeners = new Set<(tabs: readonly WireBrowserTabInfo[]) => void>()
+  private readonly computerPreviewListeners = new Set<(event: WireComputerPreview) => void>()
   private readonly computerListeners = new Set<(bindings: WireComputerBinding[]) => void>()
   private readonly coordinationListeners = new Set<(state: WireCoordinationThreads) => void>()
   private readonly menuListeners = new Set<(action: WireMenuAction) => void>()
@@ -87,7 +88,15 @@ export class ShellClient {
     this.computerListeners.add(listener)
     return () => { this.computerListeners.delete(listener) }
   }
+  onComputerPreview(listener: (event: WireComputerPreview) => void) {
+    this.computerPreviewListeners.add(listener)
+    return () => { this.computerPreviewListeners.delete(listener) }
+  }
+  setComputerPreviewSurface(lane: string | null) {
+    return this.send({ type: 'computer-preview-surface', id: crypto.randomUUID(), lane })
+  }
   releaseComputer(appId: string) { return this.send({ type: 'computer-release', id: crypto.randomUUID(), appId }) }
+  setComputerPreview(appId: string, enabled: boolean) { return this.send({ type: 'computer-set-preview', id: crypto.randomUUID(), appId, enabled }) }
   computerPermissions() { return this.send({ type: 'computer-permissions', id: crypto.randomUUID() }) as Promise<WireMacOSPermissions> }
   openComputerPermission(target: ComputerPermissionTarget, prompt: boolean) {
     return this.send({ type: 'computer-open-permission', id: crypto.randomUUID(), target, prompt })
@@ -527,6 +536,7 @@ export class ShellClient {
     this.activateListeners.clear()
     this.browserListeners.clear()
     this.computerListeners.clear()
+    this.computerPreviewListeners.clear()
     this.coordinationThreadsByRoot.clear()
     this.coordinationListeners.clear()
     this.menuListeners.clear()
@@ -550,6 +560,11 @@ export class ShellClient {
       case 'activate':
         for (const listener of [...this.activateListeners]) listener(event.lane)
         return
+      case 'computer-preview-frame':
+      case 'computer-preview-cursor':
+      case 'computer-preview-status':
+        for (const listener of this.computerPreviewListeners) listener(event)
+        break
       case 'computer-state':
         for (const listener of this.computerListeners) listener(event.bindings)
         return

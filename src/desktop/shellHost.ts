@@ -79,7 +79,7 @@ import {
   type WireShellSetWindowThemeResult,
   type WireShellProbeEndpointResult,
   type WireShellPickImagesResult,
-  type WireBrowserRect, type WireComputerBinding, type WireMacOSPermissions, type ComputerPermissionTarget,
+  type WireBrowserRect, type WireComputerBinding, type WireComputerPreview, type WireMacOSPermissions, type ComputerPermissionTarget,
   type WireBrowserTabInfo,
   type WireShellBrowserCreateTabResult,
   type WireShellBrowserOkResult,
@@ -482,6 +482,9 @@ export interface ShellHostDeps<
     listActiveBindings?(): WireComputerBinding[]
     onStateChange?(listener: () => void): () => void
     releaseByUser?(appId: string): Promise<void>
+    setPreviewByUser?(appId: string, enabled: boolean): Promise<void>
+    setPreviewSurface?(lane: string | null): void
+    onPreview?(listener: (event: WireComputerPreview) => void): () => void
     permissions?(): Promise<WireMacOSPermissions>
   }
   openComputerPermission?: (target: ComputerPermissionTarget, prompt?: boolean) => Promise<void>
@@ -750,6 +753,8 @@ const settingsChangeSchema = z.discriminatedUnion(
 
 const SHELL_COMMAND_SCHEMAS = {
   'computer-release': z.object({ type: z.literal('computer-release'), id: commandId, appId: z.string().regex(/^app-[a-f0-9-]{36}$/) }).strict(),
+  'computer-set-preview': z.object({ type: z.literal('computer-set-preview'), id: commandId, appId: z.string().regex(/^app-[a-f0-9-]{36}$/), enabled: z.boolean() }).strict(),
+  'computer-preview-surface': z.object({ type: z.literal('computer-preview-surface'), id: commandId, lane: z.string().min(1).max(128).nullable() }).strict(),
   'computer-permissions': z.object({ type: z.literal('computer-permissions'), id: commandId }).strict(),
   'computer-open-permission': z.object({ type: z.literal('computer-open-permission'), id: commandId, target: z.enum(['accessibility', 'screenRecording', 'inputMonitoring']), prompt: z.boolean().optional() }).strict(),
   panes: z.object({ type: z.literal('panes'), id: commandId }).strict(),
@@ -1073,10 +1078,12 @@ export class ShellHost<
 
 
   private unwatchComputer?: () => void
+  private unwatchComputerPreview?: () => void
   constructor(private readonly deps: ShellHostDeps<P, PaneT, W>) {
     this.channel = deps.mux.lane(SHELL_LANE)
     this.channel.onMessage(this.handleMessage)
     this.unwatchComputer = deps.computer?.onStateChange?.(() => this.broadcastComputer())
+    this.unwatchComputerPreview = deps.computer?.onPreview?.(event => this.post(event))
     // No `onClose`: a dead shell lane means the renderer is gone, and window
     // teardown — not this class — owns what happens then.
   }
@@ -1389,6 +1396,14 @@ export class ShellHost<
       case 'computer-release':
         if (!this.deps.computer?.releaseByUser) throw new Error('桌面控制不可用')
         await this.deps.computer.releaseByUser(command.appId)
+        return { ok: true }
+      case 'computer-set-preview':
+        if (!this.deps.computer?.setPreviewByUser) throw new Error('窗口预览不可用')
+        await this.deps.computer.setPreviewByUser(command.appId, command.enabled)
+        return { ok: true }
+      case 'computer-preview-surface':
+        if (command.lane !== null && !this.lanes.has(command.lane)) throw new Error('预览所属会话已关闭')
+        this.deps.computer?.setPreviewSurface?.(command.lane)
         return { ok: true }
       case 'computer-permissions':
         if (!this.deps.computer?.permissions) throw new Error('无法读取桌面控制权限')
@@ -2428,6 +2443,7 @@ export class ShellHost<
   /** Drops the pending pushes; the window (and its renderer) is gone. */
   dispose(): void {
     this.unwatchComputer?.()
+    this.unwatchComputerPreview?.()
     this.fileQuit?.settle(false)
     this.disposed = true
     for (const timer of this.threadBroadcasts.values()) clearTimeout(timer)

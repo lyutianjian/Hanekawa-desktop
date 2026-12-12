@@ -42,10 +42,13 @@ test('Computer structured reads, semantic actions and physical input follow perm
   const appId = 'app-11111111-1111-4111-8111-111111111111'
   const snapshotId = 's11111111-1111-4111-8111-111111111111'
   const ref = `${snapshotId}:e1`
+  const risky = ['ask', 'ask', 'ask', 'allow', 'deny'] as const
+  const normal = ['ask', 'ask', 'allow', 'allow', 'deny'] as const
   const cases = [
     [{ operation: 'get_state', appId }, ['allow', 'allow', 'allow', 'allow', 'allow']],
     [{ operation: 'wait_for', appId, condition: { kind: 'element', state: 'present', labelIncludes: 'Ready' } }, ['allow', 'allow', 'allow', 'allow', 'allow']],
     [{ operation: 'bind', app: 'Finder' }, ['allow', 'allow', 'allow', 'allow', 'deny']],
+    [{ operation: 'launch', app: 'Finder' }, risky],
     [{ operation: 'click', appId, ref }, ['ask', 'ask', 'allow', 'allow', 'deny']],
     [{ operation: 'focus', appId, ref }, ['ask', 'ask', 'allow', 'allow', 'deny']],
     [{ operation: 'select_text', appId, ref, selection: { text: 'hello' } }, ['ask', 'ask', 'allow', 'allow', 'deny']],
@@ -53,10 +56,15 @@ test('Computer structured reads, semantic actions and physical input follow perm
     [{ operation: 'get_state', appId, includeScreenshot: true }, ['allow', 'allow', 'allow', 'allow', 'allow']],
     [{ operation: 'set_value', appId, ref, value: 'hello' }, ['ask', 'ask', 'allow', 'allow', 'deny']],
     [{ operation: 'perform_action', appId, ref, action: 'AXExpand' }, ['ask', 'ask', 'allow', 'allow', 'deny']],
-    [{ operation: 'click_at', appId, snapshotId, x: 10, y: 10 }, ['ask', 'ask', 'ask', 'allow', 'deny']],
-    [{ operation: 'press_key', appId, snapshotId, key: 'cmd+s' }, ['ask', 'ask', 'ask', 'allow', 'deny']],
-    [{ operation: 'type_text', appId, snapshotId, text: 'hello' }, ['ask', 'ask', 'ask', 'allow', 'deny']],
-    [{ operation: 'scroll', appId, snapshotId, direction: 'down' }, ['ask', 'ask', 'ask', 'allow', 'deny']],
+    [{ operation: 'click_at', appId, snapshotId, x: 10, y: 10, foreground: true }, risky],
+    [{ operation: 'press_key', appId, snapshotId, key: 'cmd+s' }, normal],
+    [{ operation: 'press_key', appId, snapshotId, key: 'meta+option+esc' }, risky],
+    [{ operation: 'type_text', appId, snapshotId, text: 'hello' }, normal],
+    [{ operation: 'scroll', appId, snapshotId, direction: 'down', ref, backgroundOnly: true }, normal],
+    [{ operation: 'drag', appId, snapshotId, fromX: 0, fromY: 0, toX: 10, toY: 10, backgroundOnly: true }, normal],
+    [{ operation: 'move', appId, snapshotId, ref, backgroundOnly: true }, normal],
+    [{ operation: 'paste', appId, snapshotId, text: 'hello', backgroundOnly: true }, normal],
+    [{ operation: 'batch', appId, snapshotId, steps: [{ operation: 'move', x: 10, y: 10, foreground: true }] }, risky],
   ] as const
   const modes: PermissionMode[] = ['default', 'plan', 'auto', 'bypass', 'readonly']
   for (const [input, expected] of cases) {
@@ -65,6 +73,37 @@ test('Computer structured reads, semantic actions and physical input follow perm
       assert.equal(await harness(cwd, mode, { deny: ['Computer'] }).outcome(tool, input), 'deny')
     }
   }
+})
+
+test('default Computer approval covers only ordinary background input on the approved chat binding', async t => {
+  const cwd = await scratch(t)
+  const appId = 'app-11111111-1111-4111-8111-111111111111'
+  const snapshotId = 's11111111-1111-4111-8111-111111111111'
+  const tool = createComputerTool({
+    run: async () => ({ envelope: { ok: true } }),
+    hasApprovedBinding: (session, app) => session === 'owner' && app === appId,
+  })
+  const input = { operation: 'click_at', appId, snapshotId, x: 3, y: 5 }
+  const owner = harness(cwd, 'default')
+  owner.gate.setSessionId('owner')
+  assert.equal(await owner.outcome(tool, input), 'allow')
+  const read = { operation: 'get_state' }, save = { operation: 'press_key', key: 'cmd+s' }
+  assert.equal(await owner.outcome(tool, { operation: 'batch', appId, snapshotId, steps: [save, read] }), 'allow')
+  assert.equal(await owner.outcome(tool, { operation: 'batch', appId, snapshotId, steps: [read, save] }), 'ask',
+    'an invalidated snapshot never gets the default background-input exemption')
+  assert.equal(await owner.outcome(tool, { ...input, foreground: true }), 'ask')
+  assert.equal(await owner.outcome(tool, { operation: 'press_key', appId, snapshotId, key: 'cmd+shift+4' }), 'ask')
+  assert.equal(await owner.outcome(tool, { ...input, appId: 'app-22222222-2222-4222-8222-222222222222' }), 'ask')
+  for (const [mode, rules, expected] of [
+    ['default', { ask: ['Computer'] }, 'ask'], ['default', { deny: ['Computer'] }, 'deny'],
+    ['plan', {}, 'ask'], ['readonly', {}, 'deny'],
+  ] as const) {
+    const gated = harness(cwd, mode, Object.fromEntries(Object.entries(rules).map(([rule, tools]) => [rule, [...tools]])))
+    gated.gate.setSessionId('owner')
+    assert.equal(await gated.outcome(tool, input), expected)
+  }
+  owner.gate.setSessionId('another-chat')
+  assert.equal(await owner.outcome(tool, input), 'ask')
 })
 
 test('global directory reads are allowed in every mode while writes and deny rules keep their policy', async (t) => {

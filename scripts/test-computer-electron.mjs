@@ -54,30 +54,37 @@ app.whenReady().then(async () => {
     const target = await run({ operation: 'bind', app: dirname(dirname(dirname(process.execPath))) })
     assert.equal(target.processId, process.pid)
     assert.ok(app.isAccessibilitySupportEnabled(), 'production observation woke Chromium AX')
-    assert.match(target.text, /AXWebArea/)
-    assert.match(target.text, /\[redacted\]/)
-    assert.doesNotMatch(target.text, /fixture-secret-value/)
     const appId = target.appId
     const full = () => run({ operation: 'get_state', appId, disableDiffing: true })
+    let ready = target
+    if (!ready.text.includes('AXWebArea')) {
+      const waited = await run({ operation: 'wait_for', appId, waitMs: 5000,
+        condition: { kind: 'element', state: 'present', role: 'AXWebArea' } })
+      assert.equal(waited.wait.status, 'matched', 'Chromium AX tree must appear after the cold binding')
+      ready = await full()
+    }
+    assert.match(ready.text, /AXWebArea/)
+    assert.match(ready.text, /\[redacted\]/)
+    assert.doesNotMatch(ready.text, /fixture-secret-value/)
     const ref = (state, label, role) => {
       const row = state.text.split('\n').find(line => line.includes(role) && line.includes(label))
       assert.ok(row, `missing ${role} ${label}`)
       return row.match(/s[a-f0-9-]{36}:e\d+/)[0]
     }
-    await run({ operation: 'click', appId, ref: ref(target, 'Fixture increment', 'AXButton') })
+    await run({ operation: 'click', appId, ref: ref(ready, 'Fixture increment', 'AXButton') })
     const changed = await run({ operation: 'set_value', appId, ref: ref(await full(), 'Fixture title', 'AXTextField'), value: 'Hello 😀 fixture' })
     assert.equal(changed.mode, 'diff')
     assert.match(changed.text, /^~ .*AXTextField.*Fixture title.*Hello 😀 fixture/m)
     await run({ operation: 'select_text', appId, ref: ref(await full(), 'Fixture title', 'AXTextField'), selection: { text: '😀' } })
     const keyboard = await full()
-    await assert.rejects(run({ operation: 'type_text', appId, snapshotId: keyboard.snapshotId,
-      ref: ref(keyboard, 'Fixture title', 'AXTextField'), text: 'must not arrive', backgroundOnly: true }),
+    await assert.rejects(run({ operation: 'press_key', appId, snapshotId: keyboard.snapshotId,
+      key: 'cmd+q', backgroundOnly: true }),
     { code: 'UNSUPPORTED', delivery: 'not_delivered' })
     const actual = await win.webContents.executeJavaScript(`(() => { const input = document.querySelector('input'); return [document.querySelector('button').textContent, input.value, input.selectionStart, input.selectionEnd] })()`)
     assert.deepEqual(actual, ['Clicked', 'Hello 😀 fixture', 6, 8])
     assert.equal(gainedFocus, 0)
     assert.equal(readFileSync(status, 'utf8'), 'active')
-    console.log('PASS cold AX wake, secure-field redaction, background AXPress/value/selection, background-only keyboard refusal, and zero focus events')
+    console.log('PASS cold AX wake, secure-field redaction, background AXPress/value/selection, background-only app-lifecycle shortcut refusal, and zero focus events')
     code = 0
   } catch (error) { console.error(error) }
   finally {

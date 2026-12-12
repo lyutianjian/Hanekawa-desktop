@@ -45,6 +45,8 @@ export interface BrowserPanelViewModel {
   open: boolean
   /** Something in the document covers the panel — the settings screen. */
   occluded: boolean
+  /** An overlay needs to paint over the native page while the panel stays in place. */
+  nativeOccluded?: boolean
 }
 
 export interface BrowserPanelHandlers {
@@ -212,7 +214,7 @@ export function createBrowserPanelView(
     const visible = shouldShowBrowserView({
       open: model.open,
       hasActiveTab: true,
-      occluded: model.occluded,
+      occluded: model.occluded || model.nativeOccluded === true,
       // Read here rather than passed in: `measure()` also runs on a resize.
       overlaid: browserOverlay(activeTab()).kind !== 'none',
     })

@@ -68,12 +68,36 @@ export interface WireEditorTarget {
 
 // --- renderer → main ---------------------------------------------------------
 
-export interface WireComputerBinding { appId: string; lane: string; appName: string; bundleId: string; takenOver?: boolean; active?: boolean }
+export interface WireComputerBinding {
+  readonly appId: string
+  readonly lane: string
+  readonly appName: string
+  readonly bundleId: string
+  readonly windowTitle?: string
+  readonly executing?: boolean
+  readonly takenOver?: boolean
+  readonly pausedReason?: 'locked'
+  readonly active?: boolean
+  readonly previewAvailable: boolean
+  readonly previewOpen: boolean
+  readonly previewStreamId?: number
+  readonly previewError?: string
+}
+export type WireComputerCursor =
+  | { cue: 'move' | 'click' | 'typing' | 'scroll_up' | 'scroll_down' | 'scroll_left' | 'scroll_right' }
+  | { cue: 'drag'; toX: number; toY: number; durationMs: number }
+export type WireComputerPreview = { appId: string; streamId: number } & (
+  | { type: 'computer-preview-frame'; width: number; height: number; jpeg: string }
+  | { type: 'computer-preview-status'; minimized: boolean }
+  | ({ type: 'computer-preview-cursor'; x: number; y: number } & WireComputerCursor)
+)
 export interface WireMacOSPermissions { accessibility: boolean; screenRecording: boolean; listenEvent: boolean }
 export type ComputerPermissionTarget = 'accessibility' | 'screenRecording' | 'inputMonitoring'
 
 export type ShellCommand =
   | { type: 'computer-release'; id: string; appId: string }
+  | { type: 'computer-set-preview'; id: string; appId: string; enabled: boolean }
+  | { type: 'computer-preview-surface'; id: string; lane: string | null }
   | { type: 'computer-permissions'; id: string }
   | { type: 'computer-open-permission'; id: string; target: ComputerPermissionTarget; prompt?: boolean }
   | { type: 'file-quit-result'; id: string; requestId: string; approved: boolean }
@@ -748,6 +772,7 @@ export type SettingsChange =
 // --- main → renderer ---------------------------------------------------------
 
 export type ShellEvent =
+  | WireComputerPreview
   | { type: 'computer-state'; bindings: WireComputerBinding[] }
   | { type: 'prepare-file-quit'; requestId: string }
   /**

@@ -13,6 +13,7 @@ export function watchComputerDesktop(host: DesktopControl, monitor: DesktopMonit
   const handlers: Record<DesktopEvent, () => void> = {
     suspend: () => host.setDesktopUnavailable('suspended', true),
     resume: () => {
+      // Reconcile the lock while desktop input is still blocked by suspend.
       const state = monitor.getSystemIdleState(1)
       if (state !== 'unknown') host.setDesktopUnavailable('locked', state === 'locked')
       host.setDesktopUnavailable('suspended', false)

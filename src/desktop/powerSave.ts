@@ -1,19 +1,22 @@
 export interface WorkActivity {
+  readonly level?: 'app-suspension' | 'display-sleep'
   isActive(): boolean
   subscribe(listener: () => void): () => void
 }
 
+type PowerSaveRequest = 'prevent-app-suspension' | 'prevent-display-sleep'
+
 export interface PowerSavePort {
-  start(type: 'prevent-app-suspension'): number
+  start(type: PowerSaveRequest): number
   stop(id: number): unknown
 }
 
 /** One process-owned request, independent of window visibility. */
 export class PowerSaveController {
   private readonly sources = new Map<object, { activity: WorkActivity; off: () => void }>()
-  private needed = false
+  private needed?: PowerSaveRequest
   private enabled = true
-  private id: number | undefined
+  private request?: { id: number; type: PowerSaveRequest }
   private disposed = false
 
   constructor(
@@ -45,25 +48,32 @@ export class PowerSaveController {
 
   private refresh(): void {
     if (this.disposed) return
-    const needed = this.enabled && this.hasWork()
+    const needed = this.demand()
     if (needed === this.needed) return
     this.needed = needed
-    this.log(`活动${needed ? '开始' : '结束'}（${this.sources.size} 个来源）`)
-    if (needed) this.start()
-    else this.stop()
+    if (needed === this.request?.type) return
+    this.stop()
+    if (needed) this.start(needed)
   }
 
-  private hasWork(): boolean {
-    return [...this.sources.values()].some(({ activity }) => activity.isActive())
+  private demand(): PowerSaveRequest | undefined {
+    if (!this.enabled) return
+    let needed: PowerSaveRequest | undefined
+    for (const { activity } of this.sources.values()) {
+      if (!activity.isActive()) continue
+      if (activity.level === 'display-sleep') return 'prevent-display-sleep'
+      needed = 'prevent-app-suspension'
+    }
+    return needed
   }
 
   /** A real system resume invalidates a native request even if Electron kept its ID. */
   resume(): void {
     if (this.disposed) return
     this.log('系统恢复，重新核对防休眠请求')
-    this.needed = this.enabled && this.hasWork()
+    this.needed = this.demand()
     this.stop()
-    if (this.needed) this.start()
+    if (this.needed) this.start(this.needed)
   }
 
   dispose(): void {
@@ -71,26 +81,28 @@ export class PowerSaveController {
     this.disposed = true
     for (const { off } of this.sources.values()) off()
     this.sources.clear()
-    this.needed = false
+    this.needed = undefined
     this.stop()
   }
 
-  private start(): void {
-    if (this.id !== undefined) return
+  private start(type: PowerSaveRequest): void {
+    if (this.request) return
     try {
-      this.id = this.port.start('prevent-app-suspension')
-      this.log(`申请防休眠 ID ${this.id}`)
+      const id = this.port.start(type)
+      this.request = { id, type }
+      this.log(`申请防休眠 ${type} ID ${id}`)
     } catch (error) {
       this.log('申请防休眠失败，本次任务不能保证阻止闲置睡眠', error)
     }
   }
 
   private stop(): void {
-    if (this.id === undefined) return
+    if (!this.request) return
+    const { id } = this.request
     try {
-      this.port.stop(this.id)
-      this.log(`释放防休眠 ID ${this.id}`)
-      this.id = undefined
+      this.port.stop(id)
+      this.log(`释放防休眠 ID ${id}`)
+      this.request = undefined
     } catch (error) {
       // Keep ownership so a later activity edge or resume cannot create a second request.
       this.log('释放防休眠失败', error)

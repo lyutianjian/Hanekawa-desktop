@@ -42,7 +42,7 @@ app.whenReady().then(async () => {
       // These are synthetic EventEmitter notifications in this isolated process.
       // They do not lock, unlock or sleep the user's desktop.
       powerMonitor.emit('lock-screen')
-      await assert.rejects(status(), { code: 'DESKTOP_UNAVAILABLE', delivery: 'not_delivered' })
+      await assert.rejects(status(), { code: 'DESKTOP_LOCKED_PAUSED', delivery: 'not_delivered' })
       lifecycleChecks.push('injected lock-screen blocks dispatch')
       powerMonitor.emit('suspend')
       powerMonitor.emit('unlock-screen')

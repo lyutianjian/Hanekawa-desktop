@@ -1,5 +1,6 @@
 import type { ActivityStep, TaskOp } from './transcript.js'
 import { BROWSER_TOOL, browserRow } from './browserSteps.js'
+import { COMPUTER_TOOL, computerRow } from './computerSteps.js'
 import { isMemoryIndex, memoryOp, memorySlug, type MemoryOp } from './memoryOps.js'
 
 /**
@@ -27,7 +28,7 @@ const PHRASES: Record<string, { readonly verb: string; readonly target?: 'file' 
   WebFetch: { verb: '抓取', target: 'text' },
   WebSearch: { verb: '联网搜索', target: 'text' },
   Browser: { verb: '浏览器', target: 'text' },
-  Computer: { verb: '操作电脑', target: 'text' },
+  [COMPUTER_TOOL]: { verb: '操作电脑' },
   Skill: { verb: '使用技能', target: 'text' },
   Agent: { verb: '子代理', target: 'text' },
   SendMessage: { verb: '发送消息', target: 'text' },
@@ -73,6 +74,9 @@ export function callParts(step: CallStep, fullPath = false, cwd?: string): { rea
   if (step.toolName === BROWSER_TOOL && step.tool.browser !== undefined) {
     const row = browserRow(step.tool.browser)
     return { verb: row.verb, target: row.target, bare: false }
+  }
+  if (step.toolName === COMPUTER_TOOL && step.tool.computer !== undefined) {
+    return { ...computerRow(step.tool.computer, step.tool.computerResult), bare: false }
   }
   const phrase = step.toolName === undefined ? undefined : PHRASES[step.toolName]
   if (phrase === undefined) {

@@ -43,6 +43,7 @@ const ALLOWED_SHARED_IMPORTS = [
   '../../runtime/protocol/pendingRequests.js',
   // The opening instruction's header, so older coordinator sessions hide it. Types only beside it.
   '../../../runtime/protocol/coordinationHost.js',
+  '../../../runtime/computerPresentation.js',
   '../../../runtime/permissionPresentation.js',
   '../../../runtime/planPresentation.js',
   '../../../runtime/rewindPresentation.js',
@@ -64,6 +65,8 @@ const ALLOWED_SHARED_IMPORTS = [
   // field list from it). Listed per specifier rather than per resolved path
   // because that is what makes each entry a decision about one importer.
   '../../shellProtocol.js',
+  // The native status menu and the titlebar use the same binding labels.
+  '../../computer/bindingPresentation.js',
   '../paneBudget.js',
   // The image-failure copy both shells share (S24). Pure by the same rule
   // `media/types.ts` follows — its only import is that type module — and it is

@@ -3085,6 +3085,47 @@ const shotRef: ImageAttachmentRef = {
   width: 1280, height: 800, byteLength: 2048,
 }
 
+test('a replayed desktop batch draws semantic steps, independently loaded screenshots and folded AX output', (t) => {
+  const view = mount(t)
+  let state = createTranscriptState()
+  const apply = (record: Extract<SessionEvent, { type: 'record' }>['record']) => {
+    state = applySessionEvent(state, { type: 'record', record }).state
+  }
+  const createdAt = '2026-09-10T00:00:00.000Z'
+  const steps = [
+    { operation: 'screenshot' }, { operation: 'get_state', includeScreenshot: true },
+    { operation: 'click', ref: 'stest:e12' }, { operation: 'press_key', key: 'Return' },
+  ]
+  apply({ type: 'tool_use', id: 'c1', tool: 'Computer', input: { operation: 'batch', steps }, riskLevel: 'confirm', turnId: 't1', createdAt })
+  view.render(presentationTranscript(state))
+  assert.equal(rowOf(view).children[0]?.children[0]?.text, '执行 4 步桌面操作')
+
+  const batch = { completedSteps: 2, failedStepIndex: 2, skippedSteps: 1, steps: [
+    { index: 0, ok: true, imageIndex: 1 }, { index: 1, ok: true, imageIndex: 2 }, { index: 2, ok: false },
+  ] }
+  const receipt = JSON.stringify({ batch, data: { app: '备忘录', text: 'AXButton "新建"' }, diagnostics: { stages: {} } })
+  apply({ type: 'tool_result', id: 'c2', toolUseId: 'c1', tool: 'Computer', ok: false, errorCode: 'not_found',
+    content: `窗口已更换。\n${receipt}\nImage #1`, images: [shotRef, { ...shotRef, id: 'shot-2' }], turnId: 't1', createdAt })
+  const paint = () => view.render(presentationTranscript(state), opened('c1'))
+  paint()
+  const row = rowOf(view)
+  assert.match(row.children[0]!.children[0]!.text, /在 备忘录 中执行 4 步操作/)
+  assert.ok(row.children[0]!.children.some(child => child.className === 'step-right step-shot-thumb'))
+  const body = () => rowOf(view).children[1]!
+  assert.deepEqual(body().children.filter(child => child.classes.includes('step-run')).map(child => child.children.at(-1)?.text),
+    ['已完成', '已完成', '失败', '未执行'])
+  assert.equal(body().children.find(child => child.className === 'step-computer-error')?.text, '窗口已更换。')
+  const ax = body().children.find(child => child.className === 'step-computer-details')!
+  assert.equal(ax.children[0]?.text, '辅助功能快照')
+  assert.equal(ax.children[1]?.children[0]?.text, 'AXButton "新建"')
+  assert.doesNotMatch(body().text, /diagnostics|Image #1/)
+
+  view.views.set('shot-2', 'data:image/png;base64,SECOND')
+  paint()
+  const images = body().children.filter(child => child.className === 'step-shot')
+  assert.equal(images[1]?.children[0]?.attributes.get('src'), 'data:image/png;base64,SECOND')
+})
+
 test('a browser row says what it did, and a screenshot keeps a sliver of itself', (t) => {
   const view = mount(t)
   const step = browserCall({ images: [shotRef] })

@@ -14,7 +14,7 @@ export class ComputerTrace {
     const old = this.data.stages[name] ?? { count: 0, elapsedMs: 0 }
     this.data.stages[name] = { count: old.count + 1, elapsedMs: Math.round(old.elapsedMs + elapsedMs) }
   }
-  finish(response?: ComputerResponse, error?: { code?: string; delivery?: string }): ComputerDiagnostics {
+  finish(response?: ComputerResponse, error?: { code?: string }): ComputerDiagnostics {
     this.data.hostElapsedMs = Math.round(performance.now() - this.started)
     if (response) {
       const result = response.envelope.data as Record<string, unknown> | undefined
@@ -23,10 +23,12 @@ export class ComputerTrace {
       if (typeof result?.text === 'string') this.data.textChars = result.text.length
       if (result?.mode === 'full' || result?.mode === 'diff') this.data.mode = result.mode
       this.data.imageBytes = (response.image?.bytes.length ?? 0) + (response.stepImages?.reduce((sum, image) => sum + image.bytes.length, 0) ?? 0)
-      const action = result?.action as { delivery?: string; verified?: boolean } | undefined
-      if (action) { this.data.delivery = action.delivery; this.data.verified = action.verified }
+      if (!response.envelope.ok) {
+        const failure = response.envelope.error as { code?: string } | undefined
+        if (failure?.code) this.data.errorCode = failure.code
+      }
     }
-    if (error) { this.data.errorCode = error.code; this.data.delivery = error.delivery }
+    if (error?.code) this.data.errorCode = error.code
     return this.data
   }
 }

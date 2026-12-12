@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Hanekawa Electron Input Target</title>
+<style>
+  body { margin: 0; }
+  canvas { display: block; background: #567; }
+  textarea { position: absolute; left: 20px; top: 200px; width: 320px; height: 38px; }
+  [contenteditable] { position: absolute; left: 20px; top: 250px; width: 320px; height: 32px; border: 1px solid; }
+</style>
+<canvas width="420" height="180" aria-label="Input canvas"></canvas>
+<textarea aria-label="Input editor"></textarea>
+<div contenteditable role="textbox" aria-label="Rich text editor"></div>
+<script>
+  window.events = []
+  window.strokes = []
+  const canvas = document.querySelector('canvas')
+  const surface = canvas.getContext('2d')
+  surface.strokeStyle = 'rgb(245, 210, 25)'
+  surface.lineWidth = 4
+  let stroke
+  canvas.addEventListener('mousedown', event => {
+    if (event.button !== 0) return
+    stroke = { from: [event.clientX, event.clientY], moves: 0, trusted: event.isTrusted }
+    surface.beginPath()
+    surface.moveTo(event.clientX, event.clientY)
+  })
+  canvas.addEventListener('mousemove', event => {
+    if (!stroke || event.buttons !== 1) return
+    stroke.moves++
+    stroke.trusted &&= event.isTrusted
+    surface.lineTo(event.clientX, event.clientY)
+    surface.stroke()
+  })
+  canvas.addEventListener('mouseup', event => {
+    if (!stroke || event.button !== 0) return
+    window.strokes.push({ ...stroke, to: [event.clientX, event.clientY], released: event.buttons === 0 })
+    stroke = undefined
+  })
+  for (const kind of ['click', 'dblclick', 'contextmenu', 'mousedown', 'mouseup', 'mousemove', 'wheel']) {
+    canvas.addEventListener(kind, event => {
+      if (kind === 'contextmenu' || kind === 'wheel') event.preventDefault()
+      const { clientX: x, clientY: y, detail: count, button, buttons, deltaX: dx, deltaY: dy, deltaMode } = event
+      window.events.push({ kind, x, y, count, button, buttons, dx, dy, deltaMode, trusted: event.isTrusted })
+    }, { passive: false })
+  }
+</script>

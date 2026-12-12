@@ -3,6 +3,7 @@ import type { SessionEvent, SubagentActivity } from '../../../runtime/sessionCon
 import type { ImageAttachmentRef } from '../../../media/types.js'
 import type { PermissionRequestDto, ToolDisplayDto } from '../../../runtime/protocol/wire.js'
 import { BROWSER_TOOL, browserStepOf, type BrowserStep } from './browserSteps.js'
+import { COMPUTER_TOOL, computerResultOf, computerRow, computerStepOf, type ComputerResult, type ComputerStep } from './computerSteps.js'
 import { parseCoordinationUpdate, parseThreadNoteMessage, type ThreadNotesData } from './threadNotes.js'
 import { turnFailureCard, type TurnFailureCard } from './turnFailure.js'
 
@@ -170,7 +171,9 @@ export interface ToolStepDetail {
   readonly command?: string
   /** The Browser family: which operation ran and the arguments it was given (`model/browserSteps.ts`). */
   readonly browser?: BrowserStep
-  /** Pictures the result carried — a browser screenshot. */
+  readonly computer?: ComputerStep
+  readonly computerResult?: ComputerResult
+  /** Pictures the result carried, including screenshots. */
   readonly images?: readonly ImageAttachmentRef[]
   /** The Agent family: the task the parent handed the sub-agent (`input.task`). */
   readonly task?: string
@@ -1085,16 +1088,19 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
     case 'tool_use': {
       const dto = toolDisplays?.(record.id)
       const search = searchCaption(record.tool, record.input)
+      const computer = record.tool === COMPUTER_TOOL ? computerStepOf(record.input).computer : undefined
+      const computerSummary = computer === undefined ? undefined : computerRowText(computer)
       const tool: ToolStepDetail = {
         // The Agent family names the run in words; its type rides as a tag.
         displayName: record.tool === AGENT_TOOL ? AGENT_LABEL : search?.displayName ?? dto?.displayName ?? record.tool,
-        useSummary: search?.useSummary ?? dto?.useSummary ?? toolCallDetail(record.input),
+        useSummary: computerSummary ?? search?.useSummary ?? dto?.useSummary ?? toolCallDetail(record.input),
         ...(record.createdAt === undefined ? {} : { startedAt: record.createdAt }),
         ...(dto ? { captioned: true } : {}),
         ...(dto?.memory ? { memory: true, ...memoryNote(record.tool, record.input) } : {}),
         ...(record.tool === AGENT_TOOL ? agentTask(record.input) : {}),
         ...(record.tool === 'Bash' || record.tool === 'Monitor' ? bashInput(record.input) : {}),
         ...(record.tool === BROWSER_TOOL ? browserStepOf(record.input) : {}),
+        ...(computer === undefined ? {} : { computer }),
         ...(record.tool === ASK_TOOL ? askedQuestions(record.input) : {}),
         ...(TASK_TOOLS.has(record.tool) ? { taskOps: [taskOp(record.tool, record.input)] } : {}),
       }
@@ -1102,7 +1108,7 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
         id: record.id,
         kind: 'tool',
         // The DTO-less fallback keeps the shape older clients drew, `Read(a.txt)`.
-        text: dto ? toolHeaderText(tool) : toolCallSummary(record.tool, record.input),
+        text: computerSummary ?? (dto ? toolHeaderText(tool) : toolCallSummary(record.tool, record.input)),
         toolName: record.tool,
         pending: true,
         tool,
@@ -1112,7 +1118,7 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
 
     case 'tool_result': {
       // Keyed by the call it answers, so it merges into that row in place.
-      const tool = resultDetail(
+      const detail = resultDetail(
         record.tool,
         record.display,
         record.content,
@@ -1121,10 +1127,12 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
         record.ok ? undefined : record.errorCode,
         record.images,
       )
+      const computerResult = record.tool === COMPUTER_TOOL ? computerResultOf(record.content, !record.ok, record.errorDetails) : undefined
+      const tool = computerResult === undefined ? detail : { ...detail, computerResult }
       return [{
         id: record.toolUseId,
         kind: 'tool',
-        text: toolResultSummary(record.tool, record.ok, record.content),
+        text: record.tool === COMPUTER_TOOL ? '操作电脑' : toolResultSummary(record.tool, record.ok, record.content),
         toolName: record.tool,
         ...(record.ok ? {} : { failed: true }),
         tool,
@@ -1301,8 +1309,14 @@ function mergeToolItems(call: TranscriptItem, result: TranscriptItem): Transcrip
   return {
     ...result,
     tool,
-    ...(callTool.captioned === true ? { text: call.text } : {}),
+    ...(tool.computer ? { text: computerRowText(tool.computer, tool.computerResult) }
+      : callTool.captioned === true ? { text: call.text } : {}),
   }
+}
+
+function computerRowText(step: ComputerStep, result?: ComputerResult): string {
+  const { verb, target } = computerRow(step, result)
+  return target ? `${verb} ${target}` : verb
 }
 
 /** The tool's own elapsed time. Unparseable stamps (an old log, a test) yield none. */

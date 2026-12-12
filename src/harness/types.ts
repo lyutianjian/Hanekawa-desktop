@@ -702,6 +702,9 @@ export interface ToolContext {
   getSupportsImageInput?(): boolean
   abortSignal?: AbortSignal
   appendRecord?(record: SessionRecord): Promise<void>
+  /** Per call, register a local acknowledgement for a successful, uncut result
+   * after its record has been written. Never serialized or shared with forks. */
+  afterResultRecorded?(acknowledge: () => void): void
   appendMetric?(metric: SessionMetricInput): Promise<void>
   /**
    * Called by write tools with an absolute path *before* they touch the file,
@@ -844,6 +847,8 @@ export interface Tool {
    * say it: without it the tier follows `isReadOnly`/`riskLevel`.
    */
   classifyRisk?(input: unknown, context: RiskContext): RiskTier
+  /** A normal call covered by an existing session-scoped tool approval. */
+  hasDefaultApproval?(input: unknown, sessionId: string): boolean
   isDestructive?: boolean
   /**
    * Maximum persisted tool result content size. This is applied once when the

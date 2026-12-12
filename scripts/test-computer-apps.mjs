@@ -100,7 +100,8 @@ app.whenReady().then(async () => {
     const observe = (appId, windowId) => call({ operation: 'get_state', appId, ...(windowId ? { windowId } : {}), disableDiffing: true })
     const key = async (appId, windowId, key, ref) => {
       const state = await observe(appId, windowId)
-      return call({ operation: 'press_key', appId, snapshotId: state.snapshotId, key, ...(ref ? { ref } : {}) })
+      const foreground = state.windows.some(window => window.id === state.windowId && window.role === 'AXTextField')
+      return call({ operation: 'press_key', appId, snapshotId: state.snapshotId, key, ...(ref ? { ref } : {}), ...(foreground ? { foreground } : {}) })
     }
     const click = async (appId, windowId, role, labels) => {
       const state = await observe(appId, windowId)
@@ -179,7 +180,7 @@ app.whenReady().then(async () => {
       state = await observe(appId, editorWindowId)
       await call({ operation: 'click_at', appId, snapshotId: state.snapshotId, x: 0, y: 0 }, 'UNSUPPORTED')
       state = await observe(appId, editorWindowId)
-      await call({ operation: 'type_text', appId, snapshotId: state.snapshotId, ref: one(state, 'AXTextField').ref, text: name })
+      await call({ operation: 'type_text', appId, snapshotId: state.snapshotId, ref: one(state, 'AXTextField').ref, text: name, foreground: true })
       if (args.includes('--interrupt-rename')) throw new Error('Injected driver failure while the test rename editor is open')
       const obsolete = await observe(appId, editorWindowId)
       await key(appId, editorWindowId, 'return')

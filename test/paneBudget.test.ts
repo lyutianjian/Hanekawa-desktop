@@ -24,6 +24,7 @@ function entry(lane: string, overrides: Partial<PaneBudgetEntry> = {}): PaneBudg
     blocked: false,
     processes: false,
     tabs: false,
+    computer: false,
     coordinator: false,
     draft: false,
     lastActiveTick: 0,
@@ -132,8 +133,22 @@ test('isPinned is the one place the exemption is spelled', () => {
   assert.equal(isPinned(entry('1', { blocked: true })), true)
   assert.equal(isPinned(entry('1', { processes: true })), true)
   assert.equal(isPinned(entry('1', { tabs: true })), true)
+  assert.equal(isPinned(entry('1', { computer: true })), true)
   assert.equal(isPinned(entry('1', { coordinator: true })), true)
   assert.equal(isPinned(entry('1', { draft: true })), true)
+})
+
+test('an idle background pane becomes evictable after its last Computer binding is released', () => {
+  const entries = [
+    entry('1', { computer: true }),
+    entry('2', { lastActiveTick: 1 }),
+    entry('3', { lastActiveTick: 2 }),
+    entry('4', { lastActiveTick: 3 }),
+    entry('5', { active: true, lastActiveTick: 4 }),
+  ]
+  assert.deepEqual(selectEvictions({ entries, limit: DEFAULT_PANE_LIMIT }), ['2'])
+  entries[0] = entry('1')
+  assert.deepEqual(selectEvictions({ entries, limit: DEFAULT_PANE_LIMIT }), ['1'])
 })
 
 test('an idle, inactive, oldest coordinator is never evicted', () => {

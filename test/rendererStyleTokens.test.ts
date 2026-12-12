@@ -412,6 +412,12 @@ test('the palette is the one that was agreed, value for value', () => {
       '--control-sm': '24px',
       '--control-md': '28px',
       '--control-lg': '32px',
+      '--pip-x': '0px',
+      '--pip-y': '0px',
+      '--pip-width': '280px',
+      '--pip-height': '175px',
+      '--pip-cursor-x': '0%',
+      '--pip-cursor-y': '0%',
       '--session-menu-x': '0px',
       '--session-menu-y': '0px',
       '--z-under': '-1',
@@ -586,6 +592,12 @@ test('the palette is the one that was agreed, value for value', () => {
       '--control-sm': '24px',
       '--control-md': '28px',
       '--control-lg': '32px',
+      '--pip-x': '0px',
+      '--pip-y': '0px',
+      '--pip-width': '280px',
+      '--pip-height': '175px',
+      '--pip-cursor-x': '0%',
+      '--pip-cursor-y': '0%',
       '--session-menu-x': '0px',
       '--session-menu-y': '0px',
       '--z-under': '-1',
@@ -1055,6 +1067,13 @@ function blockIn(at: string, selector: string): Block {
 function declares(block: Block, prop: string, value: string): boolean {
   return block.decls.some((decl) => decl.prop === prop && decl.value === value)
 }
+
+test('long desktop app names shrink before preview and release actions', () => {
+  assert.ok(declares(blockFor('.computer-popover-target'), 'min-width', '0'))
+  assert.ok(declares(blockFor('.computer-popover-name'), 'text-overflow', 'ellipsis'))
+  assert.ok(declares(blockFor('.computer-actions'), 'flex', 'none'))
+  assert.ok(declares(blockFor('.computer-actions'), 'white-space', 'nowrap'))
+})
 
 test('everything read character by character stays monospaced', () => {
   for (const selector of MONOSPACED) {

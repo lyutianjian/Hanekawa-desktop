@@ -1,6 +1,6 @@
 import { z } from 'zod/v3'
 import { mergeField } from '../mergeSchemaField.js'
-import type { ComputerBatchStep, ComputerOperation } from '../../runtime/protocol/computerHost.js'
+import { computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerBatchStep, type ComputerOperation } from '../../runtime/protocol/computerHost.js'
 import type { JsonSchema } from '../../harness/toolValidation.js'
 
 const text = (max = 4096, min = 0) => z.string().min(min).max(max).refine(s => !s.includes('\0'), 'NUL is not allowed')
@@ -15,8 +15,10 @@ export const BATCH_MAX_STEPS = 8
 const coordinate = z.number().finite().min(0).max(100000)
 const durationMs = z.number().int().min(0).max(30000).optional()
 const holdKey = text(100, 1).optional()
-const foreground = z.boolean().optional()
-const backgroundOnly = z.boolean().optional().describe('Require background keyboard delivery. Fail before focus or activation when unavailable.')
+const windowInput = { ...common, snapshotId,
+  foreground: z.boolean().optional().describe('Request foreground physical input.'),
+  backgroundOnly: z.boolean().optional().describe('Require background delivery. Fail before focusing or activating when unavailable.'),
+}
 const selection = z.union([
   z.object({ start: z.number().int().min(0).max(10_000_000), length: z.number().int().min(0).max(10_000_000) }).strict(),
   z.object({ text: text(4096, 1), selectionType: z.enum(['text', 'cursor_before', 'cursor_after']).optional(), prefix: text(4096, 1).optional(), suffix: text(4096, 1).optional() }).strict(),
@@ -30,8 +32,12 @@ const condition = z.union([
 const computerInputUnion = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('status'), timeoutMs }).strict(),
   z.object({ operation: z.literal('list_apps'), includeLaunchable: z.boolean().optional(), timeoutMs }).strict(),
-  z.object({ operation: z.literal('bind'), app: text(1024, 1), launchIfNeeded: z.boolean().optional(), windowId: windowId.optional(), timeoutMs }).strict(),
-  z.object({ operation: z.literal('launch'), app: text(1024, 1), activate: z.boolean().optional(), waitMs: z.number().int().min(500).max(30000).optional(), windowId: windowId.optional(), timeoutMs }).strict(),
+  z.object({ operation: z.literal('bind'), app: text(1024, 1), windowId: windowId.optional(), timeoutMs,
+    launchIfNeeded: z.boolean().optional().describe('Allow background launch of a stopped app after approval (default true).'),
+  }).strict(),
+  z.object({ operation: z.literal('launch'), app: text(1024, 1), activate: z.boolean().optional(),
+    backgroundDrag: z.boolean().optional().describe('Launch a closed Electron app with a private background drag connection. Requires app approval.'),
+    waitMs: z.number().int().min(500).max(30000).optional(), windowId: windowId.optional(), timeoutMs }).strict(),
   z.object({ operation: z.literal('get_state'), ...common, windowId: windowId.optional(), disableDiffing: z.boolean().optional(), rootRef: ref.optional().describe('Read this subtree from the current AX scope; omit to return to its root.'), scope: scope.optional(), includeScreenshot: z.boolean().optional().describe('Attach a window screenshot together with AX state. Requires window scope, no rootRef, and an image-capable model; samples are not atomic.') }).strict(),
   z.object({ operation: z.literal('wait_for'), ...common, windowId: windowId.optional(), scope: scope.optional(), condition, waitMs: z.number().int().min(100).max(60_000).default(5000).describe('Local polling budget, default 5000ms. In-flight native reads remain subject to the total timeoutMs deadline.') }).strict(),
   z.object({ operation: z.literal('screenshot'), ...common, windowId: windowId.optional() }).strict(),
@@ -40,17 +46,22 @@ const computerInputUnion = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('select_text'), ...common, ref, selection }).strict(),
   z.object({ operation: z.literal('set_value'), ...common, ref, value: text(), confirm: z.boolean().optional() }).strict(),
   z.object({ operation: z.literal('perform_action'), ...common, ref, action: text(100, 1).describe('An AX action exposed by this element in the latest tree.') }).strict(),
-  z.object({ operation: z.literal('click_at'), ...common, snapshotId, x: coordinate, y: coordinate, holdKey, durationMs, button: z.enum(['left', 'right', 'middle']).optional(), clickCount: z.number().int().min(1).max(3).optional() }).strict(),
-  z.object({ operation: z.literal('press_key'), ...common, snapshotId, ref: ref.optional(), durationMs, foreground, backgroundOnly, key: text(100, 1) }).strict(),
-  z.object({ operation: z.literal('type_text'), ...common, snapshotId, ref: ref.optional(), foreground, backgroundOnly, text: text(4096, 1) }).strict(),
-  z.object({ operation: z.literal('drag'), ...common, snapshotId, fromX: coordinate, fromY: coordinate, toX: coordinate, toY: coordinate, durationMs: z.number().int().min(100).max(10000).optional(), holdKey }).strict(),
-  z.object({ operation: z.literal('paste'), ...common, snapshotId, ref: ref.optional(), text: text(65536, 1), format: z.enum(['text', 'md', 'html']).optional() }).strict(),
-  z.object({ operation: z.literal('scroll'), pages: z.number().finite().min(0.1).max(20).optional(), x: coordinate.optional(), y: coordinate.optional(), ...common, snapshotId, ref: ref.optional(), direction: z.enum(['up', 'down', 'left', 'right']), amount: z.number().int().min(1).max(2000).optional().describe('Scroll distance in points; default 400.') }).strict(),
+  z.object({ operation: z.literal('click_at'), ...windowInput, x: coordinate, y: coordinate, holdKey, durationMs, button: z.enum(['left', 'right', 'middle']).optional(), clickCount: z.number().int().min(1).max(3).optional() }).strict(),
+  z.object({ operation: z.literal('press_key'), ...windowInput, ref: ref.optional(), durationMs, key: text(100, 1) }).strict(),
+  z.object({ operation: z.literal('type_text'), ...windowInput, ref: ref.optional(), text: text(4096, 1) }).strict(),
+  z.object({ operation: z.literal('drag'), ...windowInput, fromX: coordinate, fromY: coordinate, toX: coordinate, toY: coordinate, durationMs: z.number().int().min(100).max(10000).optional(), holdKey }).strict(),
+  z.object({ operation: z.literal('move'), ...windowInput, x: coordinate.optional(), y: coordinate.optional(), ref: ref.optional() }).strict(),
+  z.object({ operation: z.literal('paste'), ...windowInput, ref: ref.optional(), text: text(65536, 1), format: z.enum(['text', 'md', 'html']).optional() }).strict(),
+  z.object({ operation: z.literal('scroll'), ...windowInput, pages: z.number().finite().min(0.1).max(20).optional(), x: coordinate.optional(), y: coordinate.optional(), ref: ref.optional(), direction: z.enum(['up', 'down', 'left', 'right']), amount: z.number().int().min(1).max(2000).optional().describe('Scroll distance in points; default 400.') }).strict(),
   z.object({ operation: z.literal('release'), ...common }).strict(),
 ])
 const singleInput = computerInputUnion.superRefine((input, ctx) => {
-  if ((input.operation === 'press_key' || input.operation === 'type_text') && input.foreground && input.backgroundOnly)
+  if (input.operation === 'launch' && input.backgroundDrag && input.activate)
+    ctx.addIssue({ code: 'custom', path: ['activate'], message: 'Use backgroundDrag without activate.' })
+  if ('foreground' in input && input.foreground && input.backgroundOnly)
     ctx.addIssue({ code: 'custom', path: ['backgroundOnly'], message: 'Choose foreground or backgroundOnly.' })
+  if (input.operation === 'move' && (input.ref === undefined ? input.x === undefined || input.y === undefined : input.x !== undefined || input.y !== undefined))
+    ctx.addIssue({ code: 'custom', message: 'Provide either a ref or both x and y.' })
   if (input.operation === 'scroll') {
     if (input.pages !== undefined && input.amount !== undefined) ctx.addIssue({ code: 'custom', path: ['pages'], message: 'Choose pages or amount.' })
     if ((input.x === undefined) !== (input.y === undefined)) ctx.addIssue({ code: 'custom', path: ['x'], message: 'Provide both x and y.' })
@@ -64,9 +75,7 @@ const singleInput = computerInputUnion.superRefine((input, ctx) => {
 })
 const batch = z.object({ operation: z.literal('batch'), ...common, windowId: windowId.optional(), snapshotId: snapshotId.optional(),
   steps: z.array(z.record(z.unknown())).min(1).max(BATCH_MAX_STEPS) }).strict()
-const physical = new Set(['click_at', 'drag', 'press_key', 'type_text', 'paste', 'scroll'])
 const reads = new Set(['status', 'list_apps', 'get_state', 'wait_for', 'screenshot', 'release'])
-const observation = new Set(['get_state', 'wait_for', 'screenshot'])
 
 export const computerInputSchema = z.discriminatedUnion('operation', [...computerInputUnion.options, batch]).transform((input, ctx) => {
   if (input.operation !== 'batch') {
@@ -85,8 +94,8 @@ export const computerInputSchema = z.discriminatedUnion('operation', [...compute
     if ('timeoutMs' in raw) ctx.addIssue({ code: 'custom', path: [...path, 'timeoutMs'], message: 'Use the batch deadline.' })
     const op = String(raw.operation)
     const result = singleInput.safeParse({ appId: input.appId,
-      ...(physical.has(op) && input.snapshotId ? { snapshotId: input.snapshotId } : {}),
-      ...(observation.has(op) && input.windowId ? { windowId: input.windowId } : {}), ...raw })
+      ...(computerWindowInputOperations.has(op) && input.snapshotId ? { snapshotId: input.snapshotId } : {}),
+      ...(computerObservationOperations.has(op) && input.windowId ? { windowId: input.windowId } : {}), ...raw })
     if (!result.success) {
       for (const issue of result.error.issues) ctx.addIssue({ ...issue, path: [...path, ...issue.path] })
       continue
@@ -98,14 +107,42 @@ export const computerInputSchema = z.discriminatedUnion('operation', [...compute
       default: steps.push(step)
     }
   }
+  if (steps.length === input.steps.length) {
+    const issue = computerBatchSnapshotIssue(steps, input.snapshotId)
+    if (issue) ctx.addIssue({ code: 'custom', path: ['steps', issue.index], message: issue.message })
+  }
   return { ...input, steps }
 })
 export type ComputerInput = z.infer<typeof computerInputSchema>
 export function isComputerRead(input: ComputerOperation): boolean {
   return input.operation === 'batch' ? input.steps.every(isComputerRead) : reads.has(input.operation)
 }
-export function isPhysicalInput(input: ComputerOperation): boolean {
-  return input.operation === 'batch' ? input.steps.some(isPhysicalInput) : physical.has(input.operation)
+export function requiresComputerInputApproval(input: ComputerOperation): boolean {
+  if (input.operation === 'batch') return input.steps.some(requiresComputerInputApproval)
+  return input.operation === 'launch' || ('foreground' in input && input.foreground === true) ||
+    (input.operation === 'press_key' && isReservedShortcut(input.key))
+}
+
+// Keep these names in step with the native keyboard parser and route guard.
+function isReservedShortcut(key: string): boolean {
+  const parts = key.toLowerCase().split('+').map(part => part.trim())
+  const code = parts.pop()!
+  if (['f3', 'f4'].includes(code)) return true
+  const control = parts.some(part => ['ctrl', 'control', 'control_l', 'control_r'].includes(part))
+  if (control && ['up', 'down', 'left', 'right', 'f2', 'f5', 'f6', 'f7', 'f8'].includes(code)) return true
+  if (!parts.some(part => ['cmd', 'command', 'super', 'meta', 'super_l', 'super_r'].includes(part))) return false
+  if (['tab', 'space', 'q', 'h', 'm'].includes(code)) return true
+  const option = parts.some(part => ['alt', 'option', 'alt_l', 'alt_r'].includes(part))
+  const shift = parts.some(part => ['shift', 'shift_l', 'shift_r'].includes(part))
+  return (option && ['esc', 'escape', 'd'].includes(code)) || (shift && ['3', '4', '5'].includes(code))
+}
+
+export function usesOnlyBackgroundWindowInput(input: ComputerOperation): boolean {
+  if (input.operation === 'batch') {
+    return input.steps.some(step => computerWindowInputOperations.has(step.operation)) &&
+      input.steps.every(step => isComputerRead(step) || usesOnlyBackgroundWindowInput(step))
+  }
+  return computerWindowInputOperations.has(input.operation) && !requiresComputerInputApproval(input)
 }
 
 const options = [...computerInputUnion.options, batch]

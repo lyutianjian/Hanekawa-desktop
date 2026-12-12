@@ -32,7 +32,7 @@ npm run dist:mac
 
 Windows 和 macOS 的关闭窗口按钮会隐藏窗口，正在执行的回合、后台任务和 MCP 连接继续保留。Windows 点击系统托盘图标恢复，macOS 点击 Dock 图标恢复；恢复的是原窗口和原会话。Windows 托盘不可用时会保留窗口并提示。结束应用请使用 Windows 托盘菜单的「退出 Hanekawa」或 macOS 菜单退出／⌘Q，应用会先停止会话、后台任务和 MCP；关闭会话面板、关闭项目仍遵循原来的清理规则，最后一个面板关闭后应用保留空窗口。
 
-「设置 → 通用 → 运行时防止系统休眠」默认开启，选择全局保存，切换立即生效。开启时，Agent 回合（包括等待权限或回答）、独立上下文压缩，以及实际运行的后台 Bash／子代理会申请阻止闲置自动睡眠，允许熄屏和锁屏；关闭后立即释放请求。MCP 仅连接、Monitor 观察等待和协调者等调度不会单独阻止睡眠。未停止的后台开发服务器也算工作，长时间等待确认会增加耗电；隐藏时有待确认请求会尝试系统通知，通知被关闭时可恢复窗口处理。
+「设置 → 通用 → 运行时防止系统休眠」默认开启，选择全局保存，切换立即生效。开启时，Agent 回合（包括等待权限或回答）、独立上下文压缩，以及实际运行的后台 Bash／子代理会申请阻止闲置自动睡眠。在 macOS 上，正在执行且持有已批准 Computer 绑定的回合也会阻止显示器闲置息屏及由此触发的自动锁屏。锁屏暂停、回合结束或释放最后一个活跃绑定后，应用按剩余工作降级或释放请求。关闭设置后立即释放请求。MCP 仅连接、Monitor 观察等待和协调者等调度不会单独阻止睡眠。未停止的后台开发服务器也算工作，长时间等待确认会增加耗电。隐藏时有待确认请求会尝试系统通知，通知被关闭时可恢复窗口处理。
 
 「设置 → 通用 → 通知」控制 macOS／Windows 原生系统通知，选择全局保存在 `~/.hanekawa/settings.json` 并立即生效：
 
@@ -610,23 +610,23 @@ Responses 的加密推理本地计数沿用 Codex 的估算：从编码长度回
 
 ### 电脑操作（Computer）
 
-桌面端通过自有 macOS 原生 helper 控制已授权的应用，使用公开 Accessibility、CoreGraphics 和 ScreenCaptureKit API。安装依赖后运行 `npm run build:desktop` 会用 Xcode Command Line Tools 的 Swift 编译器构建 helper；无需安装额外 CLI、配置 MCP 或提供 API Key。网页操作继续使用内置 `Browser`。当前原生后端支持 macOS 13+，窗口截图需要 macOS 14.4+；Windows/Linux 仅保留 Browser 能力。
+桌面端通过自有 macOS 原生 helper 控制已授权的应用，用 Accessibility 读取和操作控件，通过 CoreGraphics 投递输入，并用 ScreenCaptureKit 捕获窗口。部分定向后台输入依赖 macOS 运行时提供的窗口接口。安装依赖后运行 `npm run build:desktop` 会用 Xcode Command Line Tools 的 Swift 编译器构建 helper；无需安装额外 CLI、配置 MCP 或提供 API Key。网页操作继续使用内置 `Browser`。当前原生后端支持 macOS 13+，窗口截图需要 macOS 14.4+；Windows/Linux 仅保留 Browser 能力。
 
-模型通过工具搜索发现 `Computer`，直接传结构化参数。先用 `status` 检查权限与 `ready` 状态（辅助功能已授权时 `ready: true`），用 `list_apps` 找到已运行应用，再用 `bind` 取得本会话的持久 `appId` 和初始 AX 界面树，不需要阅读 CLI 文档或拼接字符串参数。例如：
+模型通过工具搜索发现 `Computer`，直接传结构化参数。已知目标时直接用中英文名称、`bundleId` 或 `.app` 路径调用 `bind`，取得本会话的持久 `appId` 和初始 AX 界面树。`status` 可检查权限与 `ready` 状态，`list_apps(includeLaunchable: true)` 可查找已安装应用。解析无唯一结果时会提示近似或同名候选。例如：
 
 ```json
 {"operation":"bind","app":"com.apple.calculator"}
 ```
 
-`bind` 默认绑定运行中的应用。`list_apps(includeLaunchable: true)` 可发现标准应用目录中的应用；`launch` 或 `bind(launchIfNeeded: true)` 可在会话批准后启动应用。除 `bypass` 模式外，当前会话首次绑定某个已解析的目标应用时，会在读取该应用窗口与 AX 树之前弹出「应用访问」确认卡片（`readonly` 模式直接拒绝且不弹窗）；同一会话内释放后重绑同一 `bundleId` 不重复询问，切换/关闭会话或锁屏/休眠后清空该会话授权记录。应用有多个窗口时返回 `windows`（含实际 AX `role`），由 `get_state` 的 `windowId` 选择；选择后持续沿用该窗口。元素引用格式是 `s<快照 UUID>:e<索引>`，必须来自最新 AX 观察。`click` 使用 AXPress，`set_value` 设置可写 AXValue，`perform_action` 调用该元素实际暴露的 AX 动作。这些语义操作不移动鼠标，也不隐式激活目标应用。动作自动返回新的 AX 状态；模型应检查状态是否符合任务目标，不能把事件发出视为完成。
+`bind` 默认在批准后后台启动尚未运行的应用，`launchIfNeeded: false` 可禁止启动。运行中的常规应用如果没有窗口，`bind` 会尝试在后台打开默认窗口，仍无窗口时返回应用级 AX 状态，可通过应用菜单继续。除 `bypass` 模式外，当前会话首次绑定某个已解析的目标应用时，会在启动、打开窗口或读取 AX 树之前弹出「应用访问」确认卡片（`readonly` 模式直接拒绝且不弹窗）。同一会话内释放后重绑同一 `bundleId` 不重复询问，切换或关闭会话以及系统休眠会清空该会话授权记录。应用有多个窗口时返回 `windows`（含实际 AX `role`），由 `get_state` 的 `windowId` 选择；选择后持续沿用该窗口。元素引用格式是 `s<快照 UUID>:e<索引>`，必须来自最新 AX 观察。`click` 使用 AXPress，`set_value` 设置可写 AXValue，`perform_action` 调用该元素实际暴露的 AX 动作。这些语义操作不移动鼠标，也不隐式激活目标应用。动作自动返回新的 AX 状态；模型应检查状态是否符合任务目标，不能把事件发出视为完成。
 
 `get_state` 默认显示差分；未变化的元素索引需换用结果头部的新快照前缀。`disableDiffing: true` 返回完整树。观察受深度、节点数、时间和输出长度限制，`complete: false` 或 `truncated: true` 表示尚未读完，可用最新 `rootRef` 读取子树。文本输出超出预算时优先保留浅层节点和分支入口，再按原遍历顺序输出，保留原索引；行与行之间可能省略后代，避免长列表遮蔽后续浅层控件。原生读取截断时返回本次读到的树，不把未读到的元素报告为删除。截断结果和子树结果不会作为下次窗口差分的基线，恢复窗口读取时重新返回完整树（仍受上述限制）。独立动作与观察会使旧引用失效，批次中的连续动作可共用起始引用；截图也会清除 AX 引用。
 
-AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树为 null）；差分只基于上一份实际发布的完整可用结果，不基于内部等待样本。内部身份按同一 AX 对象、窗口、父级及结构指纹匹配，不能用作操作引用；标题相同不代表同一个元素。同一控件改值显示为 `~` 修改行。重排会标记 `(from 上一快照ref)`；删除也使用上一快照的完整 ref。先从旧基线清除删除项和移动来源，再按新索引应用输出行，最后统一使用新快照前缀。原生协议已升级为 `hanekawa-computer/5`，旧 helper 会被明确拒绝，需重新构建并重启。
+AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树为 null）；差分只基于上一份实际发布的完整可用结果，不基于内部等待样本。内部身份按同一 AX 对象、窗口、父级及结构指纹匹配，不能用作操作引用；标题相同不代表同一个元素。同一控件改值显示为 `~` 修改行。重排会标记 `(from 上一快照ref)`；删除也使用上一快照的完整 ref。先从旧基线清除删除项和移动来源，再按新索引应用输出行，最后统一使用新快照前缀。窗口移动、缩放或关闭等变化返回 `WINDOW_CHANGED`，用原 `appId` 调用 `get_state` 即可刷新。进程退出或身份变化返回 `PROCESS_CHANGED`，需要重新绑定。原生协议为 `hanekawa-computer/11`。构建时会核对本文、宿主 schema 和 macOS helper 自检报告的协议版本。升级后需重新构建 helper 并重启。
 
 `get_state` 另有 `scope: "application"`，读取该应用的菜单栏、聚焦的弹出界面及窗口；无需先选窗口，也可用于没有窗口的应用。`wait_for` 的元素条件也可指定该 scope。应用观察不提供窗口坐标，不能用于物理输入；需要点击坐标或按键时，先用默认 `scope: "window"` 选择窗口并重新观察。切换 scope 返回完整树。当前窗口内的系统文件面板可通过 `hostedBy=open_save_panel` 识别。安全字段和后代会脱敏。Electron 空壳窗口在批准后按需唤醒。
 
-节点输出实际暴露的 `actions`、`writableAttributes`（限 `AXValue / AXFocused / AXSelectedTextRange`）以及可取得的所属 `windowId`。`focus` 单独设置可写 `AXFocused`，不隐式激活应用或发送按键。`select_text` 单独设置可写的 AX 文本选区：`selection: {start, length}` 使用 UTF-16 单位，零长度用于移动光标；`selection: {text, prefix?, suffix?, selectionType?}` 查找唯一的精确文本，前后文必须相邻。重复、未找到、越界或切开 emoji 代理对时在修改前拒绝；不自动改走键盘。结果包含可读取的 `selectedTextRange`。选择和设置字段值不等于追加输入；现有 `type_text` 仍发送 Unicode 键盘事件。范围/匹配规则已通过无 GUI 自检及自有 AppKit 控件的实际选区读回。 `type_text` 在当前光标处输入或替换当前选区，长度上限是 4096 个 UTF-16 单元；每个 Unicode 字素使用成对的按下/释放事件，显式清空修饰键标志并核对编码，不改剪贴板。中途失败会说明已派发的 UTF-16 数量，这不是应用内容读回结果，不能据此重复输入。混合中文、emoji、组合字符、换行与长 emoji 的事件编码及中断规则通过无 GUI 自检；自有 AppKit 控件的实际混合文本输入、选区替换、cmd+a 和拒绝聚焦分支已通过独立状态读回；不能据此扩大为所有应用或输入法均已验证。
+节点输出实际暴露的 `actions`、`writableAttributes`（限 `AXValue / AXFocused / AXSelectedTextRange`）以及可取得的所属 `windowId`。`focus` 单独设置可写 `AXFocused`，不隐式激活应用或发送按键。`select_text` 单独设置可写的 AX 文本选区：`selection: {start, length}` 使用 UTF-16 单位，零长度用于移动光标；`selection: {text, prefix?, suffix?, selectionType?}` 查找唯一的精确文本，前后文必须相邻。重复、未找到、越界或切开 emoji 代理对时在修改前拒绝；不自动改走键盘。结果包含可读取的 `selectedTextRange`。选择和设置字段值不等于追加输入；现有 `type_text` 仍发送 Unicode 键盘事件。范围/匹配规则已通过无 GUI 自检及自有 AppKit 控件的实际选区读回。 `type_text` 在当前光标处输入或替换当前选区，长度上限是 4096 个 UTF-16 单元；每个 Unicode 字素使用成对的按下/释放事件，显式清空修饰键标志并核对编码，不改剪贴板。后台输入在排队后按字素数预估预算，包含批次内所有后台文本；默认总时限 30 秒，2000 或 4096 个 ASCII 字符会在首键前以 `INPUT_BUDGET` 拒绝。可拆小或显式设置更长的 `timeoutMs`（最多 120 秒）。焦点准备后再次核对首键时间，实际速度受目标应用影响；不会自动延长时限、重输或改用粘贴。中途失败若有原生回执会说明已派发的 UTF-16 数量，这不是应用内容读回结果，不能据此重复输入。混合中文、emoji、组合字符、换行与长 emoji 的事件编码及中断规则通过无 GUI 自检；自有 AppKit 控件的实际混合文本输入、选区替换、cmd+a 和拒绝聚焦分支已通过独立状态读回；不能据此扩大为所有应用或输入法均已验证。
 
 动作后不再固定等待 120ms，而是在 40ms 后开始采样，后续间隔 80ms。完整 AX 树连续至少 200ms 不变时返回 `wait.status: settled`；默认使用 1000ms 的局部采样预算，遇到活跃加载指示器可延长到 2500ms，持续变化返回 `timed_out`，原生观察不完整时返回 `unsupported`。三种结果都保留最后观察；`action.verified` 仍为 false，界面暂时稳定不证明业务完成。内部采样只在最终结果发布一次新引用和差分，不重复写入模型上下文。
 
@@ -640,17 +640,29 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 
 窗口条件只读取窗口列表，不因选中窗口的 AX 树读取失败而失败；这类等待只返回窗口证据，不生成 AX ref，需要操作时再 `get_state`。内部身份、重排差分及版本基线已有协议回归和原生规则自检，真实 AX 对象相等性及虚拟化列表兼容性仍待更完整的真实场景验证。
 
-语义动作使用后台 AX。Electron 表单优先使用 `set_value`，需要提交时可传 `confirm`。匹配文本后，`selectionType` 可选择文本或把光标放在其前后。原生窗口和控件都符合焦点条件时，文本与普通按键可在后台投递。`foreground: true` 请求前台输入。需要保留当前前台时，用 `backgroundOnly: true` 限定键盘输入走后台，条件不满足会直接返回错误。坐标点击、拖拽、粘贴和菜单快捷键使用前台窗口，物理输入按高风险审批。粘贴结束时，仅当剪贴板仍保留本次写入的版本才恢复原内容。
+语义动作使用后台 AX。Electron 表单优先使用 `set_value`，需要提交时可传 `confirm`。匹配文本后，`selectionType` 可选择文本或把光标放在其前后。键盘和指针操作优先定向投递到目标窗口。`move` 接受窗口内的 `x`、`y`，或指向元素的 `ref`，用于悬停。依赖 macOS 物理指针追踪区的控件可能需要前台悬停。`press_key`、`type_text`、`click_at`、`drag`、`scroll`、`move` 和 `paste` 均接受 `foreground: true` 来请求前台输入，或 `backgroundOnly: true` 来限定后台交付。两者不能同时为 `true`。默认模式下，本会话已授权的应用可直接接收常规后台键鼠操作，显式询问或拒绝规则仍然生效。显式前台输入与 `launch` 按高风险审批。后台路径不可用时会返回错误。
 
-同一观察下可确定的 1–8 步可合为一次 `batch`，权限按最高风险步骤判断。连续动作复用快照，末尾统一采样。中途失败会返回已完成、失败和跳过的步数。发生 `USER_TAKEOVER` 时释放按住的键和鼠标，停止当前回合的桌面调用。聊天区可直接释放绑定。个人设置的「权限」页显示辅助功能、屏幕录制和输入监控状态。
+对尚未运行、支持 Chromium 调试管道的 Electron 应用，用 `launch` 指定 `backgroundDrag: true`，省略 `activate`。通过应用访问审批后，Hanekawa 通过进程间管道启动应用，拖拽无需移动系统指针，也无需开放调试端口。绑定结果的 `backgroundDrag: true` 表示管道可用。拖拽的起点和终点须在同一个可唯一识别的网页内容区域内，可在画中画中观察动作，从桌面控制菜单释放控制。释放控制后应用继续运行。已运行的 Chromium 和 Electron 应用也可尝试定向后台拖拽。依赖系统鼠标按下状态的控件（例如部分网页滑块）可使用支持调试管道的网页路径，或显式请求 `foreground: true`。
 
-访达等应用可能把重命名编辑框直接列为 `role: "AXTextField"` 的独立顶层对象，而不放在主窗口树内。选择该对象自己的 `windowId` 并重新观察后，才能使用键盘输入；它必须已经是前台应用的实际焦点，工具不会为它抢焦点或抬起窗口，也不允许在这种对象上使用坐标点击或滚动。输入导致的编辑框自动伸缩不会中断同一焦点的键盘输入。提交后编辑框消失时，宿主核对其已从同一进程移除，保留 `delivered_unverified` 回执和当前窗口列表，不生成旧编辑框引用、不重发回车；下一步须重新选择并观察窗口。
+`paste` 默认在后台发送 `Cmd+V`。`format: "html"` 提供 HTML 和纯文本两种剪贴板表示，目标编辑器决定采用哪种。`format: "md"` 将 Markdown 原文作为纯文本粘贴。剪贴板按需提供数据，收到读取信号后约 15 ms 恢复原内容，最多等待读取信号 500 ms。等待期间若有新复制，保留新内容。超时后可以查看界面状态，再决定是否改用 `type_text` 或 `set_value`。需要前台粘贴时须显式指定 `foreground: true`。
+
+同一观察下可确定的 1–8 步可合为一次 `batch`，权限按最高风险步骤判断。连续动作复用快照，末尾统一采样。`get_state`、`wait_for`、`screenshot` 会替换快照，后续只能继续不带 `rootRef` 的观察；如需继续输入，另起一次调用。违反此顺序的批次在第一步前整体拒绝。中途失败会返回已完成、失败和跳过的步数。发生 `USER_TAKEOVER` 时释放按住的键和鼠标，停止当前回合的桌面调用。个人设置的「权限」页显示辅助功能、屏幕录制和输入监控状态。
+
+点击、拖拽、滚动及有可见位置的语义动作会在目标窗口上显示短暂的虚拟光标。光标随目标窗口排序，受其他窗口遮挡，也不会接管物理鼠标。后台合成焦点在同一回合内复用，回合结束时释放。切换到无关前台应用可继续后台工作。有绑定时，macOS 系统菜单栏和 Hanekawa 窗口顶栏会显示桌面控制图标。点击可查看所有会话控制的应用、预览窗口、跳转到所属会话，或释放单个应用与全部绑定。顶栏菜单按应用显示操作状态，悬停在应用名上可查看完整窗口标题。macOS 菜单栏中，每个应用的操作集中在它的子菜单里。操作记录按动作显示，展开可查看截图、批次中的每一步和辅助功能快照。仍持有绑定的会话切到后台时会保持驻留。
+
+绑定后台窗口或开始操作后，画中画会在所属会话内自动打开。小窗可拖到画布四角，随输入框高度调整位置，拖动角柄可等比缩放。同一会话有多个可预览的应用时，点击小窗顶部的应用名可切换画面，不影响正在执行的操作。
+
+悬停时点右上角的 × 只关闭预览，AI 仍可继续操作。本会话会记住这个选择，从顶栏菜单点「预览」或在 macOS 菜单栏中勾选「窗口预览」可重新打开。要停止 AI 对某个应用的控制，在顶栏菜单点「释放」或在应用子菜单点「释放控制」。这会断开该应用的绑定，中断该应用正在进行的输入，并暂停当前会话本轮后续的桌面操作。
+
+预览需要屏幕录制权限。画面留在本机 Hanekawa 窗口内，目标窗口被遮挡时仍可查看。切到其他应用时预览继续更新。切换会话、隐藏或最小化 Hanekawa 时暂停原会话的预览采集。目标窗口最小化后显示占位状态。采集进程意外退出会清除画面并提示已停止。点击小窗里的「重试」可新建预览流，不释放应用绑定或中断当前输入。操作期间预览以最高 12 fps 更新，空闲时降至 1 fps，画面相同就跳过发送。虚拟光标随屏幕刷新独立移动。工具截图会短暂停流，截图完成后自动恢复当前预览。锁屏、切换目标窗口、释放控制或关闭所属会话都会关闭预览，解锁后可手动再次开启。
+
+访达等应用可能把重命名编辑框直接列为 `role: "AXTextField"` 的独立顶层对象，而不放在主窗口树内。选择该对象自己的 `windowId` 并重新观察后，才能使用键盘输入；键盘输入须指定 `foreground: true`，且编辑框已经是前台应用的实际焦点。这种编辑框只接受键盘输入。输入导致的编辑框自动伸缩不会中断同一焦点的键盘输入。提交后编辑框消失时，宿主核对其已从同一进程移除，保留 `delivered_unverified` 回执和当前窗口列表，不生成旧编辑框引用、不重发回车；下一步须重新选择并观察窗口。
 
 `screenshot` 通过会话附件存储传递真实 PNG，仅支持可接收图片的模型。截图窗口按进程和窗口几何信息与 AX 窗口严格匹配，无法唯一匹配时拒绝截图。结果包含 `boundsInPoints`、`imageSizeInPixels` 和 `coordinateSpace`。`click_at` 使用窗口内的点坐标：将模型看到的附件像素 x/y 分别乘以窗口点宽/附件宽、窗口点高/附件高；系统屏幕坐标可以为负，不能直接套用截图像素。
 
 也可用 `get_state` 的 `includeScreenshot: true` 一次取得窗口 AX 与截图，仅在需要图片时使用；不支持与应用 scope 或 `rootRef` 合用。返回一份当前可操作的 AX 快照，图片另带 `screenshot.revision / sampledAt / windowId / processId`，AX 自身携带 `revision / sampledAt`。`atomic: false` 明确表示它们是依次采样；采样间窗口身份或几何位置改变会拒绝结果。该契约已通过模拟回归，并在本机自有 AppKit 窗口完成真实 PNG 来源和像素到点换算点击核对；附件降采样、多显示器及移动窗口等场景仍未完成。
 
-工具结果中的 `diagnostics` 记录请求/会话/绑定/快照标识、排队和原生方法耗时、观察次数、输出字符数及图片字节数；错误记录保留 code 和 delivery。`helper_spawn` 只表示进程启动，不表示 AX 已就绪；`stability_wait / condition_wait` 包含内部采样，与原生方法耗时重叠，不能直接相加。附件导入另计时。诊断不另存 AX 全文、输入正文、图片或密钥，原有会话工具记录不变；目前没有真实模型任务级统计或性能收益结论。`press_key` 的字符键表示 US ANSI 物理键位，名称不区分大小写，大写须显式 `shift`；字符输出受当前键盘布局影响，Unicode 内容应使用 `type_text`。
+工具结果中的 `diagnostics` 记录请求/会话/绑定/快照标识、排队和原生方法耗时、观察次数、输出字符数及图片字节数。`diagnostics.delivery` 记录最后一个收到原生回执的动作路径，取值为 `ax_semantic`、`bg_post_to_pid`、`bg_synthetic_focus`、`bg_chromium` 或 `fg_physical`。动作回执和错误结果各自保留投递状态。`helper_spawn` 只表示进程启动，不表示 AX 已就绪；`stability_wait / condition_wait` 包含内部采样，与原生方法耗时重叠，不能直接相加。附件导入另计时。诊断不另存 AX 全文、输入正文、图片或密钥，原有会话工具记录不变；目前没有真实模型任务级统计或性能收益结论。`press_key` 的字符键表示 US ANSI 物理键位，名称不区分大小写，大写须显式 `shift`；字符输出受当前键盘布局影响，Unicode 内容应使用 `type_text`。
 
 macOS 需要为 Hanekawa 授予「辅助功能」，截图还需要「屏幕录制」。开发模式的权限可能归属 Electron，也可能归属启动它的应用或终端；不能只看 Electron 的开关。当前从 Codex 启动的隔离测试曾由系统归属到 `/Applications/ChatGPT.app`，开启该宿主的辅助功能后，正式 helper 才返回已授权。其他启动方式应重新核对，不能套用这个路径。`status` 检查权限并返回系统设置入口，不自动弹出权限申请或修改系统授权数据。重新构建、安装路径或签名变化后应再次检查权限。打包版本的 TCC 归属和真实桌面行为需要在授权后的 Hanekawa 中验收。
 
@@ -658,17 +670,19 @@ macOS 需要为 Hanekawa 授予「辅助功能」，截图还需要「屏幕录�
 
 需要主动申请开发环境辅助功能权限时，运行 `npm run verify:computer:electron -- --request-accessibility`：它只在明确传入该参数时请求 Electron 的系统授权提示，打开对应设置并在 Finder 定位开发用 `Electron.app`，最多等待 120 秒供用户确认；未自动列出时，可在设置中点「＋」添加该应用。开关仍由用户操作，脚本不会修改 TCC。若 Electron 已开启而 helper 仍返回未授权，还需检查启动它的应用或终端。最终仍通过正式 helper 检查实际权限，不能只依据 Electron 自身的授权返回值判断成功。
 
-Electron 隔离实窗通过 `npm run test:computer:electron` 验证冷唤醒、后台表单操作和焦点。AppKit 原生测试单独运行 `npm run test:computer:native`，不包含在默认 `npm test` 中。脚本在临时目录编译、启动自有 AppKit 测试应用，通过生产 `ComputerTool → DesktopComputerHost → helper` 执行确定性操作，再独立读取测试应用状态核对结果；只针对本次启动的测试应用。缺辅助功能权限时报告 `blocked` 并以 77 退出，不把跳过操作算作通过。可用 `npm run test:computer:native -- --fixture-only` 仅检查测试应用的编译、双窗口启动、初始控件、重启和回收；该模式退出 0 不表示 AX 操作已验证。测试不申请系统授权，临时应用和数据退出后清理；本机首次完整原生闭环的成功、失败和剩余范围见 [验证记录](computer-use-reference/CU-NATIVE-CLOSURE-2026-11-04.md)。它不是完整 Hanekawa 权限流程、安装包或真实模型任务验收。
+实窗测试独立于 `npm test`。构建后可用 `npm run test:computer:background` 重跑遮挡的 AppKit 与 Electron 组合测试，由独立前台窗口检查失焦和物理指针位移，同时核对批次、Electron 富文本粘贴及预览生命周期。用 `npm run test:computer:background -- --pip` 可在完整 Hanekawa 真窗验证切到其他应用时持续采集、隐藏或最小化时停流、会话切换、四角磁吸、输入框避障和光标动画。脚本注入锁屏与休眠事件，Electron 粘贴通过标准剪贴板并走生产恢复逻辑。`npm run test:computer:background -- --turn-focus` 单独验证虚拟光标层级、菜单跨步骤驻留、回合清理以及前台切换。另可运行 `npm run test:computer:electron` 验证冷启动 AX 唤醒、后台表单和焦点，或运行 `npm run test:computer:native` 验证自有 AppKit 测试应用（含专用剪贴板的延迟读取与并发复制）。实窗脚本操作自己启动的测试窗口，测试应用和临时数据随退出清理。缺辅助功能权限时，后台组合测试和 AppKit 测试会报告阻塞并以 77 退出。`npm run test:computer:native -- --fixture-only` 只检查夹具编译、启动、初始控件、重启和回收。当前待办和历次测试记录见 [Computer Use 文档索引](computer-use-reference/README.md)。
 
-原生调用跨会话串行执行；同一应用进程同时租给一个会话，其他会话需等待前一个调用 `release` 或关闭。`release` 只回收绑定/helper，不关闭目标应用。停止正在执行的调用、超时、清空/切换会话、关闭会话及退出应用都会回收受影响的 helper；截止时间包含排队。未知投递或动作后观察失败时保留投递状态，绝不自动重试。运行中收到权限不足时会回收该绑定和 helper、释放应用占用并拒绝已排队的旧绑定调用，重新授权后需重新绑定。已收到动作投递确认后，后续观察被取消、超时或发现权限不足时仍返回 `delivered_unverified`。取消不能撤销已送达系统的操作；恢复后先重新绑定并观察。
+桌面输入跨会话串行执行；同一应用进程同时租给一个会话，其他会话需等待前一个调用 `release` 或关闭。等待应用访问审批不占用执行队列或预留进程，其他会话可继续读取无关应用。批准后按顺序重新排队，复核会话、控制权、进程身份（或启动目标路径）和租约；等待期间租约易主，旧批准即使在释放后也不生效。只有等人答复的时间不计入超时，两次排队与执行共用原预算。`release` 只回收绑定/helper，不关闭目标应用。停止正在执行的调用、超时、清空/切换会话、关闭会话及退出应用都会回收受影响的 helper；截止时间包含排队。未知投递或动作后观察失败时保留投递状态，绝不自动重试。运行中收到权限不足时会回收该绑定和 helper、释放应用占用并拒绝已排队的旧绑定调用，重新授权后需重新绑定。已收到动作投递确认后，后续观察被取消、超时或发现权限不足时仍返回 `delivered_unverified`。取消不能撤销已送达系统的操作；恢复后先重新绑定并观察。
 
-桌面收到休眠、恢复、锁屏或解锁事件时，会撤销所有 Computer 绑定、回收 helper，并取消事件发生前已排队的调用；恢复后不会自动重放输入。已知休眠或锁屏期间的新调用返回 `DESKTOP_UNAVAILABLE / not_delivered`，无需启动 helper；恢复系统后重新核对锁屏状态，锁屏与休眠各自解除后才接受新调用。应用启动时也检查锁屏状态。helper 空闲时崩溃或通信关闭，后续调用会清理失效绑定、等待进程退出并释放应用租约，避免其他会话被旧占用挡住。已获确认的动作保留 `delivered_unverified`，执行中尚未获确认的动作保留 `unknown`，仍在排队的调用为 `not_delivered`。这套行为已通过模拟 helper 和隔离 Electron 的注入事件验证；没有自动触发真实锁屏或休眠，系统事件时序和强制终止时的系统级输入释放仍待真实验收。可运行 `npm run verify:computer:electron -- --verify-lifecycle` 重跑隔离验证；它不会实际锁屏、解锁或休眠电脑。
+手动锁屏会暂停已批准的 Computer 绑定，移除虚拟光标、关闭画中画采集并清除画面，丢弃旧快照并取消在途和排队调用，返回 `DESKTOP_LOCKED_PAUSED`。顶栏菜单显示「锁屏暂停」，顶栏图标以琥珀色标示暂停。解锁后，应用核对原进程的 PID、启动时间和 bundle ID，通过后恢复绑定并重新确认目标窗口。画中画保持关闭，需手动重新打开；虚拟光标仅在后续动作需要时再次出现。模型用同一个 `appId` 调用 `get_state` 获取新快照。目标进程已退出或被替换时，回收绑定并撤销该应用的会话审批。
+
+系统休眠或唤醒会撤销 Computer 绑定和会话审批。休眠期间调用返回 `DESKTOP_UNAVAILABLE`，恢复时重新核对锁屏状态，等待桌面解锁后才接受新调用。应用启动时也检查锁屏状态。helper 空闲时崩溃或通信关闭，后续调用会清理失效绑定、等待进程退出并释放应用租约。已获确认的动作保留 `delivered_unverified`，执行中尚未获确认的动作保留 `unknown`，仍在排队的调用为 `not_delivered`。恢复后不会自动重放输入。可运行 `npm run verify:computer:electron -- --verify-lifecycle` 通过注入事件验证基本生命周期。
 
 桌面修改不受文件工具的项目路径限制保护，也不能通过 `/rewind` 撤销。工具不暴露任意 JavaScript、shell 参数、应用启动参数、独立剪贴板读取和通知管理；API 的持久对象与观察机制由受信宿主实现。源码见 [ComputerTool](src/tools/ComputerTool/)、[桌面宿主](src/desktop/computer/) 和 [Swift helper](native/computer/ComputerBridge.swift)。helper 不监听网络，不保存跨会话 AX 状态，截图经私有 stdio 交给附件存储；文本记录不保存 base64。
 
 可用 `npm run test:computer:apps` 重跑真实计算器、文本编辑和访达的确定性基准，默认每项 3 轮；也可指定 `-- --scenario=finder --repetitions=1`。计算器/文本编辑已有用户实例时测试会停止并保留该实例，访达只操作专用临时目录。`--evidence-dir=<目录>` 可保存计算器 PNG；图片结果需单独目视核对。测试会先确认测试窗口关闭、进程退出，再删除资料；无法安全关闭时保留临时目录并报告路径，避免重命名期间删除目录引发访达 -8072。`-- --scenario=finder --repetitions=1 --interrupt-rename` 故意在重命名中途失败，用于检查清理，预期退出码为 1。这些是生产驱动的确定性测试，不代表安装包或自然语言模型任务验收。
 
-构建产物 `dist/desktop/computer/native/hanekawa-computer` 放在 ASAR 外的 `Resources/computer/native/`，由现有 electron-builder 流程分发；构建会清除旧 agent-desktop 原生资源。实现参考了 Codex 逆向分析中的持久绑定、版本化引用、差分观察和受信执行边界，独立编写公开 API 驱动，不依赖 Codex 的专有服务或提取代码。
+构建产物 `dist/desktop/computer/native/hanekawa-computer` 由 electron-builder 放入 ASAR 外的 `Hanekawa.app/Contents/Resources/computer/native/`，可以单独验证签名和执行 `--self-test`。后者只检查协议与辅助逻辑，可在无 GUI 的构建环境中运行。Hanekawa 随安装包提供自有驱动，无需安装 Codex。
 
 ### 会话
 

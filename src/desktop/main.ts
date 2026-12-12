@@ -104,6 +104,7 @@ import { QuitCoordinator } from './quitCoordinator.js'
 import { PowerSaveController } from './powerSave.js'
 import { loadUserSettings } from '../config/settings.js'
 import { DesktopTray } from './tray.js'
+import { ComputerStatusTray } from './computer/statusTray.js'
 import { closeWindowAction, focusBackgroundWindow, shouldQuitAfterWindowsClosed } from './backgroundWindow.js'
 import { InteractionAttention } from './interactionAttention.js'
 import { SystemNotifications } from './systemNotifications.js'
@@ -331,9 +332,16 @@ const browserTool = createBrowserTool(browserHost)
 const computerHost = new DesktopComputerHost({
   executable: join(app.isPackaged ? process.resourcesPath : bundleDir, 'computer', 'native', 'hanekawa-computer'),
   laneForSession: (sessionId) => shell?.host.laneForSessionId(sessionId),
+  isTurnRunning: (sessionId) => directory.entries().some(({ workspace }) => workspace.paneForSession(sessionId)?.controller.busyKind() === 'turn'),
+  focusLane: lane => {
+    if (!canAcceptAction()) return
+    showMainWindow()
+    shell?.host.requestActivate(lane)
+  },
 })
 const computerTool = createComputerTool(computerHost)
 let unwatchComputerDesktop: (() => void) | undefined
+let unwatchComputerStatus: (() => void) | undefined
 
 /**
  * The global config, as the coordination path reads it.
@@ -427,6 +435,19 @@ const tray = new DesktopTray({
   quit: () => app.quit(),
   error: (error) => console.error('[hanekawa] 托盘不可用：', error),
 })
+const computerStatusTray = new ComputerStatusTray(join(bundleDir, 'assets', 'computer-trayTemplate.png'), {
+  loadTemplateImage: (path) => nativeImage.createFromPath(path),
+  create: (image) => new Tray(image),
+  setMenu: (item, template) => item.setContextMenu(Menu.buildFromTemplate(template)),
+}, {
+  available: canAcceptAction,
+  showWindow: showMainWindow,
+  activateLane: (lane) => shell?.host.requestActivate(lane),
+  release: (appId) => computerHost.releaseByUser(appId),
+  setPreview: (appId, enabled) => computerHost.setPreviewByUser(appId, enabled),
+  releaseAll: async (appIds) => { await Promise.all(appIds.map(id => computerHost.releaseByUser(id))) },
+  error: (error) => console.error('[hanekawa] 桌面控制菜单栏操作失败：', error),
+})
 /** Old-data moves that could not finish; the first window tells the user. */
 const startupWarnings: string[] = []
 
@@ -498,6 +519,8 @@ if (!app.requestSingleInstanceLock()) {
 
   void app.whenReady().then(async () => {
     unwatchComputerDesktop = watchComputerDesktop(computerHost, powerMonitor)
+    powerSave.watch(computerHost, computerHost.displayActivity)
+    unwatchComputerStatus = computerHost.onStateChange(() => computerStatusTray.update(process.platform, computerHost.listActiveBindings()))
     powerMonitor.on('resume', resumePowerSave)
     if (process.platform === 'darwin') powerMonitor.on('shutdown', handleSystemEnd)
     tray.create(process.platform, join(bundleDir, 'assets', 'tray.png'))
@@ -1365,8 +1388,15 @@ async function createShell(): Promise<Shell> {
   // Every thread-table write, from the service and the wake engine alike;
   // the host coalesces them per project before re-reading the table.
   const stopThreadUpdates = coordination.onThreadsChanged((cwd) => host.broadcastCoordinationThreads(cwd))
-  // The renderer dims its chrome while the window is inactive. Focus also ends
-  // a taskbar flash; Windows would otherwise keep it lit until clicked.
+  // Switching apps leaves the current conversation and its window capture intact.
+  const updateComputerPreview = () => computerHost.setPreviewVisible(
+    !window.isDestroyed() && window.isVisible() && !window.isMinimized())
+  window.on('show', updateComputerPreview)
+  window.on('hide', updateComputerPreview)
+  window.on('minimize', updateComputerPreview)
+  window.on('restore', updateComputerPreview)
+  window.webContents.on('render-process-gone', () => computerHost.setPreviewSurface(null))
+  // Dim inactive chrome and clear the Windows taskbar flash on focus.
   window.on('focus', () => {
     interactionAttention.refresh()
     window.flashFrame(false)
@@ -1392,6 +1422,8 @@ async function createShell(): Promise<Shell> {
     stopThreadUpdates()
     host.dispose()
     if (shell !== built) return
+    computerHost.setPreviewVisible(false)
+    computerHost.setPreviewSurface(null)
     shell = undefined
     // Before the lanes: `detachLane` closes each lane's tabs one by one, and
     // every one of those would be reaching into a `contentView` that is already
@@ -1512,10 +1544,12 @@ function handleSystemEnd(): void {
 
 function disposeBackground(): void {
   unwatchComputerDesktop?.()
+  unwatchComputerStatus?.()
   powerMonitor.removeListener('resume', resumePowerSave)
   powerMonitor.removeListener('shutdown', handleSystemEnd)
   powerSave.dispose()
   tray.dispose()
+  computerStatusTray.dispose()
   interactionAttention.dispose()
   systemNotifications.dispose()
 }

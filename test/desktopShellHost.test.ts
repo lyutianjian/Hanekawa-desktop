@@ -711,6 +711,8 @@ test('the structural shell halves are satisfied by the real runtime types', () =
 
 const COMMAND_SAMPLES = {
   'computer-release': { type: 'computer-release', id: 'release', appId: 'app-11111111-1111-4111-8111-111111111111' },
+  'computer-set-preview': { type: 'computer-set-preview', id: 'preview', appId: 'app-11111111-1111-4111-8111-111111111111', enabled: true },
+  'computer-preview-surface': { type: 'computer-preview-surface', id: 'surface', lane: '1' },
   'computer-permissions': { type: 'computer-permissions', id: 'status' },
   'computer-open-permission': { type: 'computer-open-permission', id: 'open', target: 'accessibility', prompt: true },
   'file-quit-result': { type: 'file-quit-result', id: 'q', requestId: 'q1', approved: true },
@@ -894,7 +896,9 @@ test('every shell command variant round-trips through its schema', () => {
       'browser-take-over',
       'computer-open-permission',
       'computer-permissions',
+      'computer-preview-surface',
       'computer-release',
+      'computer-set-preview',
       'coordination-stop-all',
       'coordination-survey',
       'coordination-threads',

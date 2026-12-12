@@ -104,13 +104,11 @@
               <div id="surface" hidden></div>
               <div id="suggestions" hidden role="listbox" aria-label="补全"></div>
             </div>
-            <!-- Running background processes; empty (and not drawn) when there are none. -->
             <!--
               The merge reminder (stage 5): a thread canvas's own pending branch,
               or the coordinator's summary of every one. Resident and in the
-              flow like the strip above; empty when nothing waits.
+              flow and empty when nothing waits.
             -->
-            <div id="computer-bar" hidden></div>
             <div id="merge-bar"></div>
             <div id="composer">
               <!--
@@ -205,6 +203,7 @@
           view. After the rewind layer, and above it (z-index 10), so an error
           is never hidden by the dialog that caused it.
         -->
+        <div id="computer-pip" hidden></div>
         <div id="toasts"></div>
       </main>
     </div>

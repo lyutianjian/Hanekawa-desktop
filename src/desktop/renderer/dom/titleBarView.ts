@@ -47,6 +47,7 @@ export function createTitleBarView(
   onOpenMenu: (id: string | undefined) => void,
   /** The canvas header's host, owned by `canvasHeaderView.ts`; this view only places it. */
   center?: HTMLElement,
+  computer?: HTMLElement,
 ): TitleBarDom {
   let openMenu: string | undefined
   let drawn: string | undefined
@@ -148,7 +149,7 @@ export function createTitleBarView(
       const chord = view.railChord
       rail.title = `${view.sidebarCollapsed ? '展开侧栏' : '收起侧栏'}${chord ? `（${chord}）` : ''}`
       rail.setAttribute('aria-label', rail.title)
-      reconcile(sideGroup, view.side.modes.map((mode) => sideButtons[mode]))
+      reconcile(sideGroup, [computer, ...view.side.modes.map((mode) => sideButtons[mode])])
       for (const mode of view.side.modes) {
         const node = sideButtons[mode]
         node.title = sideButtonTitle(mode, view.side.open)

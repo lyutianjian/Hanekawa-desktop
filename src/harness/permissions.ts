@@ -453,6 +453,7 @@ export class PermissionGate {
       case 'plan':
         return isOnlyOutsideRead(risk) ? allow('mode') : this.ask(tool, input, risk, 'mode', undefined, toolUseId)
       default:
+        if (level === 'normal' && this.sessionId && tool.hasDefaultApproval?.(input, this.sessionId)) return allow('mode')
         return this.ask(tool, input, risk, 'mode', undefined, toolUseId)
     }
   }

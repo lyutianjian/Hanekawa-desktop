@@ -96,6 +96,7 @@ import {
 import { completionAcceptMode, type ShellState } from './model/keymap.js'
 import { isExpanded, NO_DISCLOSURE, pruneDisclosure, toggleDisclosure, type DisclosureState } from './model/thinking.js'
 import { subagentEntries, type SubagentEntry } from './model/subagentPanel.js'
+import { COMPUTER_TOOL } from './model/computerSteps.js'
 import {
   applySessionEvent,
   createTranscriptState,
@@ -1028,10 +1029,8 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     const ids: string[] = []
     for (const item of shown.items) {
       if (item.kind === 'tool') {
-        // Only a browser row draws its result's pictures; a `Read` of an image
-        // keeps its caption rows, so its bytes would be a request nobody paints.
-        if (item.tool?.browser !== undefined) {
-          for (const image of item.tool.images ?? []) ids.push(image.id)
+        if (item.tool?.browser !== undefined || item.toolName === COMPUTER_TOOL) {
+          for (const image of item.tool?.images ?? []) ids.push(image.id)
         }
         continue
       }
@@ -1073,7 +1072,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     for (const entry of groupTranscript(transcript.items)) {
       if (entry.kind !== 'run') continue
       for (const step of entry.run.steps) {
-        if (step.kind !== 'tool' || step.tool.browser === undefined) continue
+        if (step.kind !== 'tool' || (step.tool.browser === undefined && step.toolName !== COMPUTER_TOOL)) continue
         if (!isExpanded(disclosure, step.id)) continue
         for (const image of step.tool.images ?? []) {
           if (!shotViews.has(image.id)) ids.add(image.id)

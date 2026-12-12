@@ -194,6 +194,10 @@ let secureSentinel = "FIXTURE_SECRET_DO_NOT_LOG_9X"
     var panels: [FixtureWindow] = []
     var timer: Timer?
     var previous: Data?
+    var pasteAttempts = 0
+    var pastedHTML = ""
+    var pasteDelayMs = 0.0
+    var pasteRestoreMs: Double?
 
     init(stateURL: URL) { self.stateURL = stateURL }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -231,16 +235,40 @@ let secureSentinel = "FIXTURE_SECRET_DO_NOT_LOG_9X"
         }
     }
     @objc func pasteFixture() {
-        let directory = stateURL.deletingLastPathComponent().lastPathComponent
-        let board = NSPasteboard(name: NSPasteboard.Name("org.hanekawa.fixture." + directory))
-        guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView, let text = board.string(forType: .string) else { return }
-        editor.insertText(text, replacementRange: editor.selectedRange())
+        pasteAttempts += 1
+        persist()
+        let directory = stateURL.deletingLastPathComponent()
+        guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
+              !FileManager.default.fileExists(atPath: directory.appendingPathComponent("skip-paste-read").path) else { return }
+        let started = ContinuousClock.now
+        pasteRestoreMs = nil
+        Task { @MainActor in
+            try await Task.sleep(for: .milliseconds(280))
+            let board = NSPasteboard(name: NSPasteboard.Name("org.hanekawa.fixture." + directory.lastPathComponent))
+            let generation = board.changeCount
+            pasteDelayMs = milliseconds(started.duration(to: .now))
+            guard let text = board.string(forType: .string) else { return }
+            pastedHTML = board.string(forType: .html) ?? ""
+            let readFinished = ContinuousClock.now
+            editor.insertText(text, replacementRange: editor.selectedRange())
+            while board.changeCount == generation && ContinuousClock.now < readFinished + .milliseconds(200) {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            if board.changeCount != generation { pasteRestoreMs = milliseconds(readFinished.duration(to: .now)) }
+            persist()
+        }
+    }
+    private func milliseconds(_ duration: Duration) -> Double {
+        let parts = duration.components
+        return Double(parts.seconds) * 1000 + Double(parts.attoseconds) / 1e15
     }
     @objc func menuSheet() { panels[0].buttons["sheet"]?.performClick(nil) }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func persist() {
         let state: [String: Any] = ["pid": ProcessInfo.processInfo.processIdentifier,
             "bundleId": Bundle.main.bundleIdentifier ?? "", "ready": true,
+            "frontmostPID": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0,
+            "pasteAttempts": pasteAttempts, "pastedHTML": pastedHTML, "pasteDelayMs": pasteDelayMs, "pasteRestoreMs": pasteRestoreMs as Any? ?? NSNull(),
             "windows": Dictionary(uniqueKeysWithValues: panels.map { ($0.name, $0.state()) })]
         do {
             let data = try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])

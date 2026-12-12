@@ -1,15 +1,23 @@
-// Hanekawa's public-API macOS driver. Private child stdio; no network service,
+// Hanekawa's macOS driver. Private child stdio; no network service,
 // arbitrary scripts, Codex binaries or proprietary implementation code.
 import Foundation
 import AppKit
 import ApplicationServices
-import ScreenCaptureKit
+import Darwin
 
-let protocolVersion = "hanekawa-computer/5"
+let protocolVersion = "hanekawa-computer/11"
+
+private enum ActionDelivery: String {
+    case axSemantic = "ax_semantic"
+    case backgroundDirect = "bg_post_to_pid"
+    case backgroundSyntheticFocus = "bg_synthetic_focus"
+    case foreground = "fg_physical"
+}
 struct BridgeFailure: Error {
     let code: String
     let message: String
     var delivery = "not_delivered"
+    var candidates: [AppCandidate] = []
 }
 func failure(_ code: String, _ message: String, _ delivery: String = "not_delivered") -> BridgeFailure {
     BridgeFailure(code: code, message: message, delivery: delivery)
@@ -71,9 +79,17 @@ func requireAX() throws {
     guard AXIsProcessTrusted() else { throw failure("PERMISSION_REQUIRED", "Grant Accessibility to Hanekawa (or Electron/its launching terminal during development) in System Settings > Privacy & Security > Accessibility.") }
 }
 
+func processLaunchTimeMs(_ pid: pid_t) -> Double? {
+    // AppKit may omit launchDate for apps started directly from an executable.
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_start_tvsec > 0 else { return nil }
+    return Double(info.pbi_start_tvsec) * 1000 + Double(info.pbi_start_tvusec) / 1000
+}
+
 @MainActor final class AppSession {
     var pinnedApp: NSRunningApplication?
-    var launchDate: Date?
+    var launchTimeMs: Double?
     var windows: [(String, AXUIElement)] = []
     var nextWindow = 1
     var revision = 0
@@ -82,7 +98,7 @@ func requireAX() throws {
     var staticFingerprints: [[String]] = []
     var panelSheets: [AXUIElement?] = []
     var manualAXRequested = false
-    var backgroundKeyboardEligible = false
+    var directKeyboardEligible = false
     var fingerprints: [[String]] = []
     var elementWindows: [AXUIElement?] = []
     var elementBounds: [CGRect?] = []
@@ -90,13 +106,39 @@ func requireAX() throws {
     var observedWindow: AXUIElement?
     var observedBounds: CGRect?
     var observedWindowID: String?
+    var observedCGWindowID: CGWindowID?
     let pasteboard: () -> NSPasteboard
     init(pasteboard: @escaping () -> NSPasteboard = { .general }) { self.pasteboard = pasteboard }
     let identities = ElementIdentityRegistry()
+    private lazy var virtualCursor = VirtualCursorWindow()
+    private let syntheticFocus = TurnSyntheticFocusController()
+    private var targetTakenOver = false
+    private var selectedWindowId: String?
+    private var preview: WindowPreviewStreamer?
+    private var previewClosing: Task<Void, Never>?
+    private var electronDragMonitor: TakeoverMonitor?
+
+    func endTurn(immediately: Bool = false) {
+        finishElectronDrag()
+        syntheticFocus.deactivate()
+        targetTakenOver = false
+        if immediately { virtualCursor.hide() }
+        else { virtualCursor.fadeOut() }
+    }
+
+    func closePreview() {
+        guard let preview else { return }
+        self.preview = nil
+        previewClosing = preview.close()
+    }
+
+    func waitForPreviewToClose() async {
+        await previewClosing?.value
+    }
 
     func invalidate() {
         retainedForBatch = false
-        backgroundKeyboardEligible = false
+        directKeyboardEligible = false
         panelSheets.removeAll()
         staticFingerprints.removeAll()
         elements.removeAll()
@@ -107,114 +149,153 @@ func requireAX() throws {
         observedWindow = nil
         observedBounds = nil
         observedWindowID = nil
+        observedCGWindowID = nil
     }
     func app() throws -> NSRunningApplication {
-        guard let app = pinnedApp else { throw failure("TARGET_CHANGED", "No target process is bound.") }
-        guard !app.isTerminated else { invalidate(); throw failure("TARGET_CHANGED", "The pinned target process terminated. Bind it again.") }
-        guard let live = NSRunningApplication(processIdentifier: app.processIdentifier) else { invalidate(); throw failure("TARGET_CHANGED", "The target process is no longer registered. Bind it again.") }
-        guard live.bundleIdentifier == app.bundleIdentifier else { invalidate(); throw failure("TARGET_CHANGED", "The target bundle identity changed. Bind it again.") }
-        guard live.launchDate == launchDate else {
+        guard let app = pinnedApp else { throw failure("PROCESS_CHANGED", "No target process is bound.") }
+        guard !app.isTerminated else { invalidate(); throw failure("PROCESS_CHANGED", "The pinned target process terminated. Bind it again.") }
+        guard let live = NSRunningApplication(processIdentifier: app.processIdentifier), !live.isTerminated else { invalidate(); throw failure("PROCESS_CHANGED", "The target process is no longer registered. Bind it again.") }
+        guard live.bundleIdentifier == app.bundleIdentifier else { invalidate(); throw failure("PROCESS_CHANGED", "The target bundle identity changed. Bind it again.") }
+        guard let launchTimeMs, processLaunchTimeMs(live.processIdentifier) == launchTimeMs else {
             invalidate()
-            throw failure("TARGET_CHANGED", "Target launch identity changed. Bind it again.")
+            throw failure("PROCESS_CHANGED", "Target launch identity changed. Bind it again.")
         }
         return live
     }
-    func bind(_ target: String) throws -> [String: Any] {
-        guard pinnedApp == nil, !target.isEmpty, target.utf16.count <= 1024 else { throw failure("INVALID_INPUT", "Invalid app binding.") }
-        let matches = NSWorkspace.shared.runningApplications.filter { app in
-            guard !app.isTerminated, app.bundleIdentifier != nil else { return false }
-            return app.bundleIdentifier == target || app.bundleURL?.standardizedFileURL.path == target || app.localizedName?.caseInsensitiveCompare(target) == .orderedSame
-        }
-        let candidates = matches.count == 1 ? matches : matches.filter { $0.activationPolicy == .regular }
-        guard candidates.count == 1, let selected = candidates.first else { throw failure("TARGET_CHANGED", "App must already be running and uniquely identified. Use list_apps and its bundleId.") }
-        return try pin(selected)
-    }
-    func pin(_ selected: NSRunningApplication) throws -> [String: Any] {
-        try requireAX()
-        pinnedApp = selected; launchDate = selected.launchDate
-        return ["protocol": protocolVersion, "bundleId": selected.bundleIdentifier!, "name": boundedText(selected.localizedName ?? "", limit: 200), "processId": selected.processIdentifier, "windows": [] as [[String: Any]]]
-    }
-    static var applicationRoots: [URL] {
-        [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
-         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
-    }
-    static func standardApp(_ url: URL) -> Bool {
-        let path = url.resolvingSymlinksInPath().standardizedFileURL
-        return path.pathExtension == "app" && applicationRoots.contains { path.path.hasPrefix($0.path + "/") }
-    }
-    static func installedApps() -> [URL] {
-        var apps: [URL] = []
-        for root in applicationRoots {
-            let directories = [root, root.appendingPathComponent("Utilities")]
-            for directory in directories {
-                let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
-                apps += urls.filter(standardApp)
+    func bind(_ target: String, expectedProcessId: pid_t? = nil) throws -> [String: Any] {
+        guard pinnedApp == nil else { throw failure("INVALID_INPUT", "Application is already bound.") }
+        if let expectedProcessId {
+            let expectedURL = AppResolver.canonical(URL(fileURLWithPath: target))
+            guard let selected = NSRunningApplication(processIdentifier: expectedProcessId),
+                  !selected.isTerminated, let url = selected.bundleURL,
+                  AppResolver.canonical(url).path == expectedURL.path else {
+                throw failure("PROCESS_CHANGED", "The launched process has not registered the approved application.")
             }
+            return try pin(selected)
         }
-        return apps
+        let candidate = try AppResolver.resolve(target)
+        if let process = candidate.process { return try pin(process, name: candidate.name) }
+        return candidate.launchTarget
     }
-    static func resolveLaunch(_ name: String) throws -> (URL, String, String) {
-        guard !name.isEmpty, !name.contains("\0"), !name.contains("://"), !name.split(separator: "/").contains("..") else {
-            throw failure("INVALID_INPUT", "Expected an application name, bundle identifier or standard .app path.")
-        }
-        let url: URL?
-        if name.hasPrefix("/") { url = URL(fileURLWithPath: name) }
-        else if let resolved = NSWorkspace.shared.urlForApplication(withBundleIdentifier: name) { url = resolved }
-        else {
-            let matches = installedApps().filter { $0.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(name) == .orderedSame }
-            url = matches.count == 1 ? matches[0] : nil
-        }
-        guard let url, standardApp(url), let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
-              let executable = bundle.executableURL?.resolvingSymlinksInPath(), executable.path.hasPrefix(url.resolvingSymlinksInPath().path + "/") else {
-            throw failure("INVALID_INPUT", "Launch requires a unique .app in a standard Applications directory.")
-        }
-        return (url.resolvingSymlinksInPath(), id, url.deletingPathExtension().lastPathComponent)
-    }
-    static func listApps(includeLaunchable: Bool) -> [[String: Any]] {
-        let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.bundleIdentifier != nil && $0.activationPolicy == .regular }
-        var entries = running.map { app -> [String: Any] in
-            var entry: [String: Any] = ["bundleId": app.bundleIdentifier!, "name": boundedText(app.localizedName ?? "", limit: 200),
-                "isRunning": true, "processId": app.processIdentifier]
-            if let path = app.bundleURL?.path { entry["appPath"] = path }
-            return entry
-        }
-        if includeLaunchable {
-            let paths = Set(running.compactMap { $0.bundleURL?.path })
-            for url in installedApps() where !paths.contains(url.path) {
-                if let bundle = Bundle(url: url), let id = bundle.bundleIdentifier {
-                    entries.append(["bundleId": id, "name": url.deletingPathExtension().lastPathComponent, "isRunning": false, "appPath": url.path])
-                }
-            }
-        }
-        return Array(entries.sorted {
-            if ($0["isRunning"] as? Bool) != ($1["isRunning"] as? Bool) { return $0["isRunning"] as? Bool == true }
-            return ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "")
-        }.prefix(500))
-    }
-    func launch(_ input: [String: Any]) async throws -> [String: Any] {
+    func pin(_ selected: NSRunningApplication, name: String? = nil, expectedLaunchTimeMs: Double? = nil) throws -> [String: Any] {
         try requireAX()
-        let (url, id, _) = try Self.resolveLaunch(input["app"] as? String ?? "")
-        guard input["bundleId"] as? String == id, pinnedApp == nil else { throw failure("TARGET_CHANGED", "Approved application changed.") }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = input["activate"] as? Bool == true
-        config.addsToRecentItems = false
-        config.arguments = []; config.environment = [:]
-        let selected = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-        guard selected.bundleIdentifier == id, selected.bundleURL?.resolvingSymlinksInPath() == url else { throw failure("TARGET_CHANGED", "Launched application changed.") }
-        let result = try pin(selected)
-        let end = ProcessInfo.processInfo.systemUptime + Double(integer(input["waitMs"]) ?? 10000) / 1000
-        while ProcessInfo.processInfo.systemUptime < end {
-            if let windows = try? listWindows(), !windows.isEmpty { break }
-            try await Task.sleep(nanoseconds: 50_000_000)
+        guard !selected.isTerminated, let bundleID = selected.bundleIdentifier, let launched = processLaunchTimeMs(selected.processIdentifier),
+              expectedLaunchTimeMs == nil || launched == expectedLaunchTimeMs else {
+            throw failure("PROCESS_CHANGED", "Cannot verify the target process launch time.")
         }
+        pinnedApp = selected; launchTimeMs = launched
+        return ["protocol": protocolVersion, "bundleId": bundleID, "name": boundedText(name ?? selected.localizedName ?? bundleID, limit: 200),
+                "processId": selected.processIdentifier, "launchTimeMs": launched, "windows": [] as [[String: Any]]]
+    }
+    func resumeBinding(_ input: [String: Any]) throws -> [String: Any] {
+        guard let pid = integer(input["processId"]).flatMap(pid_t.init(exactly:)), pid > 0,
+              let bundleId = input["bundleId"] as? String, let launchTimeMs = number(input["launchTimeMs"]),
+              let lastWindowId = integer(input["lastWindowId"]), let lastRevision = integer(input["revision"]) else {
+            throw failure("INVALID_INPUT", "Missing bound application identity.")
+        }
+        let replacing = pinnedApp == nil
+        let live = replacing ? NSRunningApplication(processIdentifier: pid) : try app()
+        guard let live, !live.isTerminated, let launched = processLaunchTimeMs(pid),
+              live.processIdentifier == pid, live.bundleIdentifier == bundleId, launched == launchTimeMs else {
+            throw failure("PROCESS_CHANGED", "The original application process changed while the screen was locked.")
+        }
+        if replacing {
+            _ = try pin(live, expectedLaunchTimeMs: launched)
+            // Never let an old window ID name a different window after a helper restart.
+            nextWindow = lastWindowId + 1
+            revision = lastRevision
+        }
+        invalidate()
+        let listed = try listWindows()
+        var selected: String?
+        if replacing {
+            if let windowNumber = integer(input["windowNumber"]).flatMap(CGWindowID.init(exactly:)),
+               let frame = cgWindowFrame(of: windowNumber, ownedBy: pid) {
+                let matches = windows.filter { rect($0.1).map { sameRect($0, frame) } == true }
+                if matches.count == 1 { selected = matches.first?.0 }
+            }
+        } else if let windowId = input["windowId"] as? String,
+                  listed.contains(where: { $0["id"] as? String == windowId }) {
+            selected = windowId
+        }
+        var result: [String: Any] = ["processId": live.processIdentifier, "bundleId": bundleId,
+                                     "launchTimeMs": launched, "windows": listed]
+        if let selected { result["windowId"] = selected }
         return result
     }
+    private func openApplication(_ url: URL, activate: Bool = false) async throws -> NSRunningApplication {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = activate
+        config.addsToRecentItems = false
+        return try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+    }
+
+    func launch(_ input: [String: Any]) async throws -> [String: Any] {
+        try requireAX()
+        guard let path = input["app"] as? String, path.hasPrefix("/") else {
+            throw failure("INVALID_INPUT", "Launch requires a resolved app path.")
+        }
+        let url = URL(fileURLWithPath: path)
+        guard pinnedApp == nil, let bundle = AppResolver.launchableBundle(url),
+              let id = bundle.bundleIdentifier, input["bundleId"] as? String == id else {
+            throw failure("PROCESS_CHANGED", "Approved application changed.")
+        }
+        let selected = try await openApplication(bundle.bundleURL, activate: input["activate"] as? Bool == true)
+        guard selected.bundleIdentifier == id,
+              selected.bundleURL.map({ AppResolver.canonical($0).path }) == bundle.bundleURL.path else {
+            throw failure("PROCESS_CHANGED", "Launched application changed.")
+        }
+        let result = try pin(selected)
+        _ = try await waitForWindows(milliseconds: integer(input["waitMs"]) ?? 10000, waitingForAX: true)
+        return result
+    }
+
+    func reopenWindows() async throws -> [[String: Any]] {
+        let existing = try listWindows()
+        guard existing.isEmpty else { return existing }
+        let target = try app()
+        guard target.activationPolicy == .regular, let url = target.bundleURL,
+              let bundle = AppResolver.launchableBundle(url), bundle.bundleIdentifier == target.bundleIdentifier else { return existing }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2.5
+        let reopened: NSRunningApplication
+        do { reopened = try await openApplication(bundle.bundleURL) }
+        catch {
+            // Some apps do not handle reopen. Keep the binding and offer its menu bar.
+            return try listWindows()
+        }
+        guard reopened.processIdentifier == target.processIdentifier else {
+            throw failure("PROCESS_CHANGED", "The application process changed during background reopen.")
+        }
+        let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+        return try await waitForWindows(milliseconds: Int(remaining * 1000))
+    }
+
+    private func waitForWindows(milliseconds: Int, waitingForAX: Bool = false) async throws -> [[String: Any]] {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(milliseconds) / 1000
+        while true {
+            let listed: [[String: Any]]
+            do { listed = try listWindows() }
+            catch let error as BridgeFailure where waitingForAX && error.code == "NATIVE_ERROR" { listed = [] }
+            if !listed.isEmpty || ProcessInfo.processInfo.systemUptime >= deadline { return listed }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     func listWindows() throws -> [[String: Any]] {
         try requireAX()
         let pid = try app().processIdentifier
         let root = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(root, 0.5)
-        guard let live = attribute(root, kAXWindowsAttribute) as? [AXUIElement] else { throw failure("NATIVE_ERROR", "Application did not expose its AX windows.") }
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(root, kAXWindowsAttribute as CFString, &value)
+        _ = try app()
+        if status == .noValue || status == .attributeUnsupported {
+            windows = []
+            return []
+        }
+        guard status == .success, let live = value as? [AXUIElement] else {
+            throw failure("NATIVE_ERROR", "Application did not expose its AX windows.")
+        }
         guard live.count <= 100 else { throw failure("UNSUPPORTED", "Too many application windows.") }
         var current: [(String, AXUIElement)] = []
         for element in live {
@@ -233,19 +314,107 @@ func requireAX() throws {
     }
     func window(_ id: String) throws -> AXUIElement {
         _ = try listWindows()
-        guard let selected = windows.first(where: { $0.0 == id })?.1 else { throw failure("TARGET_CHANGED", "Selected window closed. Read get_state and choose a current window.") }
+        guard let selected = windows.first(where: { $0.0 == id })?.1 else { throw failure("WINDOW_CHANGED", "Selected window closed. Read get_state and choose a current window.") }
         return selected
+    }
+    func setTargetWindow(_ input: [String: Any]) async throws -> [String: Any] {
+        guard let enabled = input["enabled"] as? NSNumber, CFGetTypeID(enabled) == CFBooleanGetTypeID(),
+              input["windowId"] == nil || input["windowId"] is String else {
+            throw failure("INVALID_INPUT", "set_target_window requires enabled and an optional windowId.")
+        }
+        guard enabled.boolValue else {
+            selectedWindowId = nil
+            endTurn(immediately: true)
+            invalidate()
+            return ["ok": true]
+        }
+        let pid = try app().processIdentifier
+        let id = input["windowId"] as? String
+        let window = windows.first(where: { $0.0 == id })?.1
+        let next = window == nil ? nil : id
+        if next != selectedWindowId {
+            syntheticFocus.deactivate()
+            virtualCursor.hide()
+        }
+        selectedWindowId = next
+        var result: [String: Any] = ["ok": true]
+        result["background"] = NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+        if let window, let bounds = rect(window), let windowNumber = publicCGWindowID(pid: pid, bounds: bounds) {
+            result["windowNumber"] = windowNumber
+        }
+        return result
+    }
+    func setPreview(_ input: [String: Any]) async throws -> [String: Any] {
+        guard let enabled = input["enabled"] as? NSNumber, CFGetTypeID(enabled) == CFBooleanGetTypeID() else {
+            throw failure("INVALID_INPUT", "set_preview requires enabled.")
+        }
+        closePreview()
+        await waitForPreviewToClose()
+        guard enabled.boolValue else { return ["open": false] }
+        guard let streamID = integer(input["streamId"]), streamID > 0,
+              let pid = integer(input["processId"]).flatMap(pid_t.init(exactly:)), pid > 0,
+              let launched = number(input["launchTimeMs"]),
+              let windowID = integer(input["windowNumber"]).flatMap(CGWindowID.init(exactly:)), windowID > 0 else {
+            throw failure("INVALID_INPUT", "预览目标标识无效")
+        }
+        guard processLaunchTimeMs(pid) == launched, let bounds = cgWindowFrame(of: windowID, ownedBy: pid) else {
+            throw failure("WINDOW_CHANGED", "要预览的窗口已关闭")
+        }
+        guard CGPreflightScreenCaptureAccess() else {
+            throw failure("PERMISSION_REQUIRED", "请在系统设置中授予 Hanekawa 屏幕录制权限")
+        }
+        let root = AXUIElementCreateApplication(pid)
+        let windows = attribute(root, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let matches = windows.filter {
+            stringAttribute($0, kAXRoleAttribute) == kAXWindowRole && rect($0).map { sameRect($0, bounds) } == true
+        }
+        guard matches.count == 1, let target = matches.first, processLaunchTimeMs(pid) == launched else {
+            throw failure("WINDOW_CHANGED", "无法唯一识别要预览的窗口")
+        }
+        let streamer = WindowPreviewStreamer(target: target, bounds: bounds, pid: pid, windowID: windowID,
+            streamID: streamID, executing: input["executing"] as? Bool == true, onClose: { [weak self] message in
+                self?.closePreview()
+                writeJSONLine(["event": "preview_closed", "streamId": streamID, "message": message])
+            })
+        preview = streamer
+        await streamer.open()
+        return ["open": preview === streamer]
+    }
+
+    func updatePreviewActivity(_ input: [String: Any]) throws -> [String: Any] {
+        guard let executing = input["executing"] as? NSNumber, CFGetTypeID(executing) == CFBooleanGetTypeID() else {
+            throw failure("INVALID_INPUT", "preview_activity requires executing.")
+        }
+        preview?.setExecuting(executing.boolValue)
+        return ["ok": true]
+    }
+
+    private func showPointer(in window: AXUIElement, bounds: CGRect, point: CGPoint,
+                             cue: CursorCue, windowID: CGWindowID? = nil) {
+        if let id = selectedWindowId, let selected = windows.first(where: { $0.0 == id })?.1, CFEqual(selected, window) {
+            emitWindowCursor(windowID: id, bounds: bounds, point: point, cue: cue)
+        }
+        guard let app = pinnedApp, let id = windowID ?? cgWindowID(for: window, pid: app.processIdentifier, bounds: bounds) else { return }
+        virtualCursor.present(at: point, in: window, ownedBy: app.processIdentifier, windowID: id, bounds: bounds, cue: cue)
+    }
+
+    private func showElement(_ element: AXUIElement, cue: CursorCue) {
+        guard let window = ownerWindow(element), let bounds = rect(window),
+              let frame = rect(element)?.intersection(bounds), !frame.isEmpty else { return }
+        let cachedID = observedWindow.map { CFEqual($0, window) } == true ? observedCGWindowID : nil
+        showPointer(in: window, bounds: bounds, point: CGPoint(x: frame.midX, y: frame.midY), cue: cue, windowID: cachedID)
     }
     func checkedSnapshot(_ input: [String: Any]) throws -> (AXUIElement?, CGRect?, AXUIElement?) {
         try requireAX()
         _ = try app()
+        guard !targetTakenOver else { throw failure("USER_TAKEOVER", "The user activated the target application.") }
         guard integer(input["revision"]) == revision, let scope = observedScope else { throw failure("STALE_SNAPSHOT", "Read fresh state before acting.") }
         var current: AXUIElement?
         var bounds: CGRect?
         if scope == "window" {
             guard let old = observedWindow, let priorBounds = observedBounds, let id = observedWindowID else { throw failure("STALE_SNAPSHOT", "Read a window snapshot before acting.") }
             let live = try window(id)
-            guard CFEqual(live, old), let liveBounds = rect(live), sameRect(priorBounds, liveBounds) else { throw failure("TARGET_CHANGED", "Window moved, resized or changed. Observe again.") }
+            guard CFEqual(live, old), let liveBounds = rect(live), sameRect(priorBounds, liveBounds) else { throw failure("WINDOW_CHANGED", "Window moved, resized or changed. Observe again.") }
             current = live; bounds = liveBounds
         }
         var element: AXUIElement?
@@ -255,26 +424,78 @@ func requireAX() throws {
             let liveNode = try NodeAttributes(element!)
             let batch = retainedForBatch || input["keepSnapshot"] as? Bool == true
             if batch {
-                guard staticFingerprints[i] == liveNode.staticFingerprint else { throw failure("TARGET_CHANGED", "AX element identity changed during batch.") }
+                guard staticFingerprints[i] == liveNode.staticFingerprint else { throw failure("WINDOW_CHANGED", "AX element identity changed during batch.") }
             } else if fingerprints[i] != liveNode.contentFingerprint {
                 throw failure("STALE_SNAPSHOT", "AX element content changed since observation. Read fresh state.")
             }
             let owner = ownerWindow(element!)
             if let sheet = panelSheets[i] {
-                guard let current, isAttached(sheet, to: current), isAttached(element!, to: sheet) else { throw failure("TARGET_CHANGED", "Panel detached from selected window.") }
+                guard let current, isAttached(sheet, to: current), isAttached(element!, to: sheet) else { throw failure("WINDOW_CHANGED", "Panel detached from selected window.") }
             }
-            if panelSheets[i] == nil, let current, let owner, !CFEqual(current, owner) { throw failure("TARGET_CHANGED", "Element belongs to a different window.") }
+            if panelSheets[i] == nil, let current, let owner, !CFEqual(current, owner) { throw failure("WINDOW_CHANGED", "Element belongs to a different window.") }
             if let prior = elementWindows[i] {
-                guard let owner, CFEqual(prior, owner), let before = elementBounds[i], let now = rect(owner), sameRect(before, now) else { throw failure("TARGET_CHANGED", "Element window changed. Observe again.") }
-            } else if owner != nil { throw failure("TARGET_CHANGED", "Element acquired a different window. Observe again.") }
+                guard let owner, CFEqual(prior, owner), let before = elementBounds[i], let now = rect(owner), sameRect(before, now) else { throw failure("WINDOW_CHANGED", "Element window changed. Observe again.") }
+            } else if owner != nil { throw failure("WINDOW_CHANGED", "Element acquired a different window. Observe again.") }
             var pid: pid_t = 0
             guard !hasSecureAncestor(element!), AXUIElementGetPid(element!, &pid) == .success, (pid == (try app()).processIdentifier || (panelSheets[i] != nil && panelService(pid))),
-                  !stringAttribute(element!, kAXRoleAttribute).isEmpty else { throw failure("TARGET_CHANGED", "Element is secure, missing or no longer owned by this app.") }
+                  !stringAttribute(element!, kAXRoleAttribute).isEmpty else { throw failure("WINDOW_CHANGED", "Element is secure, missing or no longer owned by this app.") }
             guard (attribute(element!, kAXEnabledAttribute) as? Bool) != false else { throw failure("UNSUPPORTED", "Element is disabled.") }
         }
         return (current, bounds, element)
     }
+    func electronDragViewport(_ input: [String: Any]) throws -> [String: Any] {
+        let (window, bounds, _) = try checkedSnapshot(input)
+        guard let window, let bounds, stringAttribute(window, kAXRoleAttribute) == kAXWindowRole else {
+            throw failure("UNSUPPORTED", "Background Electron drag requires a window snapshot.")
+        }
+        let title = stringAttribute(window, kAXTitleAttribute)
+        var pending = attribute(window, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        var viewports: [CGRect] = []
+        var visited = 0
+        while let child = pending.popLast(), visited < 96 {
+            visited += 1
+            let role = stringAttribute(child, kAXRoleAttribute)
+            if role == kAXSheetRole { throw failure("UNSUPPORTED", "Close the window's sheet before doing a background drag.") }
+            if role == "AXWebArea", let frame = rect(child) {
+                let visible = bounds.intersection(frame)
+                if !visible.isEmpty { viewports.append(visible) }
+                continue
+            }
+            pending.append(contentsOf: attribute(child, kAXChildrenAttribute) as? [AXUIElement] ?? [])
+        }
+        guard pending.isEmpty, viewports.count == 1, let viewport = viewports.first else {
+            throw failure("UNSUPPORTED", "Background Electron drag requires one unambiguous Chromium content area.")
+        }
+        return ["title": title, "window": jsonRect(bounds), "viewport": jsonRect(viewport)]
+    }
+    func beginElectronDrag(_ input: [String: Any]) throws {
+        let (window, bounds, _) = try checkedSnapshot(input)
+        guard let window, let bounds, let x = number(input["fromX"]), let y = number(input["fromY"]),
+              let endX = number(input["toX"]), let endY = number(input["toY"]),
+              let duration = integer(input["durationMs"]), (100...10000).contains(duration) else {
+            throw failure("INVALID_INPUT", "Missing drag points or duration.")
+        }
+        let from = CGPoint(x: bounds.minX + x, y: bounds.minY + y)
+        let to = CGPoint(x: bounds.minX + endX, y: bounds.minY + endY)
+        guard bounds.contains(from), bounds.contains(to) else { throw failure("INVALID_INPUT", "Drag points are outside the window.") }
+        electronDragMonitor = TakeoverMonitor(pid: try app().processIdentifier, onTakeover: { [weak self] in
+            MainActor.assumeIsolated {
+                self?.virtualCursor.hide()
+                writeJSONLine(["event": "electron_drag_takeover"])
+            }
+        })
+        showPointer(in: window, bounds: bounds, point: from, cue: .drag(to, Double(duration) / 1000), windowID: observedCGWindowID)
+    }
+
+    func finishElectronDrag() {
+        guard let monitor = electronDragMonitor else { return }
+        monitor.stop()
+        electronDragMonitor = nil
+    }
     func act(_ method: String, _ input: [String: Any]) async throws -> [String: Any] {
+        // Compare durations, never uptime across the host/helper processes.
+        let startBy = integer(input["startWithinMs"]).map { ProcessInfo.processInfo.systemUptime + Double($0) / 1000 }
+        let pointer = ["click_at", "drag", "scroll", "move"].contains(method)
         var performed = false
         defer { if !performed || input["keepSnapshot"] as? Bool != true { invalidate() } }
         let (window, bounds, element) = try checkedSnapshot(input)
@@ -282,13 +503,22 @@ func requireAX() throws {
         // The short observation timeout must not become the action timeout.
         if let element { AXUIElementSetMessagingTimeout(element, 1.0) }
         let monitor = TakeoverMonitor(pid: try app().processIdentifier)
-        defer { monitor.stop(); holdLedger.releaseAllSynchronously() }
+        defer {
+            monitor.stop()
+            holdLedger.releaseAllSynchronously()
+            if monitor.hasTakenOver || targetTakenOver {
+                syntheticFocus.deactivate()
+                virtualCursor.hide()
+            }
+        }
         var status: AXError
+        var delivery: ActionDelivery = .axSemantic
         switch method {
         case "click", "perform_action":
             guard let element else { throw failure("INVALID_INPUT", "An element ref is required.") }
             let action = method == "click" ? kAXPressAction : input["action"] as? String ?? ""
             guard actionNames(element).contains(action) else { throw failure("UNSUPPORTED", "Element does not expose the requested AX action. Read its actions list.") }
+            showElement(element, cue: .click)
             status = AXUIElementPerformAction(element, action as CFString)
         case "focus", "select_text":
             guard let element else { throw failure("INVALID_INPUT", "An element ref is required.") }
@@ -297,23 +527,28 @@ func requireAX() throws {
             guard AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success, settable.boolValue else {
                 throw failure("UNSUPPORTED", "Requested AX attribute is not writable. No keyboard fallback was attempted.")
             }
-            if method == "focus" { status = AXUIElementSetAttributeValue(element, name as CFString, kCFBooleanTrue) }
+            if method == "focus" {
+                showElement(element, cue: .move)
+                status = AXUIElementSetAttributeValue(element, name as CFString, kCFBooleanTrue)
+            }
             else {
                 guard let selection = input["selection"] as? [String: Any],
                       let raw = attribute(element, kAXValueAttribute), CFGetTypeID(raw) == CFStringGetTypeID() else { throw failure("UNSUPPORTED", "Element does not expose a text value.") }
                 var range = try textSelection(String(describing: raw), selection)
                 guard let value = AXValueCreate(.cfRange, &range) else { throw failure("NATIVE_ERROR", "Cannot encode AX text selection.") }
+                showElement(element, cue: .typing)
                 status = AXUIElementSetAttributeValue(element, name as CFString, value)
             }
         case "set_value":
             guard let element, let value = input["value"] as? String, value.utf16.count <= 4096 else { throw failure("INVALID_INPUT", "Invalid set_value input.") }
             var settable: DarwinBoolean = false
             guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue else { throw failure("UNSUPPORTED", "AXValue is not writable.") }
+            showElement(element, cue: .typing)
             status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
             if status == .success, input["confirm"] as? Bool == true, actionNames(element).contains("AXConfirm") {
                 status = AXUIElementPerformAction(element, "AXConfirm" as CFString)
             }
-        case "click_at", "press_key", "type_text", "scroll", "paste", "drag":
+        case "click_at", "press_key", "type_text", "scroll", "paste", "drag", "move":
             guard let window, let bounds else { throw failure("UNSUPPORTED", "Physical input requires a window snapshot; read get_state with window scope first.") }
             let keyboard = ["press_key", "type_text", "paste"].contains(method)
             let appRoot = AXUIElementCreateApplication(try app().processIdentifier)
@@ -328,22 +563,36 @@ func requireAX() throws {
                 guard keyboard else { throw failure("UNSUPPORTED", "Top-level text editors support keyboard input only; select a real window for pointer input.") }
                 guard let focused = focusedElement(), CFEqual(focused, window),
                       element == nil || CFEqual(element!, window) else {
-                    throw failure("TARGET_CHANGED", "The selected top-level editor is not the keyboard focus. Observe again.")
+                    throw failure("WINDOW_CHANGED", "The selected top-level editor is not the keyboard focus. Observe again.")
                 }
             } else if stringAttribute(window, kAXRoleAttribute) != kAXWindowRole {
                 throw failure("UNSUPPORTED", "This AX top-level surface does not support physical input.")
             }
             // Validate all payloads before any foreground/focus side effect.
+            let forceForeground = input["foreground"] as? Bool == true
+            let requireBackground = input["backgroundOnly"] as? Bool == true
+            if forceForeground && requireBackground {
+                throw failure("INVALID_INPUT", "foreground and backgroundOnly cannot both be true.")
+            }
             let key = method == "press_key" ? try parseKey(input["key"] as? String ?? "") : nil
             let text = input["text"] as? String ?? ""
             if method == "type_text" && (text.isEmpty || text.utf16.count > 4096) { throw failure("INVALID_INPUT", "Invalid text.") }
+            let pasteFormat = input["format"] as? String ?? "text"
+            if method == "paste" && (text.isEmpty || text.utf16.count > 65536 || !["text", "md", "html"].contains(pasteFormat)) {
+                throw failure("INVALID_INPUT", "Invalid paste text or format.")
+            }
             var point = CGPoint(x: bounds.midX, y: bounds.midY)
             if method == "click_at" {
                 guard let x = number(input["x"]), let y = number(input["y"]), x >= 0, y >= 0, x < bounds.width, y < bounds.height,
                       ["left", "right", "middle"].contains(input["button"] as? String ?? ""), let count = integer(input["clickCount"]), (1...3).contains(count) else { throw failure("INVALID_INPUT", "Point must be within the observed window in window-local points.") }
                 point = CGPoint(x: bounds.minX + x, y: bounds.minY + y)
             }
-            if method == "scroll", !["up", "down", "left", "right"].contains(input["direction"] as? String ?? "") { throw failure("INVALID_INPUT", "Invalid scroll direction.") }
+            if method == "scroll" {
+                guard ["up", "down", "left", "right"].contains(input["direction"] as? String ?? ""),
+                      input["amount"] == nil || integer(input["amount"]).map({ (1...2000).contains($0) }) == true else {
+                    throw failure("INVALID_INPUT", "Invalid scroll direction or amount.")
+                }
+            }
             func localPoint(_ x: String, _ y: String) throws -> CGPoint {
                 guard let dx = number(input[x]), let dy = number(input[y]), dx >= 0, dy >= 0, dx < bounds.width, dy < bounds.height else {
                     throw failure("INVALID_INPUT", "Point is outside the selected window.")
@@ -360,8 +609,21 @@ func requireAX() throws {
                 guard hypot(point.x - destination.x, point.y - destination.y) >= 2 else { throw failure("INVALID_INPUT", "Drag distance must be at least two points.") }
             }
             if method == "scroll", input["x"] != nil || input["y"] != nil { point = try localPoint("x", "y") }
-            if method == "scroll", let element, let viewport = rect(element) {
-                let direction = input["direction"] as? String ?? ""
+            if method == "move" {
+                if let element {
+                    guard input["x"] == nil, input["y"] == nil else { throw failure("INVALID_INPUT", "Provide either a ref or both x and y.") }
+                    guard let visible = rect(element).map(bounds.intersection), !visible.isEmpty else {
+                        throw failure("WINDOW_CHANGED", "Hover target has no visible bounds.")
+                    }
+                    point = CGPoint(x: visible.midX, y: visible.midY)
+                } else {
+                    point = try localPoint("x", "y")
+                }
+            }
+            let scrollDirection = input["direction"] as? String ?? ""
+            let scrollCue: CursorCue = .scroll(["up": "↑", "down": "↓", "left": "←", "right": "→"][scrollDirection] ?? "")
+            if method == "scroll", !forceForeground, let element, let viewport = rect(element) {
+                let direction = scrollDirection
                 let vertical = direction == "up" || direction == "down"
                 let name = vertical ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
                 if let bar = attribute(element, name), CFGetTypeID(bar) == AXUIElementGetTypeID() {
@@ -376,32 +638,100 @@ func requireAX() throws {
                         let points = number(input["pages"]).map { $0 * extent * 0.85 } ?? Double(integer(input["amount"]) ?? 400)
                         let delta = points / extent * knob / (1 - knob)
                         let value = max(0, min(1, current + (direction == "up" || direction == "left" ? -delta : delta)))
+                        showElement(element, cue: scrollCue)
                         status = AXUIElementSetAttributeValue(scrollbar, kAXValueAttribute as CFString, NSNumber(value: value))
                         break
                     }
                 }
             }
             let target = try app()
-            let menuFlags: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate]
-            let background = keyboard && method != "paste" && backgroundKeyboardEligible && !topLevelEditor
-                && input["foreground"] as? Bool != true && (key?.1 ?? []).intersection(menuFlags).isEmpty
-                && attribute(appRoot, kAXFocusedWindowAttribute).map { CFEqual($0, window) } == true
-                && focusedElement().map { current in !hasSecureAncestor(current) && (element.map { CFEqual($0, current) } ?? true) } == true
-            if input["backgroundOnly"] as? Bool == true && !background {
-                throw failure("UNSUPPORTED", "This target cannot accept background keyboard input. Use a supported AX action or explicitly allow foreground keyboard input.")
-            }
-            if let element {
-                if method == "scroll" {
-                    guard let b = rect(element), bounds.intersects(b) else { throw failure("TARGET_CHANGED", "Scroll target has no visible bounds.") }
-                    point = CGPoint(x: b.intersection(bounds).midX, y: b.intersection(bounds).midY)
-                } else if keyboard && !topLevelEditor && !background {
-                    let focused = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                    guard focused == .success else { throw failure("UNSUPPORTED", "Cannot focus this AX element.", "unknown") }
+            if let (code, flags) = key, isBackgroundBlockedShortcut(code: code, flags: flags) {
+                let reserved = (flags.contains(.maskCommand) && [48, 49].contains(code))
+                    || (flags.contains(.maskControl) && [123, 124, 125, 126].contains(code))
+                if reserved || !forceForeground {
+                    throw failure("UNSUPPORTED", "System or app-lifecycle shortcut is unavailable on this input route.")
                 }
             }
-            // Bring exactly this window forward. Never send global input to a
-            // different foreground application after user takeover.
-            if !topLevelEditor && !background {
+            let targetWindowID: CGWindowID? = !topLevelEditor
+                ? (observedCGWindowID ?? cgWindowID(for: window, pid: target.processIdentifier, bounds: bounds))
+                : nil
+            enum InputRoute { case foreground, backgroundDirect, backgroundPointer, backgroundSyntheticFocus }
+            let route: InputRoute
+            if forceForeground {
+                route = .foreground
+                monitor.beginForeground()
+                syntheticFocus.deactivate()
+            } else if method == "paste" {
+                guard targetWindowID != nil else {
+                    throw failure("UNSUPPORTED", "Background paste requires a resolvable window. Use type_text or set_value, or explicitly request foreground paste.")
+                }
+                route = .backgroundSyntheticFocus
+            } else if topLevelEditor {
+                throw failure("UNSUPPORTED", "A top-level editor requires foreground: true and must already be focused.")
+            } else if method == "click_at" || method == "drag" {
+                route = (DirectedEventSPI.isSupported && targetWindowID != nil) ? .backgroundSyntheticFocus : .foreground
+            } else if pointer {
+                route = (DirectedEventSPI.isSupported && targetWindowID != nil) ? .backgroundPointer : .foreground
+            } else {
+                let menuFlags: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate]
+                let canDirect = directKeyboardEligible
+                    && (key?.1 ?? []).intersection(menuFlags).isEmpty
+                    && attribute(appRoot, kAXFocusedWindowAttribute).map { CFEqual($0, window) } == true
+                    && focusedElement().map { current in !hasSecureAncestor(current) && (element.map { CFEqual($0, current) } ?? true) } == true
+                if canDirect {
+                    route = .backgroundDirect
+                } else if targetWindowID != nil {
+                    route = .backgroundSyntheticFocus
+                } else {
+                    route = .foreground
+                }
+            }
+            if !forceForeground && route == .foreground {
+                throw failure("UNSUPPORTED", "This target cannot accept background input. Use a supported AX action or explicitly allow foreground input.")
+            }
+            switch route {
+            case .foreground: delivery = .foreground
+            case .backgroundDirect, .backgroundPointer: delivery = .backgroundDirect
+            case .backgroundSyntheticFocus: delivery = .backgroundSyntheticFocus
+            }
+            if let element, method == "scroll" {
+                guard let b = rect(element), bounds.intersects(b) else { throw failure("WINDOW_CHANGED", "Scroll target has no visible bounds.") }
+                point = CGPoint(x: b.intersection(bounds).midX, y: b.intersection(bounds).midY)
+            }
+            let pointerTarget: DirectedWindowTarget? = (pointer && route != .foreground)
+                ? targetWindowID.map { resolvePointerTarget(appRoot: appRoot, appPid: target.processIdentifier, axWindow: window, baseWindowID: $0, baseBounds: bounds, screenPoint: point) }
+                : nil
+            if route == .backgroundSyntheticFocus, let targetWindowID {
+                try monitor.check()
+                let focusPID = pointerTarget?.pid ?? target.processIdentifier
+                let focusWindow = pointerTarget?.windowID ?? targetWindowID
+                try await syntheticFocus.activate(pid: focusPID, windowID: focusWindow, frame: pointerTarget?.frame ?? bounds,
+                                                  owner: target.processIdentifier, prepare: {
+                    if focusPID == target.processIdentifier, focusWindow == targetWindowID,
+                       (attribute(window, kAXMainAttribute) as? Bool) != true {
+                        _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    }
+                }, onUserActivation: { [weak self] in
+                    self?.targetTakenOver = true
+                    self?.virtualCursor.hide()
+                    writeJSONLine(["event": "synthetic_focus_takeover"])
+                })
+                try monitor.check()
+            }
+            if let element, keyboard && !topLevelEditor && route != .backgroundDirect {
+                if focusedElement().map({ CFEqual($0, element) }) != true {
+                    let focused = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    guard focused == .success else { throw failure("UNSUPPORTED", "Cannot focus this AX element.", "unknown") }
+                    if route == .backgroundSyntheticFocus {
+                        for _ in 0..<8 {
+                            if focusedElement().map({ CFEqual($0, element) }) == true { break }
+                            try await Task.sleep(nanoseconds: 15_000_000)
+                        }
+                    }
+                }
+            }
+            // Bring exactly this window forward only on the foreground route.
+            if route == .foreground && !topLevelEditor {
                 guard target.activate(options: []) else { throw failure("NATIVE_ERROR", "Cannot activate target application.", "unknown") }
                 guard AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else { throw failure("UNSUPPORTED", "Cannot raise selected window.", "unknown") }
                 for _ in 0..<20 {
@@ -409,108 +739,151 @@ func requireAX() throws {
                     try await Task.sleep(nanoseconds: 25_000_000)
                 }
             }
-            func foreground() throws {
+            func checkState() throws {
                 // A top-level rename field resizes as text arrives. Keyboard
                 // delivery follows its exact focus/identity, never coordinates.
                 try monitor.check()
-                guard background || NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier,
-                      let live = rect(window), topLevelEditor || sameRect(bounds, live) else { throw failure("USER_TAKEOVER", "User changed the foreground app/window. Input stopped.", "unknown") }
-                if topLevelEditor {
-                    guard let focused = focusedElement(), CFEqual(focused, window),
-                          let live = attribute(appRoot, kAXWindowsAttribute) as? [AXUIElement], live.contains(where: { CFEqual($0, window) }) else {
-                        throw failure("TARGET_CHANGED", "Top-level editor focus or identity changed. Input stopped.", "unknown")
+                if route == .foreground {
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier,
+                          let live = rect(window), topLevelEditor || sameRect(bounds, live) else { throw failure("USER_TAKEOVER", "User changed the foreground app/window. Input stopped.", "unknown") }
+                    if topLevelEditor {
+                        guard let focused = focusedElement(), CFEqual(focused, window),
+                              let live = attribute(appRoot, kAXWindowsAttribute) as? [AXUIElement], live.contains(where: { CFEqual($0, window) }) else {
+                            throw failure("WINDOW_CHANGED", "Top-level editor focus or identity changed. Input stopped.", "unknown")
+                        }
+                        return
                     }
+                    guard let focused = attribute(appRoot, kAXFocusedWindowAttribute), CFGetTypeID(focused) == AXUIElementGetTypeID(), CFEqual(focused, window) else { throw failure("USER_TAKEOVER", "Selected window is no longer focused. Input stopped.", "unknown") }
                     return
                 }
-                guard let focused = attribute(appRoot, kAXFocusedWindowAttribute), CFGetTypeID(focused) == AXUIElementGetTypeID(), CFEqual(focused, window) else { throw failure("USER_TAKEOVER", "Selected window is no longer focused. Input stopped.", "unknown") }
+                guard let live = rect(window), sameRect(bounds, live) else {
+                    throw failure("WINDOW_CHANGED", "Window moved, resized or changed during background input. Input stopped.", "unknown")
+                }
+                if route == .backgroundDirect {
+                    guard let focused = attribute(appRoot, kAXFocusedWindowAttribute), CFGetTypeID(focused) == AXUIElementGetTypeID(), CFEqual(focused, window) else { throw failure("USER_TAKEOVER", "Selected window is no longer focused. Input stopped.", "unknown") }
+                }
             }
-            if !background { monitor.beginForeground() }
-            try foreground()
+            try checkState()
             let expectedFocus = keyboard ? (element ?? focusedElement()) : nil
             func keyboardFocus() throws {
-                try foreground()
+                try checkState()
                 let current = focusedElement()
                 if let expectedFocus {
                     var owner: pid_t = 0
                     guard let current, CFEqual(current, expectedFocus),
                           AXUIElementGetPid(current, &owner) == .success, owner == target.processIdentifier,
                           !hasSecureAncestor(current),
-                          (topLevelEditor ? CFEqual(current, window) : ownerWindow(current).map { CFEqual($0, window) } == true) else {
-                        throw failure("TARGET_CHANGED", "Keyboard focus changed, is secure or cannot be verified in the selected window. Input stopped.", "unknown")
+                          (topLevelEditor ? CFEqual(current, window) : (CFEqual(current, window) || ownerWindow(current).map { CFEqual($0, window) } == true)) else {
+                        throw failure("WINDOW_CHANGED", "Keyboard focus changed, is secure or cannot be verified in the selected window. Input stopped.", "unknown")
                     }
-                } else if current != nil || method == "type_text" || method == "paste" {
-                    throw failure("UNSUPPORTED", "Cannot verify the keyboard target. No keyboard input was sent.", "unknown")
+                } else {
+                    guard current == nil, method == "press_key",
+                          attribute(appRoot, kAXFocusedWindowAttribute).map({ CFEqual($0, window) }) == true else {
+                        throw failure("UNSUPPORTED", "Cannot verify the keyboard target. No keyboard input was sent.")
+                    }
                 }
             }
             if keyboard { try keyboardFocus() }
-            let directedPID = background ? target.processIdentifier : nil
-            func pause(_ ms: Int, check: () throws -> Void) async throws {
-                let end = ProcessInfo.processInfo.systemUptime + Double(ms) / 1000
-                while ProcessInfo.processInfo.systemUptime < end {
-                    try await Task.sleep(nanoseconds: UInt64(min(0.02, max(0, end - ProcessInfo.processInfo.systemUptime)) * 1e9))
-                    try check()
-                }
+            switch method {
+            case "click_at": showPointer(in: window, bounds: bounds, point: point, cue: .click, windowID: targetWindowID)
+            case "drag": showPointer(in: window, bounds: bounds, point: point, cue: .drag(destination, Double(duration) / 1000), windowID: targetWindowID)
+            case "move": showPointer(in: window, bounds: bounds, point: point, cue: .move, windowID: targetWindowID)
+            case "scroll": showPointer(in: window, bounds: bounds, point: point, cue: scrollCue, windowID: targetWindowID)
+            case "type_text", "paste", "press_key": if let expectedFocus { showElement(expectedFocus, cue: .typing) }
+            default: break
             }
+            let directedPID = route == .foreground ? nil : target.processIdentifier
+            let directedWindowID = route == .foreground ? CGWindowID(0) : (targetWindowID ?? 0)
             if method == "click_at" || method == "drag" {
                 let button: CGMouseButton = input["button"] as? String == "right" ? .right : input["button"] as? String == "middle" ? .center : .left
-                let down: CGEventType = button == .right ? .rightMouseDown : button == .center ? .otherMouseDown : .leftMouseDown
-                let up: CGEventType = button == .right ? .rightMouseUp : button == .center ? .otherMouseUp : .leftMouseUp
                 var flags = CGEventFlags()
-                for (code, flag) in modifiers {
-                    let previousFlags = flags
-                    flags.insert(flag)
-                    try holdKey(code, flags: flags, releaseFlags: previousFlags, pid: nil)
-                }
-                let count = integer(input["clickCount"]) ?? 1
-                for i in 1...count {
-                    try foreground()
-                    guard let d = CGEvent(mouseEventSource: inputSource, mouseType: down, mouseCursorPosition: point, mouseButton: button),
-                          let u = CGEvent(mouseEventSource: inputSource, mouseType: up, mouseCursorPosition: point, mouseButton: button) else { throw failure("NATIVE_ERROR", "Cannot create mouse events.") }
-                    d.flags = flags; u.flags = flags
-                    d.setIntegerValueField(.mouseEventClickState, value: Int64(i)); u.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-                    try holdLedger.hold(down: { postInput(d) }, release: { postInput(u) })
-                    if method == "drag" {
-                        let steps = max(8, min(60, Int((Double(duration) / 16).rounded())))
-                        for step in 1...steps {
-                            try await pause(duration / steps, check: foreground)
-                            let t = Double(step) / Double(steps)
-                            let p = CGPoint(x: point.x + (destination.x - point.x) * t, y: point.y + (destination.y - point.y) * t)
-                            guard let move = CGEvent(mouseEventSource: inputSource, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) else { throw failure("NATIVE_ERROR", "Cannot continue drag.", "unknown") }
-                            try holdLedger.dragWhileHeld {
-                                u.location = p
-                                move.flags = flags
-                                postInput(move)
+                for (_, flag) in modifiers { flags.insert(flag) }
+                if route == .backgroundSyntheticFocus, let pointerTarget {
+                    if method == "click_at" {
+                        let count = integer(input["clickCount"]) ?? 1
+                        try await performDirectedClick(target: pointerTarget, screenPoint: point, button: button, clickCount: count, holdMs: duration, modifiers: flags, check: checkState)
+                    } else {
+                        try await performDirectedDrag(target: pointerTarget, from: point, to: destination, durationMs: duration, modifiers: flags, check: checkState)
+                    }
+                    holdLedger.releaseAllSynchronously()
+                } else {
+                    let down: CGEventType = button == .right ? .rightMouseDown : button == .center ? .otherMouseDown : .leftMouseDown
+                    let up: CGEventType = button == .right ? .rightMouseUp : button == .center ? .otherMouseUp : .leftMouseUp
+                    var heldFlags = CGEventFlags()
+                    for (code, flag) in modifiers {
+                        let previousFlags = heldFlags
+                        heldFlags.insert(flag)
+                        try holdKey(code, flags: heldFlags, releaseFlags: previousFlags, pid: nil)
+                    }
+                    let count = integer(input["clickCount"]) ?? 1
+                    for i in 1...count {
+                        try checkState()
+                        guard let d = CGEvent(mouseEventSource: inputSource, mouseType: down, mouseCursorPosition: point, mouseButton: button),
+                              let u = CGEvent(mouseEventSource: inputSource, mouseType: up, mouseCursorPosition: point, mouseButton: button) else { throw failure("NATIVE_ERROR", "Cannot create mouse events.") }
+                        d.flags = heldFlags; u.flags = heldFlags
+                        d.setIntegerValueField(.mouseEventClickState, value: Int64(i)); u.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+                        try holdLedger.hold(down: { postInput(d) }, release: { postInput(u) })
+                        if method == "drag" {
+                            let steps = max(8, min(60, Int((Double(duration) / 16).rounded())))
+                            for step in 1...steps {
+                                try await pauseChecking(duration / steps, check: checkState)
+                                let t = Double(step) / Double(steps)
+                                let p = CGPoint(x: point.x + (destination.x - point.x) * t, y: point.y + (destination.y - point.y) * t)
+                                guard let move = CGEvent(mouseEventSource: inputSource, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) else { throw failure("NATIVE_ERROR", "Cannot continue drag.", "unknown") }
+                                try holdLedger.dragWhileHeld {
+                                    u.location = p
+                                    move.flags = heldFlags
+                                    postInput(move)
+                                }
                             }
-                        }
-                    } else { try await pause(duration, check: foreground) }
-                    holdLedger.releaseLast()
+                        } else { try await pauseChecking(duration, check: checkState) }
+                        holdLedger.releaseLast()
+                    }
+                    holdLedger.releaseAllSynchronously()
                 }
-                holdLedger.releaseAllSynchronously()
             } else if method == "press_key", let (code, flags) = key {
                 try keyboardFocus()
-                try holdKey(code, flags: flags, pid: directedPID)
-                try await pause(duration, check: keyboardFocus)
+                try holdKey(code, flags: flags, pid: directedPID, windowID: directedWindowID)
+                let holdDuration = route == .backgroundSyntheticFocus && flags.contains(.maskCommand) ? max(16, duration) : duration
+                try await pauseChecking(holdDuration, check: keyboardFocus)
                 holdLedger.releaseLast()
             } else if method == "type_text" {
-                try await sendUnicodeText(text, delayMs: background ? 20 : 0, checkFocus: keyboardFocus, post: { postInput($0, to: directedPID) })
+                try await sendUnicodeText(text, delayMs: route == .foreground ? 0 : 15, startBy: startBy, checkFocus: keyboardFocus, post: { event in
+                    if let directedPID { postDirected(event, to: directedPID, windowID: directedWindowID) }
+                    else { postInput(event, to: nil) }
+                })
             } else if method == "paste" {
-                guard !text.isEmpty, text.utf16.count <= 65536 else { throw failure("INVALID_INPUT", "Invalid paste text.") }
-                try await pasteWithRestore(text, format: input["format"] as? String ?? "text", board: pasteboard()) {
-                    try keyboardFocus()
-                    try holdKey(9, flags: .maskCommand, pid: nil)
-                    holdLedger.releaseLast()
+                try await pasteWithRestore(text, format: pasteFormat, board: pasteboard(), checkFocus: keyboardFocus) {
+                    try holdKey(9, flags: .maskCommand, pid: directedPID, windowID: directedWindowID)
+                    defer { holdLedger.releaseLast() }
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+            } else if method == "move" {
+                if let pointerTarget {
+                    let event = try makeDirectedMouseEvent(type: .mouseMoved, buttonNumber: 0, screenPoint: point,
+                        target: pointerTarget, modifiers: [], clickCount: 0, pressure: 0)
+                    postDirected(event, to: pointerTarget.pid)
+                } else {
+                    guard let event = CGEvent(mouseEventSource: inputSource, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
+                        throw failure("NATIVE_ERROR", "Cannot create mouse move event.")
+                    }
+                    postInput(event)
                 }
             } else if method == "scroll" {
-                let horizontal = ["left", "right"].contains(input["direction"] as? String ?? "")
+                let horizontal = ["left", "right"].contains(scrollDirection)
                 let extent = element.flatMap(rect).map { horizontal ? $0.intersection(bounds).width : $0.intersection(bounds).height }
                 let page = extent.map { 0.85 * $0 } ?? 400
                 let amount = number(input["pages"]).map { Int(max(1, min(100000, ($0 * page).rounded()))) } ?? integer(input["amount"]) ?? 400
-                let direction = input["direction"] as! String
+                let direction = scrollDirection
                 let dy = direction == "up" ? amount : direction == "down" ? -amount : 0
                 let dx = direction == "left" ? amount : direction == "right" ? -amount : 0
-                guard let move = CGEvent(mouseEventSource: inputSource, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
-                      let event = CGEvent(scrollWheelEvent2Source: inputSource, units: .pixel, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) else { throw failure("NATIVE_ERROR", "Cannot create scroll events.", "unknown") }
-                postInput(move); event.location = point; postInput(event)
+                if route == .backgroundPointer, let pointerTarget {
+                    try await performDirectedScroll(target: pointerTarget, screenPoint: point, dx: dx, dy: dy, check: checkState)
+                } else {
+                    guard let move = CGEvent(mouseEventSource: inputSource, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
+                          let event = CGEvent(scrollWheelEvent2Source: inputSource, units: .pixel, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) else { throw failure("NATIVE_ERROR", "Cannot create scroll events.", "unknown") }
+                    postInput(move); event.location = point; postInput(event)
+                }
             }
             status = .success
         default: throw failure("UNSUPPORTED", "Unsupported native action.")
@@ -520,7 +893,7 @@ func requireAX() throws {
         try monitor.check()
         retainedForBatch = input["keepSnapshot"] as? Bool == true
         performed = true
-        return ["performed": true, "observeRequired": true]
+        return ["performed": true, "observeRequired": true, "delivery": delivery.rawValue]
     }
     func screenshot(_ input: [String: Any]) async throws -> [String: Any] {
         invalidate()
@@ -528,99 +901,164 @@ func requireAX() throws {
         guard CGPreflightScreenCaptureAccess() else { throw failure("PERMISSION_REQUIRED", "Grant Screen Recording to Hanekawa in System Settings > Privacy & Security > Screen Recording.") }
         guard let id = input["windowId"] as? String else { throw failure("INVALID_INPUT", "windowId is required.") }
         let selected = try window(id)
-        guard let bounds = rect(selected) else { throw failure("TARGET_CHANGED", "Window bounds unavailable.") }
+        guard let bounds = rect(selected) else { throw failure("WINDOW_CHANGED", "Window bounds unavailable.") }
         let pid = try app().processIdentifier
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let matches = content.windows.filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 && sameRect($0.frame, bounds) }
-        guard matches.count == 1, let captured = matches.first else { throw failure("UNSUPPORTED", "Cannot uniquely match this AX window to a capture window. No screenshot was taken.") }
-        let config = SCStreamConfiguration()
-        let scale = min(2, 2048 / max(bounds.width, bounds.height))
-        config.width = max(1, Int(bounds.width * scale)); config.height = max(1, Int(bounds.height * scale)); config.showsCursor = false
-        // Shadows add pixels outside AX bounds and would shift click_at.
-        config.ignoreShadowsSingleWindow = true
-        config.ignoreGlobalClipSingleWindow = true
-        config.includeChildWindows = false
-        let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: captured), configuration: config)
-        guard let current = rect(try window(id)), sameRect(bounds, current), try app().processIdentifier == pid else { throw failure("TARGET_CHANGED", "Window changed during capture.") }
-        guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]), png.count < 16_000_000 else { throw failure("NATIVE_ERROR", "Cannot encode bounded window PNG.") }
-        revision += 1; observedScope = "window"; observedWindow = selected; observedBounds = bounds; observedWindowID = id
-        return ["revision": revision, "processId": pid, "windowId": id, "bounds": jsonRect(bounds), "sampledAt": Date().timeIntervalSince1970 * 1000, "windowNumber": captured.windowID,
-            "width": image.width, "height": image.height, "png": png.base64EncodedString()]
+        let shot = try await WindowStillCapture.capture(pid: pid, bounds: bounds)
+        guard try app().processIdentifier == pid else { throw failure("PROCESS_CHANGED", "Application process changed during capture.") }
+        guard let current = rect(try window(id)), sameRect(bounds, current) else { throw failure("WINDOW_CHANGED", "Window changed during capture.") }
+        revision += 1; observedScope = "window"; observedWindow = selected; observedBounds = bounds; observedWindowID = id; observedCGWindowID = shot.windowNumber
+        return ["revision": revision, "processId": pid, "windowId": id, "bounds": jsonRect(bounds), "sampledAt": shot.sampledAt, "windowNumber": shot.windowNumber,
+            "width": shot.width, "height": shot.height, "png": shot.png]
     }
+}
+
+private let stdoutLock = NSLock()
+
+@discardableResult func writeJSONLine(_ body: [String: Any]) -> Bool {
+    guard let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]), data.count < 24 * 1024 * 1024,
+          let text = String(data: data, encoding: .utf8) else { return false }
+    stdoutLock.lock()
+    defer { stdoutLock.unlock() }
+    print(text)
+    fflush(stdout)
+    return true
 }
 
 #if !COMPUTER_FIXTURE
 @main
 #endif
 struct Main {
-    @MainActor static func main() async {
+    @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().first == WindowStillCapture.argument {
+            WindowStillCapture.run(CommandLine.arguments)
+        }
+        if CommandLine.arguments.dropFirst().first == ElectronDragRelay.argument {
+            ElectronDragRelay.run(CommandLine.arguments)
+        }
         if CommandLine.arguments.contains("--self-test") {
-            precondition(integer(NSNumber(value: true)) == nil && integer(NSNumber(value: 1.5)) == nil && integer(NSNumber(value: 2)) == 2)
-            precondition(number(NSNumber(value: true)) == nil)
-            precondition((try? parseKey("cmd+s"))?.0 == 1 && (try? parseKey("bad+s")) == nil)
-            let family = "👨‍👩‍👧‍👦"
-            precondition(boundedText(String(repeating: family, count: 200), limit: 200) == String(repeating: family, count: 18))
-            precondition(boundedText("a😀b", limit: 3) == "a😀")
-            precondition(boundedText("e\u{301}x", limit: 1).isEmpty)
-            testElementIdentities()
-            for invalid in ["file:///tmp/fixture.app", "/private/tmp/fixture.app", "/Applications/../tmp/fixture.app", "/bin/sh"] {
-                precondition((try? AppSession.resolveLaunch(invalid)) == nil)
+            Task { @MainActor in
+                await selfTest()
+                CFRunLoopStop(CFRunLoopGetMain())
             }
-            do {
-                try testHoldLedger()
-                try await testPasteboardGuard()
-                testTextSelection()
-                try await testKeyboardInput()
-            } catch {
-                fputs("Computer helper self-test failed: \(error)\n", stderr)
-                exit(1)
-            }
-            print("{\"passed\":true,\"scope\":\"protocol helpers only; no GUI access\"}"); return
+            CFRunLoopRun()
+            return
         }
-        await serve(AppSession())
+        run { AppSession() }
     }
-    @MainActor static func serve(_ session: AppSession) async {
-        // ScreenCaptureKit window filters require AppKit/WindowServer initialization.
-        let application = NSApplication.shared
-        application.setActivationPolicy(.prohibited)
-        let signalHandler = installTerminationHandler()
-        defer { signalHandler.cancel() }
-        while let line = await Task.detached(operation: { readLine() }).value {
-            var response: [String: Any] = ["id": NSNull()]
-            do {
-                guard let data = line.data(using: .utf8), data.count <= 512 * 1024,
-                      let input = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let id = integer(input["id"]), id > 0, let method = input["method"] as? String else { throw failure("INVALID_INPUT", "Invalid JSONL request.") }
-                response["id"] = id
-                let result: Any
-                switch method {
-                case "status":
-                    var supported = false
-                    if #available(macOS 14.4, *) { supported = true }
-                    result = ["protocol": protocolVersion, "accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(), "postEvent": CGPreflightPostEventAccess(), "listenEvent": CGPreflightListenEventAccess(), "screenshotSupported": supported]
-                case "list_apps":
-                    result = AppSession.listApps(includeLaunchable: input["includeLaunchable"] as? Bool == true)
-                case "resolve_launch":
-                    let (url, id, name) = try AppSession.resolveLaunch(input["app"] as? String ?? "")
-                    result = ["appPath": url.path, "bundleId": id, "name": name]
-                case "launch": result = try await session.launch(input)
-                case "bind":
-                    guard let target = input["app"] as? String else { throw failure("INVALID_INPUT", "app is required.") }
-                    result = try session.bind(target)
-                case "list_windows": result = try session.listWindows()
-                case "observe": result = try await session.observe(input)
-                case "observe_with_screenshot": result = try await session.observeWithScreenshot(input)
-                case "screenshot": result = try await session.screenshot(input)
-                case "click", "focus", "select_text", "set_value", "perform_action", "click_at", "press_key", "type_text", "scroll", "drag", "paste": result = try await session.act(method, input)
-                default: throw failure("UNSUPPORTED", "Unknown native operation.")
-                }
-                response["result"] = result
-            } catch let error as BridgeFailure {
-                response["error"] = ["code": error.code, "message": error.message, "delivery": error.delivery]
-            } catch { response["error"] = ["code": "NATIVE_ERROR", "message": "macOS operation failed: \(String(describing: error).prefix(500))", "delivery": "unknown"] }
-            guard let data = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]), data.count < 24 * 1024 * 1024,
-                  let text = String(data: data, encoding: .utf8) else { return }
-            print(text); fflush(stdout)
+
+    @MainActor static func selfTest() async {
+        precondition(integer(NSNumber(value: true)) == nil && integer(NSNumber(value: 1.5)) == nil && integer(NSNumber(value: 2)) == 2)
+        precondition(number(NSNumber(value: true)) == nil)
+        let started = processLaunchTimeMs(getpid())
+        precondition(started.map { $0 > 0 } == true && processLaunchTimeMs(getpid()) == started)
+        precondition((try? parseKey("cmd+s"))?.0 == 1 && (try? parseKey("bad+s")) == nil)
+        let family = "👨‍👩‍👧‍👦"
+        precondition(boundedText(String(repeating: family, count: 200), limit: 200) == String(repeating: family, count: 18))
+        precondition(boundedText("a😀b", limit: 3) == "a😀")
+        precondition(boundedText("e\u{301}x", limit: 1).isEmpty)
+        testElementIdentities()
+        AppResolver.selfTest()
+        do {
+            try testHoldLedger()
+            try await testPasteboardGuard()
+            testTextSelection()
+            try await testKeyboardInput()
+            testPointerInputHelpers()
+            try testSyntheticFocusHelpers()
+        } catch {
+            fputs("Computer helper self-test failed: \(error)\n", stderr)
+            exit(1)
         }
+        print("{\"passed\":true,\"protocol\":\"\(protocolVersion)\",\"scope\":\"protocol helpers only; no GUI access\"}")
+    }
+
+    @MainActor static func run(_ makeSession: () -> AppSession) {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        let signalHandler = installTerminationHandler()
+        let session = makeSession()
+        Task { @MainActor in
+            await serve(session)
+            session.endTurn(immediately: true)
+            session.closePreview()
+            await session.waitForPreviewToClose()
+            signalHandler.cancel()
+            application.stop(nil)
+            _exit(0)
+        }
+        application.run()
+    }
+
+    @MainActor static func serve(_ session: AppSession) async {
+        var action: Task<Bool, Never>?
+        var presentation: Task<Bool, Never>?
+        while let line = await Task.detached(operation: { readLine() }).value {
+            guard let data = line.data(using: .utf8), data.count <= 512 * 1024,
+                  let input = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let id = integer(input["id"]), id > 0, let method = input["method"] as? String else { break }
+            // Only capture start/stop can run while normal input is suspended.
+            // The client serializes each slot and uses a single request ID space.
+            if method == "set_preview" || method == "preview_activity" {
+                if let presentation, !(await presentation.value) { break }
+                presentation = Task { await respond(session, id, method, input) }
+            } else {
+                if let action, !(await action.value) { break }
+                action = Task { await respond(session, id, method, input) }
+            }
+        }
+        _ = await action?.value
+        _ = await presentation?.value
+    }
+
+    @MainActor private static func respond(_ session: AppSession, _ id: Int, _ method: String, _ input: [String: Any]) async -> Bool {
+        var response: [String: Any] = ["id": id]
+        do {
+            let result: Any
+            switch method {
+            case "status":
+                var supported = false
+                if #available(macOS 14.4, *) { supported = true }
+                result = ["protocol": protocolVersion, "accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(), "postEvent": CGPreflightPostEventAccess(), "listenEvent": CGPreflightListenEventAccess(), "screenshotSupported": supported]
+            case "list_apps":
+                result = AppResolver.listApps(includeLaunchable: input["includeLaunchable"] as? Bool == true)
+            case "resolve_launch":
+                result = try AppResolver.resolve(input["app"] as? String ?? "", launchOnly: true).launchTarget
+            case "launch": result = try await session.launch(input)
+            case "bind":
+                guard let target = input["app"] as? String else { throw failure("INVALID_INPUT", "app is required.") }
+                let expected = integer(input["expectedProcessId"]).flatMap(pid_t.init(exactly:))
+                guard input["expectedProcessId"] == nil || (expected ?? 0) > 0 else {
+                    throw failure("INVALID_INPUT", "Invalid expected process ID.")
+                }
+                result = try session.bind(target, expectedProcessId: expected)
+            case "resume_binding": result = try session.resumeBinding(input)
+            case "list_windows": result = try session.listWindows()
+            case "reopen_windows": result = try await session.reopenWindows()
+            case "set_target_window": result = try await session.setTargetWindow(input)
+            case "end_turn":
+                session.endTurn()
+                result = ["ok": true]
+            case "set_preview": result = try await session.setPreview(input)
+            case "preview_activity": result = try session.updatePreviewActivity(input)
+            case "observe": result = try await session.observe(input)
+            case "observe_with_screenshot": result = try await session.observeWithScreenshot(input)
+            case "electron_drag_viewport": result = try session.electronDragViewport(input)
+            case "electron_drag_begin":
+                try session.beginElectronDrag(input)
+                result = ["ok": true]
+            case "electron_drag_end":
+                session.finishElectronDrag()
+                result = ["ok": true]
+            case "screenshot": result = try await session.screenshot(input)
+            case "click", "focus", "select_text", "set_value", "perform_action", "click_at", "press_key", "type_text", "scroll", "drag", "paste", "move": result = try await session.act(method, input)
+            default: throw failure("UNSUPPORTED", "Unknown native operation.")
+            }
+            response["result"] = result
+        } catch let error as BridgeFailure {
+            var detail: [String: Any] = ["code": error.code, "message": error.message, "delivery": error.delivery]
+            if !error.candidates.isEmpty { detail["candidates"] = error.candidates.map { $0.listed() } }
+            response["error"] = detail
+        } catch { response["error"] = ["code": "NATIVE_ERROR", "message": "macOS operation failed: \(String(describing: error).prefix(500))", "delivery": "unknown"] }
+        return writeJSONLine(response)
     }
 }

@@ -16,6 +16,7 @@
     "verify:computer:electron": "electron scripts/verify-computer-electron.mjs",
     "test:computer:electron": "electron scripts/test-computer-electron.mjs",
     "test:computer:native": "electron scripts/test-computer-native.mjs",
+    "test:computer:background": "electron scripts/test-computer-background-input.mjs",
     "test:computer:apps": "electron scripts/test-computer-apps.mjs",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.preload.json && tsc --noEmit -p tsconfig.renderer.json && tsc --noEmit -p tsconfig.domtest.json",
     "test": "node scripts/test.mjs",

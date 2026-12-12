@@ -153,8 +153,8 @@ import { finishPresenceWithin } from './dom/presence.js'
 import type { WireComputerBinding, WireCoordinationThreads, WireThreadMerge, WireThreadStatus } from '../shellProtocol.js'
 import { THREAD_STATUS_LABEL, coordinationCounts, threadBySession, threadFinished, threadTone } from './model/coordinationStatus.js'
 import { nextThreadSeen, threadPanelView, type ThreadGroup, type ThreadPanelIntent } from './model/threadPanel.js'
-import { computerBarView } from './model/computerBar.js'
-import { createComputerBarView } from './dom/computerBarView.js'
+import { createComputerPipView } from './dom/computerPipView.js'
+import { createComputerPopoverView } from './dom/computerPopoverView.js'
 import { mergeBarView, type MergeBarIntent } from './model/mergeBar.js'
 import {
   PANEL_CLOSED_STORAGE_KEY,
@@ -663,6 +663,7 @@ function applyPaneBudget(): void {
     blocked: statuses.get(lane)?.blocked ?? false,
     processes: statuses.get(lane)?.processes ?? false,
     tabs: tabsForLane(tabs, lane).length > 0,
+    computer: computerBindings.some(binding => binding.lane === lane),
     coordinator: laneInfos.find((info) => info.lane === lane)?.coordinationRole === 'coordinator',
     draft: lane === draft,
     lastActiveTick: lastActiveTick.get(lane) ?? 0,
@@ -1277,19 +1278,71 @@ function runThreadPanelIntent(intent: ThreadPanelIntent): void {
   }
 }
 
-// --- the merge bar ------------------------------------------------------------------
+// --- desktop control --------------------------------------------------------------
 
 let computerBindings: WireComputerBinding[] = []
+let computerPopoverOpen = false
 const pendingComputerRelease = new Set<string>()
-const paintComputer = createComputerBarView(required('computer-bar'), async id => {
-  pendingComputerRelease.add(id)
-  renderComputerBar()
-  try { await shellClient.releaseComputer(id) }
-  catch (error) { reportError({ action: '释放桌面控制' }, error) }
-  finally { pendingComputerRelease.delete(id); renderComputerBar() }
+const pendingComputerPreview = new Set<string>()
+async function releaseComputer(ids: readonly string[]) {
+  const releasing = ids.filter(id => !pendingComputerRelease.has(id))
+  if (!releasing.length) return
+  for (const id of releasing) pendingComputerRelease.add(id)
+  renderComputerControls()
+  const results = await Promise.allSettled(releasing.map(id => shellClient.releaseComputer(id)))
+  for (const id of releasing) pendingComputerRelease.delete(id)
+  renderComputerControls()
+  for (const result of results) {
+    if (result.status === 'rejected') reportError({ action: '释放桌面控制' }, result.reason)
+  }
+}
+
+async function setComputerPreview(id: string, enabled: boolean) {
+  if (pendingComputerPreview.has(id) || pendingComputerRelease.has(id)) return
+  pendingComputerPreview.add(id)
+  renderComputerControls()
+  try { await shellClient.setComputerPreview(id, enabled) }
+  catch (error) { reportError({ action: enabled ? '打开窗口预览' : '关闭窗口预览' }, error) }
+  finally { pendingComputerPreview.delete(id); renderComputerControls() }
+}
+
+const computerPopover = createComputerPopoverView({
+  preview: setComputerPreview,
+  jump: activateLane,
+  release: ids => void releaseComputer(ids),
+  onOpenChanged: open => {
+    computerPopoverOpen = open
+    // The native browser view would otherwise cover the part below the title bar.
+    renderBrowser()
+  },
 })
-function renderComputerBar() { paintComputer(computerBarView(activeLane, computerBindings, pendingComputerRelease)) }
-shellClient.onComputerState(bindings => { computerBindings = bindings; renderComputerBar() })
+
+const computerPip = createComputerPipView(required('computer-pip'), canvas, required('input-row'), {
+  preview: setComputerPreview,
+  surface: lane => void shellClient.setComputerPreviewSurface(lane)
+    .catch(error => reportError({ action: '切换窗口预览' }, error)),
+})
+shellClient.onComputerPreview(computerPip.accept)
+
+function renderComputerPip() {
+  const occluded = settingsState.open || projectsOpen || imageViewerOpen ||
+    document.body.classList.contains('browser-maximized')
+  const info = occluded ? undefined : activeLaneInfo()
+  computerPip.render(info?.lane ?? null, info?.sessionId, computerBindings)
+}
+
+function renderComputerControls() {
+  computerPopover.render(computerBindings, activeLane, pendingComputerRelease, pendingComputerPreview)
+  renderComputerPip()
+}
+shellClient.onComputerState(bindings => {
+  const released = bindings.length < computerBindings.length
+  computerBindings = bindings
+  renderComputerControls()
+  if (released) applyPaneBudget()
+})
+
+// --- the merge bar ------------------------------------------------------------------
 
 const mergeBarNode = required('merge-bar')
 /** The active project's pending branches, as last pulled, and the root they belong to. */
@@ -1339,7 +1392,7 @@ async function pullMerges(): Promise<void> {
 }
 
 function renderMergeBar(): void {
-  renderComputerBar()
+  renderComputerControls()
   const info = activeLaneInfo()
   const role = info?.coordinationRole
   const view = !info || role === undefined || mergesRoot !== info.projectRoot
@@ -2004,6 +2057,7 @@ function renderBrowser(): void {
     // The settings screen and the image viewer own the window; a page painted
     // beside them would be the one thing on screen they do not cover.
     occluded: settingsState.open || projectsOpen || imageViewerOpen,
+    nativeOccluded: computerPopoverOpen && browserMaximized,
   })
   renderSubagents()
 }
@@ -2151,6 +2205,7 @@ function renderSubagents(): void {
   filesPanel.render(onFiles && fileSession && activePane() ? { client: activePane()!.client, sessionId: fileSession.id, label: activeLaneInfo()?.projectName ?? '工作目录' } : undefined)
   show(browserMaximize, onBrowser || onFiles)
   document.body.classList.toggle('browser-maximized', (onBrowser || onFiles) && browserMaximized)
+  renderComputerPip()
   const maximizeLabel = browserMaximized ? '还原' : '放大'
   if (browserMaximize.title !== maximizeLabel) {
     browserMaximize.title = maximizeLabel
@@ -2333,6 +2388,7 @@ const titleBar = createTitleBarView(
     renderTitleBar()
   },
   required('canvas-header'),
+  computerPopover.host,
 )
 
 const sidebar = createSidebarView(
@@ -2859,6 +2915,7 @@ canvas.addEventListener('drop', (event) => {
 // Topology arrives as events from here on; the diff against the live sessions
 // is what attaches new lanes and retires gone ones.
 shellClient.onLanes((lanes) => {
+  computerPip.retain(new Set(lanes.map(info => info.sessionId)))
   const live = new Set(lanes.map((info) => info.lane))
   for (const info of lanes) attachPaneSession(info.lane)
   for (const lane of [...paneSessions.keys()]) {

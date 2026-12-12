@@ -95,11 +95,13 @@ export class ToolRunner {
       await this.emitToolResultAndPostHooks(record, tool, call.input, executionContext, signal, activeHooks)
     }
 
+    let acknowledgeResult: (() => void) | undefined
     const executionContext: ToolContext = {
       ...context,
       redactToolOutput: this.redact,
       abortSignal: signal ?? context.abortSignal,
       appendRecord: recordForRun,
+      afterResultRecorded: acknowledge => { acknowledgeResult = acknowledge },
       appendMetric: context.appendMetric,
       currentToolUseId: call.id,
       currentTurnId: turnId,
@@ -201,6 +203,7 @@ export class ToolRunner {
           }
         }
         await settleResult(record)
+        if (record.ok && record.content === content && !executionContext.abortSignal?.aborted) acknowledgeResult?.()
         await this.emitAssistantMessageFromMetadata(result.metadata, turnId)
         return record
       } catch (error) {

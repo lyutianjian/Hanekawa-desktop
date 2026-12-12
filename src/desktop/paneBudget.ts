@@ -45,6 +45,8 @@ export interface PaneBudgetEntry {
   readonly processes: boolean
   /** The lane owns browser tabs, which die with the lane. */
   readonly tabs: boolean
+  /** The lane owns native computer app bindings and approvals, which die with the lane. */
+  readonly computer: boolean
   /**
    * The project's coordinator. Evicting it orphans its threads' coordination
    * (they report back to a pane that no longer exists), so it stays resident
@@ -71,7 +73,7 @@ export interface PaneBudgetInput {
  * `limit`.
  *
  * A pane is *pinned* when it is active, streaming, loading or queued, holding an unanswered blocking
- * request, running a background process, owning browser tabs, being a
+ * request, running a background process, owning browser tabs or Computer bindings, being a
  * project's coordinator, or being the unsent new session — every state whose teardown loses something. Pinned
  * panes are never returned, and when everything left is pinned this deliberately returns **fewer** lanes than the limit demands: going
  * over budget costs memory, and killing a running turn costs the user their
@@ -103,6 +105,7 @@ export function isPinned(entry: PaneBudgetEntry): boolean {
     entry.blocked ||
     entry.processes ||
     entry.tabs ||
+    entry.computer ||
     entry.coordinator ||
     entry.draft
   )

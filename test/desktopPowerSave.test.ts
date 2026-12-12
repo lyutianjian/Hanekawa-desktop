@@ -67,6 +67,56 @@ test('watch reads current activity; resume re-reads sources and renews only acti
   assert.deepEqual(calls.slice(-2), ['prevent-app-suspension', 2])
 })
 
+test('display demand upgrades the single request and downgrades only after the last active Computer turn', () => {
+  const { controller, calls } = harness()
+  const app = activity(true)
+  const first = { ...activity(), level: 'display-sleep' as const }
+  const second = { ...activity(), level: 'display-sleep' as const }
+  controller.watch(app, app)
+  controller.watch(first, first)
+  controller.watch(second, second)
+  first.set(true)
+  second.set(true)
+  first.set(false)
+  assert.deepEqual(calls, ['prevent-app-suspension', 0, 'prevent-display-sleep'])
+  controller.resume()
+  assert.deepEqual(calls.slice(3), [1, 'prevent-display-sleep'])
+  second.set(false)
+  assert.deepEqual(calls.slice(5), [2, 'prevent-app-suspension'])
+  app.set(false)
+  first.set(true)
+  controller.unwatch(first)
+  assert.deepEqual(calls.slice(7), [3, 'prevent-display-sleep', 4])
+  controller.resume()
+  assert.equal(calls.length, 10)
+  controller.dispose()
+})
+
+test('a rejected stop cannot create a second request during an upgrade or resume', () => {
+  const calls: Array<string | number> = []
+  let nextId = 0
+  let canStop = false
+  const controller = new PowerSaveController({
+    start(type) { calls.push(type); return nextId++ },
+    stop(id) { calls.push(id); if (!canStop) throw new Error('stop failed') },
+  }, () => {})
+  const app = activity(true)
+  const display = { ...activity(), level: 'display-sleep' as const }
+  controller.watch(app, app)
+  controller.watch(display, display)
+  display.set(true)
+  display.set(true)
+  controller.resume()
+  assert.deepEqual(calls, ['prevent-app-suspension', 0, 0])
+  canStop = true
+  controller.resume()
+  assert.deepEqual(calls.slice(3), [0, 'prevent-display-sleep'])
+  controller.setEnabled(false)
+  controller.resume()
+  assert.deepEqual(calls.slice(5), [1])
+  controller.dispose()
+})
+
 test('resume detects a source that changed without emitting', () => {
   const { controller, calls } = harness()
   let active = true

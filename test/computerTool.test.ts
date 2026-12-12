@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ToolContext } from '../src/harness/types.js'
 import type { ComputerHost, ComputerRequest, ComputerResponse } from '../src/runtime/protocol/computerHost.js'
+import { computerResultOf } from '../src/desktop/renderer/model/computerSteps.js'
 import { createComputerTool } from '../src/tools/ComputerTool/ComputerTool.js'
 import { computerApiInputSchema } from '../src/tools/ComputerTool/schema.js'
 import { assertNoImageBytes, makeImageAttachmentRef } from './helpers/imageFixtures.js'
@@ -21,7 +22,7 @@ test('Computer passes structured input and caller identity; summaries omit typed
   const result = await tool.execute(input, context)
   assert.equal(result.ok, true)
   assert.deepEqual(calls, [{ sessionId: 'chat-1', input, timeoutMs: 30_000, signal: context.abortSignal }])
-  assert.equal(tool.getToolUseSummary?.(input), 'set_value')
+  assert.equal(tool.getToolUseSummary?.(input), '填入内容')
   assert.match(result.content, /"complete":false/)
   assert.equal(computerApiInputSchema.type, 'object')
   assert.equal(computerApiInputSchema.additionalProperties, false)
@@ -61,6 +62,34 @@ test('wait_for validates matchers, supplies its local default, and remains a rea
   assert.deepEqual(calls[0]?.input, { ...input, waitMs: 5000 })
   assert.ok(computerApiInputSchema.properties?.condition)
   assert.ok(computerApiInputSchema.properties?.waitMs)
+})
+
+test('window input shares route flags and move requires exactly one target', async () => {
+  const { tool, calls, context } = fixture()
+  const operations = [
+    { operation: 'click_at', x: 10, y: 20 }, { operation: 'drag', fromX: 0, fromY: 0, toX: 10, toY: 20 },
+    { operation: 'move', x: 10, y: 20 }, { operation: 'move', ref }, { operation: 'paste', text: 'hello' },
+    { operation: 'scroll', direction: 'down' }, { operation: 'press_key', key: 'Tab' }, { operation: 'type_text', text: 'hello' },
+  ]
+  for (const fields of operations) {
+    const input = { ...fields, appId, snapshotId }
+    const conflict = { foreground: true, backgroundOnly: true }
+    for (const invalid of [{ ...input, ...conflict }, { operation: 'batch', appId, snapshotId, steps: [{ ...fields, ...conflict }] }]) {
+      assert.equal(tool.validateInput?.(invalid).ok, false, JSON.stringify(invalid))
+    }
+    for (const flags of [{ foreground: true, backgroundOnly: false }, { foreground: false, backgroundOnly: true }]) {
+      assert.equal((await tool.execute({ ...input, ...flags }, context)).ok, true)
+      assert.deepEqual(calls.at(-1)?.input, { ...input, ...flags })
+    }
+  }
+  for (const target of [{}, { x: 0 }, { y: 1 }, { ref, x: 0 }, { ref, x: 0, y: 1 }]) {
+    assert.equal(tool.validateInput?.({ operation: 'move', appId, snapshotId, ...target }).ok, false)
+  }
+  const batch = { operation: 'batch', appId, snapshotId, steps: [{ operation: 'move', ref, backgroundOnly: true }] }
+  assert.equal((await tool.execute(batch, context)).ok, true)
+  assert.deepEqual(calls.at(-1)?.input, { ...batch, steps: [{ ...batch.steps[0], appId, snapshotId }] })
+  assert.deepEqual(computerApiInputSchema.properties?.foreground?.type, 'boolean')
+  assert.deepEqual(computerApiInputSchema.properties?.backgroundOnly?.type, 'boolean')
 })
 test('native delivery evidence survives translation without an automatic retry', async () => {
   const { tool, calls, context } = fixture({ envelope: { ok: false, error: { code: 'NATIVE_ERROR', message: 'Readback failed', disposition: { delivery: 'delivered_unverified', retry: 'unsafe' } } } })
@@ -137,6 +166,17 @@ test('desktop interruption preserves delivery and explains user-controlled recov
   }
 })
 
+test('screen lock waits for user unlock and refreshes the same app binding before further input', async () => {
+  const { tool, context } = fixture({ envelope: { ok: false, error: {
+    code: 'DESKTOP_LOCKED_PAUSED', message: 'Screen locked', disposition: { delivery: 'not_delivered' },
+  } } })
+  const result = await tool.execute({ operation: 'click', appId, ref }, context)
+  assert.equal(result.errorCode, 'precondition_failed')
+  assert.deepEqual(result.errorDetails, { code: 'DESKTOP_LOCKED_PAUSED', disposition: { delivery: 'not_delivered', retry: 'unsafe' } })
+  assert.match(result.content, /user unlocks the screen, read get_state on the same appId/)
+  assert.match(result.content, /Do not automatically replay interrupted input/)
+})
+
 test('bind forwards per-app approval through askUserQuestionBridge, honors bypass, and refuses unapproved non-UI runs', async () => {
   const { tool, calls, context } = fixture({ envelope: { ok: true, data: { appId, complete: true, text: 'Full AX tree' } } })
   const asked: string[] = []
@@ -188,13 +228,39 @@ test('batch validates each inherited step before approval and grades the stronge
   const risk = { cwd: '/scratch', home: '/scratch', workspaceRoots: [], configFiles: [], tempRoots: [] }
   assert.equal(tool.classifyRisk?.(run([read]), risk), 'readonly')
   assert.equal(tool.classifyRisk?.(run([click]), risk), 'normal')
-  assert.equal(tool.classifyRisk?.(run([click, { operation: 'paste', text: 'private' }]), risk), 'risky')
-  assert.equal(tool.getToolUseSummary?.(run([click, click])), '2 steps')
+  assert.equal(tool.classifyRisk?.(run([click, { operation: 'paste', text: 'private' }]), risk), 'normal')
+  assert.equal(tool.classifyRisk?.(run([click, { operation: 'paste', text: 'private', foreground: true }]), risk), 'risky')
+  assert.equal(tool.getToolUseSummary?.(run([click, click])), '执行 2 步桌面操作')
   context.currentTurnId = 'turn'
   await tool.execute(run([click, { operation: 'press_key', key: 'Return' }]), context)
   assert.equal(calls[0]?.turnId, 'turn')
   assert.deepEqual(calls[0]?.input, { ...run([]), steps: [{ ...click, appId }, { operation: 'press_key', key: 'Return', appId, snapshotId }] })
 })
+test('batch refuses stale dependencies before dispatch, including inherited coordinates and subtree reads', async () => {
+  const { tool, calls, context } = fixture()
+  const run = (steps: unknown[]) => ({ operation: 'batch', appId, snapshotId, steps })
+  const click = { operation: 'click_at', x: 8, y: 4 }
+  const reads = [
+    { operation: 'get_state' },
+    { operation: 'wait_for', condition: { kind: 'element', state: 'present', role: 'AXButton' } },
+    { operation: 'screenshot' },
+  ]
+  for (const read of reads) {
+    for (const action of [click, { operation: 'click', ref }, { operation: 'press_key', key: 'Tab' },
+      { operation: 'get_state', rootRef: ref }]) {
+      const invalid = run([click, read, action])
+      assert.equal(tool.validateInput?.(invalid).ok, false)
+      const result = await tool.execute(invalid, context)
+      assert.equal(result.errorCode, 'invalid_input')
+      assert.match(result.content, /separate call/)
+    }
+    assert.equal(tool.validateInput?.(run([click, click, read])).ok, true)
+  }
+  assert.equal(tool.validateInput?.(run(reads)).ok, true)
+  assert.equal(tool.validateInput?.(run([click, { operation: 'get_state', rootRef: ref }])).ok, true)
+  assert.equal(calls.length, 0)
+})
+
 test('Computer aliases normalize operation names and nested directed input fields', async () => {
   const { normalizeToolInput } = await import('../src/tools/inputAliases.js')
   assert.deepEqual(normalizeToolInput('Computer', { action_type: 'get_app_state', app_id: appId }), { operation: 'get_state', appId })
@@ -220,4 +286,42 @@ test('takeover forbids retry even when the rejected call never dispatched', asyn
   assert.equal(result.errorCode, 'precondition_failed')
   assert.match(result.content, /Stop calling Computer in this turn/)
   assert.equal((result.errorDetails as { disposition: { retry: string } }).disposition.retry, 'unsafe')
+})
+
+test('app lookup errors show candidate names, bundle IDs and paths', async () => {
+  const candidates = [{ bundleId: 'com.apple.Safari', name: 'Safari浏览器', isRunning: true, appPath: '/Applications/Safari.app' }]
+  for (const [code, errorCode] of [['APP_NOT_FOUND', 'not_found'], ['AMBIGUOUS_APP', 'invalid_input']]) {
+    const { context } = fixture()
+    const tool = createComputerTool({ run: async () => {
+      throw Object.assign(new Error('Choose an app'), { code, delivery: 'not_delivered', candidates })
+    } })
+    const result = await tool.execute({ operation: 'bind', app: 'Safar' }, context)
+    assert.equal(result.errorCode, errorCode)
+    assert.deepEqual((result.errorDetails as Record<string, unknown>)?.candidates, candidates)
+    assert.match(result.content, /Safari浏览器 \(com.apple\.Safari, running\).*\/Applications\/Safari\.app/)
+    assert.match(result.content, /Pass the intended candidate’s bundleId/)
+  }
+})
+
+test('window and process errors provide different recovery instructions', async () => {
+  const { context } = fixture()
+  for (const [code, recovery] of [['WINDOW_CHANGED', /get_state with the same appId/], ['PROCESS_CHANGED', /obtain a new appId/]] as const) {
+    const tool = createComputerTool({ run: async () => {
+      throw Object.assign(new Error('Target changed'), { code, delivery: 'delivered_unverified' })
+    } })
+    const result = await tool.execute({ operation: 'click', appId, ref }, context)
+    assert.match(result.content, recovery)
+    assert.equal((result.errorDetails as Record<string, unknown>)?.code, code)
+    assert.deepEqual((result.errorDetails as Record<string, unknown>)?.disposition, { delivery: 'delivered_unverified', retry: 'unsafe' })
+  }
+})
+
+test('escaped AX receipts keep complete plain rows outside the JSON header and separate from captions', async () => {
+  const text = 'Full AX tree.\n' + '\\"'.repeat(12_000) + '\nEND-OF-TREE'
+  const { tool, context } = fixture({ envelope: { ok: true, data: {
+    appId, snapshotId, text, complete: true, windows: [{ id: 'w1', title: 'Title', role: 'AXWindow' }], windowId: 'w1',
+  } } })
+  const result = await tool.execute({ operation: 'get_state', appId }, context)
+  assert.ok(result.content.length < tool.maxResultSizeChars!)
+  assert.equal(computerResultOf(result.content + '\nImage #1', false).axText, text)
 })

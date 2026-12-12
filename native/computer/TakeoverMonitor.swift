@@ -43,6 +43,7 @@ func installTerminationHandler() -> DispatchSourceSignal {
     let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
     source.setEventHandler {
         holdLedger.releaseAllSynchronously(closing: true)
+        syntheticFocusLedger.close()
         pasteLifetime.waitForRestoration()
         _exit(0)
     }
@@ -68,6 +69,7 @@ func testHoldLedger() throws {
 /// application content are retained by either monitoring path.
 final class TakeoverMonitor {
     let pid: pid_t
+    private let initiallyBackground: Bool
     private var foreground = false
     private var distance: Double = 0
     private var reason: String?
@@ -75,9 +77,12 @@ final class TakeoverMonitor {
     private var source: CFRunLoopSource?
     private var fallback: Any?
     private var activation: NSObjectProtocol?
+    private let onTakeover: (() -> Void)?
 
-    init(pid: pid_t) {
+    init(pid: pid_t, onTakeover: (() -> Void)? = nil) {
         self.pid = pid
+        initiallyBackground = NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+        self.onTakeover = onTakeover
         let types: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         let location: CGEventTapLocation = CGPreflightListenEventAccess() ? .cghidEventTap : .cgSessionEventTap
@@ -94,14 +99,16 @@ final class TakeoverMonitor {
             source = CFMachPortCreateRunLoopSource(nil, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         } else {
-            fallback = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] in
+            fallback = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]) { [weak self] in
                 if let event = $0.cgEvent { self?.input(event) }
             }
         }
         activation = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            guard let self, self.foreground, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.processIdentifier != self.pid else { return }
-            self.trip("foreground application changed")
+            guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            if (self.foreground && app.processIdentifier != self.pid) ||
+               (!self.foreground && self.initiallyBackground && app.processIdentifier == self.pid) {
+                self.trip("foreground application changed")
+            }
         }
     }
 
@@ -123,10 +130,15 @@ final class TakeoverMonitor {
         guard reason == nil else { return }
         reason = message
         holdLedger.releaseAllSynchronously()
+        onTakeover?()
     }
     func check() throws {
+        if !foreground, initiallyBackground, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            trip("the user activated the target application")
+        }
         if let reason { throw failure("USER_TAKEOVER", "Desktop control stopped: " + reason + ".", "delivered_unverified") }
     }
+    var hasTakenOver: Bool { reason != nil }
     func stop() {
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }

@@ -137,6 +137,16 @@ test('being covered keeps the rect but stops the page painting', (t) => {
   assert.deepEqual(r.bounds.at(-1), { tabId: 't1', rect: HOLE_RECT, visible: false })
 })
 
+test('a native-only occlusion leaves the side panel in the layout', (t) => {
+  const r = render(t)
+  r.paint()
+  r.paint({ nativeOccluded: true })
+  assert.equal(r.nodes.panel.hidden, false)
+  assert.deepEqual(r.bounds.at(-1), { tabId: 't1', rect: HOLE_RECT, visible: false })
+  r.paint()
+  assert.deepEqual(r.bounds.at(-1), { tabId: 't1', rect: HOLE_RECT, visible: true })
+})
+
 test('hiding and restoring the window preserves panel intent without geometry pushes', (t) => {
   const r = render(t)
   r.paint()

@@ -8,11 +8,14 @@ export type ComputerWaitCondition =
 export type ComputerSelectionType = 'text' | 'cursor_before' | 'cursor_after'
 export type ComputerTextSelection = { start: number; length: number } | { text: string; prefix?: string; suffix?: string; selectionType?: ComputerSelectionType }
 
+type ComputerWindowInput = { appId: string; snapshotId: string; foreground?: boolean; backgroundOnly?: boolean }
+
 export type ComputerOperation =
   | { operation: 'status' }
   | { operation: 'list_apps'; includeLaunchable?: boolean }
+  /** Background launch is enabled unless launchIfNeeded is false. */
   | { operation: 'bind'; app: string; windowId?: string; launchIfNeeded?: boolean }
-  | { operation: 'launch'; app: string; windowId?: string; activate?: boolean; waitMs?: number }
+  | { operation: 'launch'; app: string; windowId?: string; activate?: boolean; waitMs?: number; backgroundDrag?: boolean }
   | { operation: 'get_state'; appId: string; windowId?: string; disableDiffing?: boolean; rootRef?: string; scope?: ComputerObservationScope; includeScreenshot?: boolean }
   | { operation: 'wait_for'; appId: string; windowId?: string; condition: ComputerWaitCondition; waitMs: number; scope?: ComputerObservationScope }
   | { operation: 'screenshot'; appId: string; windowId?: string }
@@ -21,21 +24,53 @@ export type ComputerOperation =
   | { operation: 'select_text'; appId: string; ref: string; selection: ComputerTextSelection }
   | { operation: 'set_value'; appId: string; ref: string; value: string; confirm?: boolean }
   | { operation: 'perform_action'; appId: string; ref: string; action: string }
-  | { operation: 'click_at'; appId: string; snapshotId: string; x: number; y: number; button?: 'left' | 'right' | 'middle'; clickCount?: number; durationMs?: number; holdKey?: string }
-  | { operation: 'drag'; appId: string; snapshotId: string; fromX: number; fromY: number; toX: number; toY: number; durationMs?: number; holdKey?: string }
-  | { operation: 'press_key'; appId: string; snapshotId: string; key: string; ref?: string; durationMs?: number; foreground?: boolean; backgroundOnly?: boolean }
-  | { operation: 'type_text'; appId: string; snapshotId: string; text: string; ref?: string; foreground?: boolean; backgroundOnly?: boolean }
-  | { operation: 'paste'; appId: string; snapshotId: string; text: string; ref?: string; format?: 'text' | 'md' | 'html' }
-  | { operation: 'scroll'; appId: string; snapshotId: string; direction: 'up' | 'down' | 'left' | 'right'; amount?: number; pages?: number; ref?: string; x?: number; y?: number }
+  | (ComputerWindowInput & { operation: 'click_at'; x: number; y: number; button?: 'left' | 'right' | 'middle'; clickCount?: number; durationMs?: number; holdKey?: string })
+  | (ComputerWindowInput & { operation: 'drag'; fromX: number; fromY: number; toX: number; toY: number; durationMs?: number; holdKey?: string })
+  | (ComputerWindowInput & { operation: 'move'; x?: number; y?: number; ref?: string })
+  | (ComputerWindowInput & { operation: 'press_key'; key: string; ref?: string; durationMs?: number })
+  | (ComputerWindowInput & { operation: 'type_text'; text: string; ref?: string })
+  | (ComputerWindowInput & { operation: 'paste'; text: string; ref?: string; format?: 'text' | 'md' | 'html' })
+  | (ComputerWindowInput & { operation: 'scroll'; direction: 'up' | 'down' | 'left' | 'right'; amount?: number; pages?: number; ref?: string; x?: number; y?: number })
   | { operation: 'batch'; appId: string; windowId?: string; snapshotId?: string; steps: ComputerBatchStep[] }
   | { operation: 'release'; appId: string }
 
 export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
 
+export type ComputerDelivery = 'ax_semantic' | 'bg_post_to_pid' | 'bg_synthetic_focus' | 'bg_chromium' | 'fg_physical'
+
+export const computerWindowInputOperations: ReadonlySet<string> = new Set(['click_at', 'drag', 'move', 'press_key', 'type_text', 'paste', 'scroll'])
+
+export const computerObservationOperations: ReadonlySet<string> = new Set(['get_state', 'wait_for', 'screenshot'])
+
+/** A batch contains literal refs, not variables bound to intermediate observations.
+ * Both model validation and direct host callers must reject these plans up front. */
+export function computerBatchSnapshotIssue(steps: readonly ComputerBatchStep[], snapshotId?: string) {
+  let observed = false
+  for (const [index, step] of steps.entries()) {
+    const observation = computerObservationOperations.has(step.operation)
+    const ref = 'ref' in step ? step.ref : 'rootRef' in step ? step.rootRef : undefined
+    if (observed && (!observation || ref !== undefined)) {
+      return { index, code: 'INVALID_INPUT', message: 'Observations replace the snapshot. Use a separate call for subsequent actions or rootRef.' }
+    }
+    for (const source of ['snapshotId' in step ? step.snapshotId : undefined, ref?.split(':')[0]]) {
+      if (source === undefined) continue
+      snapshotId ??= source
+      if (source !== snapshotId) return { index, code: 'STALE_SNAPSHOT', message: 'Batch steps must use the same current snapshot.' }
+    }
+    observed ||= observation
+  }
+}
+
 export interface ComputerAppTarget {
   name: string
   bundleId: string
   processId?: number
+}
+
+export interface ComputerAppCandidate extends ComputerAppTarget {
+  isRunning: boolean
+  bundleName?: string
+  appPath?: string
 }
 
 export interface ComputerRequest {
@@ -45,13 +80,16 @@ export interface ComputerRequest {
   timeoutMs: number
   signal?: AbortSignal
   approveApp?: (target: ComputerAppTarget) => Promise<boolean>
+  /** In-process tool calls defer AX diff publication until the result is recorded.
+   * A standalone host consumer receives the complete envelope directly. */
+  afterResultRecorded?: (acknowledge: () => void) => void
 }
 export interface ComputerDiagnostics {
   requestId: string; sessionId: string; operation: string; appId?: string; snapshotId?: string
   queueMs: number; hostElapsedMs: number; nativeRequests: number; observations: number
   stages: Record<string, { count: number; elapsedMs: number }>
   textChars?: number; imageBytes?: number; mode?: 'full' | 'diff'
-  errorCode?: string; delivery?: string; verified?: boolean
+  errorCode?: string; delivery?: ComputerDelivery; verified?: boolean
 }
 export interface ComputerResponse {
   diagnostics?: ComputerDiagnostics
@@ -61,4 +99,5 @@ export interface ComputerResponse {
 }
 export interface ComputerHost {
   run(request: ComputerRequest): Promise<ComputerResponse>
+  hasApprovedBinding?(sessionId: string, appId: string): boolean
 }

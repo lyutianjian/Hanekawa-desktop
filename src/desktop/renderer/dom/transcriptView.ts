@@ -47,6 +47,7 @@ import {
 } from '../model/waiting.js'
 import { callParts } from '../model/toolPhrases.js'
 import { browserParams, browserRuns, type BrowserRun } from '../model/browserSteps.js'
+import { COMPUTER_TOOL, computerParams, computerRuns, computerStepOf, type ComputerParam, type ComputerRun } from '../model/computerSteps.js'
 import { drawnSteps } from '../model/memoryOps.js'
 import { THREAD_STATUS_LABEL, threadTone } from '../model/coordinationStatus.js'
 import type { ThreadNoteCard } from '../model/threadNotes.js'
@@ -1606,13 +1607,12 @@ function familyStats(family: FamilyData): string | undefined {
 }
 
 /**
- * The screenshot a browser call produced, if it produced one: `page.screenshot`
- * and any batch that took one. Only the first is drawn — a row is one line and a
- * batch's pictures are beside the text that lists its steps.
+ * The pictures from a browser or desktop call. A collapsed row shows the first;
+ * each picture in a batch can finish loading independently when it is opened.
  */
-function browserShot(step: ToolLike): ImageAttachmentRef | undefined {
-  if (step.kind !== 'tool' || step.tool.browser === undefined) return undefined
-  return step.tool.images?.[0]
+function stepShots(step: ToolLike): readonly ImageAttachmentRef[] {
+  if (step.kind !== 'tool' || (step.tool.browser === undefined && step.toolName !== COMPUTER_TOOL)) return []
+  return step.tool.images ?? []
 }
 
 /**
@@ -1653,10 +1653,11 @@ function toolRow(painter: Painter, step: ToolLike): HTMLElement {
   // A screenshot's pixels are wanted twice — the row's sliver and the body's
   // picture — and both are the pane's to fetch. `undefined` while a load is out,
   // so the signature repaints the node the moment one lands.
-  const shot = browserShot(step)
+  const shots = stepShots(step)
+  const shot = shots[0]
   const thumbUrl = shot === undefined ? undefined : painter.imageThumbUrl(shot.id)
-  const viewUrl = shot === undefined ? undefined : painter.imageViewUrl(shot.id)
-  return painter.node(`step:${step.id}`, classes.join(' '), [step.text, detail, status, expanded, selected, live, cwd, thumbUrl, viewUrl], () => {
+  const imageUrls = expanded ? shots.flatMap(image => [painter.imageThumbUrl(image.id), painter.imageViewUrl(image.id)]) : []
+  return painter.node(`step:${step.id}`, classes.join(' '), [step.text, detail, status, expanded, selected, live, cwd, thumbUrl, ...imageUrls], () => {
     const family = familyData(step)
     // A running sub-agent has no run record yet, so it has no counts to state: the
     // row says it is running and its description opens the run's own page.
@@ -1669,7 +1670,7 @@ function toolRow(painter: Painter, step: ToolLike): HTMLElement {
     const ref = painter.ref(headKey, expanded)
     const right = agent ? undefined : rowRight(family, stats)
     const headClass = (agent ? 'step-head agent-ran' : toggles ? 'step-head' : 'step-head static') + (active ? ' activity-line' : '')
-    const head = painter.node(headKey, headClass, [name, detail, step.text, expanded, selected, thumbUrl, viewUrl], (node) => {
+    const head = painter.node(headKey, headClass, [name, detail, step.text, expanded, selected, thumbUrl], (node) => {
       if (agent) return active ? [...active, button('agent-description', '查看子代理', name, () => painter.onOpenSubagent(step.id))] : [el('span', 'step-label', ...agentRow(painter, step, status, name, painter.carrierId === undefined))]
       node.title = name
       node.setAttribute('aria-label', name)
@@ -1689,7 +1690,7 @@ function toolRow(painter: Painter, step: ToolLike): HTMLElement {
     const bodyKey = `tool-body:${step.id}`
     const shown = body === undefined ? undefined : painter.disclose(bodyKey, expanded, head, () => {
       const content = body()
-      return painter.node(bodyKey, 'step-body', [step.text, detail, viewUrl], () => [...content.childNodes])
+      return painter.node(bodyKey, 'step-body', [step.text, detail, ...imageUrls], () => [...content.childNodes])
     })
     return [head, shown]
   })
@@ -1853,6 +1854,7 @@ function stepBody(step: ToolLike, family: FamilyData, painter: Painter): (() => 
   }
   if (isWebProse(step)) return () => webBody(step)
   if (step.kind === 'tool' && step.tool.browser !== undefined) return browserBody(step, painter)
+  if (step.kind === 'tool' && step.toolName === COMPUTER_TOOL) return computerBody(step, painter)
   const { resultSummary, detail, content } = step.tool
   const text = detail ?? content
   if (resultSummary === undefined && (text === undefined || text.length === 0)) return undefined
@@ -1938,14 +1940,51 @@ function browserBody(step: Extract<ToolLike, { kind: 'tool' }>, painter: Painter
   return () => el(
     'div',
     'step-body',
-    params.length === 0 ? undefined : el('div', 'step-params', ...params.map((param) => el(
-      'div',
-      'step-param',
-      el('span', 'step-param-label', param.label),
-      el('span', 'step-param-value', param.value),
-    ))),
+    stepParams(params),
     ...runs.flatMap((run) => browserRunNode(painter, run, named)),
     error === undefined ? undefined : el('div', 'step-error', error),
+  )
+}
+
+function stepParams(params: readonly ComputerParam[]): HTMLElement | undefined {
+  if (!params.length) return undefined
+  return el('div', 'step-params', ...params.map(param => el('div', 'step-param',
+    el('span', 'step-param-label', param.label),
+    el('span', 'step-param-value', param.value),
+  )))
+}
+
+const COMPUTER_RUN_LABELS: Record<ComputerRun['status'], string> = {
+  done: '已完成', failed: '失败', skipped: '未执行', pending: '待执行', unknown: '结果未记录',
+}
+
+function computerBody(step: Extract<ToolLike, { kind: 'tool' }>, painter: Painter): (() => HTMLElement) | undefined {
+  const { computer = computerStepOf(undefined).computer, computerResult: result, images = [], errorCode } = step.tool
+  const params = computerParams(computer, result)
+  const runs = computerRuns(computer, result, images)
+  const error = errorCode === undefined ? undefined : TOOL_ERROR_LABELS[errorCode]
+  const unplacedImages = images.filter(image => !runs.some(run => run.image === image))
+  if (!params.length && !runs.length && !images.length && !error && !result?.error && !result?.axText
+    && !result?.truncated && !step.failed) return undefined
+  return () => el('div', 'step-body',
+    stepParams(params),
+    ...runs.flatMap(run => [
+      el('div', `step-run ${run.status}`,
+        el('span', 'step-run-index', String(run.index)),
+        el('span', 'step-run-label', run.row.verb, run.row.target && ' ', run.row.target && el('strong', '', run.row.target)),
+        el('span', 'step-note', run.wait ?? COMPUTER_RUN_LABELS[run.status]),
+      ),
+      run.image && shotNode(painter, run.image),
+    ]),
+    ...unplacedImages.map(image => shotNode(painter, image)),
+    step.failed && el('div', 'step-error', error ?? '操作失败'),
+    result?.error && el('div', 'step-computer-error', result.error),
+    result?.truncated && el('div', 'step-note', '记录已截断，部分详情不可用'),
+    result?.axText && painter.node(`computer-ax:${step.id}`, 'step-computer-details', [result.axText],
+      () => [el('summary', '', '辅助功能快照'), outputBlock(painter, 'step-body-text', result.axText!)],
+      () => el('details')),
+    result?.apps && result.apps.length > 0 && el('details', 'step-computer-details', el('summary', '', '应用列表'),
+      outputBlock(painter, 'step-body-text', result.apps.join('\n'))),
   )
 }
 

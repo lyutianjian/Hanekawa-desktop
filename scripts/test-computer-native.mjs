@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { app } from 'electron'
+import { app, BrowserWindow } from 'electron'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -17,6 +17,8 @@ const profile = join(environment.root, 'electron')
 mkdirSync(profile)
 app.setPath('userData', profile)
 app.setPath('sessionData', profile)
+// Test teardown owns the app lifetime after closing the foreground anchor.
+app.on('window-all-closed', () => {})
 const repo = fileURLToPath(new URL('..', import.meta.url))
 const report = { scope: 'real native fixture + deterministic production Computer driver; no model task; no full Hanekawa UI',
   fixtureOnly, electron: process.versions.electron, arch: process.arch, checks: [] }
@@ -260,16 +262,15 @@ app.whenReady().then(async () => {
     const refused = await execute({ operation: 'type_text', appId, snapshotId: refusalState.snapshotId,
       ref: ref(refusalState, 'Refuses keyboard focus', 'AXTextArea'), text: 'MUST_NOT_BE_TYPED' })
     assert.equal(refused.ok, false)
-    assert.equal(refused.errorDetails?.code, 'TARGET_CHANGED', refused.content)
+    assert.equal(refused.errorDetails?.code, 'WINDOW_CHANGED', refused.content)
     const afterRefusal = await state()
     assert.equal(afterRefusal.windows.A.text, replaced)
     assert.equal(afterRefusal.windows.A.refusesFocusText, '')
     assert.equal(afterRefusal.windows.B.text, '')
     passed('Unicode keyboard input, selected text replacement, shortcut and ignored AX focus independently checked')
-    // A detected focus mismatch invalidates the binding; reacquire it explicitly.
-    const liveBinding = await call({ operation: 'bind', app: bundleId })
-    appId = liveBinding.appId
-    a = fixtureWindows(liveBinding).a
+    const liveBinding = await observe()
+    assert.equal(liveBinding.appId, appId)
+    assert.notEqual(liveBinding.snapshotId, refusalState.snapshotId)
 
     const emojiText = '👨‍👩‍👧‍👦'.repeat(200)
     const beforeEmoji = await observe()
@@ -404,20 +405,58 @@ app.whenReady().then(async () => {
       ...readdirSync(nativeDir).filter(n => n.endsWith('.swift')).map(n => join(nativeDir, n)), join(repo, 'test/fixtures/computer/PasteFixtureBridge.swift'), '-o', pasteHelper],
       { timeout: 120000, env: environment.env })
     const pasteHost = new DesktopComputerHost({ executable: pasteHelper })
+    const clipboard = command => execFileSync(pasteHelper, [command], { env: environment.env, encoding: 'utf8', timeout: 3000 })
+    const anchor = new BrowserWindow({ width: 240, height: 120, show: false })
     try {
-      const run = async input => (await pasteHost.run({ input, sessionId: 'paste-fixture', timeoutMs: 5000 })).envelope.data
-      const target = await run({ operation: 'bind', app: bundleId })
-      const selected = await run({ operation: 'get_state', appId: target.appId, windowId: fixtureWindows(target).a.id })
-      await run({ operation: 'paste', appId: target.appId, snapshotId: selected.snapshotId, text: 'fixture-paste', format: 'html', ref: ref(selected, 'Editable text', 'AXTextArea') })
-      await until(state, s => s.windows.A.text.includes('fixture-paste') && s.windows.B.text === '', 'fixture paste received')
-    } finally { await pasteHost.dispose() }
-    passed('foreground paste through the driver and fixture menu using a private pasteboard')
+      clipboard('seed')
+      const original = JSON.parse(clipboard('inspect'))
+      assert.equal(original.length, 2)
+      anchor.show()
+      app.focus({ steal: true })
+      await until(state, s => s.frontmostPID === process.pid, 'isolated foreground window')
+      let anchorBlurred = false
+      anchor.on('blur', () => { anchorBlurred = true })
+
+      const run = input => pasteHost.run({ input, sessionId: 'paste-fixture', timeoutMs: 5000 })
+      const { envelope: { data: target } } = await run({ operation: 'bind', app: bundleId })
+      const observe = async () => (await run({ operation: 'get_state', appId: target.appId, windowId: fixtureWindows(target).a.id })).envelope.data
+      const paste = (selected, text, flags) => run({ operation: 'paste', appId: target.appId, snapshotId: selected.snapshotId,
+        text, format: 'html', ref: ref(selected, 'Editable text', 'AXTextArea'), ...flags })
+
+      const html = '<b>fixture-paste</b>'
+      const receipt = await paste(await observe(), html)
+      assert.equal(receipt.diagnostics.delivery, 'bg_synthetic_focus')
+      const pasted = await until(state, s => s.windows.A.text.includes(html) && s.pasteRestoreMs !== null, 'fixture paste and clipboard restoration')
+      assert.equal(pasted.windows.B.text, '')
+      assert.equal(pasted.pastedHTML, html)
+      assert.ok(pasted.pasteDelayMs >= 280, String(pasted.pasteDelayMs))
+      assert.ok(pasted.pasteRestoreMs <= 30, `Clipboard restoration took ${pasted.pasteRestoreMs} ms`)
+      assert.equal(pasted.frontmostPID, process.pid)
+      assert.deepEqual(JSON.parse(clipboard('inspect')), original)
+      passed(`background Cmd+V delivers plain text and HTML after a 280 ms read delay, then restores both original items in ${pasted.pasteRestoreMs.toFixed(1)} ms`)
+
+      writeFileSync(join(environment.root, 'skip-paste-read'), '')
+      const pending = paste(await observe(), 'must not be restored', { backgroundOnly: true }).catch(error => error)
+      await until(state, s => s.pasteAttempts > pasted.pasteAttempts, 'second Cmd+V dispatched')
+      clipboard('copy')
+      const interrupted = await pending
+      assert.equal(interrupted.code, 'USER_TAKEOVER')
+      assert.equal(interrupted.delivery, 'delivered_unverified')
+      assert.deepEqual(JSON.parse(clipboard('inspect')), [{ 'public.utf8-plain-text': Buffer.from('fixture concurrent copy').toString('base64') }])
+      assert.equal(anchorBlurred, false)
+      assert.equal((await state()).frontmostPID, process.pid)
+      passed('independent clipboard copy wins during a background paste without disturbing foreground focus')
+    } finally {
+      await pasteHost.dispose()
+      anchor.destroy()
+      clipboard('release')
+    }
 
     const rebound = await call({ operation: 'bind', app: bundleId })
     await stopFixture()
     await launch()
     const obsolete = await execute({ operation: 'get_state', appId: rebound.appId })
-    assert.equal(obsolete.errorDetails?.code, 'TARGET_CHANGED')
+    assert.equal(obsolete.errorDetails?.code, 'PROCESS_CHANGED')
     const fresh = await call({ operation: 'bind', app: bundleId })
     assert.notEqual(fresh.appId, rebound.appId)
     passed('app restart rejects old binding and allows fresh bind')
