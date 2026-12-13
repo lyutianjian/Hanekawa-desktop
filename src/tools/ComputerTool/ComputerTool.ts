@@ -99,6 +99,7 @@ async function confirmApp(target: ComputerAppTarget, context: ToolContext, signa
       header: '应用访问',
       question,
       multiSelect: false,
+      allowOther: false,
       options: [
         { label: allow, description: '允许当前会话读取该应用、在后台启动或打开窗口，并执行常规后台键鼠操作。前台输入按权限模式审批。' },
         { label: '拒绝', description: '拒绝此次应用访问请求并结束绑定。' },

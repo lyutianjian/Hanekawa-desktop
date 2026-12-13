@@ -11,7 +11,7 @@ import type {
  *
  * Mirrors `src/tui/components/AskUserQuestionDialog.tsx` decision for decision,
  * because the tool's contract is the same on both shells: 1–4 questions asked one
- * at a time, 2–4 declared options plus an automatic "Other" free-text row,
+ * at a time, 2–4 declared options plus an optional "Other" free-text row,
  * multi-select answers joined with ", ", answers keyed by the *question text*,
  * and Escape rejecting the whole request rather than skipping a question.
  *
@@ -147,21 +147,21 @@ export function applyAskIntent(state: AskState, intent: AskIntent): AskOutcome {
   switch (intent.kind) {
     case 'move': {
       const delta = intent.direction === 'up' ? -1 : 1
-      return { state: focusRow(state, clamp(state.selectedIndex + delta, 0, labels.length - 1), labels) }
+      return { state: focusRow(state, clamp(state.selectedIndex + delta, 0, labels.length - 1), question) }
     }
 
     // A digit or a click: focus the row, then pick it — tick it on a multi-select
     // question, open the free-text field for 「其他」. Answering stays with commit.
     case 'select': {
       if (intent.index < 0 || intent.index >= labels.length) return { state }
-      const focused = focusRow(state, intent.index, labels)
-      return question.multiSelect === true && !isOtherIndex(intent.index, labels)
+      const focused = focusRow(state, intent.index, question)
+      return question.multiSelect === true && !focused.otherMode
         ? applyAskIntent(focused, { kind: 'toggle' })
         : { state: focused }
     }
 
     case 'toggle': {
-      if (isOtherIndex(state.selectedIndex, labels)) return { state }
+      if (state.otherMode) return { state }
       const toggled = state.toggled.includes(state.selectedIndex)
         ? state.toggled.filter((index) => index !== state.selectedIndex)
         : [...state.toggled, state.selectedIndex]
@@ -205,8 +205,8 @@ function questionResetKeepingToggles(state: AskState) {
 }
 
 /** Moves the cursor; landing on 「其他」 opens its field, leaving it closes it. */
-function focusRow(state: AskState, index: number, labels: readonly string[]): AskState {
-  return { ...state, selectedIndex: index, touched: true, otherMode: isOtherIndex(index, labels) }
+function focusRow(state: AskState, index: number, question: AskUserQuestionItem): AskState {
+  return { ...state, selectedIndex: index, touched: true, otherMode: index === question.options.length }
 }
 
 export function canSubmit(state: AskState): boolean {
@@ -276,7 +276,7 @@ export function askViewModel(state: AskState): AskViewModel | undefined {
     rows: labels.map((label, index) => ({
       label,
       description: question.options[index]?.description ?? '',
-      isOther: isOtherIndex(index, labels),
+      isOther: index === question.options.length,
       selected: state.touched && index === state.selectedIndex,
       toggled: state.toggled.includes(index),
       preview: question.options[index]?.preview,
@@ -297,13 +297,10 @@ export function currentQuestion(state: AskState): AskUserQuestionItem | undefine
   return state.request.questions[state.questionIndex]
 }
 
-/** Declared options plus the automatic "Other" row, which is always last. */
 export function optionLabels(question: AskUserQuestionItem): string[] {
-  return [...question.options.map((option) => option.label), OTHER_LABEL]
-}
-
-function isOtherIndex(index: number, labels: readonly string[]): boolean {
-  return index === labels.length - 1
+  const labels = question.options.map((option) => option.label)
+  if (question.allowOther !== false) labels.push(OTHER_LABEL)
+  return labels
 }
 
 function selectedLabels(indices: readonly number[], labels: readonly string[]): string[] {

@@ -185,6 +185,8 @@ test('bind forwards per-app approval through askUserQuestionBridge, honors bypas
   context.askUserQuestionBridge = {
     ask: async ({ questions }) => {
       const q = questions[0]!
+      assert.equal(q.allowOther, false)
+      assert.deepEqual(q.options.map(option => option.label), ['允许', '拒绝'])
       asked.push(q.question)
       return { kind: 'answers', answers: { [q.question]: '允许' } }
     },

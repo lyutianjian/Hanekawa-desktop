@@ -298,3 +298,14 @@ test('clicking a row while the field is open leaves the field; out-of-range clic
   assert.deepEqual(applyAskIntent(state, { kind: 'select', index: 9 }).state, state)
   assert.deepEqual(applyAskIntent(state, { kind: 'select', index: -1 }).state, state)
 })
+
+test('fixed choices keep the last option selectable and exclude Other from keyboard navigation', () => {
+  const req = request([{}])
+  req.questions[0]!.allowOther = false
+  const state = createAskState(req)
+  assert.deepEqual(askViewModel(state)?.rows.map(row => row.isOther), [false, false])
+  assert.equal(press(state, ['3']).state, state)
+  assert.deepEqual(press(state, ['2', 'ArrowDown', 'Enter']).result, {
+    kind: 'answers', answers: { 'Question 1?': 'Second' },
+  })
+})

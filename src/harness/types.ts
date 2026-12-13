@@ -573,6 +573,7 @@ export interface AskUserQuestionItem {
   header: string
   options: AskUserQuestionOption[]
   multiSelect: boolean
+  allowOther?: boolean
 }
 
 export interface AskUserQuestionRequest {
