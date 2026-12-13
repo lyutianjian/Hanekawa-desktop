@@ -7,6 +7,7 @@ import Darwin
 enum ElectronDragRelay {
     static let argument = "--electron-drag-relay"
 
+    // Exit 2 is reserved for definite refusal before an application was spawned.
     @MainActor static func run(_ args: [String]) -> Never {
         guard args.count == 4, AXIsProcessTrusted(),
               args[2].hasPrefix("/"),

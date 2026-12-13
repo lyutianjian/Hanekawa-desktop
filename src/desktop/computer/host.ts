@@ -9,7 +9,7 @@ import type { WorkActivity } from '../powerSave.js'
 import { ComputerOwnership } from './ownership.js'
 import { ComputerError, type Delivery } from './errors.js'
 import { ElectronDrag, electronDragViewportSchema } from './electronDrag.js'
-import { acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
+import { acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
 import { renderObservation, type ObservationBaseline } from './observation.js'
 import { checkCondition, pollObservation, stableObservation, type ObservationSample } from './wait.js'
 
@@ -49,7 +49,7 @@ interface ExecutionControls extends NativeCall {
   assertCurrent(): void
   remainingMs(): number
   markDispatched(): void
-  markDelivered(): void
+  acknowledge(delivery?: Delivery): void
 }
 export interface DesktopComputerOptions {
   executable: string
@@ -364,7 +364,9 @@ export class DesktopComputerHost implements ComputerHost {
     this.queued++
     let started = false
     let queuedAt: number | undefined
-    let delivery: Delivery = 'not_delivered'
+    // A pending dispatch has no receipt yet. An explicit native refusal can
+    // settle it, whereas an acknowledged but uncertain open stays uncertain.
+    let delivery: Delivery | undefined = 'not_delivered'
     const controls: ExecutionControls = {
       signal,
       assertCurrent: () => {
@@ -373,8 +375,8 @@ export class DesktopComputerHost implements ComputerHost {
         if (this.lane(request.sessionId) !== lane) throw new ComputerError('SESSION_CLOSED', 'The calling pane has changed.')
       },
       remainingMs: () => Math.floor(expiresAt - performance.now()),
-      markDispatched: () => { if (delivery === 'not_delivered') delivery = 'unknown' },
-      markDelivered: () => { delivery = 'delivered_unverified' },
+      markDispatched: () => { if (delivery === 'not_delivered') delivery = undefined },
+      acknowledge: (receipt = 'delivered_unverified') => { delivery = receipt },
     }
     const enqueue = (consent?: PendingConsent) => {
       started = false
@@ -409,8 +411,9 @@ export class DesktopComputerHost implements ComputerHost {
             if (!interrupted && !signal.aborted && turn.revision === revision) this.takeOver(request.sessionId)
             // A helper can explicitly reject input before dispatch. An abort
             // reason, in contrast, is not the helper's acknowledgement.
-            const receipt = native?.code === 'USER_TAKEOVER' && native !== signal.reason && !interrupted
-              ? native.delivery : delivery
+            const nativeReceipt = native?.delivery === 'delivered_unverified' ||
+              (native?.code === 'USER_TAKEOVER' && native !== signal.reason && !interrupted)
+            const receipt = nativeReceipt ? native.delivery : delivery ?? 'unknown'
             throw new ComputerError('USER_TAKEOVER', native?.code === 'USER_TAKEOVER' ? native.message : 'User took over desktop control.', receipt)
           }
           throw error
@@ -452,7 +455,7 @@ export class DesktopComputerHost implements ComputerHost {
       let failure = error
       if (signal.aborted) {
         const reason = signal.reason as { code?: string; message?: string }
-        const disposition = !started ? 'not_delivered' : delivery === 'not_delivered' ? 'unknown' : delivery
+        const disposition = started ? 'unknown' : 'not_delivered'
         failure = new ComputerError(typeof reason?.code === 'string' ? reason.code : 'ABORTED', reason?.message ?? 'Computer operation cancelled.', disposition)
         if (started && (request.input.operation === 'batch' || reason?.code === 'USER_TAKEOVER')) {
           // A batch may still report partial progress; takeover may have a
@@ -771,7 +774,7 @@ export class DesktopComputerHost implements ComputerHost {
         this.trace.data.delivery = delivery
         this.trace.data.verified = false
       }
-      controls.markDelivered()
+      controls.acknowledge()
       controls.assertCurrent()
       if (batchStep && !batchStep.last) {
         binding.snapshot = snapshot
@@ -811,7 +814,7 @@ export class DesktopComputerHost implements ComputerHost {
         watched = true
         controls.assertCurrent()
         controls.markDispatched()
-      }, controls.markDelivered)
+      }, controls.acknowledge)
     } finally {
       if (watched && !client.isBroken) {
         // If shutdown is already closing the helper, its event monitor leaves with it.
@@ -839,7 +842,7 @@ export class DesktopComputerHost implements ComputerHost {
     const steps: { index: number; operation: string; ok: boolean; wait?: unknown; imageIndex?: number }[] = []
     const stepImages: NonNullable<ComputerResponse['stepImages']> = []
     let delivered = false
-    const stepControls = { ...controls, markDelivered: () => { delivered = true; controls.markDelivered() } }
+    const stepControls = { ...controls, acknowledge: () => { delivered = true; controls.acknowledge() } }
     let last: ComputerResponse = ok({})
     for (const [index, step] of input.steps.entries()) {
       try {
@@ -1021,7 +1024,7 @@ export class DesktopComputerHost implements ComputerHost {
           controls.markDispatched()
           binding.app = helloSchema.parse(await this.native(binding.client, 'launch', { app: launchTarget.appPath, bundleId,
             ...(input.operation === 'launch' ? { activate: input.activate, waitMs: input.waitMs } : { activate: false }) }, controls))
-          controls.markDelivered()
+          controls.acknowledge()
         }
         controls.assertCurrent()
         if (binding.app.bundleId !== bundleId) throw new ComputerError('PROCESS_CHANGED', 'Approved application changed.')
@@ -1051,7 +1054,7 @@ export class DesktopComputerHost implements ComputerHost {
     const drag = new ElectronDrag(this.options.executable, target.appPath, target.bundleId)
     binding.electronDrag = drag
     try {
-      const processId = await drag.ready(ready, controls.markDelivered)
+      const processId = await drag.ready(ready, controls.acknowledge)
       const call = { signal: ready, assertCurrent: controls.assertCurrent }
       let app: z.infer<typeof helloSchema>
       while (true) {
@@ -1119,8 +1122,9 @@ export class DesktopComputerHost implements ComputerHost {
     if (reopenIfEmpty && !explicit && windows.length === 0) {
       controls.assertCurrent()
       controls.markDispatched()
-      windows = schema.parse(await this.native(binding.client, 'reopen_windows', {}, controls))
-      controls.markDelivered()
+      const reopened = reopenWindowsSchema.parse(await this.native(binding.client, 'reopen_windows', {}, controls))
+      controls.acknowledge(reopened.delivery)
+      windows = reopened.windows
     }
     controls.assertCurrent()
     this.updateWindows(binding, windows)
@@ -1226,10 +1230,12 @@ export class DesktopComputerHost implements ComputerHost {
 
 /** A later read may fail before its own dispatch, but it cannot undo an
  * acknowledged side effect. Mere dispatch must not override a native refusal. */
-function requestFailure(error: unknown, receipt: Delivery): ComputerError {
+function requestFailure(error: unknown, receipt: Delivery | undefined): ComputerError {
   const failure = error instanceof ComputerError ? error : new ComputerError('DRIVER_LOST', message(error), 'unknown')
-  if (receipt !== 'delivered_unverified' || failure.delivery === receipt) return failure
-  return new ComputerError(failure.code, failure.message, receipt, failure.candidates)
+  if (receipt === 'delivered_unverified' || (receipt === 'unknown' && failure.delivery === 'not_delivered')) {
+    return new ComputerError(failure.code, failure.message, receipt, failure.candidates)
+  }
+  return failure
 }
 
 async function askForConsent({ target, ask }: PendingConsent, signal: AbortSignal): Promise<void> {

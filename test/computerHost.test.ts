@@ -43,7 +43,7 @@ const q=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({pid:process.pid,.
 const send=result=>process.stdout.write(JSON.stringify({id:q.id,result})+'\\n');
 const fail=(code,delivery='not_delivered')=>process.stdout.write(JSON.stringify({id:q.id,error:{code,message:code,delivery}})+'\\n');
 ${options.hooks ?? ''}
-if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/11',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
+if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/12',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
 else if(q.method==='resume_binding'){
   let windowId=q.windowId;
   if(!pinned){
@@ -53,13 +53,14 @@ else if(q.method==='resume_binding'){
   }
   send({bundleId,processId:processId(),launchTimeMs,windowId:liveWindows.find(w=>w.id===windowId)?.id,windows:liveWindows});
 }
-else if(q.method==='list_windows'||q.method==='reopen_windows')send(liveWindows);
+else if(q.method==='list_windows')send(liveWindows);
+else if(q.method==='reopen_windows')send({windows:liveWindows,delivery:'delivered_unverified'});
 else if(q.method==='set_target_window')send({ok:true,windowNumber:q.enabled&&q.windowId?9+liveWindows.findIndex(w=>w.id===q.windowId):undefined});
 else if(q.method==='end_turn'||q.method==='preview_activity')send({ok:true});
 else if(q.method==='set_preview')send({open:q.enabled});
 else if(q.method==='observe'){send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId:processId(),windowId:q.windowId,windows:liveWindows,bounds:q.scope==='application'?undefined:bounds,nodes:[{...${JSON.stringify(node)},value:String(value)}],truncated:false});}
 else if(q.method==='screenshot')send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds,windowNumber:9,width:8,height:6,png});
-else if(q.method==='status')send({protocol:'hanekawa-computer/11',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
+else if(q.method==='status')send({protocol:'hanekawa-computer/12',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
 else if(q.method==='list_apps')send([{bundleId:'example.app',name:'Example',processId:123,isRunning:true}]);
 else {
   value++;
@@ -1138,7 +1139,7 @@ nativeTest('status reports ready from accessibility state alongside OS permissio
   assert.equal(ready.accessibility, true)
   assert.equal(ready.screenRecording, true)
 
-  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/11',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
+  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/12',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
   const unready = (await unreadyHost.run({ operation: 'status' })).envelope.data as Record<string, unknown>
   assert.equal(unready.ready, false)
   assert.equal(unready.accessibility, false)
@@ -1274,7 +1275,7 @@ if(q.method==='resolve_launch'){
   send({bundleId:'example.app',name:'Example',appPath});return;
 }
 if(q.method==='bind' && fs.existsSync(log+'.changed')){
-  send({protocol:'hanekawa-computer/11',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
+  send({protocol:'hanekawa-computer/12',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
 }` })
     const prompted = deferred<void>(), approval = deferred<boolean>()
     const input = { operation: launch ? 'launch' : 'bind', app: 'example.app' } as const
@@ -1728,27 +1729,58 @@ nativeTest('launch and reopen receipts survive a later failure without replay', 
   const failedList = "if(q.method==='list_windows'){fail('NATIVE_ERROR');return;}"
   const cases = [
     { name: 'confirmed launch', operation: 'launch', hooks: launch +
-      "if(q.method==='launch'){send({protocol:'hanekawa-computer/11',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
+      "if(q.method==='launch'){send({protocol:'hanekawa-computer/12',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
       effects: ['launch'], delivery: 'delivered_unverified' },
     { name: 'confirmed reopen', operation: 'bind', hooks:
       "if(q.method==='list_windows'){send([]);return;}if(q.method==='set_target_window'){fail('NATIVE_ERROR');return;}",
       effects: ['reopen_windows'], delivery: 'delivered_unverified' },
+    { name: 'launch failed during pin', operation: 'launch', hooks: launch +
+      "if(q.method==='launch'){fail('PROCESS_CHANGED','delivered_unverified');return;}",
+      effects: ['launch'], delivery: 'delivered_unverified', code: 'PROCESS_CHANGED' },
+    { name: 'reopen failed during AX window lookup', operation: 'bind', hooks:
+      "if(q.method==='list_windows'){send([]);return;}if(q.method==='reopen_windows'){fail('NATIVE_ERROR','delivered_unverified');return;}",
+      effects: ['reopen_windows'], delivery: 'delivered_unverified' },
+    ...['not_delivered', 'unknown'].map(delivery => ({
+      name: 'reopen returned ' + delivery + ' before selection failed', operation: 'bind', hooks:
+        `if(q.method==='list_windows'){send([]);return;}
+         if(q.method==='reopen_windows'){send({windows,delivery:'${delivery}'});return;}
+         if(q.method==='set_target_window'){fail('NATIVE_ERROR');return;}`,
+      effects: ['reopen_windows'], delivery, code: 'NATIVE_ERROR',
+    })),
     { name: 'read only', operation: 'bind', hooks: failedList, effects: [], delivery: 'not_delivered' },
     { name: 'native refusal', operation: 'launch', hooks: launch +
       "if(q.method==='launch'){fail('NATIVE_ERROR');return;}", effects: ['launch'], delivery: 'not_delivered' },
     { name: 'lost launch receipt', operation: 'launch', hooks: launch +
-      "if(q.method==='launch')process.exit(0);", effects: ['launch'], delivery: 'unknown' },
+      "if(q.method==='launch')process.exit(0);", effects: ['launch'], delivery: 'unknown', code: 'DRIVER_LOST' },
   ]
-  for (const { name, operation, hooks, effects, delivery } of cases) await t.test(name, async t => {
+  for (const { name, operation, hooks, effects, delivery, code = 'NATIVE_ERROR' } of cases) await t.test(name, async t => {
     const f = await fixture(t, { hooks })
     const result = await createComputerTool(f.host).execute({ operation, app: 'example.app' },
       { cwd: f.root, sessionId: 'chat-1', readFiles: new Set() })
     assert.equal(result.ok, false)
     const details = result.errorDetails as { code: string; diagnostics: { errorCode: string }; disposition: unknown }
-    assert.equal(details.code, delivery === 'unknown' ? 'DRIVER_LOST' : 'NATIVE_ERROR')
+    assert.equal(details.code, code)
     assert.equal(details.diagnostics.errorCode, details.code)
     assert.deepEqual(details.disposition, { delivery, retry: delivery === 'not_delivered' ? 'safe' : 'unsafe' })
     assert.deepEqual((await f.events()).map(e => e.method).filter(m => m === 'launch' || m === 'reopen_windows'), effects)
+  })
+})
+
+nativeTest('Electron launch distinguishes relay refusal from loss of the PID receipt', async t => {
+  const hooks = "if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  for (const [name, action, delivery] of [
+    ['explicit refusal', 'process.exit(2)', 'not_delivered'],
+    ['unexpected exit', 'process.exit(1)', 'unknown'],
+    ['empty reply', 'process.exit(0)', 'unknown'],
+    ['invalid PID', "console.log('{}')", 'unknown'],
+  ] as const) await t.test(name, async t => {
+    const f = await fixture(t, { hooks, prelude: `if(process.argv[2]==='--electron-drag-relay'){${action};}` })
+    const result = await createComputerTool(f.host).execute({ operation: 'launch', app: 'Example', backgroundDrag: true },
+      { cwd: f.root, sessionId: 'chat-1', readFiles: new Set() })
+    assert.equal(result.ok, false)
+    const details = result.errorDetails as { code: string; disposition: unknown }
+    assert.equal(details.code, delivery === 'not_delivered' ? 'UNSUPPORTED' : 'DRIVER_LOST')
+    assert.deepEqual(details.disposition, { delivery, retry: delivery === 'not_delivered' ? 'safe' : 'unsafe' })
   })
 })
 
@@ -1771,7 +1803,7 @@ if(process.argv[2]==='--electron-drag-relay'){
 nativeTest('launch resolves one target and waits for consent before starting the app', async t => {
   const f = await fixture(t, { hooks: `
 if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/11',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='launch'){send({protocol:'hanekawa-computer/12',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'launch' as const, app: 'Example' }
   await assert.rejects(f.run(input, 'chat', { approveApp: async () => false }), { code: 'APP_ACCESS_DENIED' })
   const approved = await f.run(input, 'chat', { approveApp: async target => {
@@ -1786,7 +1818,7 @@ if(q.method==='launch'){send({protocol:'hanekawa-computer/11',bundleId:q.bundleI
 nativeTest('bind launches an installed app in the background only after approval, with an explicit opt-out', async t => {
   const f = await fixture(t, { hooks: `
 if(q.method==='bind'){send({appPath:'/Applications/Example.app',bundleId:'example.app',name:'示例'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/11',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='launch'){send({protocol:'hanekawa-computer/12',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'bind' as const, app: '示例' }
   const approveApp = async () => { assert.fail('opt-out must not prompt to launch') }
   await assert.rejects(f.run({ ...input, launchIfNeeded: false }, 'chat', { approveApp }), { code: 'APP_NOT_RUNNING' })
@@ -1804,7 +1836,7 @@ if(q.method==='launch'){send({protocol:'hanekawa-computer/11',bundleId:q.bundleI
 
 nativeTest('bind reopens an approved running app with no windows and observes the resulting window', async t => {
   const f = await fixture(t, { windows: [], hooks: `
-if(q.method==='reopen_windows'){liveWindows=${JSON.stringify(windows)};send(liveWindows);return;}` })
+if(q.method==='reopen_windows'){liveWindows=${JSON.stringify(windows)};send({windows:liveWindows,delivery:'delivered_unverified'});return;}` })
   const input = { operation: 'bind' as const, app: 'example.app', launchIfNeeded: false }
   await assert.rejects(f.run(input, 'chat', { approveApp: async () => false }), { code: 'APP_ACCESS_DENIED' })
   const bound = data(await f.run(input, 'chat', { approveApp: async target => {
@@ -1938,11 +1970,11 @@ nativeTest('activation while app consent is open revokes the request, not the or
     const f = await fixture(t, { hooks: announceTakeover + `
 if(q.method==='bind' && q.app==='other'){
   bundleId='other';liveWindows=[];
-  send(${running ? "{protocol:'hanekawa-computer/11',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
+  send(${running ? "{protocol:'hanekawa-computer/12',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
   return;
 }
-if(q.method==='launch'){send({protocol:'hanekawa-computer/11',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
-if(q.method==='reopen_windows'){liveWindows=windows;send(liveWindows);return;}` })
+if(q.method==='launch'){send({protocol:'hanekawa-computer/12',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
+if(q.method==='reopen_windows'){liveWindows=windows;send({windows,delivery:'delivered_unverified'});return;}` })
     const original = data(await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { turnId: 'one' }))
     const prompted = deferred<void>()
     const approval = deferred<boolean>()
@@ -1967,18 +1999,22 @@ if(q.method==='reopen_windows'){liveWindows=windows;send(liveWindows);return;}` 
 })
 
 nativeTest('takeover after launch dispatch retains the receipt and never repeats the command', async t => {
-  for (const delivered of [true, false]) await t.test(delivered ? 'acknowledged' : 'lost reply', async t => {
+  for (const [name, reply, delivery] of [
+    ['acknowledged', "send({protocol:'hanekawa-computer/12',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows})", 'delivered_unverified'],
+    ['post-open failure', "fail('PROCESS_CHANGED','delivered_unverified')", 'delivered_unverified'],
+    ['lost reply', 'process.exit(1)', 'unknown'],
+  ] as const) await t.test(name, async t => {
     const f = await fixture(t, { hooks: announceTakeover + `
 if(q.method==='resolve_launch'){send({appPath:'/Applications/Other.app',bundleId:'other',name:'Other'});return;}
 if(q.method==='launch'){
   bundleId='other';
   while(!fs.existsSync(log+'.finish'))await new Promise(r=>setTimeout(r,5));
-  ${delivered ? "send({protocol:'hanekawa-computer/11',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows});" : "process.exit(1);"}
+  ${reply};
   return;
 }` })
     const first = await f.bind()
     const pending = assert.rejects(f.run({ operation: 'launch', app: 'other' }), {
-      code: 'USER_TAKEOVER', delivery: delivered ? 'delivered_unverified' : 'unknown',
+      code: 'USER_TAKEOVER', delivery,
     })
     const launch = await waitForEvent(f, 'launch')
     await takeOver(f)

@@ -51,8 +51,11 @@ export class ElectronDrag {
     })
     // The relay and its application can remain open after the binding closes.
     this.relay.unref()
-    this.relay.on('error', () => this.disconnect())
-    this.relay.stdout.on('end', () => this.disconnect())
+    // Before the PID, wait for close to distinguish a pre-spawn refusal
+    // (exit 2) from a lost launch receipt. ready() bounds this wait.
+    this.relay.once('error', () => this.disconnect(this.relay.pid === undefined))
+    this.relay.once('close', code => this.disconnect(code === 2))
+    this.relay.stdout.on('end', () => { if (this.identified) this.disconnect() })
     this.relay.stdout.on('error', () => this.disconnect())
     this.relay.stdin.on('error', () => this.disconnect())
     this.relay.stdout.on('data', (chunk: Buffer) => {
@@ -204,9 +207,13 @@ export class ElectronDrag {
     if (this.buffer.length > MAX_FRAME_BYTES) throw new Error('Oversized Electron drag message.')
   }
 
-  private disconnect(): void {
+  private disconnect(refused = false): void {
+    if (!this.identified) {
+      this.identity.reject(refused
+        ? unsupported('The Electron relay declined to launch the app.')
+        : new ComputerError('DRIVER_LOST', 'The Electron relay closed before reporting the application PID.', 'unknown'))
+    }
     const error = unsupported('The private Electron drag connection closed. The app may already be running or may disable debugging pipes.')
-    this.identity.reject(error)
     for (const reply of this.pending.values()) reply.reject(error)
     this.relay.stdin.destroy()
     this.relay.stdout.destroy()

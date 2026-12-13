@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/11"
+let protocolVersion = "hanekawa-computer/12"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -22,6 +22,39 @@ struct BridgeFailure: Error {
 func failure(_ code: String, _ message: String, _ delivery: String = "not_delivered") -> BridgeFailure {
     BridgeFailure(code: code, message: message, delivery: delivery)
 }
+// NSWorkspace can accept the open before identity checks or AX sampling fail.
+private enum OpenReceipt: String {
+    case skipped = "not_delivered"
+    case uncertain = "unknown"
+    case accepted = "delivered_unverified"
+
+    func windows(_ list: [[String: Any]]) -> [String: Any] {
+        ["windows": list, "delivery": rawValue]
+    }
+
+    @MainActor func preserving<T>(_ observe: () async throws -> T) async throws -> T {
+        do { return try await observe() }
+        catch var error as BridgeFailure {
+            error.delivery = rawValue
+            throw error
+        } catch {
+            throw failure("NATIVE_ERROR", "macOS operation failed: \(String(describing: error).prefix(500))", rawValue)
+        }
+    }
+}
+
+@MainActor private func testOpenReceipts() async throws {
+    for (receipt, code) in [(OpenReceipt.accepted, "PROCESS_CHANGED"), (.accepted, "NATIVE_ERROR"), (.uncertain, "NATIVE_ERROR")] {
+        do {
+            try await receipt.preserving { throw failure(code, "Post-open check failed.") }
+            preconditionFailure("Failed observation was treated as successful")
+        } catch let error as BridgeFailure {
+            precondition(error.code == code && error.delivery == receipt.rawValue)
+        }
+    }
+    precondition(OpenReceipt.skipped.windows([])["delivery"] as? String == "not_delivered")
+}
+
 func integer(_ value: Any?) -> Int? {
     guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite,
           n.doubleValue >= 0, n.doubleValue < Double(Int.max), n.doubleValue.rounded() == n.doubleValue else { return nil }
@@ -267,33 +300,39 @@ func requireAX() throws {
             throw failure("PROCESS_CHANGED", "Approved application changed.")
         }
         let selected = try await openApplication(bundle.bundleURL, activate: input["activate"] as? Bool == true)
-        guard selected.bundleIdentifier == id,
-              selected.bundleURL.map({ AppResolver.canonical($0).path }) == bundle.bundleURL.path else {
-            throw failure("PROCESS_CHANGED", "Launched application changed.")
+        return try await OpenReceipt.accepted.preserving {
+            guard selected.bundleIdentifier == id,
+                  selected.bundleURL.map({ AppResolver.canonical($0).path }) == bundle.bundleURL.path else {
+                throw failure("PROCESS_CHANGED", "Launched application changed.")
+            }
+            let result = try pin(selected)
+            _ = try await waitForWindows(milliseconds: integer(input["waitMs"]) ?? 10000, waitingForAX: true)
+            return result
         }
-        let result = try pin(selected)
-        _ = try await waitForWindows(milliseconds: integer(input["waitMs"]) ?? 10000, waitingForAX: true)
-        return result
     }
 
-    func reopenWindows() async throws -> [[String: Any]] {
+    func reopenWindows() async throws -> [String: Any] {
         let existing = try listWindows()
-        guard existing.isEmpty else { return existing }
+        guard existing.isEmpty else { return OpenReceipt.skipped.windows(existing) }
         let target = try app()
         guard target.activationPolicy == .regular, let url = target.bundleURL,
-              let bundle = AppResolver.launchableBundle(url), bundle.bundleIdentifier == target.bundleIdentifier else { return existing }
+              let bundle = AppResolver.launchableBundle(url), bundle.bundleIdentifier == target.bundleIdentifier else { return OpenReceipt.skipped.windows(existing) }
         let deadline = ProcessInfo.processInfo.systemUptime + 2.5
         let reopened: NSRunningApplication
         do { reopened = try await openApplication(bundle.bundleURL) }
         catch {
             // Some apps do not handle reopen. Keep the binding and offer its menu bar.
-            return try listWindows()
+            return try await OpenReceipt.uncertain.preserving {
+                OpenReceipt.uncertain.windows(try listWindows())
+            }
         }
-        guard reopened.processIdentifier == target.processIdentifier else {
-            throw failure("PROCESS_CHANGED", "The application process changed during background reopen.")
+        return try await OpenReceipt.accepted.preserving {
+            guard reopened.processIdentifier == target.processIdentifier else {
+                throw failure("PROCESS_CHANGED", "The application process changed during background reopen.")
+            }
+            let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            return OpenReceipt.accepted.windows(try await waitForWindows(milliseconds: Int(remaining * 1000)))
         }
-        let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
-        return try await waitForWindows(milliseconds: Int(remaining * 1000))
     }
 
     private func waitForWindows(milliseconds: Int, waitingForAX: Bool = false) async throws -> [[String: Any]] {
@@ -986,6 +1025,7 @@ struct Main {
         testApplicationBinding()
         let mouseInputChecks: Int
         do {
+            try await testOpenReceipts()
             try testHoldLedger()
             try await testPasteboardGuard()
             testTextSelection()

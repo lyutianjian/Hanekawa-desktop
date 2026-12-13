@@ -5,12 +5,14 @@ export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name:
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ appPath: z.string().min(1) }).strict()
-const protocolSchema = z.literal('hanekawa-computer/11', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/12', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
 }).strict()
 const processIdentitySchema = appSchema.omit({ name: true }).extend({ launchTimeMs: z.number().finite().nonnegative() })
 export const helloSchema = processIdentitySchema.extend({ name: appSchema.shape.name, protocol: protocolSchema, windows: z.array(windowSchema).max(100) })
+export const deliverySchema = z.enum(['not_delivered', 'unknown', 'delivered_unverified'])
+export const reopenWindowsSchema = helloSchema.pick({ windows: true }).extend({ delivery: deliverySchema })
 export const bindTargetSchema = z.union([helloSchema, launchTargetSchema])
 export const resumeBindingSchema = processIdentitySchema.extend({
   windows: helloSchema.shape.windows, windowId: windowSchema.shape.id.optional(),

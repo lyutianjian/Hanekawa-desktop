@@ -1,12 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { z } from 'zod/v3'
 import { ComputerError } from './errors.js'
-import { listedAppSchema, nativeEventSchema, type ComputerNativeEvent } from './nativeSchema.js'
+import { deliverySchema, listedAppSchema, nativeEventSchema, type ComputerNativeEvent } from './nativeSchema.js'
 
 const LIMIT = 24 * 1024 * 1024
 const errorSchema = z.object({
   code: z.enum(['PERMISSION_REQUIRED', 'PROCESS_CHANGED', 'WINDOW_CHANGED', 'APP_NOT_FOUND', 'AMBIGUOUS_APP', 'STALE_SNAPSHOT', 'UNSUPPORTED', 'INVALID_INPUT', 'INPUT_BUDGET', 'NATIVE_ERROR', 'USER_TAKEOVER']),
-  message: z.string().max(2000), delivery: z.enum(['not_delivered', 'unknown', 'delivered_unverified']),
+  message: z.string().max(2000), delivery: deliverySchema,
   candidates: z.array(listedAppSchema).max(5).optional(),
 }).strict()
 const envelopeSchema = z.union([
