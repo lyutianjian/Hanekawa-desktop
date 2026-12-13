@@ -169,46 +169,40 @@ export async function disconnectMcpServer(client: Client): Promise<void> {
 
 export class ManagedMcpClient implements McpToolClient {
   private client: Client | undefined
-  private reconnecting: Promise<Client> | undefined
+  private connecting: Promise<Client> | undefined
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined
   private intentionalClose = false
 
   constructor(
     private readonly config: McpServerConfig,
     private readonly options: ManagedMcpClientOptions = {},
+    private readonly establish: typeof connectMcpServer = connectMcpServer,
   ) {}
 
   async connect(): Promise<Client> {
-    if (this.client) return this.client
-    const client = await this.connectFresh()
-    this.client = client
-    return client
+    // Only an explicit connect can start a new lifetime after close.
+    if (!this.connecting) this.intentionalClose = false
+    return this.acquire()
+  }
+
+  private cancelRetry(): void {
+    if (this.reconnectTimer !== undefined) clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = undefined
   }
 
   async close(): Promise<void> {
     this.intentionalClose = true
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer)
-      this.reconnectTimer = undefined
-    }
-    // Close the current client if it exists.
-    const currentClient = this.client
+    this.cancelRetry()
+    const current = this.client
     this.client = undefined
-    if (currentClient) {
-      currentClient.onclose = undefined
-      await currentClient.close().catch(() => {})
-    }
-    // If a reconnection is in progress, wait for it to finish and close
-    // the newly created client too.
-    if (this.reconnecting) {
-      try {
-        const newClient = await this.reconnecting
-        newClient.onclose = undefined
-        await newClient.close().catch(() => {})
-      } catch {
-        // reconnection failed — nothing to close
-      }
-    }
+    if (current) await this.dispose(current)
+    // The connection owner disposes any arrival after close, exactly once.
+    await this.connecting?.catch(() => {})
+  }
+
+  private async dispose(client: Client): Promise<void> {
+    client.onclose = undefined
+    await client.close().catch(() => {})
   }
 
   async callTool(
@@ -216,11 +210,13 @@ export class ManagedMcpClient implements McpToolClient {
     resultSchema?: Parameters<Client['callTool']>[1],
     options?: Parameters<Client['callTool']>[2],
   ): ReturnType<Client['callTool']> {
+    const current = await this.acquire(0)
     try {
-      return await this.getClient().then((client) => client.callTool(params, resultSchema, options))
+      return await current.callTool(params, resultSchema, options)
     } catch (error) {
       if (!isMcpSessionExpiredError(error)) throw error
-      const client = await this.reconnectNow()
+      // Another call may already have replaced this specific session.
+      const client = await this.acquire(0, current)
       return client.callTool(params, resultSchema, options)
     }
   }
@@ -229,65 +225,80 @@ export class ManagedMcpClient implements McpToolClient {
     params?: ListToolsRequest['params'],
     options?: Parameters<Client['listTools']>[1],
   ): ReturnType<Client['listTools']> {
-    return this.getClient().then((client) => client.listTools(params, options))
+    const client = await this.acquire(0)
+    return client.listTools(params, options)
   }
 
-  private async getClient(): Promise<Client> {
-    if (this.client) return this.client
-    return this.reconnectNow()
-  }
+  /** Initial handshake (no attempt), demand (0), and retries (1+) share one flight. */
+  private async acquire(attempt?: number, expired?: Client): Promise<Client> {
+    if (this.intentionalClose) throw new Error('Cannot reconnect: client was intentionally closed')
+    if (this.connecting) return this.connecting
+    if (this.client && this.client !== expired) return this.client
 
-  private async reconnectNow(): Promise<Client> {
-    if (this.reconnecting) return this.reconnecting
-    this.reconnecting = (async () => {
-      if (this.intentionalClose) {
-        throw new Error('Cannot reconnect: client was intentionally closed')
+    this.cancelRetry()
+    const stale = this.client
+    this.client = undefined
+    this.connecting = this.open(stale, attempt !== undefined)
+    try {
+      return await this.connecting
+    } catch (error) {
+      if (attempt !== undefined && !this.intentionalClose) {
+        this.scheduleReconnect(attempt + 1)
+        void this.options.onReconnectFailed?.(error instanceof Error ? error : new Error(String(error)))
       }
-      const staleClient = this.client
-      this.client = undefined
-      if (staleClient) {
-        staleClient.onclose = undefined
-        await staleClient.close().catch(() => {})
-      }
-      const client = await this.connectFresh()
-      this.client = client
-      await this.options.onReconnect?.(client)
-      return client
-    })()
-      .finally(() => {
-        this.reconnecting = undefined
-      })
-    return this.reconnecting
+      throw error
+    } finally {
+      this.connecting = undefined
+    }
   }
 
-  private async connectFresh(): Promise<Client> {
-    this.intentionalClose = false
-    return connectMcpServer(this.config, {
+  private async open(stale: Client | undefined, recovering: boolean): Promise<Client> {
+    if (stale) await this.dispose(stale)
+    if (this.intentionalClose) throw new Error('Closed before reconnect')
+    const client = await this.establish(this.config, {
       ...this.options,
-      onClose: () => {
-        this.client = undefined
-        this.options.onClose?.()
-        if (!this.intentionalClose) this.scheduleReconnect()
-      },
+      // A failed transport handshake never owned the live session.
+      onClose: undefined,
+      onToolsChanged: this.options.onToolsChanged && ((source, tools) => {
+        if (this.client === source) return this.options.onToolsChanged?.(source, tools)
+      }),
     })
+    let disconnected = false
+    client.onclose = () => {
+      disconnected = true
+      if (this.client !== client) return
+      this.client = undefined
+      this.options.onClose?.()
+      this.scheduleReconnect(1)
+    }
+    try {
+      if (!this.intentionalClose && recovering) await this.options.onReconnect?.(client)
+      if (this.intentionalClose || disconnected) throw new Error('Connection closed during setup')
+      this.client = client
+      return client
+    } catch (error) {
+      await this.dispose(client)
+      throw error
+    }
   }
 
-  private scheduleReconnect(attempt = 1): void {
-    if (this.intentionalClose || this.reconnecting || this.reconnectTimer) return
+  private scheduleReconnect(attempt: number): void {
+    if (this.intentionalClose || this.client || this.reconnectTimer !== undefined) return
     const maxAttempts = this.options.reconnectAttempts ?? DEFAULT_RECONNECT_ATTEMPTS
     if (attempt > maxAttempts) return
 
     const baseDelay = this.options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS
     const maxDelay = this.options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS
     const delay = Math.min(maxDelay, baseDelay * 2 ** (attempt - 1))
-    this.reconnectTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      // A cancelled callback may already be queued. Only this generation owns it.
+      if (this.reconnectTimer !== timer) return
       this.reconnectTimer = undefined
-      void this.reconnectNow().catch((error: unknown) => {
-        const normalized = error instanceof Error ? error : new Error(String(error))
-        void this.options.onReconnectFailed?.(normalized)
-        this.scheduleReconnect(attempt + 1)
-      })
+      if (this.intentionalClose || this.client || this.connecting) return
+      // acquire owns reporting and backoff, also when a demand beat the timer.
+      void this.acquire(attempt).catch(() => {})
     }, delay)
+    this.reconnectTimer = timer
   }
 }
 
