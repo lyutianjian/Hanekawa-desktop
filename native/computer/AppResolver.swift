@@ -133,9 +133,14 @@ enum AppResolver {
 
     @MainActor private static func installedApps() -> [AppCandidate] {
         var seen = Set<URL>()
-        var urls = roots.flatMap { [$0, $0.appendingPathComponent("Utilities")] }.flatMap { directory in
-            ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [])
-                .filter { $0.pathExtension.lowercased() == "app" }.sorted { $0.path < $1.path }
+        var urls = roots.flatMap { root -> [URL] in
+            guard let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [],
+                                                               options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
+            var apps: [URL] = []
+            for case let url as URL in entries where url.pathExtension.lowercased() == "app" {
+                apps.append(url)
+            }
+            return apps.sorted { $0.path < $1.path }
         }
         #if COMPUTER_FIXTURE
         if fixtureApplicationRoot == nil { urls.append(finder) }
@@ -198,8 +203,6 @@ enum AppResolver {
         // Preserve name binding for agents with an application window, such as menu bar apps.
         if let result = try unique(running.filter { $0.names.contains(key) }) { return result }
         if let result = try unique(installed.filter { $0.names.contains(key) }) { return result }
-        if let path = NSWorkspace.shared.fullPath(forApplication: query),
-           let result = Self.installed(URL(fileURLWithPath: path)), result.names.contains(key) { return result }
 
         let paths = Set(running.compactMap { $0.url.map { canonical($0).path } })
         let candidates = suggestions(key, in: regular + installed.filter { $0.url.map { !paths.contains(canonical($0).path) } == true })
