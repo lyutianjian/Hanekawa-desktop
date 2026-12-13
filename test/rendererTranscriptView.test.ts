@@ -3711,3 +3711,22 @@ test('a turn starting over an idle task button swaps it for the full status line
   view.render(running, NO_DISCLOSURE, { ...waiting(running, Date.now() - 3000), backgroundTasks: 1 })
   assert.deepEqual(view.items().at(-1)!.children.map((child) => child.classes[0]), ['waiting-main', 'line-tasks'])
 })
+
+test('10,000 messages mount a bounded window, retain the tail and drop old session state', t => {
+  const view = mount(t)
+  const items = Array.from({ length: 10000 }, (_, i): TranscriptItem => ({
+    id: String(i), turnId: String(i >> 1), kind: i % 2 ? 'assistant' : 'user', text: 'message-' + i,
+  }))
+  view.stub.setMetrics(view.container, { clientHeight: 600 })
+  view.render(transcript([...items]))
+  assert.ok(view.items().length < 30)
+  assert.ok(view.items()[0]?.classes.includes('transcript-gap'))
+  const last = view.items().at(-1)!.node
+  items[9999] = { ...items[9999]!, text: 'streamed text' }
+  view.render(transcript([...items]))
+  assert.equal(view.items().at(-1)!.node, last)
+  assert.match(view.column().text, /streamed text/)
+  view.render(transcript([{ id: '0', kind: 'user', text: 'new session' }], { generation: 1 }))
+  assert.equal(view.items().length, 1)
+  assert.match(view.column().text, /new session/)
+})

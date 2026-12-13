@@ -2743,6 +2743,13 @@ document.addEventListener('keydown', (event) => {
   // pane and reads the composer draft once per pane, on every keypress while
   // typing.
   if (isPrimaryModifier(chord, bridge.platform)) {
+    if (!event.defaultPrevented && !event.shiftKey && event.key.toLowerCase() === 'f'
+      && overlayVisible(coveredScene()) && !activePane()?.rewind && !activePane()?.shellState().hasOverlay
+      && !(event.target instanceof HTMLElement && event.target.closest('.cm-editor'))) {
+      event.preventDefault()
+      activePane()?.findInTranscript()
+      return
+    }
     // Settings first, and for the same reason: it answers `'none'` without the
     // modifier, so a bare comma still reaches the composer.
     const settingsIntent = settingsChordToIntent(chord, bridge.platform)

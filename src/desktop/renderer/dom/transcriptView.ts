@@ -1,3 +1,5 @@
+import { openTranscriptFind } from './transcriptFind.js'
+import { TranscriptWindow } from './transcriptWindow.js'
 import { stripAnsi } from '../model/ansi.js'
 import { parseUnifiedPatch, patchPath, type PatchRows } from '../model/diffRows.js'
 import { parseSearchResults, searchStats, type SearchResults } from '../model/searchResults.js'
@@ -14,7 +16,8 @@ import {
   type RunSummary,
 } from '../model/thinking.js'
 import {
-  groupTranscript,
+  TranscriptTurns,
+  type TranscriptTurn,
   toolStatusLabel,
   type ActivityRun,
   type ActivityStep,
@@ -128,9 +131,12 @@ export interface TranscriptView {
   dispose(): void
   /** Capture the reading position before the composer or another region resizes. */
   beginLayoutChange(): void
+  openFind(): void
 }
 
 export interface TranscriptHandlers {
+  onVisibleTurns?(turns: readonly TranscriptTurn[]): void
+  onHistoryChanged?(turns: readonly TranscriptTurn[]): void
   /** `expanded` is what the row shows now, so the first click always inverts it. */
   onToggle(id: string, expanded: boolean): void
   /**
@@ -221,6 +227,8 @@ export function createTranscriptView(
   container: HTMLElement,
   floatHost: HTMLElement,
   handlers: TranscriptHandlers,
+  // Detail panels scroll the whole page around the transcript.
+  scrollHost: HTMLElement = container,
 ): TranscriptView {
   const jump = button(
     'scroll-bottom',
@@ -259,6 +267,23 @@ export function createTranscriptView(
   const column = el('div', 'transcript-column')
   container.appendChild(column)
 
+  let history = new TranscriptTurns()
+  const settledTurns = new WeakMap<TranscriptTurn, ReturnType<typeof projectTurn>>()
+  let refreshFrame: number | undefined
+  let repaint: (() => void) | undefined
+  let destination: string | undefined
+  let currentTurns: readonly TranscriptTurn[] = []
+  let find: ReturnType<typeof openTranscriptFind> | undefined
+  let match: string | undefined
+  const entryNodes = new Map<string, HTMLElement>()
+  const observedBubbles = new Set<HTMLElement>()
+  const viewport = new TranscriptWindow(scrollHost, () => {
+    if (refreshFrame !== undefined || !observing || !viewport.active || document.hidden) return
+    refreshFrame = requestAnimationFrame(() => {
+      refreshFrame = undefined
+      repaint?.()
+    })
+  })
   const cache = new Map<string, CachedNode>()
   const textSwaps = new Map<HTMLElement, TextSwap>()
   function textSwap(host: HTMLElement): TextSwap {
@@ -273,7 +298,7 @@ export function createTranscriptView(
   const disclosures = new Map<string, { node: HTMLElement; presence: Presence }>()
   const seenDisclosures = new Set<string>()
   let generation: number | undefined
-  type ReadingPosition = { node: HTMLElement; offset: number }
+  type ReadingPosition = { node: HTMLElement; offset: number; turn?: string; entry?: string; entryOffset?: number }
   let readingPosition: ReadingPosition | undefined
   let guardedPosition: ReadingPosition | undefined
   let viewportFrame: number | undefined
@@ -300,7 +325,19 @@ export function createTranscriptView(
   function positionOf(node: HTMLElement | undefined): ReadingPosition | undefined {
     const viewport = box(container)
     const rect = node && box(node)
-    return node && viewport && rect ? { node, offset: rect.top - viewport.top } : undefined
+    if (!node || !viewport || !rect) return undefined
+    const position: ReadingPosition = { node, offset: rect.top - viewport.top }
+    const turn = node.closest<HTMLElement>('.transcript-turn')
+    if (turn) {
+      position.turn = turn.dataset.turn
+      for (const [id, root] of entryNodes) {
+        if (!root.contains(node)) continue
+        position.entry = id
+        position.entryOffset = root.getBoundingClientRect().top - viewport.top
+        break
+      }
+    }
+    return position
   }
 
   function readingReference(): ReadingPosition | undefined {
@@ -317,12 +354,13 @@ export function createTranscriptView(
   }
 
   function keepReadingPosition(position: ReadingPosition | undefined): void {
-    if (!position || !column.contains(position.node)) return
-    const current = positionOf(position.node)
-    if (current && Math.abs(current.offset - position.offset) > 0.5) {
-      // Correct only the residual after native scroll anchoring, never twice.
-      container.scrollTop += current.offset - position.offset
-    }
+    if (!position) return
+    const attached = column.contains(position.node)
+    const node = attached ? position.node : position.entry && entryNodes.get(position.entry)
+    const offset = attached ? position.offset : position.entryOffset
+    if (!node || offset === undefined) return
+    const shift = node.getBoundingClientRect().top - container.getBoundingClientRect().top - offset
+    if (Math.abs(shift) > 0.5) container.scrollTop += shift
   }
 
   function stopViewportMotion(): void {
@@ -374,9 +412,20 @@ export function createTranscriptView(
     stopViewportMotion()
     // The scrollbar is the container's own box; a press on content is a click
     // or a selection, not a scroll.
+    viewport.press(event.target)
     if (event.target === container) dragging = true
   })
-  const endDrag = (): void => { dragging = false }
+  const endDrag = (): void => {
+    dragging = false
+    viewport.press(null)
+  }
+  const selectionChanged = (): void => {
+    if (!viewport.active || !observing) return
+    const selection = window.getSelection()
+    if (selection?.isCollapsed || column.contains(selection?.anchorNode ?? null)) viewport.refresh()
+  }
+  if (scrollHost !== container) scrollHost.addEventListener('scroll', viewport.refresh)
+  document.addEventListener('selectionchange', selectionChanged)
   window.addEventListener('pointerup', endDrag)
   window.addEventListener('pointercancel', endDrag)
   container.addEventListener('keydown', (event) => {
@@ -598,6 +647,7 @@ export function createTranscriptView(
   container.addEventListener('scroll', () => {
     container.classList.toggle('scrolled', container.scrollTop > 0)
     if (dragging && !isScrolledToBottom(container)) following = false
+    viewport.refresh()
     syncJump()
     if (!guardedPosition) readingPosition = atTail() ? undefined : readingReference()
   })
@@ -620,6 +670,7 @@ export function createTranscriptView(
    */
   const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
       if (document.hidden) return
+      viewport.refresh()
       const policy = viewportPolicy({ event: 'resize', atBottom: atTail(), streaming: !anchorSettled, measurable: true })
       if (anchorNode !== undefined) {
         pad = liftAnchor(container, column, anchorNode, {
@@ -668,15 +719,34 @@ export function createTranscriptView(
 
   function stopMotion(): void {
     stopClock()
+    find?.close()
     stopViewportMotion()
     finishPresenceWithin(container)
     for (const swap of textSwaps.values()) swap.finish()
+    if (refreshFrame !== undefined) cancelAnimationFrame(refreshFrame)
+    refreshFrame = undefined
     resizeObserver?.disconnect()
     observing = false
   }
 
-  return {
+  const view: TranscriptView = {
     beginLayoutChange: () => beginLayoutChange(),
+    openFind() {
+      if (find) return find.select()
+      find = openTranscriptFind(floatHost, () => currentTurns, result => {
+        if (match) entryNodes.get(match)?.classList.remove('find-match')
+        match = result?.id
+        if (!result) return
+        stopViewportMotion()
+        destination = result.turn
+        repaint?.()
+        destination = undefined
+        following = false
+        entryNodes.get(result.id)?.scrollIntoView({ block: 'center', behavior: 'instant' })
+        readingPosition = readingReference()
+        syncJump()
+      }, () => { find = undefined })
+    },
     stopClock: stopMotion,
     syncMotion(hidden) {
       if (hidden) stopMotion()
@@ -685,10 +755,17 @@ export function createTranscriptView(
     },
     dispose() {
       stopMotion()
+      viewport.reset()
+      observedBubbles.clear()
+      entryNodes.clear()
+      currentTurns = []
+      repaint = undefined
       statusAction = undefined
       overflowObserver?.disconnect()
       clearTimeout(taskFlash)
       mark?.dispose()
+      if (scrollHost !== container) scrollHost.removeEventListener('scroll', viewport.refresh)
+      document.removeEventListener('selectionchange', selectionChanged)
       window.removeEventListener('pointerup', endDrag)
       window.removeEventListener('pointercancel', endDrag)
       for (const entry of disclosures.values()) entry.presence.dispose()
@@ -699,6 +776,7 @@ export function createTranscriptView(
       seenDisclosures.clear()
     },
     render(state, disclosure, activity, selectedSubagent, header, trailer) {
+      repaint = () => view.render(state, disclosure, activity, selectedSubagent, header, trailer)
       if (!document.hidden && !observing) {
         resizeObserver?.observe(container)
         resizeObserver?.observe(column)
@@ -719,28 +797,48 @@ export function createTranscriptView(
         status = gate = undefined
         resetStatusMeta()
         anchorId = undefined
+        find?.close()
+        viewport.reset()
+        observedBubbles.clear()
+        if (generation !== undefined) {
+          overflowObserver?.disconnect()
+          following = true
+        }
+        history = new TranscriptTurns()
         generation = state.generation
       }
       const atBottom = atTail()
       const before = guardedPosition ?? (!atBottom ? readingReference() : undefined)
       const wasSettled = anchorSettled
-      let entries = groupTranscript(state.items)
-      // A turn that is still streaming has no elapsed line yet; the replay-made one
-      // for its records so far is not it.
-      const tail = entries[entries.length - 1]
-      if (tail?.kind === 'item' && tail.item.kind === 'duration' && activity?.isStreaming === true
-        && tail.item.turnId !== undefined && tail.item.turnId === activity.turnId) {
-        entries = entries.slice(0, -1)
-      }
+      const revision = history.revision
+      const turns = history.update(state.items)
+      currentTurns = turns
+      if (revision !== history.revision) handlers.onHistoryChanged?.(turns)
+      const shown = viewport.select(turns, history.revision, {
+        following: scrollHost === container && atBottom,
+        target: destination,
+        reader: before?.turn,
+      })
       const streaming = activity?.isStreaming === true
-      const split = splitTurnFooters(
-        entries,
-        streaming ? undefined : activity?.outputTokens,
-        activity?.outputTokenTurnId,
-        streaming ? activity.turnId : undefined,
-      )
-      entries = split.entries
-      const footers = activity === undefined ? new Map<number, TurnFooter>() : split.footers
+      const entries: TranscriptEntry[] = []
+      const footers = new Map<number, TurnFooter>()
+      const edits = new Map<number, TurnEdits>()
+      const lengths: number[] = []
+      for (const turn of shown) {
+        const dynamic = turn === turns.at(-1) || (activity?.outputTokenTurnId !== undefined &&
+          turn.items.some(item => item.turnId === activity.outputTokenTurnId))
+        let projection = dynamic ? undefined : settledTurns.get(turn)
+        if (!projection) {
+          projection = projectTurn(turn, dynamic ? activity : undefined, !!handlers.onViewEdits)
+          if (!dynamic) settledTurns.set(turn, projection)
+        }
+        if (activity) {
+          for (const [index, footer] of projection.footers) footers.set(entries.length + index, footer)
+          for (const [index, edit] of projection.edits) edits.set(entries.length + index, edit)
+        }
+        lengths.push(projection.entries.length)
+        for (const entry of projection.entries) entries.push(entry)
+      }
       const live = turnActivity(entries, activity ?? IDLE)
       if (streaming && (liveTurnId !== activity.turnId || clockFrom !== activity.startedAt)) resetStatusMeta()
       liveTurnId = streaming ? activity.turnId : undefined
@@ -791,9 +889,11 @@ export function createTranscriptView(
         keepMark: (host) => { markHost = host },
         locateTaskCard,
         afterPaint: (run) => afterPaint.push(run),
-        observeOverflow: (node) => overflowObserver?.observe(node),
+        observeOverflow(node) {
+          observedBubbles.add(node)
+          overflowObserver?.observe(node)
+        },
       })
-      const edits = handlers.onViewEdits ? collectTurnEdits(entries, new Set(footers.keys())) : new Map<number, TurnEdits>()
       // 回退 rewinds to the turn's opening message, so only the newest settled turn offers it.
       const lastTurn = activity?.isStreaming === true ? undefined : Math.max(-1, ...footers.keys())
       const cards = new Map([...edits].map(([index, turn]) => [index, editsCardNode(painter, turn, index === lastTurn)]))
@@ -822,15 +922,32 @@ export function createTranscriptView(
       if (!row) gate = undefined
       labelFromWidth = labelNode !== shownLabel ? shownLabelWidth : undefined
       if (clockNode !== shownClock) resetStatusMeta()
-      painter.prune()
-      const placed = nodes.flatMap((node, index) => {
-        const footer = footers.get(index)
-        const entry = entries[index]
-        if (!footer || (entry?.kind === 'item' && entry.item.kind === 'assistant')) return [node]
-        const card = cards.get(index)
-        return card ? [node, card, footerNode(painter, footer)] : [node, footerNode(painter, footer)]
+      let index = 0
+      const groups = lengths.map(length => {
+        const group: HTMLElement[] = []
+        const end = index + length
+        for (; index < end; index++) {
+          group.push(nodes[index]!)
+          const footer = footers.get(index)
+          const entry = entries[index]!
+          if (!footer || (entry.kind === 'item' && entry.item.kind === 'assistant')) continue
+          const card = cards.get(index)
+          if (card) group.push(card)
+          group.push(footerNode(painter, footer))
+        }
+        return group
       })
-      reconcile(column, [...(header ? [header] : []), ...placed, ...(trailer ? [trailer] : [])])
+      painter.prune()
+      reconcile(column, [header, ...viewport.place(groups), ...nodes.slice(index), trailer])
+      for (const node of observedBubbles) {
+        if (column.contains(node)) continue
+        overflowObserver?.unobserve(node)
+        observedBubbles.delete(node)
+      }
+      entryNodes.clear()
+      entries.forEach((entry, i) => entryNodes.set(entry.kind === 'item' ? entry.item.id : entry.run.id, nodes[i]!))
+      if (match) entryNodes.get(match)?.classList.add('find-match')
+      handlers.onVisibleTurns?.(shown)
       for (const run of afterPaint) run()
       for (const [host, swap] of textSwaps) {
         if (!column.contains(host)) {
@@ -902,6 +1019,22 @@ export function createTranscriptView(
       syncJump()
     },
   }
+  return view
+}
+
+function projectTurn(turn: TranscriptTurn, activity: WaitingInput | undefined, showEdits: boolean) {
+  const tail = turn.entries.at(-1)
+  const streaming = activity?.isStreaming === true
+  const hideDuration = streaming && tail?.kind === 'item' && tail.item.kind === 'duration' &&
+    tail.item.turnId !== undefined && tail.item.turnId === activity.turnId
+  const split = splitTurnFooters(
+    hideDuration ? turn.entries.slice(0, -1) : turn.entries,
+    streaming ? undefined : activity?.outputTokens,
+    activity?.outputTokenTurnId,
+    streaming ? activity.turnId : undefined,
+  )
+  const edits = showEdits ? collectTurnEdits(split.entries, new Set(split.footers.keys())) : new Map<number, TurnEdits>()
+  return { ...split, edits }
 }
 
 /** An idle session: no turn, no clock, no live line. */

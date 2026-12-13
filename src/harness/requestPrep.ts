@@ -7,8 +7,7 @@ import {
 import type { ImageTokenStrategy } from '../media/imageTokens.js'
 import type { SessionRecord, ToolResultRecord, TokenUsage } from './types.js'
 import { repairToolResultPairing } from '../sessions/invariants.js'
-import { buildOversizeReplacement, ToolResultTrimState } from './toolResultTrimState.js'
-import { projectRecordImagesToText } from './turnImages.js'
+import { buildOversizeReplacement, replaceToolResultContent, ToolResultTrimState } from './toolResultTrimState.js'
 import { promptTokens } from './usage.js'
 
 const TOOL_RESULTS_CONTEXT_RATIO = 0.5
@@ -155,13 +154,7 @@ function applyToolResultTrims(
 
   for (const candidate of unseen) trimState.markSeen(candidate.record.toolUseId)
 
-  return records.map((record) => {
-    if (record.type !== 'tool_result') return record
-    const replacement = trimState.replacementFor(record.toolUseId)
-    if (replacement === undefined) return record
-    if (trimState.keepsImages(record.toolUseId)) return { ...record, content: replacement, _tokens: undefined }
-    return applyReplacement(record, replacement)
-  })
+  return records.map((record) => record.type === 'tool_result' ? trimState.replay(record) : record)
 }
 
 /**
@@ -181,17 +174,8 @@ function summarizedToolResultText(record: ToolResultRecord, tokens: number): str
   ].join('\n')
 }
 
-/**
- * Images go with the text (design §11.3): a result whose output was replaced
- * must not keep uploading the pixels that made it expensive.
- */
-function applyReplacement(record: ToolResultRecord, content: string): ToolResultRecord {
-  const projected = projectRecordImagesToText(record, { content })
-  return { ...projected, _tokens: undefined }
-}
-
 export function compactToolResult(record: ToolResultRecord, tokens: number): ToolResultRecord {
-  return applyReplacement(record, summarizedToolResultText(record, tokens))
+  return replaceToolResultContent(record, summarizedToolResultText(record, tokens))
 }
 
 function repairToolPairingForRequest(records: SessionRecord[]): PreparedRecordsResult {

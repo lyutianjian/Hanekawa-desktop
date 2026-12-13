@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod/v3'
 import { buildAnthropicPayload } from '../src/config/providers.js'
 import { buildResponsesPayload } from '../src/config/providers/responsesPayload.js'
+import { buildOpenAIPayload } from '../src/config/providers/openaiPayload.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import { resetCacheTTLEvaluation, SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from '../src/harness/cacheControl.js'
 import type { SessionRecord, Tool } from '../src/harness/types.js'
@@ -171,4 +172,42 @@ test('the built payload carries no transient marker field', async () => {
   const messages = await payloadMessages(2)
   const keys = new Set(messages.flatMap((message) => Object.keys(message)))
   assert.deepEqual([...keys].sort(), ['content', 'role'])
+})
+
+test('incremental requests match fresh builds across partial calls, replacements and compaction', async () => {
+  const builder = new ContextBuilder()
+  const history: SessionRecord[] = []
+  const now = new Date(at)
+  const stream: SessionRecord[] = [
+    ...records(2),
+    { type: 'memory_update', id: 'm', content: 'new rule', createdAt: at },
+    { type: 'turn_interruption', id: 'stop', userMessageId: 'u1', prompt: 'read the files',
+      remainingTasks: [], recoverable: true, createdAt: at },
+    { type: 'message', id: 'u2', role: 'user', content: 'continue', createdAt: at },
+    { type: 'compact_boundary', id: 'b', summary: 'summary', restoredContinuity: 'memory', preTokens: 100, createdAt: at },
+  ]
+  let first: unknown
+  for (const record of stream) {
+    history.push(record)
+    if (record.id === 'm') history[1] = { type: 'message', role: 'assistant', content: 'corrected', id: 'a0', createdAt: at }
+    const tools = history.length > 3 ? [tool] : []
+    const model = history.length > 4 ? 'fallback' : 'primary'
+    if (history.length === 5) builder.clearCachedSections()
+    const input = { records: history, tools, now, transientUserContext: [record.id],
+      env: { model, platform: 'darwin', cwd: '/fixture', isGitRepo: false, shell: 'zsh', osVersion: 'test' },
+      contextManagement: { contextWindow: record.id === 'm' ? 200 : 200000 } }
+    const actual = await builder.build(input)
+    const fresh = await new ContextBuilder().build(input)
+    assert.deepEqual(actual, fresh)
+    if (!first) first = actual.messages[0]
+    if (record.type !== 'compact_boundary') assert.equal(actual.messages[0], first)
+    const payloads = (built: typeof actual) => {
+      const request = {
+        cacheSource: 'agent:test' as const, model, messages: built.messages,
+        contextItems: built.contextItems, systemBlocks: built.systemBlocks, tools,
+      }
+      return [buildAnthropicPayload(request), buildResponsesPayload(request), buildOpenAIPayload(request)]
+    }
+    assert.deepEqual(payloads(actual), payloads(fresh))
+  }
 })

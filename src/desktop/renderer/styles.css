@@ -2930,6 +2930,25 @@ body.resizing #browser-resizer::after { opacity: 1; }
      text nobody can read. */
   overflow-x: clip;
 }
+.transcript-find {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-4);
+  z-index: var(--z-pinned);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border: var(--hairline) solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  background: var(--surface-canvas);
+  box-shadow: var(--shadow-float);
+}
+.transcript-find input { min-width: 0; width: 160px; }
+.transcript-find-count { color: var(--text-secondary); font-size: var(--type-dense); }
+.transcript-find-button { display: grid; place-items: center; padding: var(--space-1); border-radius: var(--radius-sm); }
+.transcript-find-button:hover, .transcript .find-match { background: var(--surface-active); }
+.transcript-turn { display: flow-root; }
 /* The reading column, bounded by `--reading-measure`. A full-bleed paragraph is
    a readability problem rather than a taste one: 760px holds a line near 80
    Latin characters (about 50 Chinese ones) at the reading size, the measure
@@ -3120,6 +3139,8 @@ body.resizing #browser-resizer::after { opacity: 1; }
 }
 .transcript .turn-foot:hover,
 .transcript .turn-foot:focus-within,
+.transcript-turn > :hover + .turn-foot,
+.transcript-turn > :focus-within + .turn-foot,
 .transcript-column > :hover + .turn-foot,
 .transcript-column > :focus-within + .turn-foot { opacity: 1; }
 .item-meta .item-fact::before,

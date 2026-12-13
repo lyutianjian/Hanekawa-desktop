@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { ToolResultTrimState } from '../src/harness/toolResultTrimState.js'
 import { prepareRecordsForRequest, prepareRecordsForRequestWithDiagnostics } from '../src/harness/requestPrep.js'
 import { countTextTokens } from '../src/prompts/budget.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
@@ -644,4 +645,17 @@ test('images summarized into a compact boundary stop occupying later requests', 
   // image-capable model can Read the path the summary names.
   assert.deepEqual(prepared.map((record) => record.id), ['boundary', 'new-user'])
   assert.deepEqual('images' in records[0]! ? records[0].images : undefined, [image])
+})
+
+test('trimmed fragments survive ordinary appends but follow later progressive compaction', () => {
+  const records = toolPair('old', 'Read', 'original', 0)
+  const trimState = new ToolResultTrimState()
+  const replay = () => prepareRecordsForRequestWithDiagnostics(records, {}, new Date(), { trimState }).records
+  trimState.recordTrim('old-call', 'preview')
+  const first = replay()
+  records.push(...toolPair('new', 'Read', 'next', 1))
+  assert.equal(replay()[1], first[1])
+  trimState.recordTrim('old-call', 'cleared')
+  assert.equal(toolResultContent(replay(), 'old'), 'cleared')
+  assert.equal(toolResultContent(first, 'old'), 'preview')
 })

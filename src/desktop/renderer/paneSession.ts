@@ -100,7 +100,7 @@ import { COMPUTER_TOOL } from './model/computerSteps.js'
 import {
   applySessionEvent,
   createTranscriptState,
-  groupTranscript,
+  type TranscriptTurn,
   presentationTranscript,
   withDetachedRuns,
   withPendingSends,
@@ -396,6 +396,7 @@ export interface PaneSession {
   activate(): void
   deactivate(): void
   beginLayoutChange(): void
+  findInTranscript(): void
   syncMotion(): void
   /** Repaints so relative stamps (「刚刚」, 「N 分钟前」) move on; the minute tick's. */
   refreshTimes(): void
@@ -539,6 +540,13 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   // placed inside the scroller would both be wiped by every repaint and anchor to
   // the bottom of the content instead of the viewport.
   const transcriptView: TranscriptView = createTranscriptView(transcriptEl, paneEl, {
+    onHistoryChanged(turns) {
+      if (disclosure.size) disclosure = pruneDisclosure(turns.flatMap(turn => turn.entries), disclosure)
+    },
+    onVisibleTurns(turns) {
+      void loadTranscriptThumbnails(turns)
+      if (disclosure.size) void loadExpandedShots(turns)
+    },
     onOpenSessionReference: (ref) => deps.onOpenSessionReference?.(ref),
     onResolveSessionReference: deps.onResolveSessionReference,
     onToggle: (id, expanded) => toggleDisclosureAt(id, expanded),
@@ -936,10 +944,6 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
 
   function renderTranscript(): void {
     if (!active) return
-    // Pruned every paint, not on reset: `transcript-reset` restarts the block
-    // counter, so `thinking-0` can be minted again and would inherit the answer a
-    // different block left behind — and an absolute answer would not even be
-    // corrected by the default.
     const { isStreaming, turnOutputTokens } = client.getSnapshot()
     if (isStreaming) transcriptEl.setAttribute('aria-busy', 'true')
     else transcriptEl.removeAttribute('aria-busy')
@@ -952,7 +956,6 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     )
     const approvals = permissionRequests(queue).map((request) => request.payload)
     const presented = presentationTranscript(withPendingApprovals(shown, approvals))
-    disclosure = pruneDisclosure(groupTranscript(presented.items), disclosure)
     // A pane can find itself mid-turn without having seen `turn-start` — it was
     // resumed, or the turn began while this pane was in the background — and a
     // row counting from `undefined` would have no clock at all. Noticing the
@@ -1010,11 +1013,6 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     }, selectedSubagent, coordinator ? coordinatorWelcomeEl : undefined, threadChipEl)
     subagentList = undefined
     editList = undefined
-    // Thumbnails arrive on demand, exactly as the composer's tiles do: the
-    // paint draws the boxes, then each uncached id asks once. Streaming makes
-    // this run per chunk; `beginPreviewLoad` is what keeps that one request.
-    void loadTranscriptThumbnails(shown)
-    void loadExpandedShots()
     deps.onSubagentsChanged?.()
   }
 
@@ -1025,9 +1023,9 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
    * pane keeps the thumbnail it already had — the submit moves it from the
    * draft list to a message, not from one cache to another.
    */
-  async function loadTranscriptThumbnails(shown: TranscriptState): Promise<void> {
+  async function loadTranscriptThumbnails(turns: readonly TranscriptTurn[]): Promise<void> {
     const ids: string[] = []
-    for (const item of shown.items) {
+    for (const item of turns.flatMap(turn => turn.items)) {
       if (item.kind === 'tool') {
         if (item.tool?.browser !== undefined || item.toolName === COMPUTER_TOOL) {
           for (const image of item.tool?.images ?? []) ids.push(image.id)
@@ -1067,9 +1065,9 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
    * The screen-sized copy behind every screenshot whose row is open, one request
    * per id. Only an open row asks: folded, the sliver it draws is the thumbnail.
    */
-  async function loadExpandedShots(): Promise<void> {
+  async function loadExpandedShots(turns: readonly TranscriptTurn[]): Promise<void> {
     const ids = new Set<string>()
-    for (const entry of groupTranscript(transcript.items)) {
+    for (const entry of turns.flatMap(turn => turn.entries)) {
       if (entry.kind !== 'run') continue
       for (const step of entry.run.steps) {
         if (step.kind !== 'tool' || (step.tool.browser === undefined && step.toolName !== COMPUTER_TOOL)) continue
@@ -1867,8 +1865,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     // A new request, a beat before its record lands.
     if (event.type === 'turn-start' && event.retryOf === undefined) taskList = taskListAtTurnStart(taskList, event.displayInput)
 
-    // One paint for both, at most once a frame: `stream` deltas arrive per token
-    // and each paint is linear in the conversation.
+    // Coalesce streamed text and the matching usage snapshot on the same beat.
     streamRepaint.request()
     // The boundaries are flushed rather than left to the frame: a turn's last
     // state is what a reader is left looking at, and `transcript-reset` is a
@@ -1955,7 +1952,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     const tokens = client.getSnapshot().turnOutputTokens
     if (tokens !== shownTurnTokens) {
       shownTurnTokens = tokens
-      renderTranscript()
+      streamRepaint.request()
     } else if (runningTaskCount(client.getBackgroundTasks()) !== shownTaskCount) renderTranscript()
     // A `/clear` or `/resume` rebinds the host to another session, and the
     // checkpoints on screen belong to the one it left: every option would
@@ -2941,6 +2938,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     activate,
     deactivate,
     beginLayoutChange: () => transcriptView.beginLayoutChange(),
+    findInTranscript: () => transcriptView.openFind(),
     syncMotion() {
       transcriptView.stopClock()
       transcriptView.syncMotion(document.hidden || !active)

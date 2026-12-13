@@ -9,6 +9,7 @@ import {
   ANCHOR_TOP_FIRST_PX,
   ANCHOR_TOP_PX,
   readingCandidate,
+  visibleTurns,
   TRANSCRIPT_PAD_VARIABLE,
   viewportPolicy,
   type ViewportEvent,
@@ -152,4 +153,12 @@ test('the search reads a logarithmic number of boxes', () => {
   const index = readingCandidate(tops.length, (i) => { reads++; return at(i) }, { top: 40_010, bottom: 40_400 })
   assert.equal(index, 2001)
   assert.ok(reads < 40, `${reads} reads`)
+})
+
+test('turn window follows measured heights, clipping buffers and keeping distant interactions', () => {
+  const offsets = [0, 100, 200, 300, 700, 720, 800, 900, 1000]
+  assert.deepEqual(visibleTurns(offsets, 0, 80, []), [0, 1, 7])
+  assert.deepEqual(visibleTurns(offsets, 500, 80, [1, 3]), [1, 3, 7])
+  assert.deepEqual(visibleTurns(offsets, 900, 100, []), [6, 7])
+  assert.deepEqual(visibleTurns([0], 0, 100, []), [])
 })

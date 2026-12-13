@@ -989,3 +989,21 @@ test('buildPostCompactRestore puts leading first and returns content with nothin
   assert.equal(restore.files, undefined)
   assert.match(restore.continuity, /^<system-reminder>\nLEADING-BLOCK\n\nPrior conversation was compacted/)
 })
+
+test('stable history is counted once and a replacement with the same id is measured again', async () => {
+  const builder = new ContextBuilder()
+  let reads = 0
+  const record = { type: 'message', id: 'a', role: 'assistant', createdAt: '',
+    get content() { reads++; return 'initial' } } as const
+  const input = { tools: [], records: [record], includeUserContext: false }
+  const first = await builder.build(input)
+  const before = reads
+  const next = await builder.build({ ...input, tools: [tool], imageTokenStrategy: 'openai' })
+  assert.equal(reads, before)
+  assert.equal(first.messages[0], next.messages[0])
+  const replaced = await builder.build({ ...input, records: [{ ...record, content: 'different'.repeat(100) }] })
+  assert.ok(replaced.inputTokens > first.inputTokens)
+  assert.equal(first.messages[0]?.content, 'initial')
+  builder.clearHistory()
+  assert.notEqual((await builder.build(input)).messages[0], first.messages[0])
+})

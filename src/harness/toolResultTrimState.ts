@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { projectRecordImagesToText } from './turnImages.js'
 import { outputPreview } from './outputPreview.js'
 import { countTextTokens } from '../prompts/budget.js'
 import type { SessionRecord, ToolResultRecord, ToolResultTrimRecord } from './types.js'
@@ -21,6 +22,7 @@ import type { SessionRecord, ToolResultRecord, ToolResultTrimRecord } from './ty
 export class ToolResultTrimState {
   private readonly seen = new Set<string>()
   private readonly trimmed = new Map<string, ToolResultTrimRecord>()
+  private readonly projected = new WeakMap<ToolResultRecord, { trim: ToolResultTrimRecord; result: ToolResultRecord }>()
   private readonly pending: ToolResultTrimRecord[] = []
 
   /**
@@ -48,8 +50,16 @@ export class ToolResultTrimState {
     return this.trimmed.get(toolUseId)?.content
   }
 
-  keepsImages(toolUseId: string): boolean {
-    return this.trimmed.get(toolUseId)?.keepImages === true
+  replay(record: ToolResultRecord): ToolResultRecord {
+    const trim = this.trimmed.get(record.toolUseId)
+    if (!trim) return record
+    const previous = this.projected.get(record)
+    if (previous?.trim === trim) return previous.result
+    const result = trim.keepImages
+      ? { ...record, content: trim.content, _tokens: undefined }
+      : replaceToolResultContent(record, trim.content)
+    this.projected.set(record, { trim, result })
+    return result
   }
 
   markSeen(toolUseId: string): void {
@@ -76,6 +86,12 @@ export class ToolResultTrimState {
   takePendingRecords(): ToolResultTrimRecord[] {
     return this.pending.splice(0, this.pending.length)
   }
+}
+
+/** A replaced result must not keep uploading the pixels it no longer describes. */
+export function replaceToolResultContent(record: ToolResultRecord, content: string): ToolResultRecord {
+  const projected = projectRecordImagesToText(record, { content })
+  return { ...projected, _tokens: undefined }
 }
 
 type SpillSource = Pick<ToolResultRecord, 'tool' | 'content' | 'ok' | 'errorDetails' | 'errorCode'>

@@ -438,6 +438,8 @@ export function createTranscriptState(
   }
 }
 
+const presentedItems = new WeakMap<TranscriptItem, TranscriptItem>()
+
 /** The DOM and disclosure state share these ids; records keep their own ids.
  * Aliases belong to this session and disappear with transcript-reset. */
 export function presentationTranscript(state: TranscriptState): TranscriptState {
@@ -446,7 +448,12 @@ export function presentationTranscript(state: TranscriptState): TranscriptState 
     ...state,
     items: state.items.map((item) => {
       const id = state.presentationIds?.get(item.id)
-      return id === undefined ? item : { ...item, id }
+      if (id === undefined) return item
+      const cached = presentedItems.get(item)
+      if (cached?.id === id) return cached
+      const presented = { ...item, id }
+      presentedItems.set(item, presented)
+      return presented
     }),
   }
 }
@@ -1530,6 +1537,8 @@ function truncate(value: string, maxLength: number): string {
   return value.length > maxLength ? `${value.slice(0, maxLength - 1)}…` : value
 }
 
+const grouped = new WeakMap<readonly TranscriptItem[], readonly TranscriptEntry[]>()
+
 /**
  * Items to «loose item | activity run», in order.
  *
@@ -1540,22 +1549,79 @@ function truncate(value: string, maxLength: number): string {
  *
  * A turn that was replayed has no measured `duration` item, so one is made from the
  * span of its records. The view hides it while that turn is still streaming.
- *
- * Memoised on the *identity* of the item list, one slot deep. Two callers ask
- * for the same projection on every paint — `paneSession.ts` for
- * `pruneDisclosure`, and `dom/transcriptView.ts` for the paint itself — and
- * `TranscriptState.items` is replaced wholesale by every event, never mutated
- * in place, so the reference is an exact answer to 「is this the same
- * transcript」. The result is `readonly` because it is now shared: nothing may
- * sort or splice what another caller is still reading.
  */
-let lastGrouped: { items: readonly TranscriptItem[]; entries: readonly TranscriptEntry[] } | undefined
-
 export function groupTranscript(input: readonly TranscriptItem[]): readonly TranscriptEntry[] {
-  if (lastGrouped?.items === input) return lastGrouped.entries
+  const cached = grouped.get(input)
+  if (cached) return cached
   const entries = buildTranscriptEntries(input)
-  lastGrouped = { items: input, entries }
+  grouped.set(input, entries)
   return entries
+}
+
+export interface TranscriptTurn {
+  readonly id: string
+  readonly items: readonly TranscriptItem[]
+  readonly entries: readonly TranscriptEntry[]
+}
+
+/**
+ * A question and the wake turns that continue its answer share a footer. Keep
+ * them together. A late duration or interruption also joins the spans it
+ * crosses so grouping sees the same records as a full replay.
+ */
+export class TranscriptTurns {
+  private previous: readonly TranscriptItem[] = []
+  private turns: TranscriptTurn[] = []
+  revision = 0
+
+  update(items: readonly TranscriptItem[]): readonly TranscriptTurn[] {
+    if (items === this.previous) return this.turns
+    const previous = this.previous
+    this.previous = items
+    const tail = this.turns.at(-1)
+    const last = items.at(-1)
+    const prior = previous.at(-1)
+    if (tail && last && prior && items.length === previous.length &&
+      last.id === prior.id && last.turnId === prior.turnId && last.kind === prior.kind &&
+      (last.kind === 'assistant' || last.kind === 'thinking')) {
+      let i = 0
+      while (i < items.length - 1 && items[i] === previous[i]) i++
+      if (i === items.length - 1) {
+        if (last !== prior) {
+          this.turns = this.turns.slice()
+          this.turns[this.turns.length - 1] = transcriptTurn(items.slice(-tail.items.length))
+        }
+        return this.turns
+      }
+    }
+
+    this.revision++
+    const ends = new Map<string, number>()
+    items.forEach((item, i) => {
+      if (item.turnId !== undefined) ends.set(item.turnId, i)
+    })
+    const old = new Map(this.turns.map(turn => [turn.id, turn]))
+    const turns: TranscriptTurn[] = []
+    let start = 0
+    let through = -1
+    const flush = (end: number) => {
+      const cached = old.get(items[start]!.id)
+      turns.push(cached && cached.items.length === end - start && cached.items.every((item, i) => item === items[start + i])
+        ? cached : transcriptTurn(items.slice(start, end)))
+      start = end
+    }
+    items.forEach((item, i) => {
+      if (i > start && i > through && (item.kind === 'user' || item.kind === 'thread-notes') && !item.delivery) flush(i)
+      if (item.turnId !== undefined) through = Math.max(through, ends.get(item.turnId)!)
+    })
+    if (start < items.length) flush(items.length)
+    this.turns = turns
+    return turns
+  }
+}
+
+function transcriptTurn(items: readonly TranscriptItem[]): TranscriptTurn {
+  return { id: items[0]!.id, items, entries: buildTranscriptEntries(items) }
 }
 
 function isRunItem(item: TranscriptItem): boolean {
@@ -1864,4 +1930,27 @@ export function toStep(item: TranscriptItem): ActivityStep {
 
 function assertNever(value: never): never {
   throw new Error(`Unhandled session event: ${JSON.stringify(value)}`)
+}
+
+export interface TranscriptMatch {
+  readonly turn: string
+  readonly id: string
+}
+
+export function findTranscript(turns: readonly TranscriptTurn[], query: string): TranscriptMatch[] {
+  const needle = query.toLowerCase()
+  if (!needle) return []
+  const matches: TranscriptMatch[] = []
+  for (const turn of turns) {
+    for (const entry of turn.entries) {
+      if (entry.kind === 'item') {
+        if (entry.item.kind !== 'duration' && entry.item.text.toLowerCase().includes(needle)) {
+          matches.push({ turn: turn.id, id: entry.item.id })
+        }
+      } else if (entry.run.steps.some(step => step.text.toLowerCase().includes(needle))) {
+        matches.push({ turn: turn.id, id: entry.run.id })
+      }
+    }
+  }
+  return matches
 }

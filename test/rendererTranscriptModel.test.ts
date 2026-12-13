@@ -6,6 +6,8 @@ import {
   formatTurnSummary,
   formatWorkedDuration,
   groupTranscript,
+  TranscriptTurns,
+  findTranscript,
   presentationTranscript,
   withPendingApprovals,
   toolCallSummary,
@@ -1460,4 +1462,26 @@ test('an Agent call is a step of the run around it, never an entry of its own', 
     ))
     assert.deepEqual(shape, [`run:${ids.join(',')}`], name)
   }
+})
+
+test('turn projection reuses completed answers and regroups late records like full replay', () => {
+  const history = new TranscriptTurns()
+  const items: TranscriptItem[] = [
+    { id: 'u', kind: 'user', turnId: 'a', text: 'needle' },
+    { id: 't', kind: 'tool', turnId: 'a', text: 'read', pending: true },
+    { id: 'u2', kind: 'user', turnId: 'b', text: 'go' },
+    { id: 'd', kind: 'assistant', turnId: 'b', text: 'draft' },
+  ]
+  const initial = history.update([...items])
+  items[3] = { ...items[3]!, text: 'draft grows' }
+  const streamed = history.update([...items])
+  assert.equal(initial[0], streamed[0])
+  assert.notEqual(initial[1], streamed[1])
+  assert.deepEqual(findTranscript(streamed, 'NEEDLE'), [{ turn: 'u', id: 'u' }])
+  items[1] = { ...items[1]!, pending: false }
+  const revised = history.update([...items])
+  assert.notEqual(revised[0], streamed[0])
+  assert.equal(revised[1], streamed[1])
+  items.push({ id: 'time', kind: 'duration', turnId: 'a', text: 'elapsed', durationMs: 4200 })
+  assert.deepEqual(history.update(items).flatMap(turn => turn.entries), groupTranscript(items))
 })

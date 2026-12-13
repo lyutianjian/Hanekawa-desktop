@@ -8,6 +8,7 @@ import { PromptComposer } from '../prompts/composer.js'
 import {
   countTextTokens,
   countContextItemTokens,
+  contextItemImageTokens,
   requestOverhead,
   type ContextManagementConfig,
   type ContextSelectionPlan,
@@ -234,7 +235,16 @@ function toolSchemaCosts(tools: readonly Tool[] | undefined): ToolSchemaCost[] |
   })
 }
 
+interface HistoryFragment {
+  readonly item: ModelContextItem
+  readonly textTokens: number
+}
+
 export class ContextBuilder {
+  // Appends preserve record identity. Replacements (including media projection)
+  // get their own fragment. Selection, pinning and image cost are request-local.
+  private fragments = new WeakMap<SessionRecord, HistoryFragment>()
+
   private skillsSystemSectionFingerprint: string | undefined
 
   constructor(
@@ -243,6 +253,10 @@ export class ContextBuilder {
     private readonly sections = new SystemPromptSectionCache(),
     private readonly defaultEnabledSections: readonly SectionKey[] = DEFAULT_SECTION_KEYS,
   ) {}
+
+  clearHistory(): void {
+    this.fragments = new WeakMap()
+  }
 
   clearCachedSections(key?: string): void {
     this.sections.clear(key)
@@ -264,27 +278,24 @@ export class ContextBuilder {
       .filter((b) => b !== SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
       .join('\n\n')
     const activeSkills = matchFileSkills(input.skills ?? [], input.toolContext)
-    const ownContextItems = this.recordsToContextItems(input.records)
-    const latestUserId = [...input.records].reverse().find((record) => record.type === 'message' && record.role === 'user')?.id
-    const latestReferenceIds = new Set(input.records.flatMap((record) =>
-      record.type === 'session_reference_context' && record.userMessageId === latestUserId ? [record.id] : []))
-    for (const item of ownContextItems) {
-      if (item.kind === 'message' && (item.message.id === latestUserId || latestReferenceIds.has(item.message.id))) item.pinned = true
-    }
+    const { items, costs } = this.history(input.records, input.imageTokenStrategy)
     // Everything that can change between turns lives *after* the history
     // (spec §6.2). The date rolls over, a fileMatch skill activates from a
     // file the loop just read, the user cycles the permission mode — in front
     // of the history each of those rewrites the first message (or the system
     // prompt) and voids the whole cached prefix; at the tail they are an
     // append, which costs nothing.
-    const allContextItems = [
-      ...ownContextItems,
+    const tail = [
       ...(input.includeUserContext === false ? [] : this.buildUserContext(input.now ?? new Date(), activeSkills)),
       ...this.buildTransientUserContext(
         [permissionModeReminder(input.permissionMode), ...(input.transientUserContext ?? [])],
         input.now ?? new Date(),
       ),
     ]
+    for (const item of tail) {
+      items.push(item)
+      costs.push(countContextItemTokens(item, input.imageTokenStrategy))
+    }
 
     // Instruction files and the memory index open the conversation at user
     // level, not in the system prompt: a repo's AGENTS.md is not the harness.
@@ -298,9 +309,9 @@ export class ContextBuilder {
     const countedSystem = instructions ? `${system}\n\n${instructions.message.content}` : system
     const toolSchemas = toolSchemaCosts(input.tools)
     const overhead = requestOverhead({ system: countedSystem, tools: toolSchemas })
-    const inputTokens = overhead.total
-      + allContextItems.reduce((sum, item) => sum + countContextItemTokens(item, input.imageTokenStrategy), 0)
-    const built = this.composer.composeContextItems(allContextItems, {
+    const inputTokens = costs.reduce((sum, cost) => sum + cost, overhead.total)
+    const built = this.composer.composeContextItems(items, {
+      measurement: { costs, overhead },
       system: countedSystem,
       contextManagement: input.contextManagement ?? this.defaultContextManagement,
       includeHistory: true,
@@ -370,141 +381,52 @@ export class ContextBuilder {
     return contextItems
   }
 
-  private recordsToContextItems(records: SessionRecord[]): ModelContextItem[] {
-    const contextItems: ModelContextItem[] = []
-    const lastCompactIndex = findLastCompactIndex(records)
-    const visibleRecords = lastCompactIndex >= 0 ? records.slice(lastCompactIndex) : records
-
-    for (const record of visibleRecords) {
-      if (record.type === 'compact_boundary') {
-        // The summary and the continuation restored with it are what the model
-        // keeps working on; the file bodies beside them are convenience.
-        contextItems.push({
-          kind: 'message',
-          message: compactBoundaryToMessage(record),
-          pinned: true,
-        })
-        if (record.restoredContinuity) {
-          contextItems.push({
-            kind: 'message',
-            message: {
-              id: `${record.id}:restore`,
-              role: 'user',
-              content: record.restoredContinuity,
-              createdAt: record.createdAt,
-            },
-            pinned: true,
-          })
-        }
-        if (record.restoredFiles) {
-          contextItems.push({
-            kind: 'message',
-            message: {
-              id: `${record.id}:restore-files`,
-              role: 'user',
-              content: record.restoredFiles,
-              createdAt: record.createdAt,
-            },
-          })
-        }
-        if (!record.restoredContinuity && !record.restoredFiles && record.restoredContext) {
-          contextItems.push({
-            kind: 'message',
-            message: {
-              id: `${record.id}:restore`,
-              role: 'user',
-              content: record.restoredContext,
-              createdAt: record.createdAt,
-            },
-          })
-        }
-        continue
-      }
-
-      if (record.type === 'message') {
-        contextItems.push({
-          kind: 'message',
-          message: {
-            id: record.id,
-            role: record.role,
-            content: record.content,
-            createdAt: record.createdAt,
-            model: record.model,
-            ...(record.reasoningContent ? { reasoningContent: record.reasoningContent } : {}),
-            ...(record.thinkingBlocks ? { thinkingBlocks: record.thinkingBlocks } : {}),
-            ...(record.thinkingSource ? { thinkingSource: record.thinkingSource } : {}),
-            ...(record.reasoningDetails ? { reasoningDetails: record.reasoningDetails } : {}),
-            ...(record.responseItems ? { responseItems: record.responseItems } : {}),
-            ...(record.images ? { images: record.images } : {}),
-          },
-        })
-        continue
-      }
-
-      if (record.type === 'at_mention_context' || record.type === 'session_reference_context') {
-        contextItems.push({
-          kind: 'message',
-          message: {
-            id: record.id,
-            role: 'user',
-            content: record.content,
-            createdAt: record.createdAt,
-            turnId: record.turnId,
-          },
-        })
-        continue
-      }
-
-      if (record.type === 'tool_use') {
-        contextItems.push({
-          kind: 'tool_use',
-          id: record.id,
-          tool: record.tool,
-          input: record.input,
-        })
-        continue
-      }
-
-      if (record.type === 'tool_result') {
-        contextItems.push({
-          kind: 'tool_result',
-          toolUseId: record.toolUseId,
-          tool: record.tool,
-          ok: record.ok,
-          content: record.content,
-          ...(record.apiResultBlock ? { apiResultBlock: record.apiResultBlock } : {}),
-          ...(record.images ? { images: record.images } : {}),
-        })
-        continue
-      }
-
-      if (record.type === 'coordination_update' || record.type === 'memory_update') {
-        contextItems.push({
-          kind: 'message',
-          message: {
-            id: record.id,
-            role: 'user',
-            content: wrapInSystemReminder(record.content),
-            createdAt: record.createdAt,
-            turnId: record.turnId,
-          },
-        })
-        continue
-      }
-
-      if (record.type === 'tool_use_summary') {
-        contextItems.push({
-          kind: 'message',
-          message: {
-            id: record.id,
-            role: 'user',
-            content: wrapInSystemReminder(`Summary of recent tool use:\n${record.summary}`),
-            createdAt: record.createdAt,
-          },
-        })
+  private history(records: SessionRecord[], strategy?: ImageTokenStrategy) {
+    const items: ModelContextItem[] = []
+    const costs: number[] = []
+    const start = Math.max(0, findLastCompactIndex(records))
+    let latestUserId: string | undefined
+    for (let i = records.length - 1; i >= 0; i--) {
+      const record = records[i]!
+      if (record.type === 'message' && record.role === 'user') {
+        latestUserId = record.id
+        break
       }
     }
-    return contextItems
+
+    const pending = new Map<string, { record: SessionRecord; fragment: HistoryFragment }>()
+    for (let i = start; i < records.length; i++) {
+      const record = records[i]!
+      if (record.type === 'compact_boundary') {
+        for (const item of compactItems(record)) {
+          items.push(item)
+          costs.push(countContextItemTokens(item, strategy))
+        }
+        continue
+      }
+
+      if (record.type === 'tool_result' && pending.size) {
+        const call = pending.get(record.toolUseId)
+        if (call) {
+          this.fragments.set(call.record, call.fragment)
+          pending.delete(record.toolUseId)
+        }
+      }
+      let fragment = this.fragments.get(record)
+      if (!fragment) {
+        const item = recordItem(record)
+        if (!item) continue
+        fragment = { item, textTokens: countContextItemTokens(item, 'none') }
+        if (record.type === 'tool_use') pending.set(record.id, { record, fragment })
+        else this.fragments.set(record, fragment)
+      }
+      const { item, textTokens } = fragment
+      const pin = record.id === latestUserId ||
+        (record.type === 'session_reference_context' && record.userMessageId === latestUserId)
+      items.push(pin && item.kind === 'message' ? { ...item, pinned: true } : item)
+      costs.push(textTokens + contextItemImageTokens(item, strategy))
+    }
+    return { items, costs }
   }
 
   private buildSystemBlocks(
@@ -826,6 +748,103 @@ function truncateToTokenBudget(content: string, maxTokens: number): string {
   if (countTextTokens(content) <= maxTokens) return content
   const approximateChars = Math.max(0, maxTokens * 4)
   return `${content.slice(0, approximateChars)}\n\n[... restored content truncated for context budget ...]`
+}
+
+function compactItems(record: Extract<SessionRecord, { type: 'compact_boundary' }>): ModelContextItem[] {
+  const items: ModelContextItem[] = [{ kind: 'message', message: compactBoundaryToMessage(record), pinned: true }]
+  const restored = (id: string, content: string): ChatMessage => ({
+    id: record.id + id, role: 'user', content, createdAt: record.createdAt,
+  })
+  // Continuity stays pinned with the summary. Restored file bodies yield to the budget.
+  if (record.restoredContinuity) {
+    items.push({ kind: 'message', message: restored(':restore', record.restoredContinuity), pinned: true })
+  }
+  if (record.restoredFiles) {
+    items.push({ kind: 'message', message: restored(':restore-files', record.restoredFiles) })
+  } else if (!record.restoredContinuity && record.restoredContext) {
+    items.push({ kind: 'message', message: restored(':restore', record.restoredContext) })
+  }
+  return items
+}
+
+function recordItem(record: SessionRecord): ModelContextItem | undefined {
+  if (record.type === 'message') {
+    return {
+      kind: 'message',
+      message: {
+        id: record.id,
+        role: record.role,
+        content: record.content,
+        createdAt: record.createdAt,
+        model: record.model,
+        ...(record.reasoningContent ? { reasoningContent: record.reasoningContent } : {}),
+        ...(record.thinkingBlocks ? { thinkingBlocks: record.thinkingBlocks } : {}),
+        ...(record.thinkingSource ? { thinkingSource: record.thinkingSource } : {}),
+        ...(record.reasoningDetails ? { reasoningDetails: record.reasoningDetails } : {}),
+        ...(record.responseItems ? { responseItems: record.responseItems } : {}),
+        ...(record.images ? { images: record.images } : {}),
+      },
+    }
+  }
+
+  if (record.type === 'at_mention_context' || record.type === 'session_reference_context') {
+    return {
+      kind: 'message',
+      message: {
+        id: record.id,
+        role: 'user',
+        content: record.content,
+        createdAt: record.createdAt,
+        turnId: record.turnId,
+      },
+    }
+  }
+
+  if (record.type === 'tool_use') {
+    return {
+      kind: 'tool_use',
+      id: record.id,
+      tool: record.tool,
+      input: record.input,
+    }
+  }
+
+  if (record.type === 'tool_result') {
+    return {
+      kind: 'tool_result',
+      toolUseId: record.toolUseId,
+      tool: record.tool,
+      ok: record.ok,
+      content: record.content,
+      ...(record.apiResultBlock ? { apiResultBlock: record.apiResultBlock } : {}),
+      ...(record.images ? { images: record.images } : {}),
+    }
+  }
+
+  if (record.type === 'coordination_update' || record.type === 'memory_update') {
+    return {
+      kind: 'message',
+      message: {
+        id: record.id,
+        role: 'user',
+        content: wrapInSystemReminder(record.content),
+        createdAt: record.createdAt,
+        turnId: record.turnId,
+      },
+    }
+  }
+
+  if (record.type === 'tool_use_summary') {
+    return {
+      kind: 'message',
+      message: {
+        id: record.id,
+        role: 'user',
+        content: wrapInSystemReminder(`Summary of recent tool use:\n${record.summary}`),
+        createdAt: record.createdAt,
+      },
+    }
+  }
 }
 
 function findLastCompactIndex(records: SessionRecord[]): number {

@@ -273,6 +273,12 @@ export interface TrimmedItems {
 /** How many dropped items a plan names. The count still reports all of them. */
 const MAX_TRIMMED_IDS = 20
 
+export interface ContextMeasurement {
+  readonly overhead: RequestOverhead
+  /** In item order, including the dynamic tail, for this request only. */
+  readonly costs: readonly number[]
+}
+
 export function planContextItems(
   items: ModelContextItem[],
   config: Partial<ContextManagementConfig> = {},
@@ -289,10 +295,18 @@ export function planContextItems(
    * autocompact threshold.
    */
   knownRequestTokens?: number,
+  measurement?: ContextMeasurement,
 ): ContextSelectionPlan {
-  const availableTokens = getAvailableTokensForOverhead(config, requestOverhead({ system, tools }).total)
-  const pinned = items.filter(isPinnedItem)
-  const pinnedTokens = pinned.reduce((sum, item) => sum + countContextItemTokens(item, imageTokenStrategy), 0)
+  const overhead = measurement?.overhead ?? requestOverhead({ system, tools })
+  const availableTokens = getAvailableTokensForOverhead(config, overhead.total)
+  const cost = (index: number) => measurement?.costs[index] ?? countContextItemTokens(items[index]!, imageTokenStrategy)
+  const pinned: ModelContextItem[] = []
+  let pinnedTokens = 0
+  for (let i = 0; i < items.length; i++) {
+    if (!isPinnedItem(items[i]!)) continue
+    pinned.push(items[i]!)
+    pinnedTokens += cost(i)
+  }
   if (knownRequestTokens !== undefined
     && knownRequestTokens >= 0
     && availableTokens > 0
@@ -329,9 +343,10 @@ export function planContextItems(
   let used = pinnedTokens
   let keptTrimmable = 0
 
-  for (const item of [...items].reverse()) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!
     if (kept.has(item)) continue
-    const tokens = countContextItemTokens(item, imageTokenStrategy)
+    const tokens = cost(i)
     if (used + tokens > availableTokens) {
       if (keptTrimmable > 0) break
       continue
@@ -375,6 +390,14 @@ function itemIdentifier(item: ModelContextItem): string {
   if (item.kind === 'tool_use') return `tool_use:${item.id}`
   if (item.kind === 'tool_result') return `tool_result:${item.toolUseId}`
   return `message:${item.message.role}:${item.message.id}`
+}
+
+export function contextItemImageTokens(
+  item: ModelContextItem,
+  strategy: ImageTokenStrategy = DEFAULT_IMAGE_TOKEN_STRATEGY,
+): number {
+  if (item.kind === 'tool_use') return 0
+  return countImageTokens(item.kind === 'message' ? item.message.images : item.images, strategy)
 }
 
 export function countContextItemTokens(

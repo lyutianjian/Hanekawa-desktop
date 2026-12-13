@@ -155,7 +155,7 @@ export function createThreadDetailView(container: HTMLElement, handlers: ThreadD
           if (!ok) handlers.onError?.('复制失败：无法写入剪贴板。')
           return ok
         }),
-      }),
+      }, body),
     }
     replace(container, head, body)
     body.scrollTop = 0

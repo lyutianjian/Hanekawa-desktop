@@ -5,6 +5,7 @@ import {
   selectMessagesForContext,
   type ContextManagementConfig,
   type ContextSelectionPlan,
+  type ContextMeasurement,
   type ToolSchemaCost,
 } from './budget.js'
 
@@ -17,6 +18,7 @@ export interface ComposerOptions {
   imageTokenStrategy?: ImageTokenStrategy
   /** See {@link planContextItems}: the provider's count for this request, when one exists. */
   knownRequestTokens?: number
+  measurement?: ContextMeasurement
 }
 
 export class PromptComposer {
@@ -58,6 +60,7 @@ export class PromptComposer {
       tools,
       options.imageTokenStrategy,
       options.knownRequestTokens,
+      options.measurement,
     )
     const contextItems = selection.items
     const messages = contextItems

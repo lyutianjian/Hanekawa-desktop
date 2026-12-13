@@ -466,6 +466,7 @@ export class AgentLoop {
   }
 
   invalidateRecordsCache(): void {
+    this.options.contextBuilder.clearHistory()
     this.recordsCache = undefined
     this.recordsCacheHasCleanToolProtocol = false
     this.responseBaseline = undefined
@@ -2053,6 +2054,7 @@ export class AgentLoop {
     })
     if (result.compacted) {
       notifyCompaction(cacheSource)
+      this.options.contextBuilder.clearHistory()
       this.options.contextBuilder.clearCachedSections()
       if (result.metrics) {
         await this.emitMetric({

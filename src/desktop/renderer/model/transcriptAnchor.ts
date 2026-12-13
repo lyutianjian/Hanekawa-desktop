@@ -203,3 +203,24 @@ export function readingCandidate(
   }
   return undefined
 }
+
+/** Inclusive range. Keep a viewport on either side and always mount the live tail. */
+export function visibleTurns(offsets: readonly number[], top: number, height: number, pinned: readonly number[]): number[] {
+  const last = offsets.length - 2
+  if (last < 0) return []
+  const at = (y: number) => {
+    let lo = 0
+    let hi = last
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (offsets[mid + 1]! <= y) lo = mid + 1
+      else hi = mid
+    }
+    return lo
+  }
+  const first = at(top - height)
+  const end = at(top + height * 2)
+  const indices = new Set([last, ...pinned])
+  for (let i = first; i <= end; i++) indices.add(i)
+  return [...indices].sort((a, b) => a - b)
+}
