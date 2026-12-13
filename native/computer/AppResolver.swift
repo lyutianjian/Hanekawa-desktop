@@ -28,7 +28,7 @@ struct AppCandidate {
     }
 
     var launchTarget: [String: Any] {
-        ["bundleId": bundleID, "name": name, "appPath": url!.path]
+        ["protocol": protocolVersion, "bundleId": bundleID, "name": name, "appPath": url!.path]
     }
 
     fileprivate func suggestionRank(for key: String) -> Int? {

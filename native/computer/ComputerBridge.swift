@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/13"
+let protocolVersion = "hanekawa-computer/14"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -102,7 +102,6 @@ func jsonRect(_ r: CGRect) -> [String: Double] { ["x": r.minX, "y": r.minY, "wid
 func sameRect(_ a: CGRect, _ b: CGRect) -> Bool {
     abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && abs(a.width - b.width) < 1 && abs(a.height - b.height) < 1
 }
-func secure(_ element: AXUIElement) -> Bool { stringAttribute(element, kAXSubroleAttribute) == "AXSecureTextField" }
 func actionNames(_ element: AXUIElement) -> [String] {
     var names: CFArray?
     guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
@@ -277,7 +276,7 @@ func requireAX() throws {
                   listed.contains(where: { $0["id"] as? String == windowId }) {
             selected = windowId
         }
-        var result: [String: Any] = ["processId": live.processIdentifier, "bundleId": bundleId,
+        var result: [String: Any] = ["protocol": protocolVersion, "processId": live.processIdentifier, "bundleId": bundleId,
                                      "launchTimeMs": launched, "windows": listed]
         if let selected { result["windowId"] = selected }
         return result
@@ -367,7 +366,7 @@ func requireAX() throws {
             var owner: pid_t = 0
             guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { continue }
             AXUIElementSetMessagingTimeout(element, 0.5)
-            guard rect(element) != nil else { continue }
+            guard !hasSecureAncestor(element), rect(element) != nil else { continue }
             if let previous = windows.first(where: { CFEqual($0.1, element) }) { current.append(previous) }
             else { current.append(("w\(nextWindow)", element)); nextWindow += 1 }
         }
@@ -492,7 +491,9 @@ func requireAX() throws {
         if let index = input["index"] {
             guard let i = integer(index), elements.indices.contains(i) else { throw failure("STALE_SNAPSHOT", "Invalid AX index.") }
             element = elements[i]
+            guard !hasSecureAncestor(element!) else { throw failure("WINDOW_CHANGED", "Element is secure or missing.") }
             let liveNode = try NodeAttributes(element!)
+            guard !liveNode.secure else { throw failure("WINDOW_CHANGED", "Element became secure during validation.") }
             let batch = retainedForBatch || input["keepSnapshot"] as? Bool == true
             if batch {
                 guard staticFingerprints[i] == liveNode.staticFingerprint else { throw failure("WINDOW_CHANGED", "AX element identity changed during batch.") }
@@ -525,6 +526,7 @@ func requireAX() throws {
         var visited = 0
         while let child = pending.popLast(), visited < 96 {
             visited += 1
+            guard !secure(child) else { continue }
             let role = stringAttribute(child, kAXRoleAttribute)
             if role == kAXSheetRole { throw failure("UNSUPPORTED", "Close the window's sheet before doing a background drag.") }
             if role == "AXWebArea", let frame = rect(child) {
@@ -702,6 +704,7 @@ func requireAX() throws {
                     var writable: DarwinBoolean = false
                     var barPID: pid_t = 0
                     if AXUIElementGetPid(scrollbar, &barPID) == .success, barPID == (try app()).processIdentifier,
+                       !hasSecureAncestor(scrollbar),
                        AXUIElementIsAttributeSettable(scrollbar, kAXValueAttribute as CFString, &writable) == .success, writable.boolValue,
                        let current = attribute(scrollbar, kAXValueAttribute) as? Double,
                        let knob = attribute(scrollbar, "AXKnobProportion") as? Double, knob > 0, knob < 1 {
@@ -1028,6 +1031,7 @@ struct Main {
         precondition(observationLabel(title: "page2", description: "page2") == "page2")
         let prefix = String(repeating: "a", count: 100)
         precondition(observationLabel(title: prefix + "1", description: prefix + "2") == prefix + " " + prefix)
+        let observationSamples = testObservationSemantics()
         testElementIdentities()
         AppResolver.selfTest()
         testProcessIdentity()
@@ -1046,7 +1050,8 @@ struct Main {
             fputs("Computer helper self-test failed: \(error)\n", stderr)
             exit(1)
         }
-        print("{\"passed\":true,\"protocol\":\"\(protocolVersion)\",\"scope\":\"protocol helpers only; no GUI access\",\"mouseInputChecks\":\(mouseInputChecks)}")
+        writeJSONLine(["passed": true, "protocol": protocolVersion, "scope": "protocol helpers only; no GUI access",
+                       "mouseInputChecks": mouseInputChecks, "observationSamples": observationSamples])
     }
 
     @MainActor static func run(_ makeSession: () -> AppSession) {

@@ -43,7 +43,7 @@ export function parseComputerDescription(description) {
     : token === 'text' ? 'AXStaticText' : 'AX' + token[0].toUpperCase() + token.slice(1)
   const label = match[2] ? JSON.parse(match[2]) : ''
   const value = match[3] === 'label' ? label : match[3] ? JSON.parse(match[3]) : ''
-  const metadata = description.slice(match[0].length).replace(/ action="(?:[^"\\]|\\.)*"/g, '')
+  const metadata = description.slice(match[0].length).replace(/ (?:action|url|kind|help|placeholder|identifier)="(?:[^"\\]|\\.)*"/g, '')
   const writable = / (?:focus|writable=\S+)(?: |$)/.test(metadata)
   return { role, label, value, writable, windowId: metadata.match(/^ windowId=(w[1-9]\d*)(?: |$)/)?.[1] }
 }

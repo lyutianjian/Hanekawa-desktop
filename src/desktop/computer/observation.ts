@@ -34,6 +34,7 @@ interface Row {
   parent?: Row
   depth: number
   web: boolean
+  webDomain?: string
   inList: boolean
   line: string
 }
@@ -50,6 +51,19 @@ function describe(node: ComputerNode, web: boolean, parent?: Row) {
   }
   if (node.windowId && (!web || node.windowId !== parent?.node.windowId)) parts.push('windowId=' + node.windowId)
   if (node.hostedBy) parts.push('hostedBy=' + node.hostedBy)
+  const hints = node.hints
+  if (hints) {
+    // A masked path on a named same-host link adds no distinguishing
+    // information. A rootRef without its web area still displays the host.
+    if (hints.url && !(node.role === 'AXLink' && node.label && parent?.webDomain && hints.url === parent.webDomain + '/…'))
+      parts.push('url=' + quoted(hints.url))
+    for (const key of ['kind', 'help', 'placeholder', 'identifier'] as const)
+      if (hints[key]) parts.push(key + '=' + quoted(hints[key]))
+    if (hints.selected) parts.push('selected')
+    if (hints.expanded !== undefined) parts.push(hints.expanded ? 'expanded' : 'collapsed')
+    if (hints.checked !== undefined) parts.push(hints.checked === 'mixed' ? 'mixed' : hints.checked ? 'checked' : 'unchecked')
+    if (hints.busy) parts.push('busy')
+  }
   if (!node.enabled) parts.push('disabled')
   if (implicitPress && !node.actions.includes('AXPress')) parts.push('no-press')
   for (const action of node.actions) {
@@ -68,7 +82,7 @@ function describe(node: ComputerNode, web: boolean, parent?: Row) {
 
 function passiveWebChild(node: ComputerNode, parent: ComputerNode) {
   // WebKit advertises the context menu and scroll-to-visible even on plain text.
-  return node.enabled && !node.hostedBy && node.windowId === parent.windowId && !node.selectedTextRange
+  return node.enabled && !node.hints && !node.hostedBy && node.windowId === parent.windowId && !node.selectedTextRange
     && !node.writableAttributes.length && node.actions.every(action => action === 'AXShowMenu' || action === 'AXScrollToVisible')
 }
 
@@ -141,6 +155,7 @@ function project(nodes: ComputerNode[], webRoot = false): Row[] {
   function append({ node, children, web }: Branch, parent?: Row) {
     const depth = parent ? parent.depth + 1 : 0
     const row: Row = { node, parent, depth, web,
+      webDomain: node.role === 'AXWebArea' ? node.hints?.url?.split('/', 1)[0] : parent?.webDomain,
       inList: !!parent && (parent.inList || ['AXTable', 'AXList', 'AXOutline', 'AXGrid', 'AXBrowser'].includes(parent.node.role)),
       line: '\t'.repeat(depth) + 'e' + node.index + ' ' + describe(node, web, parent) }
     rows.push(row)

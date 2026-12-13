@@ -48,10 +48,10 @@ export async function pollObservation(read: () => Promise<ObservationSample>, ch
 }
 
 function isBusy(sample: ObservationSample) {
-  return sample.observation?.nodes.some(node => node.enabled && (
+  return sample.observation?.nodes.some(node => node.hints?.busy || (node.enabled && (
     (node.role === 'AXBusyIndicator' && node.value !== '0' && node.value !== 'false') ||
     (node.role === 'AXProgressIndicator' && (node.value === '' || Number(node.value) < 1))
-  ))
+  )))
 }
 
 export function stableObservation(): (sample: ObservationSample) => 'settled' | 'unsupported' | undefined {

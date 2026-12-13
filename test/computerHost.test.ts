@@ -44,7 +44,7 @@ const q=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({pid:process.pid,.
 const send=result=>process.stdout.write(JSON.stringify({id:q.id,result})+'\\n');
 const fail=(code,delivery='not_delivered')=>process.stdout.write(JSON.stringify({id:q.id,error:{code,message:code,delivery}})+'\\n');
 ${options.hooks ?? ''}
-if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/13',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
+if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/14',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
 else if(q.method==='resume_binding'){
   let windowId=q.windowId;
   if(!pinned){
@@ -52,7 +52,7 @@ else if(q.method==='resume_binding'){
     liveWindows=windows.map((window,i)=>({...window,id:'w'+(q.lastWindowId+i+1)}));
     windowId=liveWindows[q.windowNumber-9]?.id;
   }
-  send({bundleId,processId:processId(),launchTimeMs,windowId:liveWindows.find(w=>w.id===windowId)?.id,windows:liveWindows});
+  send({protocol:'hanekawa-computer/14',bundleId,processId:processId(),launchTimeMs,windowId:liveWindows.find(w=>w.id===windowId)?.id,windows:liveWindows});
 }
 else if(q.method==='list_windows')send(liveWindows);
 else if(q.method==='reopen_windows')send({windows:liveWindows,delivery:'delivered_unverified'});
@@ -61,7 +61,7 @@ else if(q.method==='end_turn'||q.method==='preview_activity')send({ok:true});
 else if(q.method==='set_preview')send({open:q.enabled});
 else if(q.method==='observe'){send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId:processId(),windowId:q.windowId,windows:liveWindows,bounds:q.scope==='application'?undefined:bounds,nodes:[{...${JSON.stringify(node)},value:String(value)}],truncated:false});}
 else if(q.method==='screenshot')send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds,windowNumber:9,width:8,height:6,png});
-else if(q.method==='status')send({protocol:'hanekawa-computer/13',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
+else if(q.method==='status')send({protocol:'hanekawa-computer/14',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
 else if(q.method==='list_apps')send([{bundleId:'example.app',name:'Example',processId:123,isRunning:true}]);
 else {
   value++;
@@ -153,7 +153,7 @@ nativeTest('unlock discards a terminated or replaced process and forgets its app
   for (const [name, fault] of Object.entries(faults)) await t.test(name, async t => {
     const f = await fixture(t, { hooks: `
 if(q.method==='resume_binding'){
-  const identity={processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'};
+  const identity={protocol:'hanekawa-computer/14',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'};
   ${fault};return;
 }` })
     const { monitor } = desktop(t, f.host)
@@ -172,11 +172,24 @@ if(q.method==='resume_binding'){
   })
 })
 
+nativeTest('unlock rejects a replacement helper on the old protocol before resuming observation', async t => {
+  const f = await fixture(t, { hooks: `if(q.method==='resume_binding'){
+    send({protocol:'hanekawa-computer/13',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'});return;
+  }` })
+  const { monitor } = desktop(t, f.host)
+  const first = await f.bind()
+  monitor.emit('lock-screen')
+  monitor.emit('unlock-screen')
+  await assert.rejects(f.run({ operation: 'get_state', appId: first.appId }), { code: 'SESSION_CLOSED' })
+  assert.deepEqual(f.host.listActiveBindings(), [])
+  assert.equal((await f.events()).at(-1)?.method, 'resume_binding')
+})
+
 nativeTest('a disappearing selected window leaves the original app connected for a fresh selection', async t => {
   const f = await fixture(t, { hooks: `
 if(q.method==='resume_binding'){
   liveWindows=[{...windows[0],id:'w2',title:'New window'}];
-  send({processId:processId(),bundleId,launchTimeMs,windows:liveWindows});return;
+  send({protocol:'hanekawa-computer/14',processId:processId(),bundleId,launchTimeMs,windows:liveWindows});return;
 }` })
   const { monitor } = desktop(t, f.host)
   const first = await f.bind()
@@ -1016,9 +1029,47 @@ nativeTest('full refresh, subtree, window change and screenshot declare the righ
   assert.ok(afterShot.revision > switched.revision)
 })
 
-nativeTest('old protocol, duplicate identities and non-advancing revisions are rejected', async t => {
-  const old = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/7',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
-  await assert.rejects(old.run({ operation: 'status' }), /Incompatible Computer helper.*npm run build:desktop/)
+nativeTest('web and native semantics survive bind, diff and raw AX targeting without becoming actions or matchers', async t => {
+  const nodes = [
+    { ...node, role: 'AXWebArea', label: 'Docs', value: '', actions: [], hints: { url: 'docs.example.org' } },
+    { ...node, index: 1, depth: 1, identity: 'n2', role: 'AXLink', label: 'About', value: '', hints: { url: 'docs.example.org/about' } },
+    { ...node, index: 2, identity: 'n3', role: 'AXTextField', label: '', value: '', actions: [], hints: { kind: '搜索栏', placeholder: '搜文档' } },
+    { ...node, index: 3, identity: 'n4', role: 'AXCheckBox', label: 'Updates', hints: { checked: false } },
+  ]
+  const f = await fixture(t, { hooks: `if(q.method==='observe') {
+    const nodes=${JSON.stringify(nodes)};
+    if(revision>0){nodes[1].hints.url='docs.example.org/help'; nodes[3].hints.checked=true; nodes[3].value='1';}
+    send({revision:++revision,sampledAt:Date.now(),scope:'window',processId:123,windowId:q.windowId,windows,bounds,nodes,truncated:false});return;
+  }` })
+  const initial = await f.bind()
+  const { appId } = initial
+  assert.match(initial.text, /e1 link "About" url="docs.example.org\/about"/)
+  assert.match(initial.text, /e2 textField kind="搜索栏" placeholder="搜文档"/)
+  assert.match(initial.text, /e3 checkBox "Updates" value="0" unchecked/)
+  const diff = data(await f.run({ operation: 'get_state', appId }))
+  assert.equal(diff.baseRevision, initial.revision)
+  assert.match(diff.text, /^~ \s*e1 link "About" url="docs.example.org\/help"/m)
+  assert.match(diff.text, /^~ e3 checkBox "Updates" value="1" checked/m)
+  assert.doesNotMatch(diff.text, /e2 textField/)
+  const missing = data(await f.run({ operation: 'wait_for', appId, waitMs: 100,
+    condition: { kind: 'element', role: 'AXTextField', labelIncludes: '搜文档', state: 'absent' } }))
+  assert.equal(missing.wait?.status, 'matched')
+  const target = data(await f.run({ operation: 'wait_for', appId, waitMs: 100,
+    condition: { kind: 'element', role: 'AXLink', labelIncludes: 'About', state: 'present' } }))
+  assert.equal(target.wait?.status, 'matched')
+  await f.run({ operation: 'click', appId, ref: target.snapshotId + ':e1' })
+  const clicks = (await f.events()).filter(e => e.method === 'click')
+  assert.equal(clicks.length, 1)
+  assert.equal(clicks[0]?.index, 1)
+  assert.equal(clicks[0]?.revision, target.revision)
+  assert.doesNotMatch(JSON.stringify(clicks), /docs.example/)
+})
+
+nativeTest('old and future protocols, duplicate identities and non-advancing revisions are rejected', async t => {
+  for (const version of ['13', '15']) {
+    const skew = await fixture(t, { hooks: `if(q.method==='status'){send({protocol:'hanekawa-computer/${version}',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}` })
+    await assert.rejects(skew.run({ operation: 'status' }), /Incompatible Computer helper.*npm run build:desktop/)
+  }
   for (const invalid of [
     `send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId:123,windowId:q.windowId,windows,bounds:q.scope==='application'?undefined:bounds,nodes:[${JSON.stringify(node)},{...${JSON.stringify(node)},index:1}],truncated:false});return;`,
     `send({revision:1,sampledAt:Date.now(),scope:q.scope??'window',processId:123,windowId:q.windowId,windows,bounds:q.scope==='application'?undefined:bounds,nodes:[${JSON.stringify(node)}],truncated:false});return;`,
@@ -1180,7 +1231,7 @@ nativeTest('status reports ready from accessibility state alongside OS permissio
   assert.equal(ready.accessibility, true)
   assert.equal(ready.screenRecording, true)
 
-  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/13',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
+  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/14',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
   const unready = (await unreadyHost.run({ operation: 'status' })).envelope.data as Record<string, unknown>
   assert.equal(unready.ready, false)
   assert.equal(unready.accessibility, false)
@@ -1313,10 +1364,10 @@ nativeTest('approval rechecks live session, process start time and launch path b
     const f = await fixture(t, { hooks: `
 if(q.method==='resolve_launch'){
   const appPath=fs.existsSync(log+'.changed')?'/New.app':'/Old.app';
-  send({bundleId:'example.app',name:'Example',appPath});return;
+  send({protocol:'hanekawa-computer/14',bundleId:'example.app',name:'Example',appPath});return;
 }
 if(q.method==='bind' && fs.existsSync(log+'.changed')){
-  send({protocol:'hanekawa-computer/13',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
+  send({protocol:'hanekawa-computer/14',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
 }` })
     const prompted = deferred<void>(), approval = deferred<boolean>()
     const input = { operation: launch ? 'launch' : 'bind', app: 'example.app' } as const
@@ -1766,11 +1817,11 @@ nativeTest('real activation during a reply stops the turn without poisoning the 
 })
 
 nativeTest('launch and reopen receipts survive a later failure without replay', async t => {
-  const launch = "if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const launch = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/14',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
   const failedList = "if(q.method==='list_windows'){fail('NATIVE_ERROR');return;}"
   const cases = [
     { name: 'confirmed launch', operation: 'launch', hooks: launch +
-      "if(q.method==='launch'){send({protocol:'hanekawa-computer/13',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
+      "if(q.method==='launch'){send({protocol:'hanekawa-computer/14',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
       effects: ['launch'], delivery: 'delivered_unverified' },
     { name: 'confirmed reopen', operation: 'bind', hooks:
       "if(q.method==='list_windows'){send([]);return;}if(q.method==='set_target_window'){fail('NATIVE_ERROR');return;}",
@@ -1808,7 +1859,7 @@ nativeTest('launch and reopen receipts survive a later failure without replay', 
 })
 
 nativeTest('Electron launch distinguishes relay refusal from loss of the PID receipt', async t => {
-  const hooks = "if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/14',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
   for (const [name, action, delivery] of [
     ['explicit refusal', 'process.exit(2)', 'not_delivered'],
     ['unexpected exit', 'process.exit(1)', 'unknown'],
@@ -1826,7 +1877,7 @@ nativeTest('Electron launch distinguishes relay refusal from loss of the PID rec
 })
 
 nativeTest('Electron launch is acknowledged by the relay PID, before its readiness check', async t => {
-  const hooks = "if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/14',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
   const input = { operation: 'launch' as const, app: 'Example', backgroundDrag: true }
   // Both helper and relay are the fixture executable. Simulate a launched
   // process whose connection closes during the first readiness probe.
@@ -1843,8 +1894,8 @@ if(process.argv[2]==='--electron-drag-relay'){
 
 nativeTest('launch resolves one target and waits for consent before starting the app', async t => {
   const f = await fixture(t, { hooks: `
-if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/13',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/14',appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/14',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'launch' as const, app: 'Example' }
   await assert.rejects(f.run(input, 'chat', { approveApp: async () => false }), { code: 'APP_ACCESS_DENIED' })
   const approved = await f.run(input, 'chat', { approveApp: async target => {
@@ -1858,8 +1909,8 @@ if(q.method==='launch'){send({protocol:'hanekawa-computer/13',bundleId:q.bundleI
 
 nativeTest('bind launches an installed app in the background only after approval, with an explicit opt-out', async t => {
   const f = await fixture(t, { hooks: `
-if(q.method==='bind'){send({appPath:'/Applications/Example.app',bundleId:'example.app',name:'示例'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/13',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='bind'){send({protocol:'hanekawa-computer/14',appPath:'/Applications/Example.app',bundleId:'example.app',name:'示例'});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/14',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'bind' as const, app: '示例' }
   const approveApp = async () => { assert.fail('opt-out must not prompt to launch') }
   await assert.rejects(f.run({ ...input, launchIfNeeded: false }, 'chat', { approveApp }), { code: 'APP_NOT_RUNNING' })
@@ -2011,10 +2062,10 @@ nativeTest('activation while app consent is open revokes the request, not the or
     const f = await fixture(t, { hooks: announceTakeover + `
 if(q.method==='bind' && q.app==='other'){
   bundleId='other';liveWindows=[];
-  send(${running ? "{protocol:'hanekawa-computer/13',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
+  send(${running ? "{protocol:'hanekawa-computer/14',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{protocol:'hanekawa-computer/14',bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
   return;
 }
-if(q.method==='launch'){send({protocol:'hanekawa-computer/13',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/14',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
 if(q.method==='reopen_windows'){liveWindows=windows;send({windows,delivery:'delivered_unverified'});return;}` })
     const original = data(await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { turnId: 'one' }))
     const prompted = deferred<void>()
@@ -2041,12 +2092,12 @@ if(q.method==='reopen_windows'){liveWindows=windows;send({windows,delivery:'deli
 
 nativeTest('takeover after launch dispatch retains the receipt and never repeats the command', async t => {
   for (const [name, reply, delivery] of [
-    ['acknowledged', "send({protocol:'hanekawa-computer/13',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows})", 'delivered_unverified'],
+    ['acknowledged', "send({protocol:'hanekawa-computer/14',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows})", 'delivered_unverified'],
     ['post-open failure', "fail('PROCESS_CHANGED','delivered_unverified')", 'delivered_unverified'],
     ['lost reply', 'process.exit(1)', 'unknown'],
   ] as const) await t.test(name, async t => {
     const f = await fixture(t, { hooks: announceTakeover + `
-if(q.method==='resolve_launch'){send({appPath:'/Applications/Other.app',bundleId:'other',name:'Other'});return;}
+if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/14',appPath:'/Applications/Other.app',bundleId:'other',name:'Other'});return;}
 if(q.method==='launch'){
   bundleId='other';
   while(!fs.existsSync(log+'.finish'))await new Promise(r=>setTimeout(r,5));
@@ -2364,4 +2415,34 @@ nativeTest('attachment failures budget the error, 8 capture receipts, escaped AX
   assert.match(parsed.axText ?? '', /END-OF-TREE/)
   assert.doesNotMatch(parsed.axText ?? '', /Historical observation/)
   assertNoImageBytes(result)
+})
+
+nativeTest('stopped apps reject old, future and missing helper protocol before consent or any launch', async t => {
+  for (const protocol of ['hanekawa-computer/13', 'hanekawa-computer/15', undefined]) {
+    const resolved = { protocol, appPath: '/Applications/Example.app', name: 'Example', bundleId: 'example.app' }
+    const f = await fixture(t, { hooks: "if(q.method==='resolve_launch'||q.method==='bind'){send(" + JSON.stringify(resolved) + ");return;}" })
+    for (const operation of ['bind', 'launch'] as const) {
+      await assert.rejects(f.run({ operation, app: 'example.app' }, 'chat-1', {
+        approveApp: async () => assert.fail('unverified helper prompted for launch'),
+      }), /Incompatible Computer helper/)
+    }
+    assert.deepEqual((await f.events()).map(e => e.method), ['bind', 'resolve_launch'])
+    assert.deepEqual(f.host.listActiveBindings(), [])
+  }
+})
+
+nativeTest('a changed purpose on an untitled control consumes the rejected ref and requires a fresh observation', async t => {
+  const unnamed = { ...node, label: '', value: '' }
+  const f = await fixture(t, { hooks: "if(q.method==='observe'){send({revision:++revision,sampledAt:Date.now(),scope:'window',processId:123,windowId:q.windowId,windows,bounds,nodes:[{..." +
+    JSON.stringify(unnamed) + ",hints:{help:revision===1?'Save':'Delete'}}],truncated:false});return;}" +
+    "if(q.method==='click'){fail('STALE_SNAPSHOT');return;}" })
+  const first = await f.bind()
+  assert.match(first.text, /e0 button help="Save"/)
+  const click = { operation: 'click', appId: first.appId, ref: first.snapshotId + ':e0' } as const
+  await assert.rejects(f.run(click), { code: 'STALE_SNAPSHOT' })
+  await assert.rejects(f.run(click), { code: 'STALE_SNAPSHOT' })
+  assert.equal((await f.events()).filter(e => e.method === 'click').length, 1)
+  const next = data(await f.run({ operation: 'get_state', appId: first.appId }))
+  assert.match(next.text, /e0 button help="Delete"/)
+  assert.notEqual(first.snapshotId, next.snapshotId)
 })

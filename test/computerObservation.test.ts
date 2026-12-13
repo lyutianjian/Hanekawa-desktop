@@ -4,7 +4,7 @@ import { forumNodes } from './helpers/computerForum.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderObservation } from '../src/desktop/computer/observation.js'
-import type { ComputerNode } from '../src/desktop/computer/nativeSchema.js'
+import { nodeSchema, type ComputerNode } from '../src/desktop/computer/nativeSchema.js'
 
 const first = 's11111111-1111-4111-8111-111111111111'
 const next = 's22222222-2222-4222-8222-222222222222'
@@ -318,4 +318,74 @@ test('legend distinguishes a menu role from a menu action and describes only dis
   assert.ok(limited.truncated && limited.text.length <= 28_000)
   assert.equal(rows(limited.text).has(100), false)
   assert.doesNotMatch(limited.text, /\*=menu\+scroll/)
+})
+
+test('strict AX hints accept only compact destinations, bounded display text and explicit control states', () => {
+  const link = { ...make('n1', 0, 'Docs'), role: 'AXLink' }
+  for (const url of ['example.org', 'docs.example.org/about', 'www.example.org/…'])
+    assert.ok(nodeSchema.safeParse({ ...link, hints: { url } }).success)
+  for (const url of ['file:///Users/alice/doc', 'private:custom', 'https://alice:pass@example.org', 'a@b.org',
+    'example.org?session=private', 'example.org/about#fragment', 'example.org/reset/token', 'example.org/%2fsecret',
+    'localhost', '127.0.0.1', 'host.local', 'host.internal/about', 'ex\\ample.org', 'x.org\u2028e9 button', 'a'.repeat(81) + '.org'])
+    assert.equal(nodeSchema.safeParse({ ...link, hints: { url } }).success, false)
+  for (const hints of [{}, { help: 'abc\u0085' }, { kind: 'abc\u202e' }, { placeholder: '😀'.repeat(41) },
+    { help: '/Users/name' }, { identifier: 'secretButton' }, { identifier: 'uuid-057123' }, { help: 'Bearer auth' },
+    { kind: 'javascript:go()' }, { selected: false }, { checked: '1' }, { expanded: 1 }, { busy: 'true' },
+    { url: 'example.org', rawUrl: 'https://example.org/?key=private' }])
+    assert.equal(nodeSchema.safeParse({ ...link, hints }).success, false)
+  assert.equal(nodeSchema.safeParse({ ...make('n1', 0), hints: { url: 'example.org' } }).success, false)
+  assert.equal(nodeSchema.safeParse({ ...link, role: 'AXTextField', secure: true, label: '[secure field]', value: '[redacted]', hints: { busy: true } }).success, false)
+})
+
+test('stateful wrappers survive folding, update by identity and cannot forge a writable field or action', () => {
+  const web = { ...make('n1', 0), role: 'AXWebArea', actions: [] }
+  const group = { ...make('n2', 1, ''), depth: 1, role: 'AXGroup', actions: [] }
+  const button = { ...make('n3', 2, ''), depth: 2, actions: [], hints: { help: 'Not " focus " here' } }
+  const before = [web, group, button]
+  const after = [web, { ...group, hints: { busy: true, expanded: false, selected: true } }, button].map(n => nodeSchema.parse(n))
+  const base = renderObservation(first, 1, before)
+  assert.deepEqual([...rows(base.text).keys()], [0, 2])
+  const diff = renderObservation(next, 2, after, { snapshotId: first, revision: 1, nodes: before })
+  assert.match(diff.text, /\+ \te1 group selected collapsed busy/)
+  assert.deepEqual([...restore(before, diff.text)].sort(([a], [b]) => a - b), [...rows(renderObservation(next, 2, after).text)])
+  assert.equal(computerRows(base).some(n => n.writable), false)
+  assert.match(base.text, /e2 button help="Not \\" focus \\" here" no-press/)
+  const editor = { ...make('n4', 3, ''), role: 'AXButton', windowId: 'w2', hints: { identifier: 'saveButton' } }
+  const native = renderObservation(first, 1, [editor, { ...make('n5', 4), role: 'AXCheckBox', hints: { checked: 'mixed' } }])
+  assert.match(native.text, /windowId=w2 identifier="saveButton"/)
+  assert.match(native.text, /e4 checkBox "n5" mixed/)
+  assert.equal(computerRows(native)[0]?.windowId, 'w2')
+})
+
+test('large same-host pages omit redundant masked paths without hiding distinct hosts, useful routes or subtree hints', () => {
+  const nodes = forumNodes()
+  const before = renderObservation(first, 1, nodes)
+  const page = nodes.map(n => ['AXWebArea', 'AXLink'].includes(n.role) ? { ...n, hints: { url: 'example.org/…' } } : n)
+  const full = renderObservation(first, 1, page)
+  assert.equal(full.truncated, false)
+  assert.equal(full.text.match(/url=/g)?.length, 1)
+  assert.ok(full.text.length < before.text.length + 32)
+  assert.equal(full.text.match(/BODY-\d+-END/g)?.length, 11)
+  const link = page.find(n => n.role === 'AXLink')!
+  const root = renderObservation(first, 1, [{ ...link, depth: 0 }], undefined, true)
+  assert.match(root.text, /url="example.org\/…"/)
+  for (const url of ['example.org/about', 'other.example.org/…']) {
+    const nextPage = page.map(n => n === link ? { ...n, hints: { url } } : n)
+    const diff = renderObservation(next, 2, nextPage, { snapshotId: first, revision: 1, nodes: page })
+    assert.equal(diff.mode, 'diff')
+    assert.ok(rows(diff.text).get(link.index)?.includes('url="' + url + '"'))
+  }
+})
+
+test('secure AX wire nodes always require redaction and never carry control capabilities', () => {
+  const secure = { ...make('n1', 0, '[secure field]'), role: 'AXSecureTextField', value: '[redacted]', actions: [] }
+  assert.ok(nodeSchema.safeParse(secure).success)
+  assert.ok(nodeSchema.safeParse({ ...secure, role: 'AXStaticText', label: 'literal text' }).success)
+  assert.ok(nodeSchema.safeParse({ ...secure, role: 'AXButton', value: '', actions: ['AXPress'] }).success)
+  for (const role of ['AXSecureTextField', 'AXTextField']) {
+    for (const fields of [{ label: 'Private' }, { value: 'Private' }, { actions: ['AXPress'] }, { writableAttributes: ['AXValue'] },
+      { selectedTextRange: { start: 0, length: 1 } }, { settable: true }, { hints: { kind: 'search field' } }])
+      assert.equal(nodeSchema.safeParse({ ...secure, secure: true, role, ...fields }).success, false)
+  }
+  assert.equal(nodeSchema.safeParse({ ...secure, label: 'Private', value: 'Private' }).success, false)
 })

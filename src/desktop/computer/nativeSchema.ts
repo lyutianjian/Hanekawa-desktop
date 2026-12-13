@@ -4,8 +4,8 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ appPath: z.string().min(1) }).strict()
-const protocolSchema = z.literal('hanekawa-computer/13', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/14', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
 }).strict()
@@ -15,7 +15,7 @@ export const deliverySchema = z.enum(['not_delivered', 'unknown', 'delivered_unv
 export const reopenWindowsSchema = helloSchema.pick({ windows: true }).extend({ delivery: deliverySchema })
 export const bindTargetSchema = z.union([helloSchema, launchTargetSchema])
 export const resumeBindingSchema = processIdentitySchema.extend({
-  windows: helloSchema.shape.windows, windowId: windowSchema.shape.id.optional(),
+  protocol: protocolSchema, windows: helloSchema.shape.windows, windowId: windowSchema.shape.id.optional(),
 })
 export const acknowledgementSchema = z.object({ ok: z.literal(true) }).strict()
 export const targetWindowSchema = acknowledgementSchema.extend({ windowNumber: z.number().int().positive().optional(), background: z.boolean().optional() }).strict()
@@ -34,7 +34,35 @@ export const nativeEventSchema = z.union([
   cursor.extend({ cue: z.literal('drag'), toX: normalized, toY: normalized, durationMs: z.number().int().min(1).max(10000) }).strict(),
 ])
 export type ComputerNativeEvent = z.infer<typeof nativeEventSchema>
-export const nodeSchema = z.object({ index: z.number().int().min(0).max(1499), hostedBy: z.literal('open_save_panel').optional(), identity: z.string().regex(/^n[1-9][0-9]*$/), depth: z.number().int().min(0).max(36), role: z.string().max(100), label: z.string().max(500), value: z.string().max(500), actions: z.array(z.string().max(100)).max(32), settable: z.boolean(), writableAttributes: z.array(z.enum(['AXValue', 'AXFocused', 'AXSelectedTextRange'])).max(3), selectedTextRange: z.object({ start: z.number().int().nonnegative(), length: z.number().int().nonnegative() }).strict().optional(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), enabled: z.boolean(), bounds: boundsSchema.optional() }).strict()
+// The native helper sends a destination hint, never a navigable raw URL.
+// Validate the narrow wire grammar again before storing a snapshot.
+const destinationHint = z.string().max(89).regex(
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?\.){1,3}(?!(?:localhost|local|internal|lan|onion|home|arpa)(?:\/|$))[a-z]{2,16}(?:\/(?:about|blog|contact|docs|faq|help|home|login|news|pricing|privacy|search|settings|support|terms|…))?$/)
+const unsafeHint = /[\p{Cc}\p{Zl}\p{Zp}\p{Cs}\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff/\\:@%=?#]|bearer|password|secret|token|api[-_]?key|[A-Za-z0-9_-]{32}/iu
+const hintText = (limit: number) => z.string().min(1).max(limit).refine(text => !unsafeHint.test(text) && !!text.trim())
+const hintsSchema = z.object({
+  url: destinationHint.optional(), kind: hintText(40).optional(), help: hintText(96).optional(),
+  placeholder: hintText(80).optional(),
+  identifier: hintText(32).refine(id => /^[A-Za-z]{2,22}[._-]?(?:Button|Field|Menu|Item|Toggle|Control|Slider|Tab|Picker|Search|Action)$/i.test(id)).optional(),
+  selected: z.literal(true).optional(), busy: z.literal(true).optional(), expanded: z.boolean().optional(),
+  checked: z.union([z.boolean(), z.literal('mixed')]).optional(),
+}).strict().refine(hints => Object.keys(hints).length > 0)
+
+export const nodeSchema = z.object({
+  index: z.number().int().min(0).max(1499), hostedBy: z.literal('open_save_panel').optional(),
+  identity: z.string().regex(/^n[1-9][0-9]*$/), depth: z.number().int().min(0).max(36),
+  role: z.string().max(100), label: z.string().max(500), value: z.string().max(500),
+  actions: z.array(z.string().max(100)).max(32), settable: z.boolean(),
+  writableAttributes: z.array(z.enum(['AXValue', 'AXFocused', 'AXSelectedTextRange'])).max(3),
+  selectedTextRange: z.object({ start: z.number().int().nonnegative(), length: z.number().int().nonnegative() }).strict().optional(),
+  windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), enabled: z.boolean(), bounds: boundsSchema.optional(),
+  secure: z.literal(true).optional(), hints: hintsSchema.optional(),
+}).strict().refine(node => {
+  if (node.role === 'AXSecureTextField' || node.secure)
+    return node.label === '[secure field]' && node.value === '[redacted]' && !node.actions.length &&
+      !node.settable && !node.writableAttributes.length && !node.selectedTextRange && !node.hints
+  return !node.hints?.url || ['AXLink', 'AXWebArea', 'AXDocument'].includes(node.role)
+}, 'Invalid secure AX field or destination hint')
 export type ComputerNode = z.infer<typeof nodeSchema>
 export const observationSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), scope: z.enum(['window', 'application']), sampledAt: z.number().finite().nonnegative(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), windows: z.array(windowSchema).max(100), bounds: boundsSchema.optional(), nodes: z.array(nodeSchema).max(1500), truncated: z.boolean() }).strict().superRefine((o, ctx) => {
   if (new Set(o.nodes.map(n => n.index)).size !== o.nodes.length) ctx.addIssue({ code: 'custom', message: 'Duplicate AX index' })

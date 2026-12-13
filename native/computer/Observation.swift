@@ -7,6 +7,40 @@ func ownerWindow(_ element: AXUIElement) -> AXUIElement? {
     return unsafeBitCast(owner, to: AXUIElement.self)
 }
 
+// Both representations occur in accessibility providers. Query only role
+// metadata before asking an element for any text, descendants or actions.
+private let roleNames = [kAXRoleAttribute, kAXSubroleAttribute]
+private let roleAttributes = roleNames as CFArray
+
+private enum RolePrivacy { case ordinary, secure, unknown }
+
+private func rolePrivacy(_ values: [CFTypeRef]) -> RolePrivacy {
+    guard values.count >= 2, let role = values[0] as? String, !role.isEmpty else { return .unknown }
+    if role == kAXSecureTextFieldSubrole { return .secure }
+    if let subrole = values[1] as? String { return subrole == kAXSecureTextFieldSubrole ? .secure : .ordinary }
+    if CFGetTypeID(values[1]) == CFNullGetTypeID() { return .ordinary }
+    // Optional attributes commonly return an AX error sentinel. Transient
+    // failures are not evidence that it is safe to read the element.
+    var error = AXError.failure
+    guard CFGetTypeID(values[1]) == AXValueGetTypeID(),
+          AXValueGetValue(unsafeBitCast(values[1], to: AXValue.self), .axError, &error) else { return .unknown }
+    return error == .attributeUnsupported || error == .noValue ? .ordinary : .unknown
+}
+
+private func readAttributes(_ element: AXUIElement, _ names: CFArray) throws -> [CFTypeRef] {
+    var result: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(element, names, [], &result) == .success,
+          let values = result as? [CFTypeRef], values.count == CFArrayGetCount(names) else {
+        throw failure("WINDOW_CHANGED", "AX node disappeared during observation.")
+    }
+    return values
+}
+
+func secure(_ element: AXUIElement) -> Bool {
+    guard let pair = try? readAttributes(element, roleAttributes) else { return true }
+    return rolePrivacy(pair) != .ordinary
+}
+
 func hasSecureAncestor(_ element: AXUIElement) -> Bool {
     var current = element
     for _ in 0..<40 {
@@ -26,34 +60,72 @@ func observationLabel(title: String, description: String) -> String {
     return fields.filter { !$0.isEmpty }.map { boundedText($0, limit: 100) }.joined(separator: " ")
 }
 
-private let coreNames = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, "AXDOMIdentifier",
+private let coreNames = roleNames + [kAXIdentifierAttribute, "AXDOMIdentifier",
     kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXEnabledAttribute, kAXWindowAttribute,
-    kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXChildrenAttribute]
+    kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXChildrenAttribute,
+    kAXURLAttribute, kAXRoleDescriptionAttribute, kAXHelpAttribute, kAXPlaceholderValueAttribute,
+    kAXSelectedAttribute, kAXExpandedAttribute, kAXDisclosingAttribute, "AXChecked", kAXElementBusyAttribute, "AXBusy"]
+private let attributeIndex = Dictionary(uniqueKeysWithValues: coreNames.enumerated().map { ($1, $0) })
 private let coreAttributes = coreNames as CFArray
 
 struct NodeAttributes {
     private let values: [CFTypeRef]
-    init(_ element: AXUIElement) throws {
-        var result: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(element, coreAttributes, [], &result) == .success,
-              let values = result as? [CFTypeRef], values.count == coreNames.count else {
-            throw failure("WINDOW_CHANGED", "AX node disappeared during observation.")
-        }
-        self.values = values
+    init(_ element: AXUIElement, deadline: TimeInterval? = nil) throws {
+        try self.init(read: { names in
+            if let deadline, ProcessInfo.processInfo.systemUptime >= deadline {
+                throw failure("WINDOW_CHANGED", "AX observation budget exhausted.")
+            }
+            return try readAttributes(element, names)
+        })
     }
-    subscript(_ name: String) -> CFTypeRef { values[coreNames.firstIndex(of: name)!] }
+    init(read: (CFArray) throws -> [CFTypeRef]) rethrows {
+        let pair = try read(roleAttributes)
+        if rolePrivacy(pair) != .ordinary {
+            values = pair + Array(repeating: NSNull(), count: coreNames.count - pair.count)
+        } else {
+            // Recheck role/subrole in the same sample as the content in case
+            // the provider replaced this element during the preflight.
+            let sample = try read(coreAttributes)
+            values = rolePrivacy(sample) != .ordinary ? Array(sample.prefix(2)) + Array(repeating: NSNull(), count: coreNames.count - 2) : sample
+        }
+    }
+    init(fixture: [String: CFTypeRef]) {
+        values = coreNames.map { fixture[$0] ?? NSNull() }
+    }
+    subscript(_ name: String) -> CFTypeRef { values[attributeIndex[name]!] }
     func text(_ name: String) -> String {
         let value = self[name]
         guard CFGetTypeID(value) == CFStringGetTypeID() || CFGetTypeID(value) == CFNumberGetTypeID() else { return "" }
         return String(describing: value)
     }
-    var secure: Bool { text(kAXSubroleAttribute) == "AXSecureTextField" }
+    var privacyUnknown: Bool { rolePrivacy(values) == .unknown }
+    var secure: Bool { rolePrivacy(values) != .ordinary }
     var structuralKey: [String] {
+        if secure { return roleNames.map(text) }
         let key = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, "AXDOMIdentifier"].map(text)
         return key[0] == "AXButton" && key[2].isEmpty && key[3].isEmpty ? key + [text(kAXTitleAttribute)] : key
     }
-    var staticFingerprint: [String] { secure ? structuralKey : structuralKey + [kAXTitleAttribute, kAXDescriptionAttribute].map(text) }
-    var contentFingerprint: [String] { secure ? staticFingerprint : staticFingerprint + [text(kAXValueAttribute)] }
+    var staticFingerprint: [String] {
+        guard !secure else { return structuralKey }
+        var fields = structuralKey + [kAXTitleAttribute, kAXDescriptionAttribute].map(text)
+        // A nameless control's purpose may exist only in these attributes.
+        // Compare the stable sources, not the current projection (a placeholder
+        // disappears on input, even while the underlying hint stays unchanged).
+        fields += [kAXRoleDescriptionAttribute, kAXHelpAttribute, kAXPlaceholderValueAttribute].map { name in
+            (self[name] as? String).map { String($0.hashValue) } ?? ""
+        }
+        // A link can silently change destination without changing its accessible
+        // name. Compare the full target (even within a batch), never publish it.
+        if let targetFingerprint { fields.append(targetFingerprint) }
+        return fields
+    }
+    var contentFingerprint: [String] {
+        guard !secure else { return staticFingerprint }
+        // AXValue can be CFBoolean, which intentionally has no text() output
+        // but contributes to the checked state of native switches.
+        let states = [kAXValueAttribute, kAXSelectedAttribute, kAXExpandedAttribute, kAXDisclosingAttribute, "AXChecked", kAXElementBusyAttribute, "AXBusy"]
+        return staticFingerprint + [text(kAXValueAttribute)] + states.map { (self[$0] as? NSNumber)?.stringValue ?? "" }
+    }
     var bounds: CGRect? {
         var point = CGPoint.zero, size = CGSize.zero
         let p = self[kAXPositionAttribute], s = self[kAXSizeAttribute]
@@ -81,7 +153,9 @@ func isAttached(_ element: AXUIElement, to ancestor: AXUIElement) -> Bool {
 
 private func probeWindow(_ window: AXUIElement, pid: pid_t, limit: Int, depthLimit: Int) -> (web: Bool, count: Int) {
     var stack = [(window, 0)], count = 0, web = false
-    while count < limit, let (element, depth) = stack.popLast() {
+    var visited = 0
+    while visited < limit, let (element, depth) = stack.popLast() {
+        visited += 1
         var owner: pid_t = 0
         guard AXUIElementGetPid(element, &owner) == .success, owner == pid, !secure(element) else { continue }
         count += 1
@@ -146,13 +220,13 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
         if let index = rootIndex {
             guard oldRevision == revision, priorScope == scope, priorElements.indices.contains(index),
                   (scope == "application" || (priorWindow != nil && selected != nil && CFEqual(priorWindow!, selected!))),
+                  !hasSecureAncestor(priorElements[index]),
                   priorFingerprints[index] == (try? NodeAttributes(priorElements[index]).contentFingerprint) else { throw failure("STALE_SNAPSHOT", "Subtree reference expired.") }
             if let sheet = priorSheets[index] {
                 guard let selected, isAttached(sheet, to: selected), isAttached(priorElements[index], to: sheet) else {
                     throw failure("WINDOW_CHANGED", "Panel detached before subtree observation.")
                 }
             }
-            guard !hasSecureAncestor(priorElements[index]) else { throw failure("UNSUPPORTED", "Secure subtree cannot be expanded.") }
             root = priorElements[index]
         }
         revision += 1
@@ -180,13 +254,28 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
                 guard foreignOwners[ownerPID] == true else { return }
             }
             AXUIElementSetMessagingTimeout(element, 0.25)
-            guard let attrs = try? NodeAttributes(element) else { truncated = true; return }
+            // Unknown privacy suppresses the entire branch, not just a
+            // field. A partial sample must never establish absence.
+            guard let attrs = try? NodeAttributes(element, deadline: start + 3), !attrs.privacyUnknown,
+                  ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
             let rawOwner = attrs[kAXWindowAttribute]
             let owner = CFGetTypeID(rawOwner) == AXUIElementGetTypeID() ? unsafeBitCast(rawOwner, to: AXUIElement.self) : nil
             let role = boundedText(attrs.text(kAXRoleAttribute), limit: 50)
             if role == "AXWebArea" { hasWebArea = true }
             let attachedSheet = !hosted && role == "AXSheet" && selected != nil ? element : sheet
             if let selected, let owner, attachedSheet == nil, !CFEqual(selected, owner) { return }
+            let password = attrs.secure
+            let content = attrs.observationContent
+            var writable: [String] = []
+            if !password && !["AXStaticText", "AXGroup"].contains(role) {
+                for name in [kAXValueAttribute, kAXFocusedAttribute, kAXSelectedTextRangeAttribute] {
+                    guard ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
+                    var settable: DarwinBoolean = false
+                    if AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success, settable.boolValue { writable.append(name) }
+                }
+            }
+            guard ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
+            let actions = password ? [] : actionNames(element)
             let index = elements.count
             elements.append(element)
             staticFingerprints.append(attrs.staticFingerprint)
@@ -198,20 +287,12 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
                 return rect(current)
             })
             let identity = identities.identify(element, structuralKey: attrs.structuralKey, parent: parent)
-            let password = attrs.secure
-            let label = password ? "[secure field]" : observationLabel(
-                title: attrs.text(kAXTitleAttribute), description: attrs.text(kAXDescriptionAttribute))
-            var writable: [String] = []
-            if !password && !["AXStaticText", "AXGroup"].contains(role) {
-                for name in [kAXValueAttribute, kAXFocusedAttribute, kAXSelectedTextRangeAttribute] {
-                    var settable: DarwinBoolean = false
-                    if AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success, settable.boolValue { writable.append(name) }
-                }
-            }
-            var node: [String: Any] = ["index": index, "identity": identity, "depth": depth, "role": role, "label": label,
-                "value": password ? "[redacted]" : boundedText(attrs.text(kAXValueAttribute), limit: 200),
-                "actions": password ? [] : actionNames(element), "settable": writable.contains(kAXValueAttribute), "writableAttributes": writable,
+            var node: [String: Any] = ["index": index, "identity": identity, "depth": depth, "role": role, "label": content.label,
+                "value": content.value,
+                "actions": actions, "settable": writable.contains(kAXValueAttribute), "writableAttributes": writable,
                 "enabled": (attrs[kAXEnabledAttribute] as? Bool) ?? true]
+            if password { node["secure"] = true }
+            if !content.hints.isEmpty { node["hints"] = content.hints }
             let value = attrs[kAXSelectedTextRangeAttribute]
             if !password, CFGetTypeID(value) == AXValueGetTypeID() {
                 var range = CFRange()

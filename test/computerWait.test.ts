@@ -44,3 +44,12 @@ test('an active loading indicator extends settling until a normal quiet window',
   assert.equal(result.wait.status, 'settled')
   assert.ok(result.wait.elapsedMs > 1000)
 })
+
+test('an explicit AX busy web area cannot settle until it clears, even with no loading indicator', async () => {
+  const { pollObservation, stableObservation } = await import('../src/desktop/computer/wait.js')
+  const busy: ObservationSample = { windows, observation: { ...sample.observation!,
+    nodes: [{ ...button, role: 'AXWebArea', hints: { busy: true } }] } }
+  const result = await pollObservation(async () => busy, stableObservation(), 100, new AbortController().signal, 400)
+  assert.equal(result.wait.status, 'timed_out')
+  assert.ok(result.wait.elapsedMs >= 300)
+})
