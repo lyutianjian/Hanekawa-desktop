@@ -1,6 +1,6 @@
 import type { SessionMeta } from '../sessions/service.js'
 import type { ModelPricing, SessionRecord } from '../harness/types.js'
-import type { ToolDisplays, WirePaneInfo } from '../runtime/protocol/wire.js'
+import type { ModelRoutingRole, ToolDisplays, WirePaneInfo } from '../runtime/protocol/wire.js'
 import type { McpServerConfig } from '../services/mcp/types.js'
 import type { EffortLevel } from '../config/effort.js'
 import type { EndpointProbeResult } from '../config/providers/probe.js'
@@ -454,10 +454,7 @@ export interface WireModelInfo {
   resolves: boolean
 }
 
-export interface WireRoutingInfo {
-  main: string
-  plan: string
-  compact: string
+export interface WireRoutingInfo extends Record<ModelRoutingRole, string> {
   /** An array, not a Record: it pins the order the selects are drawn in. */
   subagent: Array<{ type: string; value: string }>
 }
@@ -708,7 +705,7 @@ export type SettingsChange =
   | { scope: 'provider'; kind: 'rename-model'; from: string; to: string }
   | { scope: 'provider'; kind: 'remove-model'; key: string }
   | { scope: 'provider'; kind: 'set-default-model'; key: string }
-  | { scope: 'provider'; kind: 'set-routing'; role: 'main' | 'plan' | 'compact'; value: string }
+  | { scope: 'provider'; kind: 'set-routing'; role: ModelRoutingRole; value: string }
   | { scope: 'provider'; kind: 'set-subagent-routing'; type: string; value: string }
   /**
    * The whole group, not one entry. Rewriting the group is what makes a removal

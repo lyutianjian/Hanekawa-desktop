@@ -216,7 +216,7 @@ class FakeConfig {
       else this.config.defaultModel = successor
     }
     const routing = this.getRouting()
-    for (const role of ['main', 'plan', 'compact'] as const) {
+    for (const role of ['main', 'plan', 'compact', 'sessionTitle'] as const) {
       if (routing[role] === name) routing[role] = 'inherit'
     }
     this.config.routing = routing
@@ -242,7 +242,7 @@ class FakeConfig {
     next[newKey] = model
     this.config.models = next
     const routing = this.getRouting()
-    for (const role of ['main', 'plan', 'compact', 'coordinator', 'thread'] as const) {
+    for (const role of ['main', 'plan', 'compact', 'sessionTitle', 'coordinator', 'thread'] as const) {
       if (routing[role] === oldKey) routing[role] = newKey
     }
     this.config.routing = routing
@@ -3659,4 +3659,16 @@ test('a timed-out quit preflight cannot authorize a later quit attempt', async (
   answer(false)
   assert.equal(await second, false)
   assert.deepEqual(h.disposed, [])
+})
+
+test('set-routing persists sessionTitle independently through the strict shell protocol', async () => {
+  const h = createHarness()
+  seedConfig(h.project)
+  await h.client.changeSettings(h.entry.root, {
+    scope: 'provider', kind: 'set-routing', role: 'sessionTitle', value: 'small',
+  })
+  const { settings } = await h.client.getSettings(h.entry.root)
+  assert.equal(settings.routing.sessionTitle, 'small')
+  assert.equal(settings.routing.compact, 'inherit')
+  assert.equal(settings.routing.main, 'big')
 })

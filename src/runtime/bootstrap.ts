@@ -478,6 +478,7 @@ function checkOptionalModelReferences(config: ConfigService): RuntimeDiagnostic[
   const diagnostics: RuntimeDiagnostic[] = []
   const optional = [
     { code: 'unknown_fallback_model', label: 'fallbackModel', raw: config.get().fallbackModel },
+    { code: 'unknown_session_title_model', label: 'routing.sessionTitle', raw: config.getRouting().sessionTitle },
     { code: 'unknown_compact_model', label: 'compactModel', raw: config.get().compactModel },
   ] as const
 

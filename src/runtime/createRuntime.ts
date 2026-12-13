@@ -264,11 +264,15 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       ? createActiveModelRuntime(currentFallbackModelKey)
       : undefined
 
-    const currentCompactModelKey = config.resolveModelReference(config.get().compactModel)
-    const compactModel = currentCompactModelKey
-      ? createActiveModelRuntime(currentCompactModelKey)
-      : createRoutedRuntime({ kind: 'compact' }, modelKey)
+    const compactModel = createRoutedRuntime({ kind: 'compact' }, modelKey)
     const planModel = createRoutedRuntime({ kind: 'plan' }, modelKey)
+    // A provider used only for naming must not prevent the conversation from opening.
+    const sessionTitleModel = (primary: ActiveModelRuntime) => {
+      const key = config.resolveModelKeyFor({ kind: 'sessionTitle' }, { currentModelKey: modelKey })
+      if (!key || key === modelKey) return primary
+      return [compactModel, planModel, fallbackModel].find(runtime => runtime?.modelKey === key)
+        ?? createActiveModelRuntime(key)
+    }
 
     const snapshot = snapshotFor(runtimeSession.id)
     activeSessionId = runtimeSession.id
@@ -498,6 +502,7 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       planModeManager,
       fallbackModel,
       compactModel,
+      sessionTitleModel,
       planModel,
       getCompactFailureCount: async () => (await store.load(runtimeSession.id))?.compactFailureCount ?? 0,
       setCompactFailureCount: async (count) => store.setCompactFailureCount(runtimeSession.id, count),

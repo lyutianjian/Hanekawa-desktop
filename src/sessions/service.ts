@@ -765,6 +765,18 @@ export class SessionStore {
     }))
   }
 
+  /** Compare and write under the same lock as manual renames. Never recreate a deleted row. */
+  async replaceTitle(sessionId: string, expected: string, title: string): Promise<boolean> {
+    return this.withIndexLock(async () => {
+      const index = await this.readIndexUnlocked()
+      const current = index.sessions.find(item => item.id === sessionId)
+      if (!current || current.title !== expected) return false
+      this.replaceIndexSession(index, { ...current, title, updatedAt: new Date().toISOString() })
+      await writeJsonFile(this.indexPath(), index)
+      return true
+    })
+  }
+
   private async updateIndexSession(
     sessionId: string,
     update: (current: SessionMeta) => SessionMeta,

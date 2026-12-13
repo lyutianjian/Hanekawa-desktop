@@ -1802,8 +1802,7 @@ function withSubagentActivity(
  * and only an unsettled one distinguishes waiting for the user from running.
  */
 export function toolStepStatus(item: TranscriptItem): ToolStepStatus {
-  // An Agent call stands outside any run, so no run head says 「已中断」 for it.
-  if (item.failed === true) return item.toolName === AGENT_TOOL && item.tool?.errorCode === 'aborted' ? 'interrupted' : 'failed'
+  if (item.failed === true) return item.tool?.errorCode === 'aborted' ? 'interrupted' : 'failed'
   if (item.pending !== true && item.tool?.detached !== true) return 'done'
   return item.tool?.awaitingApproval === true ? 'awaiting-approval' : 'running'
 }

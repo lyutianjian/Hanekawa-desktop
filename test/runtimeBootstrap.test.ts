@@ -1111,3 +1111,50 @@ test('a chat memory review keeps source pages in the analyst and applies a selec
     await host.shutdown('test over')
   }
 })
+
+for (const titleRoute of ['C', 'inherit', 'missing']) {
+  test(`first reply is independent of slow title routing (${titleRoute})`, { timeout: 10000 }, async t => {
+    const { cwd, store } = await createProject({ config: {
+      models: Object.fromEntries(['A', 'B', 'C'].map(model => [model, { provider: 'anthropic', model, apiKey: 'test-key' }])),
+      defaultModel: 'A',
+      routing: { compact: 'B', sessionTitle: titleRoute },
+    } })
+    const session = store.createDraft()
+    const calls: string[] = []
+    let releaseTitle!: () => void
+    const title = new Promise<void>(resolve => { releaseTitle = resolve })
+    const json = '{"ok":true}'
+    t.mock.method(AnthropicProvider.prototype, 'createMessage', async (request: ModelRequest) => {
+      calls.push(request.model)
+      if (request.model !== 'A') {
+        await title
+        return { content: '自动标题', toolCalls: [] }
+      }
+      if (titleRoute === 'C' && !request.contextItems?.some(item => item.kind === 'tool_result')) {
+        return { content: '', toolCalls: [{ id: 'first', name: 'Glob', input: { pattern: '*.ts' } }] }
+      }
+      return { content: json, toolCalls: [] }
+    })
+    const host = await bootstrap({ cwd, store, session, confirmMcpTrust: denyTrust })
+    const pane = createSessionPane(host, host)
+    try {
+      assert.equal(host.diagnostics.some(d => d.code === 'unknown_session_title_model'), titleRoute === 'missing')
+      const options = (pane.runtimeSlot.requireCurrent().loop as unknown as { options: AgentLoopOptions }).options
+      assert.equal(options.compactModel?.model, 'B')
+      await pane.controller.submit({ text: '只返回 JSON' })
+      assert.equal(pane.controller.isTitlePending(), true)
+      const records = await store.loadRecords(session.id)
+      assert.ok(records.some(r => r.type === 'message' && r.role === 'assistant' && r.content === json))
+      assert.deepEqual(calls.sort(), titleRoute === 'C' ? ['A', 'A', 'C'] : ['A', 'B'])
+      releaseTitle()
+      for (let i = 0; i < 200 && pane.controller.isTitlePending(); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      assert.equal(pane.controller.getSessionMeta().title, '自动标题')
+    } finally {
+      releaseTitle()
+      await pane.close()
+      await host.shutdown('test over')
+    }
+  })
+}

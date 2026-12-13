@@ -74,6 +74,7 @@ async function createHarness(options: {
   titleUsage?: TokenUsage
   /** The naming call never answers — what a provider that hung looks like from here. */
   titleHangs?: boolean
+  titleGate?: Promise<void>
   /** How long the placeholder bar stands before the fallback name takes over. */
   titlePlaceholderMs?: number
   /** The model key the loop is on; differs from the runtime's after a fallback. */
@@ -97,16 +98,19 @@ async function createHarness(options: {
   const loop = {
     run: options.run ?? (async () => okResult()),
     retry: options.retry ?? (async () => okResult()),
-    getSideModel: () => ({
+    getSessionTitleModel: () => ({
       model: 'side-model',
       provider: {
         name: 'stub',
         createMessage: options.titleHangs
           ? () => new Promise<never>(() => {})
-          : async () => ({
-              content: options.titleReply ?? '',
-              ...(options.titleUsage ? { usage: options.titleUsage } : {}),
-            }),
+          : async () => {
+              await options.titleGate
+              return {
+                content: options.titleReply ?? '',
+                ...(options.titleUsage ? { usage: options.titleUsage } : {}),
+              }
+            },
       },
     }),
     getActiveModel: () => ({
@@ -1618,3 +1622,52 @@ test('idle compaction: under 40%, within the TTL, or not a coordinator, nothing 
 test('idle compaction: unknown occupancy never forces a compaction', async () => {
   assert.equal(await idleOverride({ role: 'coordinator', idleMs: 3_700_000 }), undefined)
 })
+
+test('a manual rename committed between title generation and storage wins', async () => {
+  const h = await createHarness({ untitled: true, titleReply: '自动标题' })
+  const record: SessionRecord = {
+    id: randomUUID(), type: 'message', role: 'user', content: '本地标题', createdAt: new Date().toISOString(),
+  }
+  await h.store.appendRecord(h.session.id, record)
+  const replace = h.store.replaceTitle.bind(h.store)
+  h.store.replaceTitle = async (id, expected, title) => {
+    await h.store.rename(id, '手动标题')
+    return replace(id, expected, title)
+  }
+  h.proxy.onRecord(record)
+  await waitUntil(() => !h.controller.isTitlePending(), 'title settlement')
+  assert.equal((await h.store.load(h.session.id))?.title, '手动标题')
+})
+
+for (const action of ['switch', 'dispose', 'fail'] as const) {
+  test(`late title after ${action} preserves the fallback and charges only the original session`, async () => {
+    let releaseTitle!: () => void
+    let failTitle!: (error: Error) => void
+    const titleGate = new Promise<void>((resolve, reject) => {
+      releaseTitle = resolve
+      failTitle = reject
+    })
+    const h = await createHarness({
+      untitled: true, titleGate, titleReply: '自动标题', titleUsage: usage(123, 4),
+    })
+    const record: SessionRecord = {
+      id: randomUUID(), type: 'message', role: 'user', content: '本地标题', createdAt: new Date().toISOString(),
+    }
+    await h.store.appendRecord(h.session.id, record)
+    h.proxy.onRecord(record)
+    const other = await h.store.create('另一个会话')
+    if (action === 'switch') h.controller.retarget(other, [])
+    if (action === 'dispose') h.controller.dispose()
+    if (action === 'fail') {
+      failTitle(new Error('title unavailable'))
+      await waitUntil(() => !h.controller.isTitlePending(), 'failed title settlement')
+      assert.equal(h.controller.getSessionMeta().title, '本地标题')
+    } else {
+      releaseTitle()
+      await waitUntil(() => h.store.loadSessionUsage(h.session.id)?.total.inputTokens === 123, 'late title spend')
+    }
+    assert.equal((await h.store.load(h.session.id))?.title, '本地标题')
+    assert.equal((await h.store.load(other.id))?.title, '另一个会话')
+    assert.equal(h.store.loadSessionUsage(other.id), null)
+  })
+}

@@ -137,89 +137,113 @@ function splitRgLine(line: string): { filePath: string; rest: string } | null {
   return { filePath: line.substring(0, colonIdx), rest: line.substring(colonIdx) }
 }
 
-/** Line numbers (1-based) of every line the pattern touches in `raw`. */
-function matchingLineNumbers(raw: string, lines: string[], regex: RegExp, multiline: boolean): number[] {
-  if (!multiline) {
-    const hits: number[] = []
-    for (const [index, line] of lines.entries()) {
-      regex.lastIndex = 0
-      if (regex.test(line)) hits.push(index + 1)
-    }
-    return hits
+/** matchAll advances past empty matches. Like rg, skip an empty match
+ * immediately after a nonempty one and the position past the last byte. */
+function* matches(text: string, regex: RegExp, includeEnd = false): Iterable<RegExpExecArray> {
+  let previousEnd = -1
+  for (const match of text.matchAll(regex)) {
+    const start = match.index
+    if (!includeEnd && start === text.length) break
+    if (start === previousEnd && !match[0].length) continue
+    previousEnd = start + match[0].length
+    yield match
   }
-
-  // A cross-line pattern has to run against the whole file; the line number
-  // comes from counting newlines before the match.
-  const global = new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : `${regex.flags}g`)
-  const hits = new Set<number>()
-  let match: RegExpExecArray | null
-  while ((match = global.exec(raw)) !== null) {
-    const start = countNewlines(raw, match.index) + 1
-    const end = start + countNewlines(match[0], match[0].length)
-    for (let line = start; line <= end; line++) hits.add(line)
-    // A zero-length match would spin forever.
-    if (match.index === global.lastIndex) global.lastIndex++
-  }
-  return [...hits].sort((a, b) => a - b)
 }
 
-function countNewlines(value: string, upTo: number): number {
-  let count = 0
-  for (let index = 0; index < upTo; index++) {
-    if (value[index] === '\n') count++
+/** Matches never overlap. Advance the line cursor only as far as the last
+ * character consumed, so a final newline belongs to the line it ends. */
+export function multilineHits(raw: string, regex: RegExp): number[] {
+  const hits: number[] = []
+  let line = 1
+  let newline = raw.indexOf('\n')
+  function advance(position: number): void {
+    while (newline !== -1 && newline < position) {
+      line++
+      newline = raw.indexOf('\n', newline + 1)
+    }
   }
+  for (const match of matches(raw, regex)) {
+    const start = match.index
+    advance(start)
+    const first = line
+    advance(start + Math.max(0, match[0].length - 1))
+    for (let n = Math.max(first, (hits.at(-1) ?? 0) + 1); n <= line; n++) hits.push(n)
+  }
+  return hits
+}
+
+function countMatches(text: string, regex: RegExp, includeEnd = false): number {
+  let count = 0
+  for (const _ of matches(text, regex, includeEnd)) count++
   return count
 }
 
-/**
- * Fallback: Node RegExp with a per-file scan to limit ReDoS impact.
- * Used only when `rg` is not installed. `type` has no equivalent here; the
- * caller notes that in the result rather than silently narrowing nothing.
- */
-async function fallbackGrep(options: SearchOptions, limit: number): Promise<{ rows: string[]; total: number }> {
-  const flags = (options.caseInsensitive ? 'i' : '') + (options.multiline ? 's' : '')
+function splitLines(raw: string): string[] {
+  const lines = raw.split('\n')
+  if (raw.endsWith('\n')) lines.pop()
+  return lines
+}
+
+async function fallbackGrep(options: SearchOptions, limit: number, signal?: AbortSignal): Promise<{ rows: string[]; total: number }> {
+  signal?.throwIfAborted()
+  // Mirror the rg retry for a literal newline, excluding escaped backslashes.
+  const multiline = options.multiline || /(?<!\\)(?:\\\\)*\\n|\n/.test(options.pattern)
+  const flags = (options.caseInsensitive ? 'i' : '') + (multiline ? 'ms' : '')
   let regex: RegExp
   try {
     regex = new RegExp(options.pattern, flags)
   } catch {
     return { rows: ['Error: Invalid regular expression pattern.'], total: 1 }
   }
-
+  const global = new RegExp(regex, flags + 'g')
   const files = options.targetIsFile ? [options.target] : await fallbackFiles(options)
   const rows: string[] = []
-
-  for (const filePath of files) {
-    if (rows.length >= limit) break
-    let raw: string
-    try {
-      raw = await readFile(filePath, 'utf8')
-    } catch {
-      continue
-    }
-    // Skip binary files (check for null bytes in first 8KB)
-    if (raw.slice(0, 8192).includes('\0')) continue
-
-    const lines = raw.split('\n')
-    const hits = matchingLineNumbers(raw, lines, regex, options.multiline)
-    if (hits.length === 0) continue
-
-    const relative = path.relative(options.cwd, filePath)
-    if (options.outputMode === 'files_with_matches') {
-      rows.push(relative)
-      continue
-    }
-    if (options.outputMode === 'count') {
-      rows.push(`${relative}:${hits.length}`)
-      continue
-    }
-
-    for (const lineNumber of expandContext(hits, options.before, options.after, lines.length)) {
-      if (rows.length >= limit) break
-      rows.push(`${relative}:${lineNumber}:${lines[lineNumber - 1] ?? ''}`)
-    }
+  let total = 0
+  function collect(row: string): void {
+    if (total < limit) rows.push(row)
+    total++
   }
 
-  return { rows, total: rows.length }
+  for (const filePath of files) {
+    signal?.throwIfAborted()
+    let raw: string
+    try {
+      raw = await readFile(filePath, { encoding: 'utf8', signal })
+    } catch {
+      signal?.throwIfAborted()
+      continue
+    }
+    if (!raw || raw.slice(0, 8192).includes('\0')) continue
+    const relative = path.relative(options.cwd, filePath)
+    const mode = options.outputMode
+    if (mode === 'files_with_matches') {
+      const found = multiline ? regex.test(raw) : splitLines(raw).some(line => regex.test(line))
+      if (found) collect(relative)
+      continue
+    }
+    if (mode === 'count') {
+      const count = multiline
+        ? countMatches(raw, global)
+        : splitLines(raw).reduce((sum, line) => sum + countMatches(line, global, true), 0)
+      if (count) collect(`${relative}:${count}`)
+      continue
+    }
+
+    const lines = splitLines(raw)
+    const hits = multiline ? multilineHits(raw, global) : []
+    if (!multiline) {
+      for (const [index, line] of lines.entries()) {
+        if (regex.test(line)) hits.push(index + 1)
+      }
+    }
+    const covered = expandContext(hits, options.before, options.after, lines.length)
+    for (const n of covered) {
+      if (rows.length >= limit) break
+      rows.push(`${relative}:${n}:${lines[n - 1]}`)
+    }
+    total += covered.length
+  }
+  return { rows, total }
 }
 
 /**
@@ -380,7 +404,7 @@ export const grepTool: Tool = {
     }
 
     // Fallback to Node RegExp
-    const fallback = await fallbackGrep(searchOptions, fetchLimit)
+    const fallback = await fallbackGrep(searchOptions, fetchLimit, context.abortSignal)
     const note = searchOptions.type
       ? `\n\n[ripgrep is not installed, so the type filter "${searchOptions.type}" was not applied. Use glob instead for an exact filter.]`
       : ''

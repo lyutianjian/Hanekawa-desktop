@@ -23,7 +23,6 @@ import {
   requestTokenCountFromUsage,
 } from './requestPrep.js'
 import { applyProgressiveCompaction } from './progressiveCompact.js'
-import { summarizeToolUse } from './toolUseSummary.js'
 import { agentCacheSource, compactCacheSource, formatCacheHitRate, notifyCompaction, resetCacheBreakDetection, type CacheBreakSource } from './cacheBreakDetection.js'
 import { logDiagnostics, type RuntimeDiagnostic } from './diagnostics.js'
 import { toMetricUsage, type RequestUsage, type RequestUsageSource, type SessionMetricInput } from './metrics.js'
@@ -49,13 +48,11 @@ import type { SkillDefinition } from '../services/skills/skillsService.js'
 import type { CacheRuntime } from './cacheControl.js'
 import type { PermissionMode } from './permissions.js'
 import type { PlanModeManager } from './planModeManager.js'
-import type { AgentRunResult, AttachmentBytesLoader, ChatMessage, CompactBoundaryRecord, MemoryIndexWatch, TurnFailureRecord, ModelProvider, ModelRequest, ModelResponse, ModelStreamEvent, RequestImageBytes, SessionRecord, SteerSource, Tool, ToolCall, ToolContext, ToolResultRecord, ToolUseSummaryRecord, TokenUsage, TurnOrigin } from './types.js'
+import type { AgentRunResult, AttachmentBytesLoader, ChatMessage, CompactBoundaryRecord, MemoryIndexWatch, TurnFailureRecord, ModelProvider, ModelRequest, ModelResponse, ModelStreamEvent, RequestImageBytes, SessionRecord, SteerSource, Tool, ToolCall, ToolContext, ToolResultRecord, TokenUsage, TurnOrigin } from './types.js'
 import type { CompactPromptVariant } from '../prompts/compactPrompt.js'
 import { formatTaskLine, remainingTasksFromState, sortedTasks } from '../tools/taskFormat.js'
 import { describeShell } from '../tools/BashTool/BashTool.js'
 import {
-  ENTER_PLAN_MODE_TOOL_NAME,
-  EXIT_PLAN_MODE_TOOL_NAME,
   TASK_CREATE_TOOL_NAME,
   TASK_GET_TOOL_NAME,
   TASK_LIST_TOOL_NAME,
@@ -245,6 +242,7 @@ export interface AgentLoopOptions {
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
   fallbackModel?: ActiveModelRuntime
   compactModel?: ActiveModelRuntime
+  sessionTitleModel?: (primary: ActiveModelRuntime) => ActiveModelRuntime
   planModel?: ActiveModelRuntime
   fallbackRetryDelayMs?: number
   hooks?: Hooks
@@ -357,13 +355,6 @@ export class AgentLoop {
     recordId: string | undefined
   } | undefined
   private pendingSubagentTranscriptUsage: TokenUsage = { ...EMPTY_TOKEN_USAGE }
-  /**
-   * Side-call usage that has nowhere to be reported live, because this loop is a
-   * subagent's and only its `AgentRunResult.usage` reaches the parent. Folded
-   * into the run's usage at the next step or turn end.
-   */
-  private pendingSideUsage: TokenUsage = { ...EMPTY_TOKEN_USAGE }
-  private readonly pendingToolUseSummaries: PendingToolUseSummary[] = []
   // Serializes run() and runTool() against each other. Both helpers funnel
   // through enqueue() so that a tool dispatched via runTool cannot race a
   // concurrent run() and clobber shared state in the toolContext,
@@ -417,6 +408,10 @@ export class AgentLoop {
     })
   }
 
+  getSessionTitleModel(): ActiveModelRuntime {
+    return this.options.sessionTitleModel?.(this.modelState.primary) ?? this.options.compactModel ?? this.modelState.primary
+  }
+
   /**
    * The active model as a status display should name it, with one exception.
    *
@@ -430,11 +425,6 @@ export class AgentLoop {
    * run — `requestModel`, which resolves plan routing before the turn starts
    * too, not just once a request is in flight.
    */
-  /** The cheap model for side calls (naming, summaries): the compact route, else the primary. */
-  getSideModel(): ActiveModelRuntime {
-    return this.options.compactModel ?? this.modelState.primary
-  }
-
   getActiveModel(): Omit<ActiveModelRuntime, 'provider'> {
     const visibleModel = this.isPlanModelActive() ? this.modelState.primary : this.activeModel
     return {
@@ -922,8 +912,6 @@ export class AgentLoop {
         if (this.syncRoleModel(cacheSource)) {
           resetModelRequestState()
         }
-        await this.flushReadyToolUseSummaries(turnId)
-        usage = addTokenUsage(usage, this.drainSideUsage())
         // Measured once per iteration and handed to every compaction attempt
         // below: the same number the request builder will subtract from the window.
         const fixedOverheadTokens = await this.fixedRequestOverheadTokens()
@@ -1227,7 +1215,6 @@ export class AgentLoop {
       const toolResults = await this.runToolCallsInOrder(response.toolCalls, signal, turnId)
       this.options.planModeManager?.noteToolUseTurn()
       usage = addTokenUsage(usage, this.drainSubagentTranscriptUsage())
-      this.startToolUseSummary(toolResults, turnId)
 
       // Track discovered tool names from ToolSearch results
       this.trackDiscoveredTools(toolResults)
@@ -1273,7 +1260,7 @@ export class AgentLoop {
         if (!finished.continueLoop) return finished.result
         return finishResult({
           content,
-          usage: addTokenUsage(usage, this.drainSideUsage()),
+          usage,
           stopReason: 'max_turns',
           truncated: true,
           segments: content ? [content] : undefined,
@@ -1800,63 +1787,6 @@ export class AgentLoop {
     this.options.onRecord?.(record)
   }
 
-  private startToolUseSummary(toolResults: ToolResultRecord[], turnId: string): void {
-    const runtime = this.options.compactModel
-    const summarizableResults = toolResults.filter((result) => !isPlanControlTool(result.tool))
-    if (!runtime || summarizableResults.length === 0) return
-
-    const entry: PendingToolUseSummary = {
-      turnId,
-      status: 'pending',
-      promise: summarizeToolUse({
-        onUsage: (usage, model) => this.recordRequestUsage('tool_summary', usage, model),
-        provider: runtime.provider,
-        model: runtime.model,
-        promptCacheRetention: runtime.promptCacheRetention,
-        toolResults: summarizableResults,
-        cwd: this.dataRoot(),
-      }),
-    }
-    entry.promise.then((summary) => {
-      entry.status = 'ready'
-      entry.record = {
-        ...summary.record,
-        turnId,
-      }
-      // Runs without an auxiliary listener also retain spend in their result.
-      if (hasTokenSpend(summary.usage)) {
-        if (!this.options.onAuxUsage) {
-          this.pendingSideUsage = addTokenUsage(this.pendingSideUsage, summary.usage)
-        }
-      }
-    }).catch((error: unknown) => {
-      entry.status = 'failed'
-      if (process.env.HANEKAWA_DEBUG_PROVIDER === '1') {
-        console.error('[hanekawa][tool-summary] failed:', error)
-      }
-    })
-    this.pendingToolUseSummaries.push(entry)
-  }
-
-  private async flushReadyToolUseSummaries(turnId: string): Promise<void> {
-    if (this.pendingToolUseSummaries.length > 0) {
-      await new Promise((resolve) => setTimeout(resolve, 0))
-    }
-    for (let index = 0; index < this.pendingToolUseSummaries.length;) {
-      const entry = this.pendingToolUseSummaries[index]
-      if (!entry || entry.status === 'pending') {
-        index += 1
-        continue
-      }
-      this.pendingToolUseSummaries.splice(index, 1)
-      if (entry.status !== 'ready' || !entry.record) continue
-      await this.appendRecord({
-        ...entry.record,
-        turnId: entry.record.turnId ?? turnId,
-      })
-    }
-  }
-
   /** The tools a request would declare now, and whether deferred ones are searched for. */
   private toolsForRequest(): { toolSearchState: ToolSearchState; toolsForContext: Tool[] } {
     const toolSearchState = resolveToolSearchState({
@@ -2322,12 +2252,6 @@ export class AgentLoop {
     }
   }
 
-  private drainSideUsage(): TokenUsage {
-    const usage = this.pendingSideUsage
-    this.pendingSideUsage = { ...EMPTY_TOKEN_USAGE }
-    return usage
-  }
-
   /**
    * Extract discovered tool names from ToolSearch results and add them to
    * toolContext.discoveredToolNames. This set survives compaction via the
@@ -2471,7 +2395,7 @@ export class AgentLoop {
     )
     await this.appendLifecycleHookMessages('stop', result.stdout, result.failures, input.turnId)
     if (result.preventContinuation) {
-      return { continueLoop: false, result: finishResult({ ...input, usage: addTokenUsage(input.usage, this.drainSideUsage()) }) }
+      return { continueLoop: false, result: finishResult(input) }
     }
     if (result.blockingErrors.length > 0) {
       await this.appendRecord({
@@ -2484,7 +2408,7 @@ export class AgentLoop {
       })
       return { continueLoop: true }
     }
-    return { continueLoop: false, result: finishResult({ ...input, usage: addTokenUsage(input.usage, this.drainSideUsage()) }) }
+    return { continueLoop: false, result: finishResult(input) }
   }
 
   private async appendLifecycleHookMessages(
@@ -2635,13 +2559,6 @@ export class AgentLoop {
   }
 }
 
-interface PendingToolUseSummary {
-  turnId: string
-  status: 'pending' | 'ready' | 'failed'
-  promise: Promise<{ record: ToolUseSummaryRecord; usage?: TokenUsage }>
-  record?: ToolUseSummaryRecord
-}
-
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
 }
@@ -2717,10 +2634,6 @@ function finishResult(input: {
     ...(input.truncated ? { truncated: true } : {}),
     ...(input.segments && input.segments.length > 0 ? { segments: input.segments } : {}),
   }
-}
-
-function isPlanControlTool(toolName: string): boolean {
-  return toolName === ENTER_PLAN_MODE_TOOL_NAME || toolName === EXIT_PLAN_MODE_TOOL_NAME
 }
 
 function classifyInterruptionIntent(input: string): 'continue' | 'abandon' | 'new_request' {

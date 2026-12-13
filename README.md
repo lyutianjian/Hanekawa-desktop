@@ -145,7 +145,7 @@ Hanekawa 每次请求都会把指令文件放在对话开头的一条 `<system-r
 
 ### 路由
 
-`routing` 把特定角色交给特定模型。每个值是 `models` 中的 key，或 `"inherit"`（跟随主循环的模型）：
+`routing` 把特定角色交给特定模型。每个值是 `models` 中的 key，或 `"inherit"`（沿用该角色的默认模型）：
 
 ```json
 {
@@ -153,6 +153,7 @@ Hanekawa 每次请求都会把指令文件放在对话开头的一条 `<system-r
     "main": "inherit",
     "plan": "claude",
     "compact": "openai-compatible",
+    "sessionTitle": "inherit",
     "subagent": {
       "general": "inherit",
       "explore": "openai-compatible"
@@ -160,6 +161,8 @@ Hanekawa 每次请求都会把指令文件放在对话开头的一条 `<system-r
   }
 }
 ```
+
+在「模型路由」中选择「会话标题」后，新会话会将首条消息的文字（最多 2,000 个字符）发给所选模型生成标题。默认「跟随压缩模型」依次采用可用的 `compactModel`、`routing.compact` 和当前主模型。标题在后台生成，失败时保留首条消息派生的本地标题，手动改名优先。更改路由不会批量重命名已有会话。
 
 没有单独配置的 `subagent` 类型回落到 `subagent.general`，再回落到 `inherit`。所有项默认 `inherit`，所以单模型配置完全不需要 `routing`。
 
@@ -594,6 +597,10 @@ Responses 的加密推理本地计数沿用 Codex 的估算：从编码长度回
 兼容入口 `src/config/providers.ts` 仍然保留，从 `../config/providers.js` 导入的代码照常工作。
 
 ### 工具
+
+主会话和子代理的工具活动标签由本地生成，不再单独请求模型摘要。展开工具活动可查看 Read 的读取范围、前台 Bash 命令的退出状态以及失败、拒绝或中断标记。
+
+Grep 优先使用 ripgrep。未安装时，内置搜索也支持跨行匹配，`count` 按匹配次数统计，`content` 中同一行只显示一次。
 
 每个内置工具一个目录 `src/tools/<Name>Tool/`，包含实现文件和 `prompt.ts`（工具描述及工具名常量），统一在 `src/tools/index.ts` 注册：
 

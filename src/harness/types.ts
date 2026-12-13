@@ -244,6 +244,7 @@ export interface MemoryIndexWatch {
   noteFile(path: string, op: 'read' | 'write' | 'delete'): void
 }
 
+/** Legacy transcript entry, retained for replay and compaction. */
 export interface ToolUseSummaryRecord {
   id: string
   type: 'tool_use_summary'

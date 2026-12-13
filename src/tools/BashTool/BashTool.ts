@@ -266,6 +266,18 @@ function formatBackgroundStartMessage(
   ].join('\n')
 }
 
+// A child can exit before the last data event. Descendants can also keep
+// the pipes open indefinitely, so bound the wait for 'close'.
+function drainShellOutput(proc: ChildProcess, done: () => void): void {
+  const finish = () => {
+    clearTimeout(grace)
+    proc.off('close', finish)
+    done()
+  }
+  const grace = setTimeout(finish, 250)
+  proc.once('close', finish)
+}
+
 export function attachBackgroundLifecycle(options: {
   proc: ChildProcess
   backgroundTasks: BackgroundTaskRegistry
@@ -294,18 +306,9 @@ export function attachBackgroundLifecycle(options: {
   proc.stderr?.on('data', onData)
   if (monitor) proc.stdout?.on('data', (data: Buffer) => backgroundTasks.appendMonitorStdout(sessionId, taskId, data))
 
-  // Use 'exit' not 'close': 'close' waits for stdio to close, which can
-  // include grandchild processes that inherit file descriptors.
-  // Grandchildren inheriting the pipes can hold 'close' off indefinitely, so
-  // 'exit' ends the task, after a short wait for the last lines still in the pipes.
   proc.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
     if (timeoutId) clearTimeout(timeoutId)
-    const finish = () => {
-      clearTimeout(grace)
-      backgroundTasks.finishShell(sessionId, taskId, code, signal)
-    }
-    const grace = setTimeout(finish, 250)
-    proc.once('close', finish)
+    drainShellOutput(proc, () => backgroundTasks.finishShell(sessionId, taskId, code, signal))
   })
   proc.once('close', () => backgroundTasks.closeOutput(sessionId, taskId))
   proc.once('error', (error: Error) => {
@@ -579,38 +582,26 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
       proc.stdout?.on('data', onStdout)
       proc.stderr?.on('data', onStderr)
 
-      // Use 'exit' not 'close': 'close' waits for stdio to close, which includes
-      // grandchild processes that inherit file descriptors (e.g. nested sleep).
-      // 'exit' fires when the shell itself exits, returning control immediately.
       proc.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
-        if (mode === 'backgrounded') {
-          // Lifecycle is owned by the registry after promote.
-          return
-        }
-
-        const content = buildOutput()
-
-        if (timedOut) {
+        if (mode === 'backgrounded' || settled || context.abortSignal?.aborted) return
+        // Promotion and timeout only apply to a running process.
+        clearTimeout(timeoutId)
+        unregisterForeground?.()
+        context.abortSignal?.removeEventListener('abort', onAbort)
+        drainShellOutput(proc, () => {
+          const content = buildOutput()
+          if (timedOut) {
+            finish({ ok: false, content, errorCode: 'timeout', errorDetails: { timeoutMs: timeout, signal } })
+            return
+          }
+          const summary = code === null ? `终止信号 ${signal}` : `退出码 ${code}`
           finish({
-            ok: false,
+            ok: code === 0,
             content,
-            errorCode: 'timeout',
-            errorDetails: { timeoutMs: timeout, signal },
+            metadata: { display: { summary } },
+            ...(code === 0 ? {} : { errorCode: 'command_failed', errorDetails: { exitCode: code, signal } }),
           })
-          return
-        }
-
-        if (code !== 0) {
-          finish({
-            ok: false,
-            content,
-            errorCode: 'command_failed',
-            errorDetails: { exitCode: code, signal },
-          })
-          return
-        }
-
-        finish({ ok: true, content })
+        })
       })
 
       proc.once('error', (err: Error) => {

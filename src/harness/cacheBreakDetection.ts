@@ -29,7 +29,6 @@ export type CacheBreakSource =
   | 'repl_main_thread'
   | 'sdk'
   | 'compact'
-  | 'tool_use_summary'
   | 'session_title'
   | 'hook_agent'
   | 'hook_prompt'
@@ -80,7 +79,7 @@ export function displayCacheSource(source: CacheBreakSource): string {
 /**
  * The fixed-literal sources, bound to the project that minted them.
  *
- * These exist because `compact` and `tool_use_summary` are the same string in
+ * These exist because `compact` and `session_title` are the same string in
  * every project, so without a root two projects running at once share one
  * cache-read baseline: whichever one answers second is measured against the
  * other's `prevCacheReadTokens` and reports a break that never happened. The
@@ -92,10 +91,6 @@ export function displayCacheSource(source: CacheBreakSource): string {
  */
 export function compactCacheSource(root?: string): CacheBreakSource {
   return bindRoot('compact', root)
-}
-
-export function toolUseSummaryCacheSource(root?: string): CacheBreakSource {
-  return bindRoot('tool_use_summary', root)
 }
 
 export function sessionTitleCacheSource(root?: string): CacheBreakSource {

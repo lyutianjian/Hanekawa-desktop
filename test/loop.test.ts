@@ -1852,81 +1852,58 @@ test('agent loop sends tool result into the next model request', async () => {
   assert.equal(records.filter((record) => record.type === 'message' && record.role === 'tool').length, 0)
 })
 
-test('agent loop generates tool-use summary with compact model for the next request', async () => {
-  const records: SessionRecord[] = []
-  let callCount = 0
-  let summaryModelSeen = ''
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage(request) {
-      callCount += 1
-      if (callCount === 1) {
-        return {
-          content: 'using tool',
-          toolCalls: [{ id: 'call-1', name: 'echo', input: { value: 'hello' } }],
-        }
-      }
-
-      const contextItems = request.contextItems ?? []
-      assert.ok(contextItems.some(
-        (item) => item.kind === 'message'
-          && /Summary of recent tool use/.test(item.message.content)
-          && /echo returned hello/.test(item.message.content),
-      ))
-      return { content: 'done', toolCalls: [] }
-    },
+test('100 read, write, failure and mixed batches preserve results without side requests', async t => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-batches-'))
+  let summaries = 0
+  let foreground = 0
+  let summaryChars = 0
+  let foregroundChars = 0
+  const tools: Tool[] = ['Read', 'Write', 'Fail'].map(name => ({
+    name, description: name, riskLevel: 'safe',
+    inputSchema: z.object({}),
+    execute: async () => ({ ok: name !== 'Fail', content: name + ' evidence' }),
+  }))
+  try {
+    for (let i = 0; i < 100; i++) {
+      const names = [['Read'], ['Write'], ['Fail'], ['Read', 'Write', 'Fail']][i % 4]!
+      const records: SessionRecord[] = []
+      let first = true
+      const loop = new AgentLoop({
+        provider: { name: 'main', async createMessage(request) {
+          foreground++
+          foregroundChars += request.messages.reduce((sum, m) => sum + m.content.length, 0)
+          if (first) {
+            first = false
+            return { content: '', toolCalls: names.map((name, index) => ({ name, id: String(index), input: {} })) }
+          }
+          const results = request.contextItems?.filter(item => item.kind === 'tool_result')
+          for (const name of names) {
+            assert.ok(results?.some(item => item.content.includes(name + ' evidence') && item.ok === (name !== 'Fail')))
+          }
+          assert.ok(!request.messages.some(message => message.content.includes('Summary of recent tool use')))
+          return { content: 'done', toolCalls: [] }
+        } },
+        model: 'main', tools, contextBuilder: new ContextBuilder(),
+        toolRunner: new ToolRunner(tools, new PermissionGate(async () => true), {
+          onRecord: async record => { records.push(record) },
+        }),
+        toolContext: { cwd, sessionId: String(i), readFiles: new Set() },
+        compactModel: { model: 'compact', provider: { name: 'compact', async createMessage(request) {
+          summaries++
+          summaryChars += request.messages[0]!.content.length
+          return { content: 'summary', toolCalls: [] }
+        } } },
+        recordStream: recordStreamFor(records),
+      })
+      assert.equal((await loop.run({ text: 'run' })).content, 'done')
+      assert.equal(records.filter(r => r.type === 'tool_result').length, names.length)
+    }
+    t.diagnostic(JSON.stringify({ foreground, foregroundChars, summaries, summaryChars }))
+    assert.equal(foreground, 200)
+    assert.equal(summaries, 0)
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
   }
-  const compactProvider: ModelProvider = {
-    name: 'compact',
-    async createMessage(request) {
-      summaryModelSeen = request.model
-      assert.equal(displayCacheSource(request.cacheSource!), 'tool_use_summary')
-      assert.match(request.messages[0]?.content ?? '', /"value":"hello"/)
-      return {
-        content: 'echo returned hello',
-        toolCalls: [],
-        usage: { inputTokens: 30, cacheReadInputTokens: 40, outputTokens: 5 },
-      }
-    },
-  }
-  const tools: Tool[] = [{
-    name: 'echo',
-    description: 'echo',
-    inputSchema: z.object({
-      value: z.string(),
-    }).strict(),
-    riskLevel: 'safe',
-    execute: async (input) => ({ ok: true, content: JSON.stringify(input) }),
-  }]
-  const runner = new ToolRunner(tools, new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const auxReported: TokenUsage[] = []
-  const loop = new AgentLoop({
-    provider,
-    model: 'fake-model',
-    tools,
-    contextBuilder: new ContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    compactModel: {
-      provider: compactProvider,
-      model: 'cheap-model',
-      modelKey: 'cheap',
-      providerName: 'compact',
-    },
-    recordStream: recordStreamFor(records),
-    onAuxUsage: (usage) => { auxReported.push(usage) },
-  })
-
-  const response = await loop.run({ text: 'hello' })
-
-  assert.equal(response.content, 'done')
-  assert.equal(summaryModelSeen, 'cheap-model')
-  assert.ok(records.some((record) => record.type === 'tool_use_summary' && record.summary === 'echo returned hello'))
-  // The summarizer is a model call of its own: real spend, not a foreground
-  // request, so it reaches the session total through the aux path.
-  assert.deepEqual(auxReported, [{ inputTokens: 30, cacheReadInputTokens: 40, outputTokens: 5 }])
 })
 
 test('agent loop includes sub-agent transcript usage in returned turn usage', async () => {

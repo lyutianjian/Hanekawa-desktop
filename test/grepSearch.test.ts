@@ -291,3 +291,49 @@ test('Glob caps at 200 rows but still counts every match', async () => {
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('rg and fallback distinguish match counts from covered lines', async () => {
+  await withProject(async dir => {
+    for (const [text, pattern, multiline, count, covered] of [
+      ['aa\na\n', 'a', false, 3, 2],
+      ['aa\na\n', 'a', true, 3, 2],
+      ['aa\na\n', '^', true, 2, 2],
+      ['aa\na\n', 'x?', true, 5, 2],
+      ['aa\na\n', 'a\\n', true, 2, 2],
+      ['a\r\nb\r\na\r\nb\r\n', 'a\\r?\\nb', true, 2, 4],
+      ['a\nb\na\nb', 'a\\nb', true, 2, 4],
+    ] as const) {
+      await writeFile(path.join(dir, 'file'), text)
+      const run = async () => {
+        const input = { pattern, multiline, path: 'file' }
+        const results = []
+        for (const outputMode of ['count', 'content', 'files_with_matches']) {
+          const result = await grepTool.execute({ ...input, outputMode }, context(dir))
+          assert.ok(result.ok, result.content)
+          results.push(result.content)
+        }
+        return results
+      }
+      const expected = await run()
+      assert.equal(expected[0], `file:${count}`, pattern)
+      assert.equal(expected[1]!.split('\n').length, covered, pattern)
+      assert.equal(expected[2], 'file')
+      assert.deepEqual(await withoutRipgrep(run), expected, pattern)
+    }
+  })
+})
+
+test('fallback handles 5000 cross-line matches, merged context and exact pagination', async () => {
+  await withProject(async dir => {
+    await writeFile(path.join(dir, 'large'), 'alpha\nbeta\n'.repeat(5000))
+    const input = { path: 'large', pattern: 'alpha\\nbeta', multiline: true }
+    await withoutRipgrep(async () => {
+      const count = await grepTool.execute({ ...input, outputMode: 'count' }, context(dir))
+      assert.equal(count.content, 'large:5000')
+      const all = await grepTool.execute({ ...input, headLimit: 0 }, context(dir))
+      assert.equal(all.content.split('\n').length, 10000)
+      const page = await grepTool.execute({ ...input, contextLines: 1, offset: 9998, headLimit: 1 }, context(dir))
+      assert.equal(page.content, 'large:9999:alpha\n\n[Showing results 9999..9999 of 10000 total matches]')
+    })
+  })
+})

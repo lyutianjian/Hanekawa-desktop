@@ -36,7 +36,7 @@ function snapshotOf(): WireSettingsSnapshot {
     saveTarget: 'C:\\repo\\alpha\\.hanekawa\\config.json',
     endpoints: [{ name: 'main', provider: 'anthropic' }],
     models: [{ key: 'big', model: 'claude-big', endpoint: 'main', resolves: true }],
-    routing: { main: 'big', plan: 'inherit', compact: 'inherit', subagent: [] },
+    routing: { main: 'big', plan: 'inherit', compact: 'inherit', sessionTitle: 'inherit', subagent: [] },
     defaultModel: 'big',
     providers: ['anthropic'],
     subagentTypes: [],
@@ -1506,4 +1506,17 @@ test('model aliases are drafts, not duplicated IDs; expansion retains the inputs
   assert.equal(fields(first())[1]!.node, alias)
   assert.equal(alias.value, '对话模型')
   assert.equal(toggle().attributes.get('aria-expanded'), 'false')
+})
+
+test('the title dropdown identifies the destination and sends a dedicated routing change', t => {
+  const { view, stub, intents, apply } = mount(t)
+  apply({ kind: 'toggle-menu', menu: 'row:routing:sessionTitle' })
+  intents.length = 0
+  const body = region(view(), 'settings-body')
+  assert.match(body.text, /压缩.*会话标题.*新会话会将首条消息的文字发给所选模型生成标题/s)
+  const options = findAll(body, 'settings-menu-item')
+  assert.match(options[0]!.text, /跟随压缩模型/)
+  assert.match(options[1]!.text, /big · main · claude-big/)
+  stub.click(options[1]!.node)
+  assert.deepEqual(intents, [{ kind: 'set-routing', role: 'sessionTitle', value: 'big' }])
 })

@@ -703,6 +703,9 @@ export interface WireModelInfo {
   supportsImageInput?: boolean
 }
 
+export const MODEL_ROUTING_ROLES = ['main', 'plan', 'compact', 'sessionTitle'] as const
+export type ModelRoutingRole = (typeof MODEL_ROUTING_ROLES)[number]
+
 export interface WireModelsResult {
   /** Every configured key, resolvable or not — parity with `availableModelKeys`. */
   models: WireModelInfo[]

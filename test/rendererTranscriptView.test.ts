@@ -1013,9 +1013,9 @@ test('a tool row is a button whose body exists only while it is open', (t) => {
   const head = tool.children[0]
   assert.equal(head?.tagName, 'BUTTON')
   assert.equal(head?.attributes.get('aria-expanded'), 'true')
-  assert.deepEqual(head?.children.map((part) => [part.className, part.text]), [['step-label', '读取 a.ts'], ['icon', '']])
+  assert.deepEqual(head?.children.map((part) => [part.className, part.text]), [['step-label', '读取 a.ts'], ['step-right', '240 行'], ['icon', '']])
   // The state reaches a screen reader as words, because colour is not a name.
-  assert.equal(head?.attributes.get('aria-label'), '读取 a.ts · 完成')
+  assert.equal(head?.attributes.get('aria-label'), '读取 a.ts · 240 行 · 完成')
   // 兜底 body: the result's own summary over `detail ?? content` (§6.2).
   assert.deepEqual(
     parts(tool.children[1]).map((part) => [part.className, part.text]),

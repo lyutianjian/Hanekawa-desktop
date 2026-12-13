@@ -8,7 +8,8 @@
  * Plus a `routing` map from semantic role to a **model key**:
  *  - main:        the main loop
  *  - plan:        used while permissionMode === 'plan'
- *  - compact:     used by autoCompact and tool-use summarizer
+ *  - compact:     used by autoCompact
+ *  - sessionTitle: names new sessions, inheriting the effective compact model
  *  - coordinator: the project's coordination session
  *  - thread:      sessions a coordinator starts for one task
  *  - subagent:    per subagent_type (general / explore / plan / ...)
@@ -53,6 +54,7 @@ export interface Routing {
   main?: RoutedModel
   plan?: RoutedModel
   compact?: RoutedModel
+  sessionTitle?: RoutedModel
   coordinator?: RoutedModel
   thread?: RoutedModel
   subagent?: SubagentRouting
@@ -67,10 +69,11 @@ export interface Routing {
  * that is true for a config the user has not spoken about. A user who wants a
  * cheaper compaction model still has the dedicated `compactModel` setting.
  */
-export const DEFAULT_ROUTING: Required<Pick<Routing, 'main' | 'plan' | 'compact' | 'coordinator' | 'thread'>> & { subagent: SubagentRouting } = {
+export const DEFAULT_ROUTING: Required<Pick<Routing, 'main' | 'plan' | 'compact' | 'sessionTitle' | 'coordinator' | 'thread'>> & { subagent: SubagentRouting } = {
   main: 'inherit',
   plan: 'inherit',
   compact: 'inherit',
+  sessionTitle: 'inherit',
   coordinator: 'inherit',
   thread: 'inherit',
   subagent: {
@@ -86,6 +89,7 @@ export function mergeRouting(...sources: (Routing | undefined)[]): Routing {
   const result: Routing = {
     main: DEFAULT_ROUTING.main,
     plan: DEFAULT_ROUTING.plan,
+    sessionTitle: DEFAULT_ROUTING.sessionTitle,
     compact: DEFAULT_ROUTING.compact,
     coordinator: DEFAULT_ROUTING.coordinator,
     thread: DEFAULT_ROUTING.thread,
@@ -97,6 +101,7 @@ export function mergeRouting(...sources: (Routing | undefined)[]): Routing {
     if (source.main !== undefined) result.main = source.main
     if (source.plan !== undefined) result.plan = source.plan
     if (source.compact !== undefined) result.compact = source.compact
+    if (source.sessionTitle !== undefined) result.sessionTitle = source.sessionTitle
     if (source.coordinator !== undefined) result.coordinator = source.coordinator
     if (source.thread !== undefined) result.thread = source.thread
     if (source.subagent) {
@@ -113,6 +118,7 @@ export type RoutingRole =
   | { kind: 'main' }
   | { kind: 'plan' }
   | { kind: 'compact' }
+  | { kind: 'sessionTitle' }
   | { kind: 'coordinator' }
   | { kind: 'thread' }
   | { kind: 'subagent'; type: string }
@@ -131,6 +137,8 @@ export function pickRoutedModel(routing: Routing | undefined, role: RoutingRole)
       return r.plan
     case 'compact':
       return r.compact
+    case 'sessionTitle':
+      return r.sessionTitle
     case 'coordinator':
       return r.coordinator
     case 'thread':

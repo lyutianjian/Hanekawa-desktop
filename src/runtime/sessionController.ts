@@ -1092,7 +1092,6 @@ export class SessionController {
    */
   private async generateTitle(text: string, fallback: string): Promise<void> {
     const sessionId = this.session.id
-    const runtime = this.getSession().loop.getSideModel()
     // The bar gives up on its own, whether or not the call ever answers: an
     // absent title must not be what holds the row nameless.
     const placeholder = setTimeout(() => this.settleTitlePending(sessionId), this.titlePlaceholderMs)
@@ -1105,13 +1104,13 @@ export class SessionController {
           })
           if (this.session.id === sessionId && !this.disposed) this.handleAuxUsage(usage)
         },
-        runtime,
+        runtime: this.getSession().loop.getSessionTitleModel(),
         text,
         cwd: this.cwd,
       })
       if (!generated || generated === fallback) return
       if (this.disposed || this.session.id !== sessionId || this.session.title !== fallback) return
-      await this.store.rename(sessionId, generated)
+      if (!await this.store.replaceTitle(sessionId, fallback, generated)) return
       if (this.disposed || this.session.id !== sessionId || this.session.title !== fallback) return
       this.titlePendingFor = undefined
       this.session = { ...this.session, title: generated }

@@ -108,6 +108,7 @@ export const readFileTool: Tool = {
       content: body + notice,
       metadata: {
         display: {
+          ...(window.lines.length ? { headerSuffix: `第 ${window.start}–${window.end} 行` } : {}),
           summary: truncated
             ? `Read lines ${window.start}-${window.end} of ${totalLines}`
             : `Read ${totalLines} ${totalLines === 1 ? 'line' : 'lines'}`,

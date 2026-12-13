@@ -1,3 +1,4 @@
+import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -16,7 +17,7 @@ import { SessionStore } from '../src/sessions/service.js'
 import { JsonlRecordStream } from '../src/sessions/recordStream.js'
 
 const usage = priceUsage({ inputTokens: 1000, cacheReadInputTokens: 0, outputTokens: 100 }, { inputPerMillionTokens: 1, outputPerMillionTokens: 2 })
-const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+
 const records: SessionRecord[] = ['old', 'new'].map((id) => ({ type: 'message', role: 'user', id, content: id, createdAt: '2026-11-01T00:00:00Z' }))
 const read: Tool = { name: 'Read', description: 'read', inputSchema: z.object({}), riskLevel: 'safe', isReadOnly: true, execute: async () => ({ ok: true, content: 'ok' }) }
 
@@ -127,18 +128,21 @@ test('a resolved session metric is committed before live observers can reopen it
   } finally { await rm(cwd, { recursive: true, force: true }) }
 })
 
-test('a child summary settling after completion still reports spend without duplicating its transcript', async () => {
+test('a child reports only foreground spend without duplicating its transcript', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-late-child-usage-'))
   try {
     let calls = 0
-    let finish!: (response: Awaited<ReturnType<ModelProvider['createMessage']>>) => void
+    let summaries = 0
     const settled: RequestUsage[] = []
     const parentRecords: SessionRecord[] = []
     const provider: ModelProvider = { name: 'fake', createMessage: async () => ++calls === 1
       ? { content: '', toolCalls: [{ id: 'r1', name: 'Read', input: {} }], usage }
       : { content: 'done', toolCalls: [], usage } }
     const agent = createAgentTool({ provider, model: 'child', tools: () => [read], cwd, permissionPrompt: async () => true,
-      compactModel: { model: 'summary', provider: { name: 'fake', createMessage: () => new Promise((resolve) => { finish = resolve }) } },
+      compactModel: { model: 'summary', provider: { name: 'fake', async createMessage() {
+        summaries++
+        return { content: 'summary', toolCalls: [] }
+      } } },
       onUsage: (event) => { settled.push(event) },
     })
     const result = await agent.execute({ task: 'audit', subagent_type: 'general' }, {
@@ -148,11 +152,34 @@ test('a child summary settling after completion still reports spend without dupl
     const transcript = parentRecords.find((record) => record.type === 'subagent_transcript')
     assert.ok(transcript?.type === 'subagent_transcript' && transcript.usageReported)
     assert.equal(settled.length, 2)
-    finish({ content: 'summary', toolCalls: [], usage })
-    await tick()
     const total = settled.reduce((total, event) => addTokenUsage(total, event.usage), EMPTY_TOKEN_USAGE)
-    assert.equal(promptTokens(total) + total.outputTokens, 3300)
-    assert.equal(settled[2]!.model, 'summary')
-    assert.equal(settled[2]!.source, 'tool_summary')
+    assert.equal(promptTokens(total) + total.outputTokens, 2200)
+    assert.equal(summaries, 0)
   } finally { await rm(cwd, { recursive: true, force: true }) }
+})
+
+test('reopening a historical tool summary preserves its text and original spend exactly once', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-old-summary-'))
+  try {
+    const store = new SessionStore(cwd)
+    await store.init()
+    const session = await store.create('history')
+    const entry: SessionRecord = {
+      type: 'tool_use_summary', id: 'legacy', toolUseIds: ['read'], summary: 'original summary',
+      createdAt: new Date().toISOString(),
+    }
+    await store.appendRecord(session.id, entry)
+    store.appendSessionMetric(session.id, {
+      event: 'request_usage', source: 'tool_summary', model: 'old', usage: toMetricUsage(usage),
+    })
+    const reopened = new SessionStore(cwd)
+    await reopened.init()
+    const records = await reopened.loadRecords(session.id)
+    const built = await new ContextBuilder().build({ records, tools: [] })
+    assert.equal(built.messages.filter(message => message.content.includes(entry.summary)).length, 1)
+    assert.deepEqual(await reopened.loadRecords(session.id), [entry])
+    assert.deepEqual(reopened.loadSessionUsage(session.id)?.total, usage)
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
 })

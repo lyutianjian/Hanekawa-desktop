@@ -452,19 +452,19 @@ export class ConfigService {
   }
 
   /**
-   * Which model key a role should run on.
-   *
-   * Three steps, and there is no fourth: look the role up in `routing`; if it
-   * named a model key that resolves, use it; otherwise — `'inherit'`, absent, or
-   * a name that no longer resolves — fall back to the current model, then to
-   * `defaultModel`. An unresolvable routing entry degrading to the parent model
-   * is deliberate: it is what makes deleting a model a recoverable mistake.
+   * Titles inherit effective compaction, including its explicit override.
+   * Other unresolved routes inherit the current model, then the default.
    */
   resolveModelKeyFor(role: RoutingRole, options: { currentModelKey?: string } = {}): string | undefined {
-    const fallback = this.resolveFallbackModelKey(options.currentModelKey)
+    if (role.kind === 'compact') {
+      const override = this.resolveModelReference(this.config.compactModel)
+      if (override) return override
+    }
     const routed = pickRoutedModel(this.getRouting(), role)
-    if (routed === undefined || routed === 'inherit') return fallback
-    return this.resolveModel(routed) ? routed : fallback
+    if (routed && routed !== 'inherit' && this.resolveModel(routed)) return routed
+    return role.kind === 'sessionTitle'
+      ? this.resolveModelKeyFor({ kind: 'compact' }, options)
+      : this.resolveFallbackModelKey(options.currentModelKey)
   }
 
   resolveModelInput(input: string): string | undefined {
@@ -716,7 +716,7 @@ export class ConfigService {
 }
 
 /** The routing keys that hold a model directly (subagents are nested). */
-const ROUTED_ROLES = ['main', 'plan', 'compact', 'coordinator', 'thread'] as const
+const ROUTED_ROLES = ['main', 'plan', 'compact', 'sessionTitle', 'coordinator', 'thread'] as const
 
 type DirectRouteRole = (typeof ROUTED_ROLES)[number]
 

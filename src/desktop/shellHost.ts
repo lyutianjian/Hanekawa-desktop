@@ -10,6 +10,7 @@ import { resolveImageCapability, SUPPORTED_PROVIDER_NAMES } from '../config/prov
 import { probeEndpoint } from '../config/providers/probe.js'
 import { carryJsonOnlyModelFields } from '../config/service.js'
 import type { Config, ModelConfig } from '../config/service.js'
+import { MODEL_ROUTING_ROLES } from '../runtime/protocol/wire.js'
 import type { Endpoint, Routing } from '../config/routing.js'
 import type { CoordinationConfig, CoordinationRole, ResolvedCoordinationConfig } from '../config/coordination.js'
 import {
@@ -601,7 +602,7 @@ const SETTINGS_CHANGE_SCHEMAS = {
     .object({
       scope: z.literal('provider'),
       kind: z.literal('set-routing'),
-      role: z.union([z.literal('main'), z.literal('plan'), z.literal('compact')]),
+      role: z.enum(MODEL_ROUTING_ROLES),
       value: z.string(),
     })
     .strict(),
@@ -2301,6 +2302,7 @@ export class ShellHost<
         main: routing.main ?? 'inherit',
         plan: routing.plan ?? 'inherit',
         compact: routing.compact ?? 'inherit',
+        sessionTitle: routing.sessionTitle ?? 'inherit',
         subagent: subagentTypes.map((type) => ({
           type,
           value: routing.subagent?.[type] ?? 'inherit',

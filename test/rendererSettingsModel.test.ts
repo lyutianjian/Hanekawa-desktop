@@ -55,6 +55,7 @@ function snapshotOf(overrides: Partial<WireSettingsSnapshot> = {}): WireSettings
       main: 'big',
       plan: 'inherit',
       compact: 'inherit',
+      sessionTitle: 'inherit',
       subagent: [
         { type: 'general', value: 'inherit' },
         { type: 'explore', value: 'big' },
@@ -542,7 +543,7 @@ test('blank numeric fields and switches left at their default are omitted, not s
 test('the image-input and thinking switches round-trip through the dialog', () => {
   const snapshot = snapshotOf({
     models: [{ key: 'big', model: 'claude-big', endpoint: 'main', supportsImageInput: true, imageCapable: true, resolves: true }],
-    routing: { main: 'big', plan: 'inherit', compact: 'inherit', subagent: [] },
+    routing: { main: 'big', plan: 'inherit', compact: 'inherit', sessionTitle: 'inherit', subagent: [] },
   })
   // Seeded from the snapshot, or editing another field would silently reset
   // the user's declaration.
@@ -585,7 +586,7 @@ test('prices round-trip through the dialog and are checked before saving', () =>
   const pricing = { inputPerMillionTokens: 3, outputPerMillionTokens: 15, cacheReadInputPerMillionTokens: 0.3, currency: 'CNY' }
   const snapshot = snapshotOf({
     models: [{ key: 'big', model: 'claude-big', endpoint: 'main', pricing, resolves: true }],
-    routing: { main: 'big', plan: 'inherit', compact: 'inherit', subagent: [] },
+    routing: { main: 'big', plan: 'inherit', compact: 'inherit', sessionTitle: 'inherit', subagent: [] },
   })
   let state = editMain(snapshot)
   state = apply(state, { kind: 'toggle-row-prices', rowId: 'saved-0' })
@@ -628,7 +629,7 @@ test('a row opens to its switches and limits, and shows the effort levels only w
 test('the effort levels are one switch each, stored in ladder order, and the last one stays on', () => {
   const snapshot = snapshotOf({
     models: [{ key: 'big', model: 'claude-big', endpoint: 'main', supportedEfforts: ['low', 'high'], resolves: true }],
-    routing: { main: 'big', plan: 'inherit', compact: 'inherit', subagent: [] },
+    routing: { main: 'big', plan: 'inherit', compact: 'inherit', sessionTitle: 'inherit', subagent: [] },
   })
   let state = editMain(snapshot)
   let row = providerForm(state).models[0]!
@@ -1072,7 +1073,7 @@ test('a routing.main that outranks the default model says so on both rows', () =
       { key: 'big', model: 'claude-big', endpoint: 'main', resolves: true },
       { key: 'small', model: 'claude-small', endpoint: 'main', resolves: true },
     ],
-    routing: { main: 'small', plan: 'inherit', compact: 'inherit', subagent: [] },
+    routing: { main: 'small', plan: 'inherit', compact: 'inherit', sessionTitle: 'inherit', subagent: [] },
   })
   const rows = settingsView(openState({ snapshot: overriding })).cards.find((card) => card.id === 'routing')?.rows
   assert.match(rows?.find((row) => row.id === 'routing:default')?.detail ?? '', /实际从 small 开始/)
@@ -1081,7 +1082,7 @@ test('a routing.main that outranks the default model says so on both rows', () =
   // An unresolvable routing target degrades to the default, so nothing is
   // claimed to be overridden.
   const degraded = settingsView(openState({
-    snapshot: snapshotOf({ routing: { main: 'broken', plan: 'inherit', compact: 'inherit', subagent: [] } }),
+    snapshot: snapshotOf({ routing: { main: 'broken', plan: 'inherit', compact: 'inherit', sessionTitle: 'inherit', subagent: [] } }),
   }))
   assert.equal(degraded.cards.find((card) => card.id === 'routing')?.rows[0]?.detail, '新会话使用的模型')
 })
@@ -1093,7 +1094,7 @@ test('"设为默认" releases a routing.main that would outrank it', () => {
       { key: 'big', model: 'claude-big', endpoint: 'main', resolves: true },
       { key: 'small', model: 'claude-small', endpoint: 'main', resolves: true },
     ],
-    routing: { main: 'small', plan: 'inherit', compact: 'inherit', subagent: [] },
+    routing: { main: 'small', plan: 'inherit', compact: 'inherit', sessionTitle: 'inherit', subagent: [] },
   })
   const outcome = applySettingsIntent(openState({ snapshot: overriding }), {
     kind: 'set-default-model',
@@ -1107,7 +1108,7 @@ test('"设为默认" releases a routing.main that would outrank it', () => {
   // Nothing to release when routing already follows the main model: the extra
   // change would rewrite a role the user never touched.
   const plain = applySettingsIntent(
-    openState({ snapshot: snapshotOf({ routing: { main: 'inherit', plan: 'inherit', compact: 'inherit', subagent: [] } }) }),
+    openState({ snapshot: snapshotOf({ routing: { main: 'inherit', plan: 'inherit', compact: 'inherit', sessionTitle: 'inherit', subagent: [] } }) }),
     { kind: 'set-default-model', key: 'broken' },
   )
   assert.deepEqual(plain.changes, [{ scope: 'provider', kind: 'set-default-model', key: 'broken' }])
@@ -2617,4 +2618,18 @@ test('the instructions editor is dirty only when the draft differs, and save sen
   assert.equal(settingsView(saved.state).editor?.saving, true)
   state = applySettingsIntent(state, { kind: 'cancel-instructions' }).state
   assert.equal(settingsView(state).editor?.value, 'old')
+})
+
+test('session title choices exclude broken models and pending updates leave compression alone', () => {
+  const snapshot = snapshotOf()
+  const pending = pendingOf({ scope: 'provider', kind: 'set-routing', role: 'sessionTitle', value: 'big' })
+  const projected = projectSnapshot(snapshot, pending)
+  assert.equal(projected.routing.sessionTitle, 'big')
+  assert.equal(projected.routing.compact, 'inherit')
+  assert.equal(snapshot.routing.sessionTitle, 'inherit')
+  assert.deepEqual([...pendingRowIds(pending)], ['routing:sessionTitle'])
+  const routing = settingsView(openState({ snapshot: projected })).cards.find(card => card.id === 'routing')
+  const row = routing?.rows.find(row => row.id === 'routing:sessionTitle')
+  assert.ok(row?.control.kind === 'select')
+  assert.deepEqual(row.control.choices.map(choice => choice.value), ['inherit', 'big'])
 })

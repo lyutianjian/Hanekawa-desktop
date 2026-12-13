@@ -1,3 +1,4 @@
+import { MODEL_ROUTING_ROLES, type ModelRoutingRole } from '../../../runtime/protocol/wire.js'
 import type { WireMacOSPermissions, ComputerPermissionTarget } from '../../shellProtocol.js'
 import {
   CONTEXT_MANAGEMENT_FIELDS,
@@ -1513,10 +1514,11 @@ export function effectiveMainModelKey(snapshot: WireSettingsSnapshot): string | 
   return resolves(snapshot.defaultModel)
 }
 
-const ROUTING_ROLE_LABELS: Record<'main' | 'plan' | 'compact', string> = {
+const ROUTING_ROLE_LABELS: Record<ModelRoutingRole, string> = {
   main: '主对话',
   plan: '计划模式',
   compact: '压缩',
+  sessionTitle: '会话标题',
 }
 
 function routingCard(snapshot: WireSettingsSnapshot): SettingsCard {
@@ -1537,9 +1539,17 @@ function routingCard(snapshot: WireSettingsSnapshot): SettingsCard {
       intentOnChange: (key: string): SettingsIntent => key ? { kind: 'set-default-model', key } : { kind: 'none' },
     },
   }]
-  const roles = (['main', 'plan', 'compact'] as const).map((role) => ({
+  const titleChoices = [
+    { value: INHERIT, label: '跟随压缩模型' },
+    ...snapshot.models.filter(model => model.resolves && model.key !== INHERIT).map(model => ({
+      value: model.key,
+      label: [model.key, model.endpoint ?? model.provider, model.model].filter(Boolean).join(' · '),
+    })),
+  ]
+  const roles = MODEL_ROUTING_ROLES.map((role) => ({
     id: `routing:${role}`,
     label: ROUTING_ROLE_LABELS[role],
+    ...(role === 'sessionTitle' ? { detail: '新会话会将首条消息的文字发给所选模型生成标题' } : {}),
     // Only the main role, and only when it is actually winning: this row is the
     // one that quietly outranks 「默认模型」, and saying so here is what makes the
     // two cards agree instead of each stating a different startup model.
@@ -1549,7 +1559,7 @@ function routingCard(snapshot: WireSettingsSnapshot): SettingsCard {
     control: {
       kind: 'select' as const,
       value: snapshot.routing[role],
-      choices,
+      choices: role === 'sessionTitle' ? titleChoices : choices,
       intentOnChange: (value: string): SettingsIntent => ({ kind: 'set-routing', role, value }),
     },
   }))
@@ -3006,7 +3016,7 @@ export type SettingsIntent =
   | { kind: 'confirm-remove' }
   | { kind: 'cancel-remove' }
   | { kind: 'set-default-model'; key: string }
-  | { kind: 'set-routing'; role: 'main' | 'plan' | 'compact'; value: string }
+  | { kind: 'set-routing'; role: ModelRoutingRole; value: string }
   | { kind: 'set-subagent-routing'; type: string; value: string }
   | { kind: 'new-permission-rule'; behavior: PermissionBehavior }
   | { kind: 'remove-permission-rule'; behavior: PermissionBehavior; entry: string }

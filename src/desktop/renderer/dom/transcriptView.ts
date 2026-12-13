@@ -1592,11 +1592,12 @@ function familyData(step: ToolLike): FamilyData {
 }
 
 /**
- * The family's own counts, sitting between the name and the chevron (§6.2). The
- * read family has none: how long a file is says nothing about what the call did,
- * and the body counts its own lines anyway.
+ * Result facts between the name and the chevron. Read reports its actual
+ * window, which can be smaller than the requested range.
  */
-function familyStats(family: FamilyData): string | undefined {
+function familyStats(step: ToolLike, family: FamilyData): string | undefined {
+  if (step.kind === 'tool' && step.toolName === READ_TOOL) return step.tool.headerSuffix
+  if (step.kind === 'tool' && step.toolName === 'Bash') return step.tool.resultSummary
   // An old capped patch's counts are partial — `+0 −17` on a whole-file rewrite
   // whose adds were cut — so the suffix stays off rather than lying. A search
   // list is never capped by the parser (only by the tool itself, which says so
@@ -1661,7 +1662,7 @@ function toolRow(painter: Painter, step: ToolLike): HTMLElement {
     const family = familyData(step)
     // A running sub-agent has no run record yet, so it has no counts to state: the
     // row says it is running and its description opens the run's own page.
-    const stats = familyStats(family)
+    const stats = familyStats(step, family)
     const body = agent ? undefined : stepBody(step, family, painter)
     const label = rowLabel(step, cwd)
     const name = live ? painter.activityLabel! : stepAccessibleName(step, label, status, stats)
@@ -1707,7 +1708,8 @@ function toolRow(painter: Painter, step: ToolLike): HTMLElement {
  */
 function rowLabel(step: ToolLike, cwd: string | undefined): { readonly text: string; readonly parts: Child[] } {
   if (step.kind === 'subagent') return { text: step.text, parts: [step.text] }
-  const failed = step.status === 'failed' ? ' 失败' : step.status === 'interrupted' ? ' 已中断' : ''
+  const failure = step.tool.errorCode === 'permission_denied' ? ' 已拒绝' : ' 失败'
+  const failed = step.status === 'failed' ? failure : step.status === 'interrupted' ? ' 已中断' : ''
   const mark = step.status === 'failed' ? el('span', 'step-fail', failed) : failed
   // The Agent row draws its own words; this is the part its accessible name needs.
   if (step.toolName === AGENT_TOOL) {

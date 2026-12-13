@@ -723,3 +723,35 @@ test('migration: a clean config reports nothing', async () => {
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('sessionTitle survives restart, tracks renames and inherits effective compaction after deletion', async t => {
+  const dir = await tmpDir()
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeConfig(dir, {
+    endpoints: { titles: { provider: 'anthropic' } },
+    models: {
+      A: { provider: 'anthropic', model: 'main' },
+      B: { provider: 'anthropic', model: 'compact' },
+      C: { endpoint: 'titles', model: 'title' },
+    },
+    defaultModel: 'A', routing: { compact: 'B' },
+  })
+  const original = new ConfigService(dir)
+  await original.load()
+  assert.equal(original.resolveModelKeyFor({ kind: 'sessionTitle' }), 'B')
+  original.setRouting({ ...original.getRouting(), sessionTitle: 'C' })
+  await original.save()
+  const service = new ConfigService(dir)
+  await service.load()
+  const title = () => service.resolveModelKeyFor({ kind: 'sessionTitle' })
+  assert.equal(title(), 'C')
+  service.renameModel('C', 'renamed')
+  assert.equal(title(), 'renamed')
+  service.removeEndpoint('titles')
+  assert.equal(service.getRouting().sessionTitle, 'inherit')
+  assert.equal(title(), 'B')
+  service.setCompactModel('A')
+  assert.equal(title(), 'A')
+  service.setRouting({ sessionTitle: 'unknown', compact: 'B' })
+  assert.equal(title(), 'A')
+})

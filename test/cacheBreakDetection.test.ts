@@ -280,7 +280,7 @@ test('notifyCompaction is scoped to its source', () => {
 test('two project roots do not share a cache-read baseline', async () => {
   // Detection state used to be keyed by source alone, so two projects open at
   // once poisoned each other's baseline whenever they used the same source
-  // name — every fixed source (`compact`, `tool_use_summary`, …) collides.
+  // name — every fixed source (`compact`, `session_title`, …) collides.
   resetCacheBreakDetection()
   const projectA = await mkdtemp(path.join(os.tmpdir(), 'cachebreak-a-'))
   const projectB = await mkdtemp(path.join(os.tmpdir(), 'cachebreak-b-'))
