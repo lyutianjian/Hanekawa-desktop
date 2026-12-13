@@ -1224,7 +1224,9 @@ export class DesktopComputerHost implements ComputerHost {
     // Rendering is not delivery. Only the final accepted result can commit.
     binding.previous = undefined
     return { ...this.describe(binding), snapshotId: id, scope: data.scope, sampledAt: data.sampledAt, windowId: data.windowId, revision: data.revision, baseRevision: rendered.baseRevision, mode: rendered.mode, ...(data.scope === 'window' ? { boundsInPoints: data.bounds, coordinateSpace: 'window-local-points' } : {}),
-      complete: !data.truncated && !rendered.truncated, truncated: data.truncated || rendered.truncated, text: rendered.text }
+      complete: !data.truncated && !rendered.truncated, truncated: data.truncated || rendered.truncated,
+      truncationReasons: [...(data.truncated ? ['native'] : []), ...(rendered.truncated ? ['output_budget'] : [])],
+      text: rendered.text }
   }
 }
 

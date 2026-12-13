@@ -1,20 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { assertCompleteFull, restoreCompleteDiff, assertRestoredDiff, refFromCompleteDiff, assertTruncatedFull, fixtureBusinessWindows } from '../scripts/computer-native-observation.mjs'
+import { parseComputerReceipt, assertCompleteFull, restoreCompleteDiff, assertRestoredDiff, refFromCompleteDiff, assertTruncatedFull, fixtureBusinessWindows } from '../scripts/computer-native-observation.mjs'
 import type { NativeObservation } from '../scripts/computer-native-observation.mjs'
 
 const first = 's11111111-1111-4111-8111-111111111111'
 const next = 's22222222-2222-4222-8222-222222222222'
 const fresh = 's33333333-3333-4333-8333-333333333333'
-const a = 'AXButton "A" value="" actions=["AXPress"]'
-const b = 'AXButton "B" value="" actions=["AXPress"]'
-const c = 'AXButton "C" value="" actions=["AXPress"]'
+const a = 'AXButton "A" press'
+const b = 'AXButton "B" press'
+const c = 'AXButton "C" press'
 const row = (index: number, value: string, from?: number) =>
-  `${next}:e${index}${from === undefined ? '' : ` (from ${first}:e${from})`} ${value}`
+  `e${index}${from === undefined ? '' : ` (from ${first}:e${from})`} ${value}`
 function full(values: string[], snapshotId = first, revision = 1): NativeObservation {
   return { snapshotId, revision, mode: 'full', baseRevision: null, complete: true, truncated: false,
     text: [`snapshotId=${snapshotId}; revision=${revision}; Full AX tree.`,
-      ...values.map((value, index) => `  ${snapshotId}:e${index} ${value}`)].join('\n') }
+      ...values.map((value, index) => `e${index} ${value}`)].join('\n') }
 }
 function diff(lines = ['No AX tree changes.']): NativeObservation {
   return { snapshotId: next, revision: 2, mode: 'diff', baseRevision: 1, complete: true, truncated: false,
@@ -53,7 +53,7 @@ test('native driver derives unchanged-diff refs from restored rows with the curr
   assert.doesNotMatch(unchanged.text, /AXButton/)
   assert.equal(refFromCompleteDiff(before, unchanged, 'Increment', 'AXButton'), `${next}:e0`)
   assert.throws(() => refFromCompleteDiff(before, { ...unchanged, snapshotId: first }, 'Increment', 'AXButton'))
-  assert.throws(() => refFromCompleteDiff(before, diff([`~ ${first}:e0 ${a}`]), 'A', 'AXButton'), /fresh snapshot refs/)
+  assert.throws(() => refFromCompleteDiff(before, diff([`~ ${first}:e0 ${a}`]), 'A', 'AXButton'), /Unrecognized native AX row/)
   const moved = a.replace('"A"', '"Moved control"')
   assert.equal(refFromCompleteDiff(full([moved, b]), diff([`~ ${row(0, b, 1)}`, `~ ${row(1, moved, 0)}`]), 'Moved control', 'AXButton'), `${next}:e1`)
 })
@@ -103,4 +103,13 @@ test('native long-list acceptance requires real truncation within the unchanged 
     { complete: true }, { truncated: false }, { mode: 'diff' as const }, { baseRevision: 1 },
     { text: 'Output truncated. '.repeat(2000) }, { text: full([a]).text },
   ]) assert.throws(() => assertTruncatedFull({ ...truncated, ...patch }))
+})
+
+test('native acceptance reads escaped AX receipts without including attachment captions', () => {
+  const text = full([a]).text
+  const header = JSON.stringify({ data: { axTextLines: 2 } })
+  for (const content of [JSON.stringify({ data: { text } }), header + '\n' + text]) {
+    assert.equal(parseComputerReceipt(content + '\nimage caption').data?.text, text)
+  }
+  assert.throws(() => parseComputerReceipt(header + '\nonly one line'), /Incomplete AX receipt/)
 })

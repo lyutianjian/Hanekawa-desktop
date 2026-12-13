@@ -1,5 +1,18 @@
 import assert from 'node:assert/strict'
 
+// Large escaped trees arrive as a JSON header followed by the AX lines.
+// Image captions, if present, are outside that line count.
+export function parseComputerReceipt(content) {
+  const [header, ...lines] = content.split('\n')
+  const envelope = JSON.parse(header)
+  const count = envelope.data?.axTextLines
+  if (count !== undefined) {
+    assert.ok(lines.length >= count, 'Incomplete AX receipt')
+    envelope.data.text = lines.slice(0, count).join('\n')
+  }
+  return envelope
+}
+
 // Focus and call counters are asynchronous telemetry, not fixture business state.
 // Retain every other field so a stale ref still must leave both windows unchanged.
 export function fixtureBusinessWindows(windows) {
@@ -14,6 +27,7 @@ function assertComplete(observation) {
   assert.equal(observation.truncated, false)
   assert.ok(observation.text.length <= 28_000, 'Native observation exceeds the product output budget')
   assert.ok(Number.isInteger(observation.revision) && observation.revision > 0)
+  assert.ok(observation.text.startsWith('snapshotId=' + observation.snapshotId + ';'), 'Rows must publish fresh snapshot refs')
   assert.match(observation.snapshotId, /^s[a-f0-9-]{36}$/)
 }
 
@@ -21,13 +35,12 @@ function rows(observation) {
   const result = new Map()
   for (const line of observation.text.split('\n').slice(1)) {
     if (line === 'No AX tree changes.' || line.startsWith('- ')) continue
-    const row = line.match(/^([+~] )?\s*(s[a-f0-9-]{36}):e(\d+)(?: \(from (s[a-f0-9-]{36}):e(\d+)\))? (AX.*)$/)
+    const row = line.match(/^([+~] )?(\t*)e(\d+)(?: \(from (s[a-f0-9-]{36}):e(\d+)\))? (AX.*)$/)
     assert.ok(row, `Unrecognized native AX row: ${line}`)
-    assert.equal(row[2], observation.snapshotId, 'Rows must publish fresh snapshot refs')
     assert.equal(Boolean(row[1]), observation.mode === 'diff')
     const index = Number(row[3])
     assert.equal(result.has(index), false, 'Duplicate native AX index')
-    result.set(index, row[6])
+    result.set(index, row[2] + row[6])
   }
   return result
 }
@@ -51,7 +64,7 @@ export function restoreCompleteDiff(before, diff) {
   // Remove every old source before writing any new index: moves can form cycles,
   // and same-index replacements can publish an addition before its removal.
   for (const line of diff.text.split('\n').slice(1)) {
-    const old = line.match(/^- (s[a-f0-9-]{36}):e(\d+)$/) ?? line.match(/\(from (s[a-f0-9-]{36}):e(\d+)\)/)
+    const old = line.match(/^- (s[a-f0-9-]{36}):e(\d+)$/) ?? line.match(/^~ \s*e\d+ \(from (s[a-f0-9-]{36}):e(\d+)\)/)
     if (!old) {
       assert.equal(line.startsWith('- '), false, 'Malformed baseline removal')
       continue

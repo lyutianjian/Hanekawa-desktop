@@ -133,7 +133,7 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
     APP_NOT_FOUND: 'Pass the intended candidate’s bundleId, or use list_apps with includeLaunchable:true.',
     AMBIGUOUS_APP: 'Pass the intended candidate’s bundleId or its .app path if bundle IDs coincide.',
     APP_NOT_RUNNING: 'Allow background launch by omitting launchIfNeeded or setting it to true.',
-    UNSUPPORTED: 'Inspect the exposed actions/writableAttributes and use a supported operation. Physical input follows the current permission mode and requires a window snapshot.',
+    UNSUPPORTED: 'Inspect the exposed actions and writable attributes and use a supported operation. Physical input follows the current permission mode and requires a window snapshot.',
     INPUT_BUDGET: 'Observe the current state before using a longer deadline or smaller input. Never automatically retry or switch to paste.',
     INVALID_INPUT: 'Correct the parameters. For ambiguous text, provide adjacent prefix/suffix or an explicit UTF-16 range.',
     SESSION_CLOSED: 'Create a fresh binding from the current chat.',

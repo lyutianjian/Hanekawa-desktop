@@ -19,6 +19,13 @@ func hasSecureAncestor(_ element: AXUIElement) -> Bool {
     return true
 }
 
+func observationLabel(title: String, description: String) -> String {
+    // Compare the source strings before bounding either field. Distinct strings
+    // can share the entire visible prefix.
+    let fields = title.utf8.elementsEqual(description.utf8) ? [title] : [title, description]
+    return fields.filter { !$0.isEmpty }.map { boundedText($0, limit: 100) }.joined(separator: " ")
+}
+
 private let coreNames = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, "AXDOMIdentifier",
     kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXEnabledAttribute, kAXWindowAttribute,
     kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXChildrenAttribute]
@@ -192,9 +199,8 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
             })
             let identity = identities.identify(element, structuralKey: attrs.structuralKey, parent: parent)
             let password = attrs.secure
-            let label = password ? "[secure field]" : [kAXTitleAttribute, kAXDescriptionAttribute].map {
-                boundedText(attrs.text($0), limit: 100)
-            }.filter { !$0.isEmpty }.joined(separator: " ")
+            let label = password ? "[secure field]" : observationLabel(
+                title: attrs.text(kAXTitleAttribute), description: attrs.text(kAXDescriptionAttribute))
             var writable: [String] = []
             if !password && !["AXStaticText", "AXGroup"].contains(role) {
                 for name in [kAXValueAttribute, kAXFocusedAttribute, kAXSelectedTextRangeAttribute] {

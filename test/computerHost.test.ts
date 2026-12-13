@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import sharp from 'sharp'
 import { PermissionGate } from '../src/harness/permissions.js'
+import { forumNodes } from './helpers/computerForum.js'
 import { ToolRunner } from '../src/harness/toolRunner.js'
 import type { ToolContext, ToolResultRecord } from '../src/harness/types.js'
 import { assertNoImageBytes, makeImageAttachmentRef } from './helpers/imageFixtures.js'
@@ -24,7 +25,7 @@ const launchTimeMs = 1700000000000.125
 const node = { index: 0, identity: 'n1', depth: 0, role: 'AXButton', label: '增加 😀', value: '0', actions: ['AXPress'], settable: false, writableAttributes: [], enabled: true, bounds }
 interface ComputerState {
   appId: string; snapshotId: string; revision: number; baseRevision: number | null; mode: 'full' | 'diff'
-  text: string; action?: unknown; complete: boolean; windowId?: string; wait?: { status: string; elapsedMs: number }
+  text: string; truncationReasons: string[]; action?: unknown; complete: boolean; windowId?: string; wait?: { status: string; elapsedMs: number }
 }
 
 async function fixture(t: test.TestContext, options: { prelude?: string; hooks?: string; windows?: unknown[]; laneForSession?: (sessionId: string) => string | undefined; isTurnRunning?: () => boolean; focusLane?: (lane: string) => void } = {}) {
@@ -769,6 +770,7 @@ send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId
 }` })
   const first = await f.bind()
   assert.match(first.text, /Output truncated/)
+  assert.deepEqual(first.truncationReasons, ['output_budget'])
   const next = data(await f.run({ operation: 'get_state', appId: first.appId }))
   assert.equal(next.complete, false)
   assert.match(next.text, /Full AX tree/)
@@ -781,6 +783,7 @@ send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId
 }` })
   const first = data(await f.run({ operation: 'bind', app: 'example.app' }))
   assert.equal(first.complete, false)
+  assert.deepEqual(first.truncationReasons, ['native'])
   const next = data(await f.run({ operation: 'get_state', appId: first.appId }))
   assert.equal(next.complete, true)
   assert.match(next.text, /Full AX tree/)
@@ -2036,10 +2039,34 @@ function computerRunner(f: Awaited<ReturnType<typeof fixture>>, record: (result:
     { cwd: f.root, sessionId: 'chat-1', readFiles: new Set() }, undefined, 'one')
 }
 
+nativeTest('ToolRunner publishes a complete forum and the recorded short index targets the correct page', async t => {
+  const f = await fixture(t, { hooks: `if(q.method==='observe'){
+    const nodes=value ? [{...${JSON.stringify(node)},label:'PAGE-TWO-READY'}] : ${JSON.stringify(forumNodes())};
+    send({revision:++revision,sampledAt:Date.now(),scope:'window',processId:123,windowId:q.windowId,windows,bounds,nodes,truncated:false});return;
+  }` })
+  const { appId } = await f.bind()
+  const records: ToolResultRecord[] = []
+  const run = computerRunner(f, async record => { records.push(record) })
+  await run({ operation: 'get_state', appId, disableDiffing: true })
+  const state = JSON.parse(records[0]!.content).data as ComputerState
+  assert.ok(state.complete)
+  assert.deepEqual(state.truncationReasons, [])
+  assert.deepEqual(state.text.match(/BODY-\d+-END/g), Array.from({ length: 11 }, (_, i) => 'BODY-' + i + '-END'))
+  const prefix = state.text.match(/^snapshotId=([^;]+)/)![1]
+  const index = state.text.match(/^\t*(e\d+) AXLink "page2" press/m)![1]
+  const ref = prefix + ':' + index
+  await run({ operation: 'click', appId, ref })
+  assert.match(records[1]!.content, /PAGE-TWO-READY/)
+  await run({ operation: 'click', appId, ref })
+  assert.equal(records[2]!.ok, false)
+  assert.match(records[2]!.content, /not in the latest AX snapshot/)
+  assert.deepEqual((await f.events()).filter(e => e.method === 'click').map(e => e.index), [168])
+})
+
 nativeTest('ToolRunner records the AX tail even when 60 windows push the raw JSON past the result budget', async t => {
   const allWindows = Array.from({ length: 60 }, (_, i) => ({ ...windows[0], id: 'w' + (1 + i), title: 'Title-' + i + 'x'.repeat(240) }))
   const f = await fixture(t, { windows: allWindows, hooks: `if(q.method==='observe'){
-    const nodes=Array.from({length:116},(_,index)=>({...${JSON.stringify(node)},index,identity:'n'+(index+1),value:index===115?'END-OF-TREE':'0'}));
+    const nodes=Array.from({length:116},(_,index)=>({...${JSON.stringify(node)},index,identity:'n'+(index+1),value:index===115?'END-OF-TREE':'x'.repeat(90)}));
     send({revision:++revision,sampledAt:Date.now(),scope:'window',processId:123,windowId:q.windowId,windows,bounds,nodes,truncated:false});return;
   }` })
   const bound = data(await f.run({ operation: 'bind', app: 'example.app', windowId: 'w1' }))

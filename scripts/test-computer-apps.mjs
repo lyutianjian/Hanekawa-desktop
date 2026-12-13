@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { app } from 'electron'
 import assert from 'node:assert/strict'
+import { parseComputerReceipt } from './computer-native-observation.mjs'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -63,7 +64,7 @@ app.whenReady().then(async () => {
     const context = { cwd: environment.root, sessionId: 'real-apps', readFiles: new Set() }
     const call = async (input, expectedError) => {
       const result = await tool.execute({ ...input, timeoutMs: 15000 }, context)
-      const payload = result.ok ? JSON.parse(result.content) : undefined
+      const payload = result.ok ? parseComputerReceipt(result.content) : undefined
       if (current) {
         current.calls ??= []
         current.calls.push({ operation: input.operation, ok: result.ok, diagnostics: payload?.diagnostics ?? result.errorDetails?.diagnostics,

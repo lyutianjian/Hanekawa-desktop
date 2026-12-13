@@ -8,6 +8,7 @@ export interface NativeObservation {
   text: string
 }
 
+export function parseComputerReceipt(content: string): { data?: { text?: string; axTextLines?: number } }
 export function fixtureBusinessWindows(windows: Record<string, Record<string, unknown>>): Record<string, Record<string, unknown>>
 export function assertCompleteFull(observation: NativeObservation): Map<number, string>
 export function restoreCompleteDiff(before: NativeObservation, diff: NativeObservation): Map<number, string>

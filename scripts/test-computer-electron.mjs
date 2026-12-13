@@ -1,5 +1,6 @@
 import { app, BrowserWindow } from 'electron'
 import assert from 'node:assert/strict'
+import { computerRows } from './computer-finder-name-wait.mjs'
 import { spawn, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -67,9 +68,9 @@ app.whenReady().then(async () => {
     assert.match(ready.text, /\[redacted\]/)
     assert.doesNotMatch(ready.text, /fixture-secret-value/)
     const ref = (state, label, role) => {
-      const row = state.text.split('\n').find(line => line.includes(role) && line.includes(label))
+      const row = computerRows(state).find(row => row.role === role && row.line.includes(label))
       assert.ok(row, `missing ${role} ${label}`)
-      return row.match(/s[a-f0-9-]{36}:e\d+/)[0]
+      return row.ref
     }
     await run({ operation: 'click', appId, ref: ref(ready, 'Fixture increment', 'AXButton') })
     const changed = await run({ operation: 'set_value', appId, ref: ref(await full(), 'Fixture title', 'AXTextField'), value: 'Hello 😀 fixture' })
@@ -82,6 +83,33 @@ app.whenReady().then(async () => {
     { code: 'UNSUPPORTED', delivery: 'not_delivered' })
     const actual = await win.webContents.executeJavaScript(`(() => { const input = document.querySelector('input'); return [document.querySelector('button').textContent, input.value, input.selectionStart, input.selectionEnd] })()`)
     assert.deepEqual(actual, ['Clicked', 'Hello 😀 fixture', 6, 8])
+    const posts = Array.from({ length: 11 }, (_, i) => {
+      const links = Array.from({ length: 12 }, (_, j) => `<a href="#${j}">control-${j}</a>`).join(' ')
+      return `<article style="min-height:240px"><h2>Author-${i}</h2>${links}<p>BODY-${i}-END</p></article>`
+    })
+    const forum = join(env.root, 'forum.html')
+    writeFileSync(forum, '<!doctype html><title>Forum</title>' + posts.join('') + '<a href="second.html">page2</a>')
+    writeFileSync(join(env.root, 'second.html'), '<!doctype html><title>Second</title><p>PAGE-TWO-READY</p>')
+    await win.loadFile(forum)
+    const loaded = await run({ operation: 'wait_for', appId, waitMs: 5000,
+      condition: { kind: 'element', state: 'present', role: 'AXLink', labelIncludes: 'page2' } })
+    assert.equal(loaded.wait.status, 'matched', loaded.text.slice(0, 1000))
+    const forumState = await full()
+    assert.equal(await win.webContents.executeJavaScript('scrollY'), 0)
+    assert.equal(forumState.complete, true, forumState.truncationReasons.join(', '))
+    let offset = 0
+    for (let i = 0; i <= 10; i++) {
+      for (const marker of [`Author-${i}`, `BODY-${i}-END`]) {
+        const found = forumState.text.indexOf(marker, offset)
+        assert.ok(found >= 0, `Missing or misplaced ${marker}`)
+        offset = found + marker.length
+      }
+    }
+    const pageRef = ref(forumState, 'page2', 'AXLink')
+    await run({ operation: 'click', appId, ref: pageRef })
+    assert.match((await full()).text, /PAGE-TWO-READY/)
+    await assert.rejects(run({ operation: 'click', appId, ref: pageRef }), { code: 'STALE_SNAPSHOT' })
+    console.log(`PASS forum 11/11 at scrollY=0, ${forumState.text.length} AX characters, verified page 2 and stale ref`)
     assert.equal(gainedFocus, 0)
     assert.equal(readFileSync(status, 'utf8'), 'active')
     console.log('PASS cold AX wake, secure-field redaction, background AXPress/value/selection, background-only app-lifecycle shortcut refusal, and zero focus events')

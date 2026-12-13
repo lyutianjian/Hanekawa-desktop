@@ -170,7 +170,7 @@ let compactItems = (0..<4).map { "item-\($0)" }
             items.reverse()
             table.reloadData()
         case "long":
-            items = (0..<80).map { "item-\($0)" }
+            items = (0..<80).map { "item-\($0)" + String(repeating: "\"", count: 190) }
             table.reloadData()
         case "compact":
             items = compactItems

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { app, BrowserWindow } from 'electron'
 import assert from 'node:assert/strict'
+import { computerRows } from './computer-finder-name-wait.mjs'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -9,7 +10,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createTestEnvironment, killTestProcess, onTestExit } from './test-environment.mjs'
-import { assertCompleteFull, restoreCompleteDiff, assertRestoredDiff, refFromCompleteDiff, assertTruncatedFull, fixtureBusinessWindows } from './computer-native-observation.mjs'
+import { parseComputerReceipt, assertCompleteFull, restoreCompleteDiff, assertRestoredDiff, refFromCompleteDiff, assertTruncatedFull, fixtureBusinessWindows } from './computer-native-observation.mjs'
 import { summarizeFixtureState, summarizeProcessSample } from './computer-native-diagnostics.mjs'
 
 const args = process.argv.slice(2)
@@ -94,7 +95,7 @@ app.whenReady().then(async () => {
       const result = await execute(input)
       if (!result.ok) report.failedCall = { operation: input.operation, errorDetails: result.errorDetails }
       assert.equal(result.ok, true, result.content)
-      const envelope = JSON.parse(result.content)
+      const envelope = parseComputerReceipt(result.content)
       if (input.operation === 'press_key') report.lastKeyAction = envelope.diagnostics
       if (['click', 'click_at', 'press_key', 'type_text', 'set_value', 'select_text', 'perform_action', 'scroll'].includes(input.operation)) {
         report.lastAction = envelope.diagnostics
@@ -214,8 +215,8 @@ app.whenReady().then(async () => {
       return current
     }
     const ref = (s, label, role) => {
-      const matches = s.text.split('\n').filter(line => line.includes(label) && (!role || line.includes(role)))
-        .map(line => line.match(/s[a-f0-9-]{36}:e[0-9]+/)?.[0]).filter(Boolean)
+      const matches = computerRows(s).filter(row => row.line.includes(label) && (!role || row.role === role))
+        .map(row => row.ref)
       assert.equal(matches.length, 1, `Expected one AX ref for ${label}`)
       return matches[0]
     }
@@ -289,7 +290,7 @@ app.whenReady().then(async () => {
     assert.deepEqual(expanded.windows.B.items, compactItems)
     const longList = await call({ operation: 'get_state', appId, windowId: a.id, disableDiffing: true })
     assertTruncatedFull(longList)
-    assert.match(longList.text, /:e\d+ AXTable /, 'Truncation must retain the table subtree entry')
+    assert.match(longList.text, /e\d+ AXTable\b/, 'Truncation must retain the table subtree entry')
     ref(longList, 'Increment', 'AXButton')
     const withoutBaseline = await call({ operation: 'get_state', appId, windowId: a.id })
     assertTruncatedFull(withoutBaseline)
@@ -460,9 +461,9 @@ app.whenReady().then(async () => {
     assert.equal(panel.wait.status, 'matched')
     const panelTree = await observe()
     assert.match(panelTree.text, /hostedBy=open_save_panel/)
-    const cancel = panelTree.text.split('\n').find(line => line.includes('AXButton') && /cancel|取消/i.test(line))
+    const cancel = computerRows(panelTree).find(row => row.role === 'AXButton' && /cancel|取消/i.test(row.label))
     assert.ok(cancel, 'fixture panel exposes Cancel')
-    await call({ operation: 'click', appId, ref: cancel.match(/s[a-f0-9-]{36}:e[0-9]+/)[0] })
+    await call({ operation: 'click', appId, ref: cancel.ref })
     passed('system open panel attached to fixture window exposes hosted controls')
 
     const abort = new AbortController()
@@ -498,7 +499,7 @@ app.whenReady().then(async () => {
 
       const run = input => pasteHost.run({ input, sessionId: 'paste-fixture', timeoutMs: 5000 })
       const { envelope: { data: target } } = await run({ operation: 'bind', app: bundleId })
-      const observe = async () => (await run({ operation: 'get_state', appId: target.appId, windowId: fixtureWindows(target).a.id })).envelope.data
+      const observe = async () => (await run({ operation: 'get_state', appId: target.appId, windowId: fixtureWindows(target).a.id, disableDiffing: true })).envelope.data
       const paste = (selected, text, flags) => run({ operation: 'paste', appId: target.appId, snapshotId: selected.snapshotId,
         text, format: 'html', ref: ref(selected, 'Editable text', 'AXTextArea'), ...flags })
 

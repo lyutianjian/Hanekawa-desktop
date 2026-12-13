@@ -1,5 +1,7 @@
 import { app, BrowserWindow, powerMonitor, powerSaveBlocker, screen } from 'electron'
 import assert from 'node:assert/strict'
+import { parseComputerReceipt } from './computer-native-observation.mjs'
+import { computerRows } from './computer-finder-name-wait.mjs'
 import { copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { execFile, execFileSync, spawn } from 'node:child_process'
@@ -268,7 +270,7 @@ async function verifyElectronDrag(frame) {
   const call = async input => {
     const result = await execute(input)
     assert.equal(result.ok, true, result.content)
-    return JSON.parse(result.content)
+    return parseComputerReceipt(result.content)
   }
   let pid
   let stopFixture
@@ -381,7 +383,7 @@ async function verifyCombined(fixture, appKitTitlebar, electronPath, electronTar
   const call = async input => {
     const result = await execute(input)
     assert.equal(result.ok, true, result.content)
-    return JSON.parse(result.content).data
+    return parseComputerReceipt(result.content).data
   }
   const state = appId => host.listActiveBindings().find(binding => binding.appId === appId)
   const frames = new Map()
@@ -437,7 +439,7 @@ async function verifyCombined(fixture, appKitTitlebar, electronPath, electronTar
       await until(() => evaluate('document.activeElement.getAttribute("aria-label")'),
         value => value === 'Rich text editor', 'Chromium focuses the rich editor')
       const rich = await call({ operation: 'get_state', appId: electron.appId, disableDiffing: true })
-      const ref = rich.text.split('\n').find(line => line.includes('Rich text editor'))?.match(/s[a-f0-9-]{36}:e[0-9]+/)?.[0]
+      const ref = computerRows(rich).find(row => row.line.includes('Rich text editor'))?.ref
       assert.ok(ref, 'rich editor exposes its own AX reference')
       const html = '<strong>Hanekawa fixture rich text</strong>'
       await call({ operation: 'paste', appId: electron.appId, snapshotId: rich.snapshotId, ref, text: html, format: 'html', backgroundOnly: true })
