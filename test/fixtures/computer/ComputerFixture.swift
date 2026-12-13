@@ -92,6 +92,12 @@ let compactItems = (0..<4).map { "item-\($0)" }
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("item"))
         column.width = 590
         table.addTableColumn(column)
+        #if COMPUTER_BENCHMARK
+        column.width = 280
+        let cost = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("cost"))
+        cost.width = 280
+        table.addTableColumn(cost)
+        #endif
         table.headerView = nil
         table.rowHeight = 24
         table.dataSource = self
@@ -169,6 +175,9 @@ let compactItems = (0..<4).map { "item-\($0)" }
         case "reverse":
             items.reverse()
             table.reloadData()
+            #if COMPUTER_BENCHMARK
+            table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+            #endif
         case "long":
             items = (0..<80).map { "item-\($0)" + String(repeating: "\"", count: 190) }
             table.reloadData()
@@ -197,7 +206,12 @@ let compactItems = (0..<4).map { "item-\($0)" }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
-    func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? { items[row] }
+    func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
+        #if COMPUTER_BENCHMARK
+        if tableColumn?.identifier.rawValue == "cost" { return "cost-" + items[row].suffix(1) }
+        #endif
+        return items[row]
+    }
     func windowWillClose(_ notification: Notification) { save?() }
 
     func state() -> [String: Any] {
@@ -256,10 +270,12 @@ let compactItems = (0..<4).map { "item-\($0)" }
         tests.submenu = testsMenu
         menu.addItem(tests)
         NSApp.mainMenu = menu
+        #if !COMPUTER_BENCHMARK
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             MainActor.assumeIsolated { self?.recordKeyboardEvent(event) }
             return event
         }
+        #endif
         persist()
         // AXValue changes need not send delegate callbacks. Read actual controls.
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -317,6 +333,13 @@ let compactItems = (0..<4).map { "item-\($0)" }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func persist() {
         let process = sampleProcessIdentity(ProcessInfo.processInfo.processIdentifier)
+        #if COMPUTER_BENCHMARK
+        let state: [String: Any] = ["pid": ProcessInfo.processInfo.processIdentifier,
+            "bundleId": Bundle.main.bundleIdentifier ?? "", "ready": true,
+            "kernelExecutableMatches": process.identity?.executable == canonicalExecutablePath(Bundle.main.executableURL?.path),
+            "sampledAt": Date().timeIntervalSince1970 * 1000,
+            "windows": Dictionary(uniqueKeysWithValues: panels.map { ($0.name, $0.state()) })]
+        #else
         let selectAllTarget = NSApp.target(forAction: #selector(NSText.selectAll(_:))) as? NSTextView
         let state: [String: Any] = ["pid": ProcessInfo.processInfo.processIdentifier,
             "bundleId": Bundle.main.bundleIdentifier ?? "", "ready": true,
@@ -331,6 +354,7 @@ let compactItems = (0..<4).map { "item-\($0)" }
                 "modifiers": selectAllItem?.keyEquivalentModifierMask.rawValue ?? 0,
                 "targetIsEditable": panels.contains { $0.text === selectAllTarget }],
             "windows": Dictionary(uniqueKeysWithValues: panels.map { ($0.name, $0.state()) })]
+        #endif
         do {
             let data = try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
             if data != previous {

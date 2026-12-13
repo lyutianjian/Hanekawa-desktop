@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>Hanekawa Computer Fixture</title>
+<input role="combobox" aria-label="Origin" aria-expanded="false" aria-controls="origins" autocomplete="off">
+<div id="origins" role="listbox" hidden></div>
+<input role="combobox" aria-label="Destination" aria-controls="choices" aria-haspopup="grid" aria-expanded="false" autocomplete="off">
+<div id="choices" role="grid" aria-label="Choices" hidden>
+  <div role="row"><span role="gridcell">Lima</span><span role="gridcell"><button>Choose</button></span></div>
+  <div role="row"><span role="gridcell">Lyon</span><span role="gridcell"><button>Choose</button></span></div>
+</div>
+<script>
+const [originField, destination] = document.querySelectorAll('input')
+const grid = document.getElementById('choices')
+const clicks = [0, 0]
+function expand(show) {
+  destination.setAttribute('aria-expanded', String(show))
+  grid.hidden = !show
+}
+destination.oninput = () => expand(destination.value === 'L')
+document.querySelectorAll('button').forEach((button, i) => {
+  button.onclick = () => {
+    clicks[i]++
+    destination.value = button.closest('[role=row]').firstElementChild.textContent
+    expand(false)
+  }
+})
+// No arbitrary page text, paths, input or browser data cross the boundary.
+async function sample() {
+  const safe = value => ['', 'L', 'Lima', 'Lyon'].includes(value) ? value : 'unexpected'
+  const expanded = destination.getAttribute('aria-expanded') === 'true'
+  if (expanded === grid.hidden) return
+  const body = JSON.stringify({ values: [safe(originField.value), safe(destination.value)], clicks, expanded })
+  const result = await fetch(location.pathname, { method: 'POST', body, credentials: 'omit' })
+  if (result.ok) setTimeout(sample, 80)
+}
+sample()
+</script>

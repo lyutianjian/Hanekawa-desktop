@@ -786,6 +786,14 @@ macOS 需要为 Hanekawa 授予「辅助功能」，截图还需要「屏幕录�
 
 需要主动申请开发环境辅助功能权限时，运行 `npm run verify:computer:electron -- --request-accessibility`：它只在明确传入该参数时请求 Electron 的系统授权提示，打开对应设置并在 Finder 定位开发用 `Electron.app`，最多等待 120 秒供用户确认；未自动列出时，可在设置中点「＋」添加该应用。开关仍由用户操作，脚本不会修改 TCC。若 Electron 已开启而 helper 仍返回未授权，还需检查启动它的应用或终端。最终仍通过正式 helper 检查实际权限，不能只依据 Electron 自身的授权返回值判断成功。
 
+**跨应用验收矩阵**。用 Node 24 在 macOS/Linux 执行 `npm run --silent benchmark:computer`，标准输出是一份 JSON。默认只用生产 DesktopComputerHost 和合成 stdio 驱动，不启动应用、不读取桌面；`skippedLive` 逐项列出没有验证的真机环境。合成场景覆盖网页冷唤醒/已就绪、双窗口、设置控件、动态虚拟聊天列表、长文分页和空 AX + 人工生成的空白 PNG。最后一项只验证显式请求图像时的降级证据，不代表看懂画面。Windows 未覆盖。
+
+真机复现必须在**可弹窗的独立 macOS 测试会话**进行。需要已获辅助功能权限的执行链，先运行 `npm run build:desktop`，然后分别执行 `npm run --silent benchmark:computer -- --live=appkit`、`--live=electron`、`--live=chromium`（后两个替换末尾参数）。每次只启动一个临时夹具，可能改变前台；不同时操作或开 Inspector。AppKit 用 Xcode 命令行工具编译双窗版本；另两项只复制项目 Electron 或 `/Applications/Chromium.app` 到私有目录，使用空白 profile 和同一份回环网页，不连接日常浏览器。只对匹配路径、PID 和 bundle 的实例使用 AX，不发全局输入、不截屏、不改权限。缺权限或二进制退出 77，失败非零，不要把跳过计为通过。
+
+- 同名控件必须从公开 AX 行定位。网页填写第二个组合框，按**行和列**点击 Lyon 的 Choose；页面回报实际值、展开状态和两行独立次数。AppKit 检查 A 计数、四行两列反序及选中行，B 编辑器写入和 UTF-16 选区。每步核对另一目标未变，并验证旧引用拒绝。合成用独立状态文件，实窗用页面回报或 AppKit 实际控件值；`effect` 是驱动证据，`verifiedByFixture/attempts` 才是这些脚本动作的验收数。
+- 看 `calls` 的操作、耗时（ms）、AX 采样次数、输出 UTF-16 长度、重复描述行数（完整显示行去掉序号，不等于冗余控件）、截断原因和拒绝记录；`markers` 只计约定目标。网页 `firstUsableMs` 从 bind 累计到看到两个输入框，含进程绑定与授权，不含夹具启动或验收读回；`warmReadMs` 是同一实例随后一次完整读取。Electron 另记绑定前 AX 开关；Chromium 初始 AX 状态未知，首次读取不一定是冷启动。
+- 合成计时不代表真实 AX IPC。比较版本时应固定机器、构建、起始状态与目标，分别重跑多轮并保留失败样本；不要用一次耗时做性能保证。本矩阵不代表 Safari、访达、系统设置或真实聊天客户端实测，也未运行模型、计算实际 token 或与 Codex 等条件对照。
+
 实窗测试独立于 `npm test`。构建后可用 `npm run test:computer:background` 重跑遮挡的 AppKit 与 Electron 组合测试，由独立前台窗口检查失焦和物理指针位移，同时核对批次、Electron 富文本粘贴及预览生命周期。用 `npm run test:computer:background -- --pip` 可在完整 Hanekawa 真窗验证切到其他应用时持续采集、隐藏或最小化时停流、会话切换、四角磁吸、输入框避障和光标动画。脚本注入锁屏与休眠事件，Electron 粘贴通过标准剪贴板并走生产恢复逻辑。`npm run test:computer:background -- --turn-focus` 单独验证虚拟光标层级、菜单跨步骤驻留、回合清理以及前台切换。另可运行 `npm run test:computer:electron` 验证冷启动 AX 唤醒、后台表单和焦点，或运行 `npm run test:computer:native` 验证自有 AppKit 测试应用（含专用剪贴板的延迟读取与并发复制）。实窗脚本操作自己启动的测试窗口，测试应用和临时数据随退出清理。缺辅助功能权限时，后台组合测试和 AppKit 测试会报告阻塞并以 77 退出。`npm run test:computer:native -- --fixture-only` 只检查夹具编译、启动、初始控件、重启和回收。当前待办和历次测试记录见 [Computer Use 文档索引](computer-use-reference/README.md)。[早期身份校验与原生验收记录](computer-use-reference/CU-PROGRESS-2026-11-05.md)仅代表当时的构建。
 
 桌面输入跨会话串行执行；同一应用进程同时租给一个会话，其他会话需等待前一个调用 `release` 或关闭。等待应用访问审批不占用执行队列或预留进程，其他会话可继续读取无关应用。批准后按顺序重新排队，复核会话、控制权、进程身份（或启动目标路径）和租约；等待期间租约易主，旧批准即使在释放后也不生效。只有等人答复的时间不计入超时，两次排队与执行共用原预算。`release` 只回收绑定/helper，不关闭目标应用。停止正在执行的调用、超时、清空/切换会话、关闭会话及退出应用都会回收受影响的 helper；截止时间包含排队。未知投递或动作后观察失败时保留投递状态，绝不自动重试。运行中收到权限不足时会回收该绑定和 helper、释放应用占用并拒绝已排队的旧绑定调用，重新授权后需重新绑定。已收到动作投递确认后，后续观察被取消、超时或发现权限不足时仍返回 `delivered_unverified`。取消不能撤销已送达系统的操作；恢复后先重新绑定并观察。
