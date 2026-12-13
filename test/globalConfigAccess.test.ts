@@ -217,3 +217,19 @@ test('Read masks keys before line truncation and masks API-key fields absent fro
   assert.match(result.content, /visible/)
   assert.doesNotMatch(result.content, /sk-config|sk-not-loaded/)
 })
+
+test('a new configured key invalidates the indexed display of an unchanged file', async t => {
+  const h = await setup(t)
+  const key = 'sk-reload-indexed-view-123456'
+  const filePath = path.join(h.cwd, 'log')
+  await writeFile(filePath, `token=${key}\nnext line`)
+  h.context.redactToolOutput = h.config.redactToolOutput
+  h.context.redactionRevision = h.config.redactionRevision
+  const page = () => readFileTool.execute({ filePath }, h.context)
+  assert.equal((await page()).content, `     1\ttoken=${key}\n     2\tnext line`)
+  const original = h.context.readFileState!.get(filePath)
+  await writeFile(h.file, (await readFile(h.file, 'utf8')).replace(SECRET, key))
+  await h.config.load()
+  assert.equal((await page()).content, '     1\ttoken=[REDACTED]\n     2\tnext line')
+  assert.equal(h.context.readFileState!.get(filePath), original)
+})

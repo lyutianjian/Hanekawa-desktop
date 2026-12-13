@@ -134,8 +134,8 @@ function applyToolResultTrims(
     // rather than the record's total (which folds in image cost).
     if (countTextTokens(candidate.record.content) > TOOL_RESULT_MAX_TOKENS) {
       const replacement = buildOversizeReplacement(candidate.record, options.spillDir)
-      trimState.recordTrim(candidate.record.toolUseId, replacement, options.turnId)
-      total += countTextTokens(replacement)
+      trimState.recordTrim(candidate.record.toolUseId, replacement, options.turnId, !!candidate.record.images?.length)
+      total += getToolResultTokens({ ...candidate.record, content: replacement, _tokens: undefined }, options.imageTokenStrategy)
       continue
     }
     total += candidate.tokens
@@ -144,8 +144,11 @@ function applyToolResultTrims(
   // Oldest first: the newest results are the ones the model is reasoning about.
   for (const candidate of unseen) {
     if (total <= toolResultLimit) break
-    if (trimState.replacementFor(candidate.record.toolUseId) !== undefined) continue
-    const replacement = summarizedToolResultText(candidate.record, candidate.tokens)
+    const { record } = candidate
+    if (record.outputPreview || trimState.replacementFor(record.toolUseId) !== undefined) continue
+    const replacement = options.spillDir && record.tool !== 'Read' && record.content.length > 4000
+      ? buildOversizeReplacement(record, options.spillDir, { pathOnly: true })
+      : summarizedToolResultText(record, candidate.tokens)
     trimState.recordTrim(candidate.record.toolUseId, replacement, options.turnId)
     total += countTextTokens(replacement) - candidate.tokens
   }
@@ -156,6 +159,7 @@ function applyToolResultTrims(
     if (record.type !== 'tool_result') return record
     const replacement = trimState.replacementFor(record.toolUseId)
     if (replacement === undefined) return record
+    if (trimState.keepsImages(record.toolUseId)) return { ...record, content: replacement, _tokens: undefined }
     return applyReplacement(record, replacement)
   })
 }

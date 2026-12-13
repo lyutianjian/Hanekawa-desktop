@@ -179,6 +179,11 @@ export interface ConfigServiceOptions {
  */
 export class ConfigService {
   private readonly apiKeyRedactor = new ApiKeyRedactor()
+  redactionRevision = (): number => {
+    this.apiKeyRedactor.rememberConfig(this.config)
+    return this.apiKeyRedactor.revision
+  }
+
   redactToolOutput = (text: string): string => {
     this.apiKeyRedactor.rememberConfig(this.config)
     return this.apiKeyRedactor.redact(text)

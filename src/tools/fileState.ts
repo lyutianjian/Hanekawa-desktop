@@ -1,7 +1,7 @@
 import { open, stat } from 'node:fs/promises'
 import type { ReadFileState, ToolContext, ToolResult } from '../harness/types.js'
-import type { Stats } from 'node:fs'
-import { decodeTextBuffer, readEditableTextFile, readTextFile, type LineEndings, type TextFileRead } from './textFile.js'
+import type { BigIntStats, Stats } from 'node:fs'
+import { decodeTextBuffer, readEditableTextFile, readTextFile, readTextFromHandle, type LineEndings, type TextFileRead } from './textFile.js'
 import { resolveSafeTarget, type SafeTarget } from './pathSafety.js'
 
 type FileSignature = Pick<ReadFileState, 'mtimeMs' | 'ctimeMs' | 'size' | 'dev' | 'ino'>
@@ -33,6 +33,40 @@ export async function readFileAndRemember(absolute: string, context: ToolContext
   const file = await readTextFileWithStat(absolute)
   storeReadFileState(absolute, captureReadFileStateFromStat(file.content, file.fileStat, file), context)
   return file.content
+}
+
+// Only reads verified on both sides of the I/O can serve a later page.
+// A write, rewind or replacement of the remembered state drops this proof.
+const verified = new WeakMap<ReadFileState, BigIntStats>()
+
+function sameFile(a: BigIntStats, b: BigIntStats): boolean {
+  return a.isFile() && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino &&
+    a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+}
+
+export async function readPageState(absolute: string, context: ToolContext): Promise<ReadFileState> {
+  const previous = context.readFileState?.get(absolute)
+  const signature = previous && verified.get(previous)
+  if (previous && signature && sameFile(signature, await stat(absolute, { bigint: true }))) {
+    previous.timestamp = nextReadFileTimestamp()
+    return previous
+  }
+
+  const fh = await open(absolute, 'r')
+  try {
+    const before = await fh.stat({ bigint: true })
+    const file = await readTextFromHandle(fh)
+    const state = captureReadFileStateFromStat(file.content, await fh.stat(), file)
+    const after = await fh.stat({ bigint: true })
+    if (before.isFile() && before.ino !== 0n) {
+      if (!sameFile(before, after)) throw new Error('File changed during Read. Read it again for a consistent snapshot.')
+      verified.set(state, after)
+    }
+    storeReadFileState(absolute, state, context)
+    return state
+  } finally {
+    await fh.close()
+  }
 }
 
 /**

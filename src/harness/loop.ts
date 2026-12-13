@@ -1443,7 +1443,10 @@ export class AgentLoop {
       sessionId: source.sessionId,
       readFiles: new Set(source.readFiles),
     }
-    if (source.readFileState) fork.readFileState = new Map(source.readFileState)
+    if (source.readFileState) {
+      // Read refreshes the entry timestamp in place on a page-cache hit.
+      fork.readFileState = new Map(Array.from(source.readFileState, ([file, state]) => [file, { ...state }]))
+    }
     if (source.invokedSkills) fork.invokedSkills = new Map(source.invokedSkills)
     if (source.taskState) fork.taskState = new Map(source.taskState)
     if (source.planModeBridge) fork.planModeBridge = source.planModeBridge

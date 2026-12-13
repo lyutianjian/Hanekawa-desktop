@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { getToolResultSpillDir } from '../utils/paths.js'
+import { buildOversizeReplacement } from './toolResultTrimState.js'
 import { PermissionGate } from './permissions.js'
 import { mergeHooks, runLifecycleHooks, runPreToolUseHooks } from './hooks.js'
 import { validateToolInput, type ToolValidationError } from './toolValidation.js'
@@ -187,8 +189,19 @@ export class ToolRunner {
       try {
         const result = redactOutput(await tool.execute(call.input, executionContext), this.redact)
         syncMutableToolContext(context, executionContext)
-        const content = decision.reminder ? `${result.content}\n\n${wrapInSystemReminder(decision.reminder)}` : result.content
+        // Keep only the preview in the transcript. Spill the redacted output
+        // before the tool's character cap, without mixing in gate reminders.
+        const preview = shouldSpill(tool, result.content)
+        const output = preview
+          ? buildOversizeReplacement(
+              { ...result, tool: tool.name },
+              getToolResultSpillDir(context.projectDir ?? context.cwd, context.sessionId),
+              { partial: result.metadata?.outputTruncated },
+            )
+          : result.content
+        const content = decision.reminder ? `${output}\n\n${wrapInSystemReminder(decision.reminder)}` : output
         const record = this.result(call, tool.name, result.ok, content, result.errorCode, result.errorDetails, turnId, tool.maxResultSizeChars, result.metadata?.display, result.images)
+        if (preview) record.outputPreview = true
         // Map tool result to API format (e.g. tool_reference blocks for ToolSearch)
         if (tool.mapToolResultToToolResultBlockParam) {
           try {
@@ -203,7 +216,7 @@ export class ToolRunner {
           }
         }
         await settleResult(record)
-        if (record.ok && record.content === content && !executionContext.abortSignal?.aborted) acknowledgeResult?.()
+        if (record.ok && !preview && record.content === content && !executionContext.abortSignal?.aborted) acknowledgeResult?.()
         await this.emitAssistantMessageFromMetadata(result.metadata, turnId)
         return record
       } catch (error) {
@@ -582,6 +595,10 @@ function syncMutableToolContext(target: ToolContext, source: ToolContext): void 
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
+}
+
+function shouldSpill(tool: Tool, content: string): boolean {
+  return content.length > 12_000 && ['Bash', 'Grep', 'Glob'].includes(tool.name)
 }
 
 function applyToolResultBudget(content: string, maxResultSizeChars: number | undefined): string {

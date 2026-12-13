@@ -123,6 +123,8 @@ export interface ToolUseRecord {
 }
 
 export interface ToolResultRecord {
+  /** Already reduced before recording, including the path to recover the output. */
+  outputPreview?: true
   id: string
   type: 'tool_result'
   toolUseId: string
@@ -261,6 +263,8 @@ export interface ToolUseSummaryRecord {
  * produced it — a later change to the wording must not move the cached prefix.
  */
 export interface ToolResultTrimRecord {
+  /** The text alone was shortened. The original image refs still apply. */
+  keepImages?: true
   id: string
   type: 'tool_result_trim'
   toolUseId: string
@@ -667,6 +671,7 @@ export interface ToolContext {
   cwd: string
   /** Hides configured API keys from tool output; inherited by subagents. */
   redactToolOutput?(text: string): string
+  redactionRevision?(): number
   /** Key for per-project data dirs (plans, memory, spill, transcripts). Absent means `cwd`. */
   projectDir?: string
   sessionId: string
@@ -795,6 +800,7 @@ export interface ToolResultBlockParam {
 }
 
 export interface ToolResultMetadata extends Record<string, unknown> {
+  outputTruncated?: boolean
   display?: ToolResultDisplay
 }
 

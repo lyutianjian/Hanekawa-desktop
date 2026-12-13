@@ -28,7 +28,7 @@ export function buildBashDescription(): string {
 - Always pass \`description\`: what the command does, in active voice, shown to the user when they approve it. Do not echo the command, its flags or paths. Keep simple commands to 5-10 words ("List files in current directory", "Install package dependencies"); for piped or obscure commands, add enough context to say what they achieve ("Find and delete all .tmp files recursively").
 - Each call starts in the session working directory. \`cd\`, environment variables, functions and aliases do NOT carry over to the next Bash call. Prefer absolute paths, or chain with \`&&\` inside a single call. Quote paths containing spaces: \`cd "path with spaces/file.txt"\`.
 - stdin is closed. Interactive commands (password prompts, pagers, editors, \`-i\` flags) will hang or fail. Pass flags that avoid interaction, such as \`--no-pager\`.
-- Large output is truncated.
+- Large output includes a preview and, when saved, a path for Read with offset/limit. Check for partial capture notices.
 
 # Preferring dedicated tools
 Avoid running \`find\`, \`grep\`, \`cat\`, \`head\`, \`tail\`, \`sed\`, \`awk\`, or \`echo\` through this tool unless explicitly instructed, or after you have verified a dedicated tool cannot do the job. The dedicated tools let the user review and approve your work:

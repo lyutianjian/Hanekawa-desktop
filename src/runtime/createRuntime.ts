@@ -451,6 +451,7 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
 
     const toolContext: ToolContext = {
       redactToolOutput: config.redactToolOutput,
+      redactionRevision: config.redactionRevision,
       cwd: workingDir,
       projectDir: cwd,
       sessionId: runtimeSession.id,

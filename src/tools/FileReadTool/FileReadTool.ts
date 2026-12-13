@@ -4,8 +4,8 @@ import { z } from 'zod/v3'
 import type { Tool, ToolContext, ToolResult } from '../../harness/types.js'
 import { countTextTokens } from '../../prompts/budget.js'
 import { resolveToolPath } from '../../utils/paths.js'
-import { readFileAndRemember } from '../fileState.js'
-import { configFileView } from '../configFileView.js'
+import { readPageState } from '../fileState.js'
+import { indexedView } from './lineIndex.js'
 import {
   formatImageCaption,
   IMAGE_FILE_EXTENSIONS,
@@ -83,11 +83,10 @@ export const readFileTool: Tool = {
 
     // Whole-file state is needed for freshness checks and post-compact restore,
     // even when the model only asks to see a window.
-    const raw = await readFileAndRemember(absolute, context)
-    const content = configFileView(absolute, context.redactToolOutput?.(raw) ?? raw)
-    const totalLines = countLines(content)
-
-    const window = sliceLines(content, offset, limit)
+    const state = await readPageState(absolute, context)
+    const { text, starts } = indexedView(absolute, state, context)
+    const totalLines = starts.length
+    const window = sliceLines(text, starts, offset, limit)
     if (window.lines.length === 0 && totalLines > 0) {
       return {
         ok: false,
@@ -214,20 +213,14 @@ async function tryReadImage(
   }
 }
 
-function countLines(content: string): number {
-  if (content.length === 0) return 0
-  return content.endsWith('\n')
-    ? content.slice(0, -1).split('\n').length
-    : content.split('\n').length
-}
-
-function sliceLines(content: string, offset: number, limit = DEFAULT_LINE_LIMIT): { lines: string[]; start: number; end: number } {
-  const all = content.endsWith('\n') ? content.slice(0, -1).split('\n') : content.split('\n')
-  if (content.length === 0) return { lines: [], start: 1, end: 0 }
-  const start = Math.max(1, offset)
+function sliceLines(content: string, starts: Uint32Array, offset: number, limit = DEFAULT_LINE_LIMIT) {
+  const start = starts.length ? Math.max(1, offset) : 1
   const lines: string[] = []
   let tokens = 0
-  for (const raw of all.slice(start - 1, start - 1 + limit)) {
+  const stop = Math.min(starts.length, start - 1 + limit)
+  for (let index = start - 1; index < stop; index++) {
+    const next = starts[index + 1] ?? content.length
+    const raw = content.slice(starts[index], content[next - 1] === '\n' ? next - 1 : next)
     const line = raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)}... [line truncated]` : raw
     tokens += countTextTokens(line) + 3
     if (tokens > MAX_READ_TOKENS && lines.length > 0) break

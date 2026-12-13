@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { outputPreview } from './outputPreview.js'
 import { countTextTokens } from '../prompts/budget.js'
 import type { SessionRecord, ToolResultRecord, ToolResultTrimRecord } from './types.js'
 
@@ -19,7 +20,7 @@ import type { SessionRecord, ToolResultRecord, ToolResultTrimRecord } from './ty
  */
 export class ToolResultTrimState {
   private readonly seen = new Set<string>()
-  private readonly trimmed = new Map<string, string>()
+  private readonly trimmed = new Map<string, ToolResultTrimRecord>()
   private readonly pending: ToolResultTrimRecord[] = []
 
   /**
@@ -33,7 +34,7 @@ export class ToolResultTrimState {
       if (record.type === 'tool_result') state.seen.add(record.toolUseId)
       if (record.type === 'tool_result_trim') {
         state.seen.add(record.toolUseId)
-        state.trimmed.set(record.toolUseId, record.content)
+        state.trimmed.set(record.toolUseId, record)
       }
     }
     return state
@@ -44,7 +45,11 @@ export class ToolResultTrimState {
   }
 
   replacementFor(toolUseId: string): string | undefined {
-    return this.trimmed.get(toolUseId)
+    return this.trimmed.get(toolUseId)?.content
+  }
+
+  keepsImages(toolUseId: string): boolean {
+    return this.trimmed.get(toolUseId)?.keepImages === true
   }
 
   markSeen(toolUseId: string): void {
@@ -52,17 +57,19 @@ export class ToolResultTrimState {
   }
 
   /** Freeze a decision and queue the record that makes it survive a restart. */
-  recordTrim(toolUseId: string, content: string, turnId?: string): void {
+  recordTrim(toolUseId: string, content: string, turnId?: string, keepImages = false): void {
     this.seen.add(toolUseId)
-    this.trimmed.set(toolUseId, content)
-    this.pending.push({
+    const record: ToolResultTrimRecord = {
+      ...(keepImages ? { keepImages: true } : {}),
       id: randomUUID(),
       type: 'tool_result_trim',
       toolUseId,
       content,
       createdAt: new Date().toISOString(),
       ...(turnId ? { turnId } : {}),
-    })
+    }
+    this.trimmed.set(toolUseId, record)
+    this.pending.push(record)
   }
 
   /** Records to append; the caller owns the write, this class stays sync. */
@@ -71,41 +78,33 @@ export class ToolResultTrimState {
   }
 }
 
-const PREVIEW_MAX_LINES = 40
-const PREVIEW_MAX_CHARS = 4_000
+type SpillSource = Pick<ToolResultRecord, 'tool' | 'content' | 'ok' | 'errorDetails' | 'errorCode'>
 
-/**
- * The replacement for an oversized result. The full output goes to disk and
- * the model gets a preview plus the path, so nothing is destroyed the way the
- * old `[Result truncated]` line destroyed it — the model can Read the rest.
- * A failed write degrades to preview-only; it must never fail the request.
- */
 export function buildOversizeReplacement(
-  record: ToolResultRecord,
+  record: SpillSource,
   spillDir?: string,
+  options: { partial?: boolean; pathOnly?: boolean } = {},
 ): string {
-  const tokens = countTextTokens(record.content)
-  const preview = buildPreview(record.content)
-  const spillPath = spillDir ? writeSpillFile(spillDir, record) : undefined
+  const { content, tool, ok, errorCode, errorDetails } = record
+  const spillPath = spillDir && writeSpillFile(spillDir, content)
+  const incomplete = options.partial || /^\[(?:Tool result truncated:|Output truncated:|Showing (?:results |lines |\d+ of ))/m.test(content)
+  const scope = incomplete ? 'partial output (upstream truncated or paginated)' : 'full output'
   const where = spillPath
-    ? `full output saved to ${spillPath} — Read that path with offset/limit for the rest`
-    : 'the remainder could not be saved and is gone from this session'
-  return [
-    `[Large result: ${record.tool} produced ${record.content.length} characters (~${tokens} tokens); ${where}]`,
-    preview,
-  ].join('\n')
+    ? `${scope} saved to ${spillPath} — Read that path with offset/limit for the rest`
+    : `${scope} could not be saved; only this preview is available`
+  const exit = errorDetails && typeof errorDetails === 'object' && 'exitCode' in errorDetails
+    ? errorDetails.exitCode : undefined
+  const status = typeof exit === 'number' ? `exit ${exit}` : ok ? 'ok' : errorCode ?? 'error'
+  const header = `[Large result: ${tool} (${status}) produced ${content.length} characters (~${countTextTokens(content)} tokens); ${where}]`
+  if (options.pathOnly && spillPath) return header
+  return `${header}\n${outputPreview(content, tool === 'Bash')}`
 }
 
-function buildPreview(content: string): string {
-  const byLines = content.split('\n').slice(0, PREVIEW_MAX_LINES).join('\n')
-  return byLines.length > PREVIEW_MAX_CHARS ? byLines.slice(0, PREVIEW_MAX_CHARS) : byLines
-}
-
-function writeSpillFile(spillDir: string, record: ToolResultRecord): string | undefined {
-  const target = path.join(spillDir, `${record.toolUseId}.txt`)
+function writeSpillFile(spillDir: string, content: string): string | undefined {
+  const target = path.join(spillDir, `${randomUUID()}.txt`)
   try {
     mkdirSync(spillDir, { recursive: true })
-    writeFileSync(target, record.content, 'utf8')
+    writeFileSync(target, content, { flag: 'wx', mode: 0o600 })
     return target
   } catch {
     return undefined

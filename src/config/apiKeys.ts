@@ -12,6 +12,10 @@ export function redactApiKeyFields(text: string): string {
 export class ApiKeyRedactor {
   private readonly keys = new Set<string>()
 
+  get revision(): number {
+    return this.keys.size
+  }
+
   rememberConfig(config: { models?: Record<string, { apiKey?: string }>; endpoints?: Record<string, { apiKey?: string }> }): void {
     for (const entry of [...Object.values(config.models ?? {}), ...Object.values(config.endpoints ?? {})]) {
       this.remember(entry?.apiKey)

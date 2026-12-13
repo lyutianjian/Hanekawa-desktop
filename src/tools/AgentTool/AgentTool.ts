@@ -1268,6 +1268,7 @@ function createSubAgentToolContext(
     cwd,
     // Data dirs (plans, memory, spill) stay keyed to the project even when `cwd` is a worktree.
     redactToolOutput: parent.redactToolOutput,
+    redactionRevision: parent.redactionRevision,
     projectDir: parent.projectDir ?? parent.cwd,
     sessionId: subAgentId,
     readFiles: new Set(),

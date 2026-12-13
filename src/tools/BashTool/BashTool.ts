@@ -268,11 +268,11 @@ function formatBackgroundStartMessage(
 
 // A child can exit before the last data event. Descendants can also keep
 // the pipes open indefinitely, so bound the wait for 'close'.
-function drainShellOutput(proc: ChildProcess, done: () => void): void {
+function drainShellOutput(proc: ChildProcess, done: (incomplete: boolean) => void): void {
   const finish = () => {
     clearTimeout(grace)
     proc.off('close', finish)
-    done()
+    done(!proc.stdout?.readableEnded || !proc.stderr?.readableEnded)
   }
   const grace = setTimeout(finish, 250)
   proc.once('close', finish)
@@ -431,7 +431,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
         env: spawnEnv,
       })
 
-      const MAX_OUTPUT_BYTES = 1_000_000
+      const MAX_OUTPUT_BYTES = 16 * 1024 * 1024
       const stdoutChunks: Buffer[] = []
       const stderrChunks: Buffer[] = []
       let stdoutBytes = 0
@@ -450,7 +450,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
         const stdout = Buffer.concat(stdoutChunks).toString('utf8')
         const stderr = Buffer.concat(stderrChunks).toString('utf8')
         const output = [stdout, stderr, extra].filter(Boolean).join('\n')
-        const suffix = truncated ? '\n\n[Output truncated: exceeded 1MB limit]' : ''
+        const suffix = truncated ? '\n\n[Output truncated: exceeded 16 MiB per stream]' : ''
         return (output || '(no output)') + suffix
       }
 
@@ -484,20 +484,16 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
 
       const onStdout = (data: Buffer) => {
         if (mode !== 'foreground') return
-        if (stdoutBytes < MAX_OUTPUT_BYTES) {
-          stdoutChunks.push(data)
-          stdoutBytes += data.length
-          if (stdoutBytes > MAX_OUTPUT_BYTES) truncated = true
-        }
+        if (stdoutBytes < MAX_OUTPUT_BYTES) stdoutChunks.push(data)
+        stdoutBytes += data.length
+        if (stdoutBytes > MAX_OUTPUT_BYTES) truncated = true
       }
 
       const onStderr = (data: Buffer) => {
         if (mode !== 'foreground') return
-        if (stderrBytes < MAX_OUTPUT_BYTES) {
-          stderrChunks.push(data)
-          stderrBytes += data.length
-          if (stderrBytes > MAX_OUTPUT_BYTES) truncated = true
-        }
+        if (stderrBytes < MAX_OUTPUT_BYTES) stderrChunks.push(data)
+        stderrBytes += data.length
+        if (stderrBytes > MAX_OUTPUT_BYTES) truncated = true
       }
 
       const promoteToBackground = (kind: 'timeout' | 'user'): void => {
@@ -588,7 +584,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
         clearTimeout(timeoutId)
         unregisterForeground?.()
         context.abortSignal?.removeEventListener('abort', onAbort)
-        drainShellOutput(proc, () => {
+        drainShellOutput(proc, incomplete => {
           const content = buildOutput()
           if (timedOut) {
             finish({ ok: false, content, errorCode: 'timeout', errorDetails: { timeoutMs: timeout, signal } })
@@ -598,7 +594,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
           finish({
             ok: code === 0,
             content,
-            metadata: { display: { summary } },
+            metadata: { display: { summary }, ...(truncated || incomplete ? { outputTruncated: true } : {}) },
             ...(code === 0 ? {} : { errorCode: 'command_failed', errorDetails: { exitCode: code, signal } }),
           })
         })
