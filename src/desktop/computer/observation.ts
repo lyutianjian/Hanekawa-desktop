@@ -37,6 +37,7 @@ export interface Row {
   web: boolean
   webDomain?: string
   inList: boolean
+  description: string
   line: string
 }
 
@@ -199,10 +200,11 @@ export function project(nodes: ComputerNode[], webRoot = false, partial = false,
   const rows: Row[] = []
   function append({ node, children, web }: Branch, parent?: Row) {
     const depth = parent ? parent.depth + 1 : 0
-    const row: Row = { node, parent, depth, web,
+    const description = describe(node, web, parent, explicitWindow)
+    const row: Row = { node, parent, depth, web, description,
       webDomain: node.role === 'AXWebArea' ? node.hints?.url?.split('/', 1)[0] : parent?.webDomain,
       inList: !!parent && (parent.inList || ['AXTable', 'AXList', 'AXOutline', 'AXGrid', 'AXBrowser'].includes(parent.node.role)),
-      line: '\t'.repeat(depth) + 'e' + node.index + ' ' + describe(node, web, parent, explicitWindow) }
+      line: '\t'.repeat(depth) + 'e' + node.index + ' ' + description }
     rows.push(row)
     for (const child of children) append(child, row)
   }
@@ -210,24 +212,65 @@ export function project(nodes: ComputerNode[], webRoot = false, partial = false,
   return rows
 }
 
+// Only native identities (unique in a validated frame) anchor a match.
+// Do not parse refs out of descriptions, or equate objects by label. A
+// different owner can even render identically under web window elision.
 function changes(rows: Row[], previous: ObservationBaseline) {
   const before = new Map(project(previous.nodes).map(row => [row.node.identity, row]))
+  let ordered = true
+  let last = -1
+  for (const row of rows) {
+    const old = before.get(row.node.identity)
+    if (!old) continue
+    if (old.node.windowId !== row.node.windowId || old.node.hostedBy !== row.node.hostedBy ||
+        old.node.secure !== row.node.secure || old.node.role !== row.node.role) return
+    // Reordering or reparenting is not just a shift. Keep every move
+    // explicit in that case, even across a run of identical sibling labels.
+    if (old.node.index <= last || old.parent?.node.identity !== row.parent?.node.identity) ordered = false
+    last = old.node.index
+  }
   const lines: string[] = []
   const shown: Row[] = []
+  let shifted = false
+  const run: { row: Row; from: number }[] = []
+  function moved(row: Row, from: number) {
+    lines.push('~ ' + '\t'.repeat(row.depth) + 'e' + row.node.index +
+      ' (from ' + previous.snapshotId + ':e' + from + ') ' + row.description)
+    shown.push(row)
+  }
+  function flush() {
+    if (run.length >= 3) {
+      const start = run[0]!, end = run.at(-1)!
+      lines.push('shift ' + previous.snapshotId + ':e' + start.from + '..e' + end.from +
+        ' -> e' + start.row.node.index + '..e' + end.row.node.index)
+      shifted = true
+    } else for (const { row, from } of run) moved(row, from)
+    run.length = 0
+  }
   for (const row of rows) {
     const old = before.get(row.node.identity)
     before.delete(row.node.identity)
-    if (!old) lines.push('+ ' + row.line)
-    else if (old.node.index !== row.node.index) {
-      const source = ' (from ' + previous.snapshotId + ':e' + old.node.index + ')'
-      lines.push('~ ' + row.line.replace(/^(\s*e\d+)/, '$1' + source))
-    } else if (old.line !== row.line || old.parent?.node.identity !== row.parent?.node.identity)
-      lines.push('~ ' + row.line)
-    else continue
-    shown.push(row)
+    const unchanged = old && old.description === row.description && old.depth === row.depth &&
+      old.web === row.web && old.parent?.node.identity === row.parent?.node.identity
+    if (ordered && old && unchanged && old.node.index !== row.node.index) {
+      // Every integer in BOTH ranges must be a real displayed row.
+      // Even one folded caption breaks the run. Never span window owners.
+      const tail = run.at(-1)
+      if (tail && (tail.from + 1 !== old.node.index || tail.row.node.index + 1 !== row.node.index ||
+          tail.row.node.windowId !== row.node.windowId || tail.row.node.hostedBy !== row.node.hostedBy)) flush()
+      run.push({ row, from: old.node.index })
+      continue
+    }
+    flush()
+    if (old && old.node.index !== row.node.index) moved(row, old.node.index)
+    else if (!unchanged) {
+      lines.push((old ? '~ ' : '+ ') + row.line)
+      shown.push(row)
+    }
   }
+  flush()
   for (const old of before.values()) lines.push('- ' + previous.snapshotId + ':e' + old.node.index)
-  return { shown, lines: lines.length ? lines : ['No AX tree changes.'] }
+  return { shown, shifted, lines: lines.length ? lines : ['No AX tree changes.'] }
 }
 
 function priority(row: Row, tail: Set<Row>) {
@@ -322,9 +365,11 @@ export function renderObservation(snapshotId: string, revision: number, nodes: C
   const rows = project(nodes, webRoot, nativeTruncated || webPending)
   const header = `snapshotId=${snapshotId}; revision=${revision}; ref=<snapshotId>:e<index>; `
   const fieldTruncated = nodes.some(node => node.clipped)
-  if (previous && !nativeTruncated && !webPending && !fieldTruncated) {
-    const { shown, lines } = changes(rows, previous)
-    const text = [header + legend(shown) + `Diff: baseRevision=${previous.revision}. Use the new prefix for surviving indices.`, ...lines].join('\n')
+  const diff = previous && !nativeTruncated && !webPending && !fieldTruncated ? changes(rows, previous) : undefined
+  if (previous && diff) {
+    const { shown, lines, shifted } = diff
+    const note = shifted ? 'shift: unchanged rows, old -> new inclusive. ' : ''
+    const text = [header + legend(shown) + `Diff: baseRevision=${previous.revision}. ` + note + 'Use the new prefix for surviving indices.', ...lines].join('\n')
     // Surviving rows include unchanged published refs, not the folded
     // native nodes beneath them. Never recover grants by parsing AX text.
     if (text.length <= budget) return { text, truncated: false, fieldTruncated, mode: 'diff' as const, baseRevision: previous.revision,

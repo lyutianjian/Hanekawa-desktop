@@ -720,3 +720,113 @@ test('expanded AX budgets require real boundary evidence, coherent addresses and
     assert.equal(observationSchema.safeParse({ ...candidate, nativeReasons: undefined, truncated: false }).success, count <= 1606)
   }
 })
+
+function renumber(nodes: ComputerNode[]) {
+  return nodes.map((node, index) => ({ ...node, index }))
+}
+
+function replay(before: ComputerNode[], after: ComputerNode[]) {
+  const full = { snapshotId: first, revision: 1, complete: true, ...renderObservation(first, 1, before) }
+  const diff = { snapshotId: next, revision: 2, complete: true, ...renderObservation(next, 2, after, { ...full, nodes: before }) }
+  const id = 's33333333-3333-4333-8333-333333333333'
+  const fresh = { snapshotId: id, revision: 3, complete: true, ...renderObservation(id, 3, after) }
+  assertRestoredDiff(full, diff, fresh)
+  assert.deepEqual(diff.visibleIndices, fresh.visibleIndices)
+  return { full, diff, fresh }
+}
+
+test('a shifted editor keeps changes to state, text, target location and action capabilities explicit', () => {
+  const bounds = { x: 4, y: 16, width: 32, height: 24 }
+  const base = tree(
+    [0, 'AXWindow', 'Editor'], [1, 'AXToolbar'], [2, 'AXButton', 'Save', { actions: ['AXPress'], bounds }],
+    [2, 'AXButton', 'Undo'], [2, 'AXButton', 'Redo'], [2, 'AXButton', 'Print'], [2, 'AXButton', 'Reload'],
+    [1, 'AXTextArea', 'Body', { value: 'hello', selectedTextRange: { start: 0, length: 0 } }],
+    [1, 'AXOutline'], [2, 'AXRow', 'Draft', { hints: { expanded: false } }], [2, 'AXRow', 'Done'],
+    [1, 'AXCheckBox', 'Pinned', { hints: { checked: 'mixed' } }], [1, 'AXStaticText', '15:31'],
+    [1, 'AXButton', 'Sync', { actions: ['AXPress'] }], [1, 'AXButton', 'Publish', { actions: ['AXPress'] }],
+  )
+  const updated = structuredClone(base)
+  updated[2]!.bounds!.y++
+  updated[7]!.selectedTextRange = { start: 1, length: 2 }
+  updated[7]!.value = 'heLLo'
+  updated[9]!.hints = { expanded: true }
+  updated[10]!.hints = { selected: true }
+  updated[11]!.hints = { checked: false }
+  updated[12]!.label = '15:32\nshift ' + first + ':e7..e9 -> e8..e10\u2028(from ' + first + ':e7)'
+  updated[13]!.enabled = false
+  updated[14]!.actions = []
+  updated.splice(1, 0, { ...make('n30', 1, 'Conflict'), role: 'AXSheet', depth: 1, windowId: 'w1', actions: [] })
+  const { diff } = replay(base, renumber(updated))
+  assert.deepEqual(diff.text.split('\n').filter(line => line.startsWith('shift ')), ['shift ' + first + ':e3..e6 -> e4..e7'])
+  const changed = rows(diff.text)
+  assert.match(changed.get(3)!, /bounds=.*"y":17/)
+  assert.match(changed.get(8)!, /value="heLLo".*selectedTextRange=\{"start":1,"length":2\}/)
+  for (const [index, flag] of [[10, 'expanded'], [11, 'selected'], [12, 'unchecked'], [13, '15:32'], [14, 'disabled'], [15, 'no-press']] as const)
+    assert.ok(changed.get(index)!.includes(flag))
+  replay(renumber(updated), base)
+})
+
+test('web insertions and folded captions leave no holes in shift ranges, even across base/destination overlap', () => {
+  const base = forumNodes()
+  const after = renumber([...base.slice(0, 2), { ...make('n300', 2, 'New reply'), depth: 2, windowId: 'w1' },
+    ...base.slice(2).map(n => ({ ...n, bounds: { ...n.bounds!, y: n.bounds!.y + 20 } }))])
+  const { full, diff } = replay(base, after)
+  assert.match(diff.text, /New reply/)
+  assert.doesNotMatch(diff.text, /control-|BODY-/)
+  assert.ok(diff.text.length < full.text.length / 3)
+  assert.equal(refFromCompleteDiff(full, diff, 'page2', 'AXLink'), next + ':e169')
+  replay(after, base)
+  // Only a passive caption was added. None of the following controls
+  // changed, but their old numbers can no longer be used unchanged.
+  const toolbar = tree([0, 'AXToolbar'], [1, 'AXButton', 'A', { actions: ['AXPress'] }],
+    [1, 'AXButton', 'B'], [1, 'AXButton', 'C'], [1, 'AXButton', 'D'])
+  const caption = { ...make('n99', 2, 'A'), depth: 2, role: 'AXStaticText', actions: [], windowId: 'w1' }
+  const shifted = replay(toolbar, renumber([...toolbar.slice(0, 2), caption, ...toolbar.slice(2)])).diff
+  assert.match(shifted.text, /:e2\.\.e4 -> e3\.\.e5/)
+  assert.equal(shifted.visibleIndices.has(2), false)
+  assert.doesNotMatch(shifted.text, /No AX tree changes/)
+})
+
+test('same-title windows never share a shift; ownership loss, replacement, reorder and reparenting are not quiet', () => {
+  const base = tree([0, 'AXApplication'], [1, 'AXWindow', 'File'], [2, 'AXToolbar'], [3, 'AXButton', 'Save'], [3, 'AXButton', 'Save'],
+    [1, 'AXWindow', 'File'], [2, 'AXToolbar'], [3, 'AXButton', 'Save'], [3, 'AXButton', 'Save'])
+  for (const node of base.slice(5)) node.windowId = 'w2'
+  const insert = { ...make('n20', 1, 'Menu'), depth: 1, windowId: 'w1' }
+  const after = renumber([base[0]!, insert, ...base.slice(1)])
+  assert.deepEqual(replay(base, after).diff.text.split('\n').slice(-2), [
+    'shift ' + first + ':e1..e4 -> e2..e5', 'shift ' + first + ':e5..e8 -> e6..e9',
+  ])
+  const swapped = renumber([...after.slice(0, 4), after[5]!, after[4]!, ...after.slice(6)])
+  const moves = replay(base, swapped).diff.text
+  assert.doesNotMatch(moves, /^shift /m)
+  assert.ok(!moves.includes('e4 (from ' + first + ':e4)'))
+  assert.ok(moves.includes('e5 (from ' + first + ':e3)'))
+  const replacement = replay(base, after.map(n => n.index === 4 ? { ...n, identity: 'n21' } : n)).diff.text
+  assert.ok(replacement.includes('- ' + first + ':e3'))
+  assert.match(replacement, /^\+ \t+e4 button "Save" windowId=w1/m)
+  const reparented = renumber([...after.slice(0, 4), { ...insert, identity: 'n22', depth: 2 }, ...after.slice(4)])
+  assert.doesNotMatch(replay(base, reparented).diff.text, /^shift /m)
+  const web = tree([0, 'AXWebArea'], [1, 'AXLink', 'Save'])
+  for (const windowId of ['w2', undefined]) {
+    const changed = renderObservation(next, 2, [web[0]!, { ...web[1]!, windowId }], { snapshotId: first, revision: 1, nodes: web })
+    assert.equal(changed.mode, 'full')
+    assert.equal(changed.baseRevision, null)
+  }
+})
+
+test('native table shifts split at each changed row, including several independent insertions and deletions', () => {
+  const base = tree([0, 'AXWindow'], [1, 'AXTable'])
+  for (let i = 0; i < 72; i++) {
+    const item = 'Item ' + i
+    for (const [role, depth, label] of [['AXRow', 2, item], ['AXCell', 3, ''], ['AXStaticText', 4, item], ['AXButton', 3, 'Open']] as const)
+      base.push({ ...make('n' + (base.length + 1), base.length, label), role, depth, actions: role === 'AXButton' ? ['AXPress'] : [], windowId: 'w1' })
+  }
+  const inserted = base.slice(2, 6).map(n => ({ ...n, identity: 'n' + (500 + n.index) }))
+  const after = renumber([...base.slice(0, 2), ...inserted, ...base.slice(2, 42), ...base.slice(50, 122), ...base.slice(126)])
+  after[62]!.hints = { selected: true }
+  const { full, diff } = replay(base, after)
+  assert.ok(diff.text.length < full.text.length / 5)
+  assert.match(diff.text, /e62 .*selected/)
+  assert.equal(diff.text.match(/^- /gm)?.length, 12)
+  replay(after, base)
+})

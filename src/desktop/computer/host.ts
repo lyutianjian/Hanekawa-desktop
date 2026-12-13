@@ -45,7 +45,7 @@ interface Binding {
   lastRevision?: number
   snapshot?: {
     id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; webRoot?: boolean
-    canSeedDiff?: boolean; expanded?: boolean; textIndices?: Set<number>; published?: boolean
+    canSeedDiff?: boolean; textIndices?: Set<number>; published?: boolean
     find?: true; subtree?: boolean; restrictedProjection?: boolean; page?: PageState
     rows?: { visible: ReadonlySet<number>; omittedRoots?: ReadonlySet<number> }
   }
@@ -806,7 +806,7 @@ export class DesktopComputerHost implements ComputerHost {
       // Consume references on every attempt, even a stale/unsupported action.
       const snapshot = binding.snapshot
       binding.snapshot = undefined
-      if (!snapshot || ((snapshot.page || snapshot.expanded) && !snapshot.published)) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
+      if (!snapshot || (snapshot.rows && !snapshot.published)) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
       if ('index' in input || 'keepSnapshot' in input) throw new ComputerError('INVALID_INPUT', 'Use a published ref, not native action parameters.')
       if ((snapshot.find || snapshot.scope !== 'window') && computerWindowInputOperations.has(input.operation)) throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
       const { operation, appId: _, ...fields } = input
@@ -899,7 +899,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (issue) throw new ComputerError(issue.code, issue.message)
     for (const step of input.steps) {
       if ('index' in step || 'keepSnapshot' in step) throw new ComputerError('INVALID_INPUT', 'Use a published ref, not native action parameters.')
-      if ((binding.snapshot?.page || binding.snapshot?.expanded) && !binding.snapshot.published && !computerObservationOperations.has(step.operation))
+      if (binding.snapshot?.rows && !binding.snapshot.published && !computerObservationOperations.has(step.operation))
         throw new ComputerError('STALE_SNAPSHOT', 'Read a published snapshot before acting.')
       if (binding.snapshot && (binding.snapshot.find || binding.snapshot.scope !== 'window') && computerWindowInputOperations.has(step.operation))
         throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
@@ -944,15 +944,13 @@ export class DesktopComputerHost implements ComputerHost {
           try {
             const refreshed = await this.observe(binding, { windowId: recoveryWindowId, disableDiffing: true }, controls)
             if (refreshed.windowId === recoveryWindowId) {
-              // A failed receipt is not acknowledged, so it cannot offer
-              // a usable continuation or seed a later page grant.
-              if (refreshed.nextCursor) {
-                delete refreshed.snapshotId
-                delete refreshed.nextCursor
-                delete refreshed.omittedRows
-                refreshed.nextRead = 'Refresh get_state before using refs or reading omitted rows.'
-                binding.snapshot = undefined
-              }
+              // A failed receipt is evidence only, never a live ref or
+              // continuation grant. It will not be acknowledged.
+              if (refreshed.nextCursor) delete refreshed.snapshotId
+              delete refreshed.nextCursor
+              delete refreshed.omittedRows
+              refreshed.nextRead = 'Refresh get_state before using refs or reading omitted rows.'
+              binding.snapshot = undefined
               live = refreshed
             }
           } catch (refreshError) {
@@ -963,7 +961,7 @@ export class DesktopComputerHost implements ComputerHost {
         const failure = this.isLockAbort(binding, signal) ? signal.reason as ComputerError : e
         return { stepImages, envelope: { ok: false, error: { code: failure.code, message: failure.message, disposition: { delivery } },
           batch: { completedSteps: index, failedStepIndex: index, skippedSteps: input.steps.length - index - 1,
-            ...(live?.snapshotId ? { liveSnapshotId: live.snapshotId } : {}), steps: [...steps, { index, operation: step.operation, ok: false, delivery: e.delivery }] }, data: live } }
+            steps: [...steps, { index, operation: step.operation, ok: false, delivery: e.delivery }] }, data: live } }
       }
     }
     return { ...last, stepImages, envelope: { ok: true, data: { ...last.envelope.data as object, batch: { totalSteps: steps.length, completedSteps: steps.length,
@@ -1251,14 +1249,15 @@ export class DesktopComputerHost implements ComputerHost {
     binding.background = background
     this.changed()
   }
-  private index(snapshot: NonNullable<Binding['snapshot']>, ref: string, subtree = false, requirePublication = false): number {
+  private index(snapshot: NonNullable<Binding['snapshot']>, ref: string, subtree = false): number {
     const prefix = `${snapshot.id}:e`
     const index = typeof ref === 'string' ? Number(ref.slice(prefix.length)) : NaN
     if (!Number.isInteger(index) || ref !== prefix + index || !snapshot.nodes.some(n => n.index === index))
       throw new ComputerError('STALE_SNAPSHOT', 'Element is not in the latest AX snapshot. Read get_state again.')
     const refs = snapshot.rows
-    if ((snapshot.page || snapshot.find || requirePublication || isNarrowScope(snapshot.scope) || snapshot.expanded) && (!snapshot.published || !refs ||
-        (!refs.visible.has(index) && !(subtree && refs.omittedRoots?.has(index)))))
+    // A shifted number may now belong to a folded caption. Only the
+    // current published projection grants refs, even on a small window.
+    if (!snapshot.published || !refs || (!refs.visible.has(index) && !(subtree && refs.omittedRoots?.has(index))))
       throw new ComputerError('STALE_SNAPSHOT', 'Use a published row or expand the first omitted ref with rootRef.')
     return index
   }
@@ -1447,7 +1446,7 @@ export class DesktopComputerHost implements ComputerHost {
     let restrictedProjection = false
     if (input.rootRef !== undefined) {
       if (!old) throw new ComputerError('STALE_SNAPSHOT', 'rootRef requires a current AX snapshot.')
-      rootIndex = this.index(old, input.rootRef, true, projection)
+      rootIndex = this.index(old, input.rootRef, true)
       restrictedProjection = !!old.restrictedProjection || restrictedProjectionRoot(old.nodes, rootIndex)
       if (restrictedProjection && projection)
         throw new ComputerError('UNSUPPORTED', 'Cannot read this protected or busy subtree.')
@@ -1572,7 +1571,7 @@ export class DesktopComputerHost implements ComputerHost {
     }
     assertObservationTime(controls)
     binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot, page,
-      canSeedDiff: complete && !subtree, expanded: expandedCapture(data.nodes), textIndices: rendered.textIndices,
+      canSeedDiff: complete && !subtree, textIndices: rendered.textIndices,
       subtree, restrictedProjection: data.restrictedProjection, rows: { visible: rendered.visibleIndices, omittedRoots: rendered.omittedRoots } }
     binding.previousScope = data.scope
     // Rendering is not delivery. Only the final accepted result can commit.

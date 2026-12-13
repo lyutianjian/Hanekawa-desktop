@@ -32,15 +32,22 @@ function assertComplete(observation) {
   assert.match(observation.snapshotId, /^s[a-f0-9-]{36}$/)
 }
 
+function axIndex(token) {
+  const index = Number(token)
+  assert.ok(Number.isInteger(index) && index >= 0 && index <= 2099 && String(index) === token, 'Invalid AX index')
+  return index
+}
+
 function rows(observation) {
   const result = new Map()
   for (const line of observation.text.split('\n').slice(1)) {
-    if (line === 'No AX tree changes.' || line.startsWith('- ')) continue
+    if (observation.mode === 'diff' && (line === 'No AX tree changes.' || line.startsWith('- ') || line.startsWith('shift '))) continue
     const row = line.match(/^([+~] )?(\t*)e(\d+)(?: \(from (s[a-f0-9-]{36}):e(\d+)\))? (.+)$/s)
     assert.ok(row, `Unrecognized native AX row: ${line}`)
     assert.ok(parseComputerDescription(row[6]), 'Missing native AX role')
     assert.equal(Boolean(row[1]), observation.mode === 'diff')
-    const index = Number(row[3])
+    if (row[4]) assert.equal(row[1], '~ ', 'Only a move can specify a source')
+    const index = axIndex(row[3])
     assert.equal(result.has(index), false, 'Duplicate native AX index')
     result.set(index, row[2] + row[6])
   }
@@ -65,17 +72,39 @@ export function restoreCompleteDiff(before, diff) {
   assert.notEqual(diff.snapshotId, before.snapshotId)
   // Remove every old source before writing any new index: moves can form cycles,
   // and same-index replacements can publish an addition before its removal.
-  for (const line of diff.text.split('\n').slice(1)) {
+  const shifted = new Map()
+  const lines = diff.text.split('\n').slice(1)
+  assert.ok(lines.length && (lines.length === 1 || !lines.includes('No AX tree changes.')), 'Missing or contradictory AX diff')
+  for (const line of lines) {
+    if (line.startsWith('shift ')) {
+      const match = line.match(/^shift (s[a-f0-9-]{36}):e(\d{1,4})\.\.e(\d{1,4}) -> e(\d{1,4})\.\.e(\d{1,4})$/)
+      assert.ok(match, 'Malformed AX shift')
+      assert.equal(match[1], before.snapshotId, 'Shift must reference the old snapshot')
+      const [from, end, to, last] = match.slice(2).map(axIndex)
+      assert.ok(from !== to && end - from >= 2 && end - from === last - to, 'Invalid AX shift')
+      for (let i = from; i <= end; i++) {
+        const target = to + i - from
+        assert.ok(restored.has(i), 'Missing or reused AX shift source')
+        assert.ok(!shifted.has(target), 'Duplicate AX shift destination')
+        shifted.set(target, restored.get(i))
+        restored.delete(i)
+      }
+      continue
+    }
     const old = line.match(/^- (s[a-f0-9-]{36}):e(\d+)$/) ?? line.match(/^~ \s*e\d+ \(from (s[a-f0-9-]{36}):e(\d+)\)/)
     if (!old) {
       assert.equal(line.startsWith('- '), false, 'Malformed baseline removal')
       continue
     }
     assert.equal(old[1], before.snapshotId, 'Removal/move must reference the old snapshot')
-    assert.ok(restored.has(Number(old[2])), 'Removal/move must reference an existing baseline row')
-    restored.delete(Number(old[2]))
+    assert.ok(restored.delete(axIndex(old[2])), 'Removal/move must reference an existing baseline row')
   }
-  for (const [index, row] of rows(diff)) restored.set(index, row)
+  const explicit = rows(diff)
+  for (const [index, row] of shifted) {
+    assert.ok(!restored.has(index) && !explicit.has(index), 'AX shift would overwrite a surviving or explicit row')
+    restored.set(index, row)
+  }
+  for (const [index, row] of explicit) restored.set(index, row)
   return restored
 }
 

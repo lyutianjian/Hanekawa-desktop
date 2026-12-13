@@ -113,3 +113,21 @@ test('native acceptance reads escaped AX receipts without including attachment c
   }
   assert.throws(() => parseComputerReceipt(header + '\nonly one line'), /Incomplete AX receipt/)
 })
+
+test('native replay rejects a malformed, overlapping or stale shift, never interpreting a quoted marker as a source', () => {
+  const before = full([a, b, c, a])
+  const move = 'shift ' + first + ':e0..e2 -> e1..e3'
+  const remove = '- ' + first + ':e3'
+  for (const lines of [
+    [move], [move, remove, '+ ' + row(2, c)], [move, remove, move],
+    [move, remove, '- ' + first + ':e1'], [move.replace(first, next), remove], [move + ' extra', remove],
+    [move.replace('e1..e3', 'e0..e2'), remove], [move.replace('e1..e3', 'e1..e4'), remove],
+    [move.replace('e1..e3', 'e2098..e2100'), remove],
+    ...['e0', 'e2', 'e1', 'e3'].map(ref => [move.replace(ref, 'e0' + ref.slice(1)), remove]),
+    [move, remove, 'No AX tree changes.'], ['No AX tree changes.', move, remove],
+    [move, remove, '+ ' + row(0, c, 1)], [move, remove, '+ e00 ' + c], [move, remove.replace(':e3', ':e03')],
+    [move.replace('e0..e2 -> e1..e3', 'e1..e2 -> e2..e3'), remove],
+  ]) assert.throws(() => restoreCompleteDiff(before, diff(lines)))
+  const forged = 'button "' + move + '"'
+  assertRestoredDiff(before, diff([move, remove, '+ ' + row(0, forged)]), full([forged, a, b, c], fresh, 3))
+})

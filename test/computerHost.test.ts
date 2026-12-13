@@ -649,7 +649,7 @@ nativeTest('multiple windows without a current window require explicit selection
 nativeTest('web context survives nested rootRef reads without leaking to sibling native controls', async t => {
   const f = await fixture(t, { hooks: `if(q.method==='observe'){
     const base={...${JSON.stringify(node)},windowId:'w1',label:'',value:'',actions:['AXShowMenu','AXScrollToVisible']};
-    const group={...base,role:'AXGroup'};
+    const group={...base,role:'AXGroup',preserve:true};
     const link={...base,role:'AXLink',label:'Item',actions:['AXPress'],writableAttributes:['AXFocused']};
     const tree=q.rootIndex===undefined
       ? [[0,'AXWindow'],[1,'AXWebArea'],[2,group],[3,group],[4,link],[1,link]]
@@ -662,7 +662,9 @@ nativeTest('web context survives nested rootRef reads without leaking to sibling
   const expand = async (state: ComputerState, index: number) => data(await f.run({
     operation: 'get_state', appId: first.appId, rootRef: `${state.snapshotId}:e${index}`,
   }))
+  assert.match(first.text, /e2 group\*/)
   const branch = await expand(first, 2)
+  assert.match(branch.text, /e1 group\*/)
   const nested = await expand(branch, 1)
   for (const state of [branch, nested]) {
     assert.match(state.text, /e0 group\* windowId=w1/)
@@ -3983,4 +3985,58 @@ nativeTest('adaptive AX: monotonic deadline applies across sync parse/render and
     { code: 'ETIMEDOUT', delivery: 'delivered_unverified' })
   discarded()
   assert.equal((await f.events()).filter(e => e.method === 'click').length, 1)
+})
+
+nativeTest('semantic shifts: only acknowledged visible rows act in a window or application, even in a batch', async t => {
+  for (const scope of ['window', 'application'] as const) {
+    const f = await fixture(t, { prelude: 'let samples=0;', hooks: `if(q.method==='observe' && q.scope==='${scope}'){
+      const rows=['Top','Save','Tune','Go','Help','Next','Done'].map((label,index)=>({
+        ...${JSON.stringify(node)},index,identity:'n'+(index+1),depth:index?1:0,role:index?'AXButton':'AXWindow',
+        label,value:'',windowId:'w1',actions:index?['AXPress']:[]}));
+      if(++samples%2===0)rows.splice(2,0,{...rows[1],depth:2,identity:'n55',role:'AXStaticText',actions:[]});
+      const nodes=rows.map((row,index)=>({...row,index}));
+      if(value)nodes.find(row=>row.label==='Next').label='Next activated';
+      send({revision:++revision,sampledAt:Date.now(),scope:q.scope,processId:123,windowId:q.windowId,
+        windows,bounds:q.scope==='application'?undefined:bounds,nodes,truncated:false});return;
+    }` })
+    const bound = await f.bind()
+    const appId = bound.appId
+    const input = { operation: 'get_state', appId, scope } as const
+    const first = scope === 'window' ? bound : data(await f.run(input))
+    const click = (s: ComputerState, index: number) => ({ operation: 'click', appId, ref: s.snapshotId + ':e' + index } as const)
+    const read = async () => data(await f.run(input))
+    const shifted = await read()
+    assert.ok(shifted.text.includes('shift ' + first.snapshotId + ':e2..e6 -> e3..e7'))
+    await assert.rejects(f.run(click(first, 5)), { code: 'STALE_SNAPSHOT' })
+    const reverse = await read()
+    assert.ok(reverse.text.includes('shift ' + shifted.snapshotId + ':e3..e7 -> e2..e6'))
+    const again = await read()
+    await assert.rejects(f.run({ operation: 'batch', appId, steps: [click(again, 6), click(again, 2)] }), { code: 'STALE_SNAPSHOT' })
+    await read()
+    const folded = await read()
+    await assert.rejects(f.run({ ...input, rootRef: folded.snapshotId + ':e2' }), { code: 'STALE_SNAPSHOT' })
+    await read()
+    const pending = data(await f.host.run({ sessionId: 'chat-1', timeoutMs: 5000, input, afterResultRecorded: () => {} }))
+    assert.match(pending.text, /^shift /m)
+    await assert.rejects(f.run(click(pending, 6)), { code: 'STALE_SNAPSHOT' })
+    assert.equal((await read()).mode, 'full')
+    const fresh = await read()
+    const after = data(await f.run(click(fresh, 6)))
+    assert.match(after.text, /Next activated/)
+    assert.deepEqual((await f.events()).filter(e => e.method === 'click').map(e => [e.index, e.revision]), [[6, fresh.revision]])
+  }
+})
+
+nativeTest('a failed batch refresh reports evidence without granting an unacknowledged action or diff baseline', async t => {
+  const f = await fixture(t, { hooks: "if(q.method==='click'){fail('STALE_SNAPSHOT');return;}" })
+  const { appId, snapshotId } = await f.bind()
+  const step = { operation: 'click', appId, ref: snapshotId + ':e0' } as const
+  const batch = await f.run({ operation: 'batch', appId, steps: [step] })
+  assert.equal(batch.envelope.ok, false)
+  assert.ok(data(batch).snapshotId)
+  assert.match(data(batch).nextRead!, /Refresh get_state/)
+  assert.equal('liveSnapshotId' in (batch.envelope.batch as object), false)
+  await assert.rejects(f.run({ ...step, ref: data(batch).snapshotId + ':e0' }), { code: 'STALE_SNAPSHOT' })
+  assert.equal((await f.events()).filter(e => e.method === 'click').length, 1)
+  assert.equal(data(await f.run({ operation: 'get_state', appId })).mode, 'full')
 })

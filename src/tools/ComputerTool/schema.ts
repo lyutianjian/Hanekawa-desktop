@@ -38,7 +38,7 @@ const computerInputUnion = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('launch'), app: text(1024, 1), activate: z.boolean().optional(),
     backgroundDrag: z.boolean().optional().describe('Launch a closed Electron app with a private background drag connection. Requires app approval.'),
     waitMs: z.number().int().min(500).max(30000).optional(), windowId: windowId.optional(), timeoutMs }).strict(),
-  z.object({ operation: z.literal('get_state'), ...common, windowId: windowId.optional(), disableDiffing: z.boolean().optional(), rootRef: ref.optional().describe('Read this subtree from the current AX scope; omit to return to its root.'), scope: scope.optional(), includeScreenshot: z.boolean().optional().describe('Attach a window screenshot together with AX state. Requires window scope, no rootRef, and an image-capable model; samples are not atomic.') }).strict(),
+  z.object({ operation: z.literal('get_state'), ...common, windowId: windowId.optional(), disableDiffing: z.boolean().optional().describe('Request a fresh tree instead of a diff; use when the prior revision or shifted indices are unclear.'), rootRef: ref.optional().describe('Read this subtree from the current AX scope; omit to return to its root.'), scope: scope.optional(), includeScreenshot: z.boolean().optional().describe('Attach a window screenshot together with AX state. Requires window scope, no rootRef, and an image-capable model; samples are not atomic.') }).strict(),
   z.object({ operation: z.literal('read_content'), ...common,
     scope: scope.optional().describe('Defaults to the last AX scope. Uses the pinned window; never switches windows.'),
     rootRef: ref.optional().describe('Read only this published subtree as plain text; inherits its scope.'),
