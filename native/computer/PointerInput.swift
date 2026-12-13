@@ -104,7 +104,7 @@ func cgWindowFrame(of windowID: CGWindowID, ownedBy pid: pid_t) -> CGRect? {
     return CGRect(dictionaryRepresentation: bounds as CFDictionary)
 }
 
-private func spiWindowID(_ element: AXUIElement) -> CGWindowID? {
+func spiWindowID(_ element: AXUIElement) -> CGWindowID? {
     guard let getWindow = DirectedEventSPI.axGetWindow else { return nil }
     var id: CGWindowID = 0
     return getWindow(element, &id) == .success && id != 0 ? id : nil
@@ -137,22 +137,37 @@ func publicCGWindowID(pid: pid_t, bounds: CGRect) -> CGWindowID? {
 /// NSOpenPanel / NSSavePanel hosted by openAndSavePanelService) or an in-process
 /// AXSheet to its actual PID, CGWindowID, and window bounds.
 func resolvePointerTarget(appRoot: AXUIElement, appPid: pid_t, axWindow: AXUIElement,
-                          baseWindowID: CGWindowID, baseBounds: CGRect, screenPoint: CGPoint) -> DirectedWindowTarget {
+                          baseWindowID: CGWindowID, baseBounds: CGRect, screenPoint: CGPoint, captured: Bool) throws -> DirectedWindowTarget {
     let defaultTarget = DirectedWindowTarget(
         pid: appPid,
         windowID: baseWindowID,
         frame: baseBounds,
         isCatalyst: isCatalystApplication(pid: appPid)
     )
+    // A still image excludes child windows. A known sheet must not
+    // redirect a captured point, nor fall through to an obscured parent
+    // when the sheet has no extractable frame, SPI PID or CG number.
+    let covered = failure("WINDOW_CHANGED", "A sheet covers the captured window. Read current AX state.")
     var hit: AXUIElement?
-    if AXUIElementCopyElementAtPosition(appRoot, Float(screenPoint.x), Float(screenPoint.y), &hit) == .success,
-       let hit, stringAttribute(hit, kAXRoleAttribute) != kAXSheetRole, isAttached(hit, to: axWindow),
-       let redirected = sheetPointerTarget(hit, parent: axWindow, at: screenPoint, appPid: appPid, baseID: baseWindowID) {
-        return redirected
+    if AXUIElementCopyElementAtPosition(appRoot, Float(screenPoint.x), Float(screenPoint.y), &hit) == .success, let hit {
+        let sheet = stringAttribute(hit, kAXRoleAttribute) == kAXSheetRole
+        if captured {
+            if sheet { throw covered }
+            if let owner = attribute(hit, kAXTopLevelUIElementAttribute), CFGetTypeID(owner) == AXUIElementGetTypeID(),
+               stringAttribute(unsafeBitCast(owner, to: AXUIElement.self), kAXRoleAttribute) == kAXSheetRole {
+                throw covered
+            }
+        }
+        if !sheet, isAttached(hit, to: axWindow),
+           let redirected = sheetPointerTarget(hit, parent: axWindow, at: screenPoint, appPid: appPid, baseID: baseWindowID) {
+            if captured { throw covered }
+            return redirected
+        }
     }
     // An occluding window can leave the app-level hit test at the parent window.
     let children = attribute(axWindow, kAXChildrenAttribute) as? [AXUIElement] ?? []
     for sheet in children where stringAttribute(sheet, kAXRoleAttribute) == kAXSheetRole {
+        if captured { throw covered }
         guard let sheetBounds = rect(sheet), sheetBounds.contains(screenPoint) else { continue }
         var descendants = [sheet]
         var remaining = 96

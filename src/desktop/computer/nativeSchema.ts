@@ -4,7 +4,7 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/22', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/23', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
@@ -222,7 +222,7 @@ export const observationSchema = z.object({ revision: z.number().int().positive(
   if (o.scope === 'application' && (o.windowId !== undefined || o.bounds !== undefined)) ctx.addIssue({ code: 'custom', message: 'Application observation cannot supply window coordinates' })
   if (o.nodes.some(n => n.windowId !== undefined && !o.windows.some(w => w.id === n.windowId))) ctx.addIssue({ code: 'custom', message: 'Unknown node window' })
 })
-export const screenshotSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), windowId: z.string().regex(/^w[1-9][0-9]*$/), bounds: boundsSchema, sampledAt: z.number().finite().nonnegative(), windowNumber: z.number().int().positive(), width: z.number().int().positive().max(4096), height: z.number().int().positive().max(4096), png: z.string().max(23_000_000).regex(/^[A-Za-z0-9+/]+={0,2}$/) }).strict()
+export const screenshotSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), windowId: z.string().regex(/^w[1-9][0-9]*$/), bounds: boundsSchema, sampledAt: z.number().finite().nonnegative(), windowNumber: z.number().int().positive(), width: z.number().int().positive().max(2048), height: z.number().int().positive().max(2048), png: z.string().max(23_000_000).regex(/^[A-Za-z0-9+/]+={0,2}$/) }).strict()
 export type ComputerObservation = z.infer<typeof observationSchema>
 export type ComputerWindow = z.infer<typeof windowSchema>
 export const statusSchema = z.object({ protocol: protocolSchema, accessibility: z.boolean(), screenRecording: z.boolean(), postEvent: z.boolean(), listenEvent: z.boolean(), screenshotSupported: z.boolean() }).strict()

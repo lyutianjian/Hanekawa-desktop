@@ -6,11 +6,11 @@ import { dirname, join } from 'node:path'
 
 const { checkComputerProtocolDocs, copyComputerAssets } = await import(new URL('../scripts/copy-computer-assets.mjs', import.meta.url).href)
 const macTest = process.platform === 'darwin' ? test : test.skip
-const passed = JSON.stringify({ passed: true, protocol: 'hanekawa-computer/22', scope: 'protocol helpers only; no GUI access' })
+const passed = JSON.stringify({ passed: true, protocol: 'hanekawa-computer/23', scope: 'protocol helpers only; no GUI access' })
 
 test('the documented Computer protocol must agree with the host schema', () => {
-  checkComputerProtocolDocs('Current: `hanekawa-computer/22`')
-  for (const text of ['', 'hanekawa-computer/21', 'hanekawa-computer/21 and hanekawa-computer/22']) {
+  checkComputerProtocolDocs('Current: `hanekawa-computer/23`')
+  for (const text of ['', 'hanekawa-computer/22', 'hanekawa-computer/22 and hanekawa-computer/23']) {
     assert.throws(() => checkComputerProtocolDocs(text), /protocol mismatch/)
   }
 })
@@ -63,7 +63,7 @@ macTest('compiler and self-test failures leave neither old nor partial native as
       if (stage === 'self-test') throw new Error('Self-test crashed')
       if (stage === 'malformed') return '{invalid'
       return JSON.stringify({ passed: stage !== 'failed',
-        protocol: stage === 'old-protocol' ? 'hanekawa-computer/21' : stage === 'missing-protocol' ? undefined : 'hanekawa-computer/22',
+        protocol: stage === 'old-protocol' ? 'hanekawa-computer/22' : stage === 'missing-protocol' ? undefined : 'hanekawa-computer/23',
         scope: stage === 'wrong-scope' ? 'GUI' : 'protocol helpers only; no GUI access' })
     }))
     assert.equal(existsSync(dest), false)

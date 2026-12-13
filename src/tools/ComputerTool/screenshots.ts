@@ -1,7 +1,6 @@
 import type { ToolContext, ToolResult } from '../../harness/types.js'
 import { computerObject } from '../../runtime/computerPresentation.js'
 import type { ComputerResponse, ComputerScreenshot } from '../../runtime/protocol/computerHost.js'
-import { formatImageCaption } from '../imageFile.js'
 
 interface CaptureReceipt {
   screenshot: ComputerScreenshot['sample'] & {
@@ -35,6 +34,11 @@ function attachToSteps(batch: Record<string, unknown> | undefined, receipts: Cap
   return { ...batch, steps }
 }
 
+export function captureRevoked(response: ComputerResponse, context: ToolContext) {
+  return !!(response.image || response.stepImages?.length) &&
+    (context.abortSignal?.aborted || response.captureCurrent?.() === false)
+}
+
 export async function attachScreenshots(response: ComputerResponse, context: ToolContext) {
   const captures = [...response.stepImages ?? [], ...(response.image ? [response.image] : [])]
   const captions: string[] = []
@@ -43,29 +47,41 @@ export async function attachScreenshots(response: ComputerResponse, context: Too
   const errors: string[] = []
   const start = performance.now()
   for (const capture of captures) {
+    if (captureRevoked(response, context)) break
     const { sample } = capture
     const historical = 'step' in capture
     const screenshot = { ...sample, historical }
     const imported = await importCapture(capture, context)
+    if (captureRevoked(response, context)) break
     if (!imported.ok) {
       const attachmentError = imported.message.replace(/\s+/g, ' ').trim().slice(0, 160) || 'Attachment store unavailable.'
       errors.push(`Capture ${receipts.length + 1} (${sample.windowId}): ${attachmentError}`)
       receipts.push({ screenshot, attachmentError })
       continue
     }
-    const { ref, metadata: image } = imported.value
+    const { ref, metadata: image, animated } = imported.value
+    if (animated || (image.exifOrientation ?? 1) !== 1 ||
+        image.originalWidth !== sample.imageSizeInPixels.width || image.originalHeight !== sample.imageSizeInPixels.height ||
+        !Number.isSafeInteger(ref.width) || !Number.isSafeInteger(ref.height) || ref.width <= 0 || ref.height <= 0 ||
+        ref.width !== image.sentWidth || ref.height !== image.sentHeight) {
+      const attachmentError = 'Attachment geometry differs from the captured image.'
+      errors.push(`Capture ${receipts.length + 1} (${sample.windowId}): ${attachmentError}`)
+      receipts.push({ screenshot, attachmentError })
+      continue
+    }
     const imageIndex = images.push(ref)
     receipts.push({ imageIndex, screenshot: { ...screenshot, attachedSizeInPixels: { width: ref.width, height: ref.height } } })
     if (historical) {
       captions.push(`[Image ${imageIndex}: ${sample.windowId}, revision ${sample.revision}, ${ref.width}×${ref.height}. Historical observation only. Refresh this window before input.]`)
       continue
     }
-    const caption = formatImageCaption({ name: ref.name, animated: false, orientedOriginalWidth: image.originalWidth,
-      orientedOriginalHeight: image.originalHeight, width: ref.width, height: ref.height,
-      scaleX: image.originalWidth / ref.width, scaleY: image.originalHeight / ref.height,
-    }, { index: imageIndex, localPath: image.localPath })
     const { width, height } = sample.boundsInPoints
-    captions.push(`${caption}\nAttached size: ${ref.width}×${ref.height}. click_at uses window-local points: multiply image x/y by ${width}/${ref.width} and ${height}/${ref.height}.`)
+    // If a historical attachment failed, the entire result will be
+    // unacknowledged. Even the last image is then observation-only.
+    if (errors.length || !response.envelope.ok) {
+      receipts.at(-1)!.screenshot.historical = true
+      captions.push(`[Image ${imageIndex}: ${sample.windowId}, revision ${sample.revision}. Observation only. Refresh before input.]`)
+    } else captions.push(`[Image ${imageIndex}: ${sample.windowId}, revision ${sample.revision}, ${ref.width}×${ref.height} attached pixels. From top left, click_at uses window-local points: x × ${width}/${ref.width}, y × ${height}/${ref.height}. No screen offset.]`)
   }
   if (captures.length && response.diagnostics) {
     response.diagnostics.stages.attachment_import = { count: captures.length, elapsedMs: Math.round(performance.now() - start) }

@@ -46,7 +46,7 @@ const q=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({pid:process.pid,.
 const send=result=>process.stdout.write(JSON.stringify({id:q.id,result})+'\\n');
 const fail=(code,delivery='not_delivered')=>process.stdout.write(JSON.stringify({id:q.id,error:{code,message:code,delivery}})+'\\n');
 ${options.hooks ?? ''}
-if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/22',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
+if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/23',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
 else if(q.method==='resume_binding'){
   let windowId=q.windowId;
   if(!pinned){
@@ -54,7 +54,7 @@ else if(q.method==='resume_binding'){
     liveWindows=windows.map((window,i)=>({...window,id:'w'+(q.lastWindowId+i+1)}));
     windowId=liveWindows[q.windowNumber-9]?.id;
   }
-  send({protocol:'hanekawa-computer/22',bundleId,processId:processId(),launchTimeMs,windowId:liveWindows.find(w=>w.id===windowId)?.id,windows:liveWindows});
+  send({protocol:'hanekawa-computer/23',bundleId,processId:processId(),launchTimeMs,windowId:liveWindows.find(w=>w.id===windowId)?.id,windows:liveWindows});
 }
 else if(q.method==='list_windows')send(liveWindows);
 else if(q.method==='reopen_windows')send({windows:liveWindows,delivery:'delivered_unverified'});
@@ -62,8 +62,8 @@ else if(q.method==='set_target_window')send({ok:true,windowNumber:q.enabled&&q.w
 else if(q.method==='end_turn'||q.method==='preview_activity')send({ok:true});
 else if(q.method==='set_preview')send({open:q.enabled});
 else if(q.method==='observe'){send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId:processId(),windowId:q.windowId,windows:liveWindows,bounds:q.scope==='application'?undefined:bounds,nodes:[{...${JSON.stringify(node)},value:String(value)}],truncated:false});}
-else if(q.method==='screenshot')send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds,windowNumber:9,width:8,height:6,png});
-else if(q.method==='status')send({protocol:'hanekawa-computer/22',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
+else if(q.method==='screenshot')send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds,windowNumber:q.windowNumber,width:8,height:6,png});
+else if(q.method==='status')send({protocol:'hanekawa-computer/23',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
 else if(q.method==='list_apps')send([{bundleId:'example.app',name:'Example',processId:123,isRunning:true}]);
 else {
   value++;
@@ -155,7 +155,7 @@ nativeTest('unlock discards a terminated or replaced process and forgets its app
   for (const [name, fault] of Object.entries(faults)) await t.test(name, async t => {
     const f = await fixture(t, { hooks: `
 if(q.method==='resume_binding'){
-  const identity={protocol:'hanekawa-computer/22',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'};
+  const identity={protocol:'hanekawa-computer/23',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'};
   ${fault};return;
 }` })
     const { monitor } = desktop(t, f.host)
@@ -176,7 +176,7 @@ if(q.method==='resume_binding'){
 
 nativeTest('unlock rejects a replacement helper on the old protocol before resuming observation', async t => {
   const f = await fixture(t, { hooks: `if(q.method==='resume_binding'){
-    send({protocol:'hanekawa-computer/21',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'});return;
+    send({protocol:'hanekawa-computer/22',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'});return;
   }` })
   const { monitor } = desktop(t, f.host)
   const first = await f.bind()
@@ -191,7 +191,7 @@ nativeTest('a disappearing selected window leaves the original app connected for
   const f = await fixture(t, { hooks: `
 if(q.method==='resume_binding'){
   liveWindows=[{...windows[0],id:'w2',title:'New window'}];
-  send({protocol:'hanekawa-computer/22',processId:processId(),bundleId,launchTimeMs,windows:liveWindows});return;
+  send({protocol:'hanekawa-computer/23',processId:processId(),bundleId,launchTimeMs,windows:liveWindows});return;
 }` })
   const { monitor } = desktop(t, f.host)
   const first = await f.bind()
@@ -1079,7 +1079,7 @@ nativeTest('web and native semantics survive bind, diff and raw AX targeting wit
 })
 
 nativeTest('old and future protocols, duplicate identities and non-advancing revisions are rejected', async t => {
-  for (const version of ['21', '23']) {
+  for (const version of ['22', '24']) {
     const skew = await fixture(t, { hooks: `if(q.method==='status'){send({protocol:'hanekawa-computer/${version}',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}` })
     await assert.rejects(skew.run({ operation: 'status' }), /Incompatible Computer helper.*npm run build:desktop/)
   }
@@ -1149,7 +1149,7 @@ nativeTest('switching observation scope forces full output and subtree refs cann
 })
 
 const combinedHook = (change = '') => `if(q.method==='observe_with_screenshot'){
-  const screenshot={revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds,windowNumber:9,width:8,height:6,png};
+  const screenshot={revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds,windowNumber:q.windowNumber,width:8,height:6,png};
   const observation={revision:++revision,sampledAt:Date.now(),scope:'window',processId:123,windowId:q.windowId,windows,bounds,nodes:[${JSON.stringify(node)}],truncated:false};
   ${change}
   send({screenshot,observation});return;
@@ -1258,7 +1258,7 @@ nativeTest('status reports ready from accessibility state alongside OS permissio
   assert.equal(ready.accessibility, true)
   assert.equal(ready.screenRecording, true)
 
-  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/22',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
+  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/23',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
   const unready = (await unreadyHost.run({ operation: 'status' })).envelope.data as Record<string, unknown>
   assert.equal(unready.ready, false)
   assert.equal(unready.accessibility, false)
@@ -1391,10 +1391,10 @@ nativeTest('approval rechecks live session, process start time and launch path b
     const f = await fixture(t, { hooks: `
 if(q.method==='resolve_launch'){
   const appPath=fs.existsSync(log+'.changed')?'/New.app':'/Old.app';
-  send({protocol:'hanekawa-computer/22',bundleId:'example.app',name:'Example',appPath});return;
+  send({protocol:'hanekawa-computer/23',bundleId:'example.app',name:'Example',appPath});return;
 }
 if(q.method==='bind' && fs.existsSync(log+'.changed')){
-  send({protocol:'hanekawa-computer/22',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
+  send({protocol:'hanekawa-computer/23',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
 }` })
     const prompted = deferred<void>(), approval = deferred<boolean>()
     const input = { operation: launch ? 'launch' : 'bind', app: 'example.app' } as const
@@ -1844,11 +1844,11 @@ nativeTest('real activation during a reply stops the turn without poisoning the 
 })
 
 nativeTest('launch and reopen receipts survive a later failure without replay', async t => {
-  const launch = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/22',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const launch = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/23',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
   const failedList = "if(q.method==='list_windows'){fail('NATIVE_ERROR');return;}"
   const cases = [
     { name: 'confirmed launch', operation: 'launch', hooks: launch +
-      "if(q.method==='launch'){send({protocol:'hanekawa-computer/22',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
+      "if(q.method==='launch'){send({protocol:'hanekawa-computer/23',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
       effects: ['launch'], delivery: 'delivered_unverified' },
     { name: 'confirmed reopen', operation: 'bind', hooks:
       "if(q.method==='list_windows'){send([]);return;}if(q.method==='set_target_window'){fail('NATIVE_ERROR');return;}",
@@ -1886,7 +1886,7 @@ nativeTest('launch and reopen receipts survive a later failure without replay', 
 })
 
 nativeTest('Electron launch distinguishes relay refusal from loss of the PID receipt', async t => {
-  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/22',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/23',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
   for (const [name, action, delivery] of [
     ['explicit refusal', 'process.exit(2)', 'not_delivered'],
     ['unexpected exit', 'process.exit(1)', 'unknown'],
@@ -1904,7 +1904,7 @@ nativeTest('Electron launch distinguishes relay refusal from loss of the PID rec
 })
 
 nativeTest('Electron launch is acknowledged by the relay PID, before its readiness check', async t => {
-  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/22',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/23',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
   const input = { operation: 'launch' as const, app: 'Example', backgroundDrag: true }
   // Both helper and relay are the fixture executable. Simulate a launched
   // process whose connection closes during the first readiness probe.
@@ -1921,8 +1921,8 @@ if(process.argv[2]==='--electron-drag-relay'){
 
 nativeTest('launch resolves one target and waits for consent before starting the app', async t => {
   const f = await fixture(t, { hooks: `
-if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/22',appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/22',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/23',appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/23',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'launch' as const, app: 'Example' }
   await assert.rejects(f.run(input, 'chat', { approveApp: async () => false }), { code: 'APP_ACCESS_DENIED' })
   const approved = await f.run(input, 'chat', { approveApp: async target => {
@@ -1936,8 +1936,8 @@ if(q.method==='launch'){send({protocol:'hanekawa-computer/22',bundleId:q.bundleI
 
 nativeTest('bind launches an installed app in the background only after approval, with an explicit opt-out', async t => {
   const f = await fixture(t, { hooks: `
-if(q.method==='bind'){send({protocol:'hanekawa-computer/22',appPath:'/Applications/Example.app',bundleId:'example.app',name:'示例'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/22',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='bind'){send({protocol:'hanekawa-computer/23',appPath:'/Applications/Example.app',bundleId:'example.app',name:'示例'});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/23',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'bind' as const, app: '示例' }
   const approveApp = async () => { assert.fail('opt-out must not prompt to launch') }
   await assert.rejects(f.run({ ...input, launchIfNeeded: false }, 'chat', { approveApp }), { code: 'APP_NOT_RUNNING' })
@@ -2089,10 +2089,10 @@ nativeTest('activation while app consent is open revokes the request, not the or
     const f = await fixture(t, { hooks: announceTakeover + `
 if(q.method==='bind' && q.app==='other'){
   bundleId='other';liveWindows=[];
-  send(${running ? "{protocol:'hanekawa-computer/22',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{protocol:'hanekawa-computer/22',bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
+  send(${running ? "{protocol:'hanekawa-computer/23',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{protocol:'hanekawa-computer/23',bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
   return;
 }
-if(q.method==='launch'){send({protocol:'hanekawa-computer/22',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/23',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
 if(q.method==='reopen_windows'){liveWindows=windows;send({windows,delivery:'delivered_unverified'});return;}` })
     const original = data(await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { turnId: 'one' }))
     const prompted = deferred<void>()
@@ -2119,12 +2119,12 @@ if(q.method==='reopen_windows'){liveWindows=windows;send({windows,delivery:'deli
 
 nativeTest('takeover after launch dispatch retains the receipt and never repeats the command', async t => {
   for (const [name, reply, delivery] of [
-    ['acknowledged', "send({protocol:'hanekawa-computer/22',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows})", 'delivered_unverified'],
+    ['acknowledged', "send({protocol:'hanekawa-computer/23',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows})", 'delivered_unverified'],
     ['post-open failure', "fail('PROCESS_CHANGED','delivered_unverified')", 'delivered_unverified'],
     ['lost reply', 'process.exit(1)', 'unknown'],
   ] as const) await t.test(name, async t => {
     const f = await fixture(t, { hooks: announceTakeover + `
-if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/22',appPath:'/Applications/Other.app',bundleId:'other',name:'Other'});return;}
+if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/23',appPath:'/Applications/Other.app',bundleId:'other',name:'Other'});return;}
 if(q.method==='launch'){
   bundleId='other';
   while(!fs.existsSync(log+'.finish'))await new Promise(r=>setTimeout(r,5));
@@ -2338,9 +2338,12 @@ function shotContext(f: Awaited<ReturnType<typeof fixture>>, failure?: { index: 
 nativeTest('batch screenshots keep their own capture geometry and flag superseded samples as historical', async t => {
   const f = await fixture(t, {
     windows: [...windows, { ...windows[0], id: 'w2', title: 'Second' }],
-    hooks: `if(q.method==='screenshot'){
-      const width=q.windowId==='w1' ? 400+revision : 800;
-      send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds:{...bounds,width},windowNumber:9,width:8,height:6,png});return;
+    hooks: `if(q.method==='list_windows'){
+      const width=400+revision;
+      liveWindows=[{...windows[0],bounds:{...bounds,width,height:width*0.75}},windows[1]];
+    }
+    if(q.method==='screenshot'){
+      send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds:liveWindows.find(w=>w.id===q.windowId).bounds,windowNumber:q.windowNumber,width:8,height:6,png});return;
     }`,
   })
   const { appId } = await f.bind()
@@ -2471,7 +2474,7 @@ nativeTest('attachment failures budget the error, 8 capture receipts, escaped AX
 })
 
 nativeTest('stopped apps reject old, future and missing helper protocol before consent or any launch', async t => {
-  for (const protocol of ['hanekawa-computer/21', 'hanekawa-computer/23', undefined]) {
+  for (const protocol of ['hanekawa-computer/22', 'hanekawa-computer/24', undefined]) {
     const resolved = { protocol, appPath: '/Applications/Example.app', name: 'Example', bundleId: 'example.app' }
     const f = await fixture(t, { hooks: "if(q.method==='resolve_launch'||q.method==='bind'){send(" + JSON.stringify(resolved) + ");return;}" })
     for (const operation of ['bind', 'launch'] as const) {
@@ -2696,6 +2699,8 @@ nativeTest('web readiness: low remaining budget, subtree, screenshots, wait_for 
   const low = data(await f.run(read, 'chat-1', { timeoutMs: 700 }))
   assert.deepEqual(low.readiness, { status: 'timed_out', reason: 'web_busy', resamples: 0 })
   assert.equal(data(await f.run({ ...read, rootRef: low.snapshotId + ':e0' })).readiness?.status, 'pending')
+  await assert.rejects(f.run({ ...read, includeScreenshot: true }), { code: 'UNSUPPORTED' })
+  await f.run(read, 'chat-1', { timeoutMs: 700 })
   assert.equal(data(await f.run({ ...read, includeScreenshot: true })).readiness?.status, 'pending')
   const waited = data(await f.run({ operation: 'wait_for', appId, waitMs: 100,
     condition: { kind: 'element', state: 'absent', labelIncludes: 'Visible' } }))
@@ -4218,4 +4223,283 @@ nativeTest('local AX: web scope cannot rule out a changed modal ancestor, even w
   assert.match(after.text, /value="w1-1"/)
   assert.doesNotMatch(JSON.stringify(after), /Other-Sentinel|w2/)
   assert.equal((await f.events()).filter(e => e.method === 'set_value').length, 1)
+})
+
+nativeTest('window capture pairs a synthetic canvas with only safe published AX landmarks and top-left point mapping', async t => {
+  // A red target at (500, 300) in a 2x raster; the control itself spans
+  // x=240..260 and y=140..160 in window-local points on the left monitor.
+  const raster = await sharp({ create: { width: 1600, height: 1200, channels: 3, background: 'white' } })
+    .composite([{ input: { create: { width: 40, height: 40, channels: 3, background: 'red' } }, left: 480, top: 280 }])
+    .png().toBuffer()
+  const f = await fixture(t, { hooks: combinedHook(`
+    Object.assign(screenshot, { width:1600,height:1200,png:fs.readFileSync(log+'.png').toString('base64') });
+    const button={...observation.nodes[0],windowId:'w1',bounds:{x:40,y:160,width:20,height:20}};
+    const passive={...button,actions:[],value:'',bounds};
+    observation.nodes=[
+      {...passive,role:'AXWindow'}, {...passive,depth:1,role:'AXWebArea'}, {...button,depth:2,label:'Apply'},
+      {...button,depth:2,enabled:false}, {...button,depth:2,bounds:{...button.bounds,x:-220}},
+      {...button,depth:2,windowId:undefined}, {...button,depth:2,hints:{busy:true}},
+      {...passive,depth:2,role:'AXSecureTextField',label:'[secure field]',value:'[redacted]',secure:true},
+      {...passive,depth:1,role:'AXSheet'}, {...button,depth:2},
+    ].map((n,index)=>({...n,index,identity:'n'+(index+1)}));`) })
+  await writeFile(join(f.root, 'events.png'), raster)
+  const { appId } = await f.bind()
+  const context = shotContext(f)
+  context.imageAttachments = { async importImage(sessionId, bytes, name) {
+    const pixel = await sharp(bytes).resize(400, 300).removeAlpha().raw().toBuffer()
+    const start = (75 * 400 + 125) * 3
+    assert.deepEqual([...pixel.subarray(start, start + 3)], [255, 0, 0])
+    const ref = makeImageAttachmentRef({ name, ownerSessionId: sessionId, width: 400, height: 300 })
+    return { ok: true, value: { ref, metadata: { originalWidth: 1600, originalHeight: 1200,
+      sentWidth: 400, sentHeight: 300, localPath: '/scratch/private.png' }, animated: false } }
+  } }
+  const tool = createComputerTool(f.host)
+  const runner = new ToolRunner([tool], new PermissionGate(async () => true, [], { mode: 'bypass', cwd: f.root }), { onRecord: async () => {} })
+  const input = { operation: 'get_state', appId, includeScreenshot: true }
+  const result = await runner.run({ id: 'visual', name: 'Computer', input }, context, undefined, 'one')
+  assert.equal(result.ok, true, result.content)
+  const state = JSON.parse(result.content.split('\n')[0]!).data
+  assert.equal(state.visual.ax, 'partial')
+  assert.deepEqual(state.visual.landmarks, { e2: [240, 140, 20, 20] })
+  assert.deepEqual(state.attachedSizeInPixels, { width: 400, height: 300 })
+  assert.match(result.content, /x × 800\/400, y × 600\/300/)
+  assert.doesNotMatch(result.content, /private.png|cached original|base64/)
+  const clicked = data(await f.run({ operation: 'click_at', appId, snapshotId: state.snapshotId, x: 250, y: 150 }, 'chat-1', { turnId: 'one' }))
+  assert.deepEqual(clicked.action, { performed: true, delivery: 'delivered_unverified', verified: false })
+  const clicks = (await f.events()).filter(e => e.method === 'click_at')
+  assert.deepEqual(clicks.map(e => [e.revision, e.x, e.y]), [[state.revision, 250, 150]])
+})
+
+nativeTest('window capture preserves empty, partial and custom native AX evidence, not a new broad search or absence claim', async t => {
+  for (const [ax, change] of [
+    ['empty', "observation.nodes=[];observation.truncated=true;observation.nativeReasons=['native_unknown'];"],
+    ['no_controls', "Object.assign(observation.nodes[0],{role:'AXGroup',actions:[],label:'Drawing'});"],
+    ['partial', "observation.truncated=true;observation.nativeReasons=['time_limit'];"],
+    ['controls', 'observation.nodes[0].windowId=q.windowId;'],
+  ]) {
+    const f = await fixture(t, { hooks: combinedHook(change) })
+    const { appId } = await f.bind()
+    const response = await f.run({ operation: 'get_state', appId, includeScreenshot: true })
+    const state = data(response) as ComputerState & { visual: { ax: string; landmarks?: unknown } }
+    assert.equal(state.visual.ax, ax)
+    if (ax === 'partial' || ax === 'empty') assert.equal(state.complete, false)
+    if (ax !== 'controls') assert.equal(state.visual.landmarks, undefined)
+    assert.equal((await f.events()).filter(e => e.method === 'observe_with_screenshot').length, 1)
+    assert.equal((await f.events()).filter(e => e.method === 'screenshot').length, 0)
+    assert.ok(response.image?.bytes.length)
+    if (ax === 'empty') await f.run({ operation: 'click_at', appId, snapshotId: state.snapshotId, x: 10, y: 20 })
+  }
+})
+
+nativeTest('window capture rejects stale CG identity, mixed owner trees, changed frame, bad image scale or time', async t => {
+  for (const [change, code] of [
+    ['screenshot.windowNumber=10;', 'WINDOW_CHANGED'],
+    ['screenshot.sampledAt+=5000;', 'DRIVER_LOST'],
+    ['observation.revision++;', 'DRIVER_LOST'],
+    ['observation.windows=[...windows,...windows];', 'WINDOW_CHANGED'],
+    ['observation.windows=[...windows,{...windows[0],id:"w2"}];observation.nodes[0].windowId="w2";', 'WINDOW_CHANGED'],
+    ['observation.windows[0].bounds.x+=0.5;', 'WINDOW_CHANGED'],
+    ['observation.bounds={...bounds,x:bounds.x+0.5};', 'WINDOW_CHANGED'],
+    ['screenshot.png=png.slice(0,40);', 'DRIVER_LOST'],
+  ]) {
+    const f = await fixture(t, { hooks: combinedHook(change) })
+    const { appId, snapshotId } = await f.bind()
+    await assert.rejects(f.run({ operation: 'get_state', appId, includeScreenshot: true }), { code })
+    assert.equal(f.host['bindings'].get(appId)?.snapshot, undefined)
+    await assert.rejects(f.run({ operation: 'click_at', appId, snapshotId, x: 2, y: 3 }))
+    assert.ok(!(await f.events()).some(e => e.method === 'click_at'))
+  }
+  const f = await fixture(t, { windows: [{ ...windows[0], bounds: { ...bounds, height: 120 } }],
+    hooks: combinedHook('screenshot.bounds=observation.bounds=windows[0].bounds;') })
+  const { appId } = await f.bind()
+  await assert.rejects(f.run({ operation: 'get_state', appId, includeScreenshot: true }), { code: 'DRIVER_LOST' })
+})
+
+nativeTest('window capture refuses narrow and subtree widening even after a failed retry or within one batch', async t => {
+  const f = await fixture(t, { hooks: `if(q.method==='observe'&&q.scope==='selection'){
+    send({revision:++revision,sampledAt:Date.now(),scope:q.scope,processId:123,windowId:q.windowId,windows,bounds,
+      nodes:[],truncated:false,scopeIssue:'no_selection'});return;
+  }` })
+  const { appId } = await f.bind()
+  const narrow = { operation: 'get_state', scope: 'selection', appId } as const
+  const shot = { operation: 'screenshot', appId } as const
+  await assert.rejects(f.run({ operation: 'batch', appId, steps: [narrow, shot] }), { code: 'UNSUPPORTED' })
+  await f.run(narrow)
+  await assert.rejects(f.run(shot), { code: 'UNSUPPORTED' })
+  await assert.rejects(f.run({ operation: 'get_state', appId, includeScreenshot: true }), { code: 'UNSUPPORTED' })
+  const { snapshotId } = data(await f.run({ operation: 'get_state', appId }))
+  await f.run({ operation: 'get_state', appId, rootRef: snapshotId + ':e0' })
+  await assert.rejects(f.run(shot), { code: 'UNSUPPORTED' })
+  assert.equal((await f.events()).some(e => e.method.includes('screenshot')), false)
+  await f.run({ operation: 'get_state', appId })
+  assert.ok((await f.run(shot)).image)
+})
+
+nativeTest('window capture never reacquires the sole survivor implicitly or captures without a pinned CG number', async t => {
+  const f = await fixture(t, { windows: [...windows, { ...windows[0], id: 'w2' }],
+    hooks: "if(q.method==='list_windows'&&fs.existsSync(log+'.closed'))liveWindows=windows.slice(1);" })
+  const { appId } = await f.bind()
+  await f.run({ operation: 'get_state', appId, windowId: 'w1' })
+  await writeFile(join(f.root, 'events.closed'), '')
+  for (const operation of ['screenshot', 'get_state'] as const) {
+    await assert.rejects(f.run(operation === 'screenshot' ? { operation, appId } : { operation, appId, includeScreenshot: true }), { code: 'WINDOW_CHANGED' })
+  }
+  assert.equal((await f.events()).some(e => e.method.includes('screenshot')), false)
+  const g = await fixture(t, { hooks: "if(q.method==='set_target_window'){send({ok:true});return;}" })
+  await assert.rejects(g.run({ operation: 'screenshot', appId: (await g.bind()).appId }), { code: 'WINDOW_CHANGED' })
+  assert.equal((await g.events()).some(e => e.method.includes('screenshot')), false)
+})
+
+nativeTest('window capture coordinates require the final recorded delivery and survive neither a withheld ack nor supersession', async t => {
+  const f = await fixture(t)
+  const { appId } = await f.bind()
+  const input = { operation: 'screenshot', appId } as const
+  const tool = createComputerTool(f.host)
+  let acknowledge!: () => void
+  const pending = await tool.execute(input, { ...shotContext(f), afterResultRecorded: cb => { acknowledge = cb } })
+  const { snapshotId } = JSON.parse(pending.content.split('\n')[0]!).data
+  const click = { operation: 'click_at', appId, snapshotId, x: 3, y: 4 } as const
+  await assert.rejects(f.run({ operation: 'batch', appId, steps: [click] }), { code: 'STALE_SNAPSHOT' })
+  acknowledge()
+  await assert.rejects(f.run(click), { code: 'STALE_SNAPSHOT' })
+  const failed = await tool.execute(input, shotContext(f, { index: 1, throws: true }))
+  assert.equal(failed.ok, false)
+  assert.doesNotMatch(failed.content, /"snapshotId"/)
+  assert.equal(f.host['bindings'].get(appId)?.snapshot?.published, undefined)
+  assert.equal((await f.events()).some(e => e.method === 'click_at'), false)
+})
+
+nativeTest('window capture revocation during import suppresses pixels, metadata, AX content and acknowledgement', async t => {
+  for (const mode of ['abort', 'newer']) {
+    const f = await fixture(t, { hooks: combinedHook() })
+    const { appId } = await f.bind()
+    const context = shotContext(f)
+    const abort = new AbortController()
+    const store = context.imageAttachments!
+    context.abortSignal = abort.signal
+    context.afterResultRecorded = () => { assert.fail('no ack for expired images') }
+    context.imageAttachments = { async importImage(...args) {
+      if (mode === 'abort') abort.abort()
+      else await f.run({ operation: 'get_state', appId })
+      return store.importImage(...args)
+    } }
+    const result = await createComputerTool(f.host).execute({ operation: 'get_state', appId, includeScreenshot: true }, context)
+    assert.equal(result.ok, false)
+    assert.equal(result.images, undefined)
+    assert.doesNotMatch(result.content, /增加|windowNumber|boundsInPoints|window-local points/)
+  }
+})
+
+nativeTest('window capture output budget error never triggers a second capture, hidden AX recovery or input replay', async t => {
+  const f = await fixture(t, { hooks: "if(q.method==='observe_with_screenshot'){fail('OUTPUT_BUDGET');return;}" })
+  const { appId, snapshotId } = await f.bind()
+  const result = await createComputerTool(f.host).execute({ operation: 'batch', appId, steps: [
+    { operation: 'click', ref: snapshotId + ':e0' }, { operation: 'get_state', includeScreenshot: true },
+  ] }, shotContext(f))
+  assert.equal(result.ok, false)
+  assert.match(result.content, /AX-only get_state/)
+  assert.equal((result.errorDetails as { disposition: { delivery: string } }).disposition.delivery, 'delivered_unverified')
+  assert.deepEqual((await f.events()).filter(e => ['observe', 'click', 'screenshot', 'observe_with_screenshot'].includes(e.method))
+    .map(e => e.method), ['observe', 'click', 'observe_with_screenshot'])
+  assert.equal(f.host['bindings'].get(appId)?.snapshot, undefined)
+})
+
+nativeTest('window capture fence survives wait, automatic find-action readback, batch and delayed recording', async t => {
+  const f = await fixture(t)
+  const { appId } = await f.bind()
+  const read = { operation: 'get_state', appId } as const
+  const shot = { operation: 'screenshot', appId } as const
+  const fence = () => assert.rejects(f.run(shot), { code: 'UNSUPPORTED' })
+  await f.run({ operation: 'read_content', scope: 'window', appId })
+  await f.run({ operation: 'wait_for', appId, waitMs: 100, condition: { kind: 'element', state: 'present', role: 'AXButton' } })
+  await fence()
+  await f.run(read)
+  const found = data(await f.run({ operation: 'find', role: 'AXButton', appId }))
+  const feedback = data(await f.run({ operation: 'click', ref: found.snapshotId + ':e0', appId }))
+  assert.equal(feedback.mode, 'full')
+  await fence()
+  await f.run({ operation: 'batch', appId, steps: [read] })
+  await fence()
+  let publish!: () => void
+  const tool = createComputerTool(f.host)
+  await tool.execute(read, { ...shotContext(f), afterResultRecorded: cb => { publish = cb } })
+  await fence()
+  publish() // superseded
+  await fence()
+  assert.equal((await f.events()).some(e => e.method.includes('screenshot')), false)
+  const runner = new ToolRunner([tool], new PermissionGate(async () => true, [], { mode: 'bypass', cwd: f.root }), {
+    onRecord: async () => { assert.equal(f.host['bindings'].get(appId)?.captureRestricted, true) },
+  })
+  assert.equal((await runner.run({ name: 'Computer', id: 'reset', input: read }, shotContext(f), undefined, 'one')).ok, true)
+  assert.ok((await f.run(shot, 'chat-1', { turnId: 'one' })).image)
+})
+
+nativeTest('window capture ToolRunner revocation drops importer errors and earlier images, keeping action and failure receipts only', async t => {
+  for (const mode of ['single', 'batch', 'failedBatch']) {
+    const f = await fixture(t, { hooks: combinedHook() })
+    const { appId, snapshotId } = await f.bind()
+    const context = shotContext(f)
+    const abort = new AbortController()
+    const store = context.imageAttachments!
+    let count = 0
+    context.imageAttachments = { async importImage(...args) {
+      if (++count === 1 && mode === 'batch') return store.importImage(...args)
+      abort.abort()
+      throw new Error('cannot open /Users/private/secret-attachment.png')
+    } }
+    const records: string[] = []
+    const tool = createComputerTool(f.host)
+    const runner = new ToolRunner([tool], new PermissionGate(async () => true, [], { mode: 'bypass', cwd: f.root }),
+      { onRecord: async record => { records.push(JSON.stringify(record)) } })
+    const combined = { operation: 'get_state', appId, includeScreenshot: true }
+    const input = mode === 'single' ? combined : { operation: 'batch', appId, steps: [
+      { operation: 'click', ref: snapshotId + ':e0' }, { operation: 'screenshot' },
+      mode === 'failedBatch' ? { operation: 'screenshot', windowId: 'w2' } : { operation: 'get_state', includeScreenshot: true },
+    ] }
+    const result = await runner.run({ name: 'Computer', id: 'abort', input }, context, abort.signal, 'one')
+    assert.equal(result.ok, false)
+    assert.equal(result.images, undefined)
+    const details = result.errorDetails as { code: string; completedSteps?: number; failedStepIndex?: number; disposition: unknown }
+    assert.equal(details.code, mode === 'failedBatch' ? 'WINDOW_CHANGED' : 'ABORTED')
+    assert.deepEqual(details.disposition, { delivery: mode === 'single' ? 'not_delivered' : 'delivered_unverified', retry: 'unsafe' })
+    if (mode !== 'single') assert.equal(details.completedSteps, mode === 'failedBatch' ? 2 : 3)
+    if (mode === 'failedBatch') assert.equal(details.failedStepIndex, 2)
+    assert.doesNotMatch(JSON.stringify(result) + records.join(''), /snapshotId|secret-attachment|attachmentError|imageIndex|attachedSizeInPixels|boundsInPoints|增加|windowNumber|shot-1/)
+    assert.ok(!f.host['bindings'].get(appId)?.snapshot?.published)
+    assert.equal((await f.events()).filter(e => e.method === 'click').length, mode === 'single' ? 0 : 1)
+  }
+})
+
+nativeTest('window capture image publication cannot survive a no-snapshot ABA on either successful or failed batches', async t => {
+  for (const success of [true, false]) {
+    const f = await fixture(t, { hooks: `if(q.method==='observe'&&q.scope==='selection'){
+      send({revision:++revision,sampledAt:Date.now(),scope:q.scope,processId:123,windowId:q.windowId,windows,bounds,
+        nodes:[],truncated:false,scopeIssue:'no_selection'});return;
+    }
+    if(q.method==='observe_with_screenshot'){fail('OUTPUT_BUDGET');return;}` })
+    const { appId } = await f.bind()
+    const context = shotContext(f)
+    const store = context.imageAttachments!
+    let superseded = false
+    context.imageAttachments = { async importImage(...args) {
+      assert.equal(f.host['bindings'].get(appId)?.snapshot, undefined)
+      await f.run({ operation: 'get_state', appId }, 'chat-1', { turnId: 'one' })
+      assert.ok(f.host['bindings'].get(appId)?.snapshot?.published)
+      await f.run({ operation: 'read_content', scope: 'window', appId }, 'chat-1', { turnId: 'one' })
+      assert.equal(f.host['bindings'].get(appId)?.snapshot, undefined)
+      superseded = true
+      return store.importImage(...args)
+    } }
+    const input = { operation: 'batch', appId, steps: [
+      { operation: 'screenshot' }, success ? { operation: 'get_state', scope: 'selection' } : { operation: 'get_state', includeScreenshot: true },
+    ] }
+    const runner = new ToolRunner([createComputerTool(f.host)], new PermissionGate(async () => true, [],
+      { mode: 'bypass', cwd: f.root }), { onRecord: async () => {} })
+    const result = await runner.run({ name: 'Computer', id: 'aba', input }, context, undefined, 'one')
+    assert.equal(superseded, true)
+    assert.equal(result.ok, false)
+    assert.equal(result.images, undefined)
+    assert.equal((result.errorDetails as { code: string }).code, success ? 'STALE_SNAPSHOT' : 'OUTPUT_BUDGET')
+    assert.doesNotMatch(JSON.stringify(result), /imageIndex|attachedSizeInPixels|boundsInPoints|shot-1|no_selection|snapshotId|attachmentError/)
+  }
 })

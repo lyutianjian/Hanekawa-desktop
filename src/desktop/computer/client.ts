@@ -5,7 +5,7 @@ import { deliverySchema, listedAppSchema, nativeEventSchema, type ComputerNative
 
 const LIMIT = 24 * 1024 * 1024
 const errorSchema = z.object({
-  code: z.enum(['PERMISSION_REQUIRED', 'PROCESS_CHANGED', 'WINDOW_CHANGED', 'APP_NOT_FOUND', 'AMBIGUOUS_APP', 'STALE_SNAPSHOT', 'UNSUPPORTED', 'INVALID_INPUT', 'INPUT_BUDGET', 'NATIVE_ERROR', 'USER_TAKEOVER']),
+  code: z.enum(['PERMISSION_REQUIRED', 'PROCESS_CHANGED', 'WINDOW_CHANGED', 'APP_NOT_FOUND', 'AMBIGUOUS_APP', 'STALE_SNAPSHOT', 'UNSUPPORTED', 'INVALID_INPUT', 'INPUT_BUDGET', 'OUTPUT_BUDGET', 'NATIVE_ERROR', 'USER_TAKEOVER']),
   message: z.string().max(2000), delivery: deliverySchema,
   candidates: z.array(listedAppSchema).max(5).optional(),
 }).strict()
@@ -23,7 +23,8 @@ export class ComputerClient {
   private closing?: Promise<void>
   private killTimer?: ReturnType<typeof setTimeout>
   private broken = false
-  private buffer: Buffer = Buffer.alloc(0)
+  private fragments: Buffer[] = []
+  private frameBytes = 0
   private nextId = 1
   private pending = new Map<number, PendingRequest>()
   private requests = new Map<"input" | "preview", number>()
@@ -75,13 +76,20 @@ export class ComputerClient {
   }
   private receive(chunk: Buffer): void {
     if (this.broken) return
-    // Never decode chunks separately: UTF-8 code points can span pipe reads.
-    if (this.buffer.length + chunk.length > LIMIT) throw new Error('Oversized response')
-    this.buffer = Buffer.concat([this.buffer, chunk])
-    let newline: number
-    while (!this.broken && (newline = this.buffer.indexOf(10)) >= 0) {
-      const line = this.buffer.subarray(0, newline)
-      this.buffer = this.buffer.subarray(newline + 1)
+    // Account per line (including LF), not per pipe read: a max-size
+    // screenshot and a following event can share a chunk. Reassemble once,
+    // without quadratic copying or splitting UTF-8 across reads.
+    while (!this.broken && chunk.length) {
+      const newline = chunk.indexOf(10)
+      const fragment = newline === -1 ? chunk : chunk.subarray(0, newline)
+      this.frameBytes += fragment.length
+      if (this.frameBytes >= LIMIT) throw new Error('Oversized response')
+      this.fragments.push(fragment)
+      if (newline === -1) return
+      const line = this.fragments.length === 1 ? fragment : Buffer.concat(this.fragments, this.frameBytes)
+      this.fragments = []
+      this.frameBytes = 0
+      chunk = chunk.subarray(newline + 1)
       const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line))
       if (parsed && typeof parsed === 'object' && 'event' in parsed && !('id' in parsed)) {
         const event = nativeEventSchema.safeParse(parsed)
@@ -103,6 +111,8 @@ export class ComputerClient {
   private fail(error: unknown, notify = true): void {
     if (this.broken) return
     this.broken = true
+    this.fragments = []
+    this.frameBytes = 0
     for (const pending of this.pending.values()) {
       pending.detach()
       pending.reject(error)

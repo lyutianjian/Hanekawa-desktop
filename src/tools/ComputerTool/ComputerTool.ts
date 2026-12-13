@@ -2,7 +2,7 @@ import type { Tool, ToolContext, ToolResult } from '../../harness/types.js'
 import { validateComputerInput } from './validate.js'
 import type { ComputerAppCandidate, ComputerAppTarget, ComputerHost, ComputerRequest, ComputerResponse, ComputerDiagnostics } from '../../runtime/protocol/computerHost.js'
 import { computerActionLabel, computerObject } from '../../runtime/computerPresentation.js'
-import { attachScreenshots } from './screenshots.js'
+import { attachScreenshots, captureRevoked } from './screenshots.js'
 import { COMPUTER_TOOL_NAME, DESCRIPTION } from './prompt.js'
 import { computerApiInputSchema, computerInputSchema, isComputerRead, requiresComputerInputApproval, usesOnlyBackgroundWindowInput, type ComputerInput } from './schema.js'
 
@@ -66,7 +66,9 @@ export function createComputerTool(host: ComputerHost): Tool {
         return failed(e?.code ?? (context.abortSignal?.aborted ? 'ABORTED' : 'DRIVER_LOST'),
           message + textRecovery, e?.delivery ?? 'unknown', e?.diagnostics, e?.candidates)
       }
-      const result = await renderResponse(response, parsed.data, context)
+      const attachments = await attachScreenshots(response, context)
+      if (captureRevoked(response, context)) return interruptedCapture(response, context)
+      const result = renderResponse(response, parsed.data, attachments)
       // A successful AX read can still fail delivery. Direct callers have no
       // record hook, so defer their baseline until attachments are ready too.
       if (acknowledge && result.ok && result.content.length <= RESULT_BUDGET && !context.abortSignal?.aborted) {
@@ -119,7 +121,7 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
     errorDetails: { code, reason: 'user_keyboard_or_pointer_input', detail: message, disposition: { delivery, retry: 'unsafe' }, ...(diagnostics ? { diagnostics } : {}) },
   }
   const codes: Record<string, ToolResult['errorCode']> = {
-    ABORTED: 'aborted', ETIMEDOUT: 'timeout', INPUT_BUDGET: 'precondition_failed', INVALID_INPUT: 'invalid_input',
+    ABORTED: 'aborted', ETIMEDOUT: 'timeout', INPUT_BUDGET: 'precondition_failed', OUTPUT_BUDGET: 'precondition_failed', INVALID_INPUT: 'invalid_input',
     PERMISSION_REQUIRED: 'permission_denied', APP_ACCESS_DENIED: 'permission_denied',
     STALE_SNAPSHOT: 'not_found', WINDOW_CHANGED: 'not_found', PROCESS_CHANGED: 'not_found', APP_NOT_FOUND: 'not_found',
     AMBIGUOUS_APP: 'invalid_input', APP_NOT_RUNNING: 'precondition_failed',
@@ -127,6 +129,7 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
     DESKTOP_UNAVAILABLE: 'precondition_failed', DESKTOP_LOCKED_PAUSED: 'precondition_failed',
   }
   const recovery: Record<string, string> = {
+    ABORTED: 'Wait for the user before continuing.',
     ATTACHMENT_FAILED: 'Do not replay completed input. Refresh the window and request a separate screenshot if needed.',
     PERMISSION_REQUIRED: 'Use status to check OS permissions and System Settings links; the user must grant the missing permission, then bind again.',
     APP_ACCESS_DENIED: 'Do not retry binding this application unless the user explicitly asks to allow it.',
@@ -137,6 +140,7 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
     AMBIGUOUS_APP: 'Pass the intended candidate’s bundleId or its .app path if bundle IDs coincide.',
     APP_NOT_RUNNING: 'Allow background launch by omitting launchIfNeeded or setting it to true.',
     UNSUPPORTED: 'Inspect the exposed actions and writable attributes and use a supported operation. Physical input follows the current permission mode and requires a window snapshot.',
+    OUTPUT_BUDGET: 'Choose AX-only get_state or screenshot alone on the same window. Do not replay completed input.',
     INPUT_BUDGET: 'Observe the current state before using a longer deadline or smaller input. Never automatically retry or switch to paste.',
     INVALID_INPUT: 'Correct the parameters. For ambiguous text, provide adjacent prefix/suffix or an explicit UTF-16 range.',
     SESSION_CLOSED: 'Create a fresh binding from the current chat.',
@@ -147,7 +151,7 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
   const suggestions = candidates?.length ? '\nCandidates\n' + candidates.map(candidate =>
     `- ${candidate.name} (${candidate.bundleId}, ${candidate.isRunning ? 'running' : 'installed'})${candidate.appPath ? ` — ${candidate.appPath}` : ''}`).join('\n') : ''
   return { ok: false, content: `${message}${suggestions}\nDelivery: ${delivery}. ${next}${delivery === 'not_delivered' ? '' : ' The action may already have happened; do not blindly repeat it.'}`,
-    errorCode: codes[code] ?? 'execution_failed', errorDetails: { code, ...(candidates?.length ? { candidates } : {}), ...(diagnostics ? { diagnostics } : {}), disposition: { delivery, retry: delivery === 'not_delivered' && !['DESKTOP_LOCKED_PAUSED', 'INPUT_BUDGET', 'ATTACHMENT_FAILED'].includes(code) ? 'safe' : 'unsafe' } } }
+    errorCode: codes[code] ?? 'execution_failed', errorDetails: { code, ...(candidates?.length ? { candidates } : {}), ...(diagnostics ? { diagnostics } : {}), disposition: { delivery, retry: delivery === 'not_delivered' && !['DESKTOP_LOCKED_PAUSED', 'INPUT_BUDGET', 'OUTPUT_BUDGET', 'ATTACHMENT_FAILED'].includes(code) ? 'safe' : 'unsafe' } } }
 }
 function computerSummary(input: ComputerInput): string {
   const { operation, ...fields } = input
@@ -155,9 +159,28 @@ function computerSummary(input: ComputerInput): string {
   return target ? `${verb} ${target}` : verb
 }
 
-async function renderResponse(response: ComputerResponse, input: ComputerInput, context: ToolContext): Promise<ToolResult> {
+// Discard the entire capture projection, including importer errors (which
+// can contain local paths), diagnostic snapshot IDs and partial image maps.
+// Only native progress and delivery remain authoritative after revocation.
+function interruptedCapture({ envelope }: ComputerResponse, context: ToolContext): ToolResult {
+  const batch = computerObject(envelope.batch ?? computerObject(envelope.data)?.batch)
+  const native = computerObject(envelope.error)
+  const delivery = computerObject(native?.disposition)?.delivery ?? batch?.delivery ?? 'not_delivered'
+  const code = typeof native?.code === 'string' ? native.code : context.abortSignal?.aborted ? 'ABORTED' : 'STALE_SNAPSHOT'
+  const progress = batch && {
+    completedSteps: batch.completedSteps, failedStepIndex: batch.failedStepIndex, skippedSteps: batch.skippedSteps,
+    totalSteps: batch.totalSteps, delivery, verified: false,
+    steps: Array.isArray(batch.steps) ? batch.steps.map(({ index, operation, ok, delivery }) => ({ index, operation, ok, delivery })) : [],
+  }
+  const result = failed(code, 'Screenshot delivery interrupted. No image or references published. Do not replay input.', String(delivery))
+  result.errorDetails = { ...computerObject(result.errorDetails), ...progress, disposition: { delivery, retry: 'unsafe' } }
+  if (progress) result.content += '\n' + JSON.stringify({ ok: false, batch: progress })
+  return result
+}
+
+function renderResponse(response: ComputerResponse, input: ComputerInput, attachments: Awaited<ReturnType<typeof attachScreenshots>>): ToolResult {
   const { envelope, diagnostics } = response
-  const { images, suffix, batch, error, attachedSizeInPixels } = await attachScreenshots(response, context)
+  const { images, suffix, batch, error, attachedSizeInPixels } = attachments
   const data = computerObject(envelope.data)
   const budget = RESULT_BUDGET - suffix.length
   let result: ToolResult
@@ -171,6 +194,12 @@ async function renderResponse(response: ComputerResponse, input: ComputerInput, 
     result = { ok: true, content: '', metadata: { display: { summary: computerSummary(input) } } }
   }
   const observation = data ? { ...data, attachedSizeInPixels, batch: result.ok ? batch : undefined } : envelope.data
+  if (!result.ok && observation && response.image) {
+    const receipt = computerObject(observation)!
+    delete receipt.snapshotId
+    delete receipt.visual
+    receipt.nextRead = 'Observation only. Read the same window again before acting.'
+  }
   // An attachment fault can prevent an otherwise valid tree from being
   // acknowledged. Do not advertise a cursor that the host cannot accept.
   if (!result.ok && data?.nextCursor && observation) {

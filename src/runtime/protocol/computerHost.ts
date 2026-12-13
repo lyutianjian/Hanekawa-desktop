@@ -124,6 +124,8 @@ export interface ComputerScreenshot {
   }
 }
 export interface ComputerResponse {
+  /** In-process only. Recheck the lease before and after attachment I/O. */
+  captureCurrent?: () => boolean
   diagnostics?: ComputerDiagnostics
   envelope: { ok: boolean; [key: string]: unknown }
   image?: ComputerScreenshot

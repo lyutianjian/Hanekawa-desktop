@@ -9,6 +9,13 @@ import UniformTypeIdentifiers
 struct WindowStillCapture {
     static let argument = "--capture-window-still"
 
+    // Preflight only; neither the parent nor this worker requests consent.
+    static func requireAccess() throws {
+        guard CGPreflightScreenCaptureAccess() else {
+            throw failure("PERMISSION_REQUIRED", "Grant Screen Recording to Hanekawa in System Settings > Privacy & Security > Screen Recording.")
+        }
+    }
+
     struct Frame: Decodable {
         let windowNumber: CGWindowID
         let sampledAt: Double
@@ -23,7 +30,7 @@ struct WindowStillCapture {
         let error: Failure?
     }
 
-    static func capture(pid: pid_t, bounds: CGRect) async throws -> Frame {
+    static func capture(pid: pid_t, bounds: CGRect, number: CGWindowID) async throws -> Frame {
         // Reap the process holding ScreenCaptureKit's still-capture connection
         // before the host restarts live capture. AX and input stay bound.
         guard let executable = Bundle.main.executableURL, let launched = processLaunchTimeMs(pid) else {
@@ -32,7 +39,7 @@ struct WindowStillCapture {
         let child = Process()
         child.executableURL = executable
         let geometry = [bounds.minX, bounds.minY, bounds.width, bounds.height].map { String(Double($0)) }
-        child.arguments = [argument, String(pid), String(launched)] + geometry
+        child.arguments = [argument, String(pid), String(launched), String(number)] + geometry
         let lease = Pipe()
         let output = Pipe()
         child.standardInput = lease
@@ -52,10 +59,11 @@ struct WindowStillCapture {
     }
 
     @MainActor static func run(_ arguments: [String]) -> Never {
-        guard #available(macOS 14.4, *), arguments.count == 8,
+        guard #available(macOS 14.4, *), arguments.count == 9,
               let pid = pid_t(arguments[2]), pid > 0, let launched = Double(arguments[3]),
-              let x = Double(arguments[4]), let y = Double(arguments[5]),
-              let width = Double(arguments[6]), let height = Double(arguments[7]),
+              let number = CGWindowID(arguments[4]), number != 0,
+              let x = Double(arguments[5]), let y = Double(arguments[6]),
+              let width = Double(arguments[7]), let height = Double(arguments[8]),
               [launched, x, y, width, height].allSatisfy(\.isFinite), width > 0, height > 0 else { _exit(1) }
         // Creating a desktop-independent filter needs an AppKit connection to WindowServer.
         let application = NSApplication.shared
@@ -69,7 +77,7 @@ struct WindowStillCapture {
         Task { @MainActor in
             do {
                 let bounds = CGRect(x: x, y: y, width: width, height: height)
-                writeJSONLine(["frame": try await frame(pid: pid, launched: launched, bounds: bounds)])
+                writeJSONLine(["frame": try await frame(pid: pid, launched: launched, bounds: bounds, number: number)])
             } catch {
                 let problem = error as? BridgeFailure ?? failure("NATIVE_ERROR", boundedText(error.localizedDescription, limit: 500))
                 writeJSONLine(["error": ["code": problem.code, "message": problem.message]])
@@ -81,11 +89,12 @@ struct WindowStillCapture {
     }
 
     @available(macOS 14.4, *)
-    @MainActor private static func frame(pid: pid_t, launched: Double, bounds: CGRect) async throws -> [String: Any] {
+    @MainActor private static func frame(pid: pid_t, launched: Double, bounds: CGRect, number: CGWindowID) async throws -> [String: Any] {
         guard processLaunchTimeMs(pid) == launched else { throw failure("PROCESS_CHANGED", "Screenshot target process changed.") }
+        try requireAccess()
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let matches = content.windows.filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 && sameRect($0.frame, bounds) }
-        guard matches.count == 1, let window = matches.first else {
+        guard matches.count == 1, let window = matches.first, window.windowID == number else {
             throw failure("UNSUPPORTED", "Cannot uniquely match this AX window to a capture window. No screenshot was taken.")
         }
         let config = SCStreamConfiguration()
@@ -97,7 +106,13 @@ struct WindowStillCapture {
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
         config.includeChildWindows = false
+        try requireAccess()
         let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
+        try requireAccess()
+        guard image.width == config.width, image.height == config.height,
+              processLaunchTimeMs(pid) == launched, publicCGWindowID(pid: pid, bounds: bounds) == number else {
+            throw failure("WINDOW_CHANGED", "Capture identity or frame changed during sampling.")
+        }
         guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]), png.count < 16_000_000 else {
             throw failure("NATIVE_ERROR", "Cannot encode bounded window PNG.")
         }

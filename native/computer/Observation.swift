@@ -934,16 +934,19 @@ func testObservationLimits() {
             throw failure("INVALID_INPUT", "Combined screenshots require a complete window read.")
         }
         // Separate public API samples, deliberately not advertised as atomic.
+        var published = false
+        defer { if !published { invalidate() } }
         let shot = try await screenshot(input)
         guard let selected = observedWindow, let bounds = observedBounds, let capturedWindowID = observedCGWindowID else {
             throw failure("WINDOW_CHANGED", "Captured window is unavailable.")
         }
         let observation = try await observe(input)
-        guard let current = observedWindow, CFEqual(current, selected), let now = observedBounds, sameRect(bounds, now) else {
-            invalidate()
+        guard let current = observedWindow, CFEqual(current, selected), let id = observedWindowID, observedBounds == bounds else {
             throw failure("WINDOW_CHANGED", "Window changed between screenshot and AX sampling.")
         }
+        try checkCaptureWindow(current, id: id, bounds: bounds, number: capturedWindowID)
         observedCGWindowID = capturedWindowID
+        published = true
         return ["screenshot": shot, "observation": observation]
     }
 }

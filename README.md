@@ -685,7 +685,7 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 
 例如 `shift 旧快照ID:e3..e8 -> e4..e9` 表示这六行的内容不变，旧 e5 现在是 e6。只合并身份、归属、展示内容及层级不变、按原顺序连续平移的已展示行，不跨折叠空洞，不按同名猜测身份。先从旧树取出所有移动和 shift 来源，统一清除来源及删除项，再按新索引填入平移行与显式行，最后统一使用新快照前缀。看不到基线或不能确定新编号时，先在同一范围用 `disableDiffing: true` 重新观察。未展示的折叠行、未确认发布或失败结果中的引用不能操作；批次失败时的观察仅供核对。
 
-窗口移动、缩放或关闭等变化返回 `WINDOW_CHANGED`，用原 `appId` 调用 `get_state` 即可刷新。进程退出或身份变化返回 `PROCESS_CHANGED`，需要重新绑定。原生协议为 `hanekawa-computer/22`。构建时会核对本文、宿主 schema 和 macOS helper 自检报告的协议版本。升级后需重新构建 helper 并重启。
+窗口移动、缩放或关闭等变化返回 `WINDOW_CHANGED`，用原 `appId` 调用 `get_state` 即可刷新。进程退出或身份变化返回 `PROCESS_CHANGED`，需要重新绑定。原生协议为 `hanekawa-computer/23`。构建时会核对本文、宿主 schema 和 macOS helper 自检报告的协议版本。升级后需重新构建 helper 并重启。
 
 `get_state` 另有 `scope: "application"`，读取该应用的菜单栏、聚焦的弹出界面及窗口；无需先选窗口，也可用于没有窗口的应用。`wait_for` 的元素条件也可指定该 scope。应用观察不提供窗口坐标，不能用于物理输入；需要点击坐标或按键时，先用默认 `scope: "window"` 选择窗口并重新观察。切换 scope 返回完整树。当前窗口内的系统文件面板可通过 `hostedBy=open_save_panel` 识别。安全字段先通过角色和子角色检查，已识别的安全字段不读取内容，也不展开其后代。Electron 空壳窗口在批准后按需唤醒。
 
@@ -766,7 +766,11 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 
 `screenshot` 通过会话附件存储传递真实 PNG，仅支持可接收图片的模型。截图窗口按进程和窗口几何信息与 AX 窗口严格匹配，无法唯一匹配时拒绝截图。结果包含 `boundsInPoints`、`imageSizeInPixels` 和 `coordinateSpace`。`click_at` 使用窗口内的点坐标：将模型看到的附件像素 x/y 分别乘以窗口点宽/附件宽、窗口点高/附件高；系统屏幕坐标可以为负，不能直接套用截图像素。
 
-也可用 `get_state` 的 `includeScreenshot: true` 一次取得窗口 AX 与截图，仅在需要图片时使用；不支持与应用 scope 或 `rootRef` 合用。返回一份当前可操作的 AX 快照，图片另带 `screenshot.revision / sampledAt / windowId / processId`，AX 自身携带 `revision / sampledAt`。`atomic: false` 明确表示它们是依次采样；采样间窗口身份或几何位置改变会拒绝结果。该契约已通过模拟回归，并在本机自有 AppKit 窗口完成真实 PNG 来源和像素到点换算点击核对；附件降采样、多显示器及移动窗口等场景仍未完成。
+画布、自绘控件或 AX 信息不足时，可按需用 `get_state` 加 `includeScreenshot: true`。只支持整窗，不能与 `rootRef` 合用。先取图（`screenshot.revision / sampledAt / windowId / processId`），再取 AX（`revision / sampledAt`），共用一份可操作的 `snapshotId`。`atomic: false` 表示两者不是同一瞬间；内容冲突应重新观察，不凭图片判断操作成功。没有正文 AX 也可以看图，但仍须有能核验身份和边界的 AX 窗口。
+
+- `visual.ax` 区分空样本（`empty`）、部分结果（`partial`）、未见可用控件（`no_controls`）、有控件（`controls`）及单独截图（`not_requested`）。只描述本次 AX 证据，不能断言画面上没有其他控件。优先用已公开的语义引用。
+- `visual.landmarks` 最多为 12 个已显示控件附上 `e编号: [x,y,宽,高]`，均为窗口左上角起算的点，不等于可点位置。普通 AX 行内的 `bounds` 是屏幕坐标。换算截图时用实际送达的 `attachedSizeInPixels`，不是原始 PNG 尺寸。例如 800×600 点的窗口收到 400×300 像素附件，图中 (125,75) 对应窗口 (250,150)，无需加减屏幕原点。截图仍可能包含私人内容。
+- 不自动补拍或切换到另一扇窗口。窄范围、子树、`find`、`read_content`、局部结果之后，若确需且获准看整窗，先单独读取窗口 `get_state`。窗口身份或几何不一致、附件失败、结果未确认都不授权坐标输入。合并结果超过原生单帧预算时返回 `OUTPUT_BUDGET`，改为在同一窗口单独取 AX 或截图，不重放先前操作。截图不包含附属面板，发现遮挡的表单面板时拒绝从截图点按；无法保证识别所有自绘或临时遮挡。合成测试覆盖缩放、负屏幕坐标和失效场景；未验证所有应用、实际多屏及窗口动态变化。
 
 工具结果中的 `diagnostics` 记录请求/会话/绑定/快照标识、排队和原生方法耗时、观察次数、输出字符数及图片字节数。`diagnostics.delivery` 记录最后一个收到原生回执的动作路径，取值为 `ax_semantic`、`bg_post_to_pid`、`bg_synthetic_focus`、`bg_chromium` 或 `fg_physical`。动作回执和错误结果各自保留投递状态。`helper_spawn` 只表示进程启动，不表示 AX 已就绪；`stability_wait / condition_wait` 包含内部采样，与原生方法耗时重叠，不能直接相加。附件导入另计时。诊断不另存 AX 全文、输入正文、图片或密钥，原有会话工具记录不变；目前没有真实模型任务级统计或性能收益结论。`press_key` 的字符键表示 US ANSI 物理键位，名称不区分大小写，大写须显式 `shift`；字符输出受当前键盘布局影响，Unicode 内容应使用 `type_text`。
 

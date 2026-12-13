@@ -13,6 +13,7 @@ import { expandedCapture, validCaptureBudget, pageLeaseSchema, textPageSchema, a
 import { trackLocalAction } from './localObservation.js'
 import { findElements } from './find.js'
 import { restrictedProjectionRoot } from './publicRows.js'
+import { captureFrame, captureImage, combinedCaptureSchema, visualContext } from './windowCapture.js'
 import { readContent } from './reading.js'
 import { isWebSubtree, renderObservation, renderPage, truncationDetails, type Row, type ObservationBaseline } from './observation.js'
 import { checkCondition, pollObservation, stableObservation, webState, sampleWebReadiness, type WebReadiness, type ObservationSample } from './wait.js'
@@ -61,6 +62,8 @@ interface Binding {
   closing?: Promise<void>
   needsTurnCleanup?: boolean
   inFlight: number
+  captureRestricted?: boolean
+  captureGeneration?: symbol
   previousScope?: ComputerObservationScope
   previous?: ObservationBaseline
 }
@@ -331,13 +334,15 @@ export class DesktopComputerHost implements ComputerHost {
       }
     }
   }
-  private async captureScreenshot(binding: Binding, method: 'screenshot' | 'observe_with_screenshot', windowId: string, controls: ExecutionControls): Promise<unknown> {
+  private async captureScreenshot(binding: Binding, method: 'screenshot' | 'observe_with_screenshot', windowId: string, windowNumber: number, controls: ExecutionControls): Promise<unknown> {
     // ScreenCaptureKit's one-shot capture can interrupt the live window stream.
     this.takingScreenshot = true
     this.changed()
     try {
       await this.previewTask
-      return await this.native(binding.client, method, { windowId }, controls)
+      assertObservationTime(controls)
+      this.assertObservationOwner(binding, binding.client)
+      return await this.native(binding.client, method, { windowId, windowNumber }, controls)
     } finally {
       this.takingScreenshot = false
       this.changed()
@@ -443,6 +448,20 @@ export class DesktopComputerHost implements ComputerHost {
           if ((response.envelope.error as ComputerError | undefined)?.code === 'USER_TAKEOVER') {
             if (turn.revision === revision && !signal.aborted) this.takeOver(request.sessionId)
           } else if (response.envelope.ok) controls.assertCurrent()
+          if ((response.image || response.stepImages?.length) && 'appId' in input) {
+            // Importing an attachment is asynchronous and outlives the native
+            // queue. Revocation during that interval must suppress the image.
+            const binding = this.bindings.get(input.appId)
+            // A failed batch or a scalar selection can end with no
+            // snapshot. Optional snapshot identity has an ABA hole here.
+            const generation = binding?.captureGeneration
+            const client = binding?.client
+            response.captureCurrent = () => {
+              if (!binding || !client || !generation || binding.captureGeneration !== generation || controls.remainingMs() <= 0) return false
+              try { controls.assertCurrent(); this.assertObservationOwner(binding, client); return true }
+              catch { return false }
+            }
+          }
           return response
         } catch (error) {
           // A late completion from an earlier turn must not revoke the next one.
@@ -523,7 +542,7 @@ export class DesktopComputerHost implements ComputerHost {
     const client = binding.client
     this.assertObservationOwner(binding, client)
     const snapshot = binding.snapshot
-    if (!snapshot || snapshot.id !== data.snapshotId || !snapshot.rows) return
+    if (!snapshot || snapshot.id !== data.snapshotId) return
 
     const overdue = () => {
       if (controls.remainingMs() > 0) return false
@@ -534,12 +553,18 @@ export class DesktopComputerHost implements ComputerHost {
       return true
     }
     if (overdue()) throw new ComputerError('ETIMEDOUT', 'AX publication deadline expired. Read fresh state.')
+    // Only a separate, explicitly requested full-window read can lift a
+    // capture fence. A wait, page, batch or action readback is not consent.
+    const authorizesCapture = request.input.operation === 'get_state' && !request.input.includeScreenshot &&
+      request.input.rootRef === undefined && (request.input.scope ?? 'window') === 'window' &&
+      snapshot.rows && snapshot.scope === 'window' && !snapshot.projection && !snapshot.subtree
     const commit = () => {
       // The snapshot object doubles as a generation token. A new read,
       // takeover, close or lock supersedes it, even if the appId is reused.
       if (controls.signal.aborted || binding.snapshot !== snapshot || this.bindings.get(binding.id) !== binding ||
           binding.client !== client || client.isBroken || !binding.approved || binding.pausedReason || this.unavailable.size || overdue()) return
       snapshot.published = true
+      if (authorizesCapture) binding.captureRestricted = false
       if (snapshot.canSeedDiff) binding.previous = { snapshotId: snapshot.id, revision: snapshot.revision, nodes: snapshot.nodes }
     }
     if (request.afterResultRecorded) request.afterResultRecorded(commit)
@@ -757,6 +782,7 @@ export class DesktopComputerHost implements ComputerHost {
     }
     const binding = this.bindings.get(input.appId)
     if (!binding?.approved || binding.sessionId !== sessionId || binding.lane !== lane) throw new ComputerError('SESSION_CLOSED', 'App binding is missing or belongs to another chat. Bind again.')
+    if (!batchStep) binding.captureGeneration = Symbol()
     const trackExecution = !batchStep && input.operation !== 'release'
     if (trackExecution) this.startExecuting(binding)
     try {
@@ -765,6 +791,7 @@ export class DesktopComputerHost implements ComputerHost {
         await this.drop(binding)
         return ok({ appId: binding.id, app: binding.app?.name, released: true })
       }
+      if (restrictsCapture(input)) binding.captureRestricted = true
       if (input.operation === 'find' || input.operation === 'read_content')
         return await this.projectObservation(binding, input, controls)
       if (input.operation === 'read_page') return await this.readPage(binding, input, controls)
@@ -776,7 +803,7 @@ export class DesktopComputerHost implements ComputerHost {
           throw new ComputerError('INVALID_INPUT', 'Narrow scopes support element conditions only.')
       }
       if (input.operation === 'get_state') {
-        if (input.includeScreenshot) return await this.observeWithScreenshot(binding, input, controls)
+        if (input.includeScreenshot) return await this.readCapture(binding, input, controls)
         return ok(await this.observe(binding, input, controls, !batchStep))
       }
       if (input.operation === 'wait_for') {
@@ -792,24 +819,11 @@ export class DesktopComputerHost implements ComputerHost {
         this.trace?.stage('condition_wait', performance.now() - start)
         return ok(this.publishPoll(binding, result, controls))
       }
-      if (input.operation === 'screenshot') {
-        binding.snapshot = undefined; binding.previous = undefined
-        const selected = await this.requireCaptureWindow(binding, input.windowId, controls)
-        const shot = screenshotSchema.parse(await this.captureScreenshot(binding, 'screenshot', selected, controls))
-        controls.assertCurrent()
-        this.checkPID(binding, shot.processId)
-        if (shot.windowId !== selected) throw new ComputerError('WINDOW_CHANGED', 'Captured window changed.')
-        this.checkRevision(binding, shot.revision)
-        const image = screenshotImage(shot)
-        const id = `s${randomUUID()}`
-        binding.snapshot = { id, revision: shot.revision, nodes: [], scope: 'window' }
-        return { envelope: { ok: true, data: { ...this.describe(binding), ...image.sample, snapshotId: id,
-          windowNumber: shot.windowNumber, coordinateSpace: 'window-local-points' } }, image }
-      }
+      if (input.operation === 'screenshot') return await this.readCapture(binding, input, controls)
       // Consume references on every attempt, even a stale/unsupported action.
       const snapshot = binding.snapshot
       binding.snapshot = undefined
-      if (!snapshot || (snapshot.rows && !snapshot.published)) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
+      if (!snapshot?.published) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
       if ('index' in input || 'keepSnapshot' in input) throw new ComputerError('INVALID_INPUT', 'Use a published ref, not native action parameters.')
       if ((snapshot.projection || snapshot.scope !== 'window') && computerWindowInputOperations.has(input.operation)) throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
       const { operation, appId: _, ...fields } = input
@@ -904,9 +918,13 @@ export class DesktopComputerHost implements ComputerHost {
       throw new ComputerError('STALE_SNAPSHOT', 'Batch window or snapshot expired.')
     const issue = computerBatchSnapshotIssue(input.steps, binding.snapshot?.id)
     if (issue) throw new ComputerError(issue.code, issue.message)
+    let restricted = binding.captureRestricted
     for (const step of input.steps) {
+      if (restrictsCapture(step)) restricted = true
+      if (step.operation === 'screenshot' || (step.operation === 'get_state' && step.includeScreenshot))
+        checkCaptureRequest(step, restricted)
       if ('index' in step || 'keepSnapshot' in step) throw new ComputerError('INVALID_INPUT', 'Use a published ref, not native action parameters.')
-      if (binding.snapshot?.rows && !binding.snapshot.published && !computerObservationOperations.has(step.operation))
+      if (binding.snapshot && !binding.snapshot.published && !computerObservationOperations.has(step.operation))
         throw new ComputerError('STALE_SNAPSHOT', 'Read a published snapshot before acting.')
       if (binding.snapshot && (binding.snapshot.projection || binding.snapshot.scope !== 'window') && computerWindowInputOperations.has(step.operation))
         throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
@@ -926,7 +944,7 @@ export class DesktopComputerHost implements ComputerHost {
     let last: ComputerResponse = ok({})
     // An error may refresh only the original live window. Never use an
     // absent snapshot or a pending scoped read to authorize a broader one.
-    const recoveryWindowId = binding.snapshot?.scope === 'window' && !binding.snapshot.projection && !isNarrowScope(binding.previousScope) &&
+    const recoveryWindowId = !binding.captureRestricted && binding.snapshot?.published && binding.snapshot.scope === 'window' && !binding.snapshot.projection && !isNarrowScope(binding.previousScope) &&
       !input.steps.some(step => 'scope' in step && step.scope !== undefined && step.scope !== 'window')
       ? binding.windowId : undefined
     for (const [index, step] of input.steps.entries()) {
@@ -946,7 +964,8 @@ export class DesktopComputerHost implements ComputerHost {
         const e = cause instanceof ComputerError ? cause : new ComputerError('DRIVER_LOST', message(cause), 'unknown')
         const delivery = delivered ? 'delivered_unverified' : e.delivery
         let live: Record<string, unknown> | undefined
-        if (recoveryWindowId && recoveryWindowId === binding.windowId && e.code !== 'WINDOW_CHANGED' &&
+        if (step.operation !== 'screenshot' && !(step.operation === 'get_state' && step.includeScreenshot) &&
+            recoveryWindowId && recoveryWindowId === binding.windowId && e.code !== 'WINDOW_CHANGED' &&
             e.code !== 'USER_TAKEOVER' && !signal.aborted && controls.remainingMs() > 0 && this.bindings.has(binding.id) && !binding.client.isBroken) {
           try {
             const refreshed = await this.observe(binding, { windowId: recoveryWindowId, disableDiffing: true }, controls)
@@ -974,22 +993,42 @@ export class DesktopComputerHost implements ComputerHost {
     return { ...last, stepImages, envelope: { ok: true, data: { ...last.envelope.data as object, batch: { totalSteps: steps.length, completedSteps: steps.length,
       steps, delivery: delivered ? 'delivered_unverified' : 'not_delivered', verified: false } } } }
   }
-  private async observeWithScreenshot(binding: Binding, input: Extract<ComputerOperation, { operation: 'get_state' }>, controls: ExecutionControls): Promise<ComputerResponse> {
+  private async readCapture(binding: Binding, input: CaptureRequest, controls: ExecutionControls): Promise<ComputerResponse> {
     binding.snapshot = undefined; binding.previous = undefined
-    if ((input.scope ?? 'window') !== 'window' || input.rootRef !== undefined) throw new ComputerError('INVALID_INPUT', 'Combined screenshots require a complete window read.')
-    const selected = await this.requireCaptureWindow(binding, input.windowId, controls)
-    const raw = z.object({ screenshot: screenshotSchema, observation: observationSchema }).strict().parse(
-      await this.captureScreenshot(binding, 'observe_with_screenshot', selected, controls))
-    const { screenshot: shot, observation: observation } = raw
-    if (!validCaptureBudget(observation, false)) throw new ComputerError('DRIVER_LOST', 'Unexpected expanded AX screenshot. Bind again.')
-    this.checkPID(binding, shot.processId); this.checkPID(binding, observation.processId)
-    if (shot.windowId !== selected || observation.windowId !== selected || observation.scope !== 'window'
-      || !observation.bounds || !sameBounds(shot.bounds, observation.bounds)) throw new ComputerError('WINDOW_CHANGED', 'Window changed between screenshot and AX sampling.')
-    this.checkRevision(binding, shot.revision); this.checkRevision(binding, observation.revision)
-    const image = screenshotImage(shot)
+    checkCaptureRequest(input, binding.captureRestricted)
+    const client = binding.client
+    const selected = input.windowId ?? binding.windowId
+    if (!selected) throw new ComputerError('WINDOW_CHANGED', 'No window is selected. Choose a live windowId before capturing.')
+    if (await this.selectWindow(binding, selected, controls) !== selected)
+      throw new ComputerError('WINDOW_CHANGED', 'The requested window is no longer available. Use get_state to choose a live windowId before capturing.')
+    const frame = captureFrame(binding.app!.windows, selected)
+    const number = binding.windowNumber
+    if (!number) throw new ComputerError('WINDOW_CHANGED', 'Cannot verify the capture window number. Bind the intended window again.')
+    const combined = input.operation === 'get_state'
+    const raw = await this.captureScreenshot(binding, combined ? 'observe_with_screenshot' : 'screenshot', selected, number, controls)
+    assertObservationTime(controls)
+    this.assertObservationOwner(binding, client)
+    const { screenshot: shot, observation } = combined ? combinedCaptureSchema.parse(raw)
+      : { screenshot: screenshotSchema.parse(raw), observation: undefined }
+    this.checkPID(binding, shot.processId)
+    if (observation) {
+      this.checkPID(binding, observation.processId)
+      if (!validCaptureBudget(observation, false)) throw new ComputerError('DRIVER_LOST', 'Unexpected expanded AX screenshot. Bind again.')
+    }
+    const image = captureImage(shot, selected, number, frame, observation)
+    this.checkRevision(binding, shot.revision)
+    assertObservationTime(controls)
+    if (!observation) {
+      const id = 's' + randomUUID()
+      binding.snapshot = { id, revision: shot.revision, nodes: [], scope: 'window' }
+      return { envelope: { ok: true, data: { ...this.describe(binding), ...image.sample, snapshotId: id,
+        windowNumber: number, coordinateSpace: 'window-local-points', visual: { ax: 'not_requested' } } }, image }
+    }
+    this.checkRevision(binding, observation.revision)
     this.updateWindows(binding, observation.windows)
-    return { envelope: { ok: true, data: { ...this.publish(binding, observation, controls, true),
-      screenshot: { revision: shot.revision, sampledAt: shot.sampledAt, windowId: shot.windowId, processId: shot.processId, windowNumber: shot.windowNumber },
+    const data = this.publish(binding, observation, controls, 'withImage')
+    return { envelope: { ok: true, data: { ...data,
+      screenshot: { revision: shot.revision, sampledAt: shot.sampledAt, windowId: selected, processId: shot.processId, windowNumber: number },
       atomic: false, imageSizeInPixels: image.sample.imageSizeInPixels } }, image }
   }
   private isAppApproved(sessionId: string, lane: string, bundleId: string): boolean {
@@ -1233,13 +1272,6 @@ export class DesktopComputerHost implements ComputerHost {
     if (next !== binding.windowId) await this.setTargetWindow(binding, next, controls)
     if (!next) binding.previous = undefined
     return next
-  }
-  private async requireCaptureWindow(binding: Binding, explicit: string | undefined, controls: ExecutionControls): Promise<string> {
-    const requested = explicit ?? binding.windowId
-    const selected = await this.selectWindow(binding, explicit, controls)
-    if (selected) return selected
-    const reason = requested ? 'The requested window is no longer available.' : 'No window is selected.'
-    throw new ComputerError('WINDOW_CHANGED', reason + ' Use get_state to choose a live windowId before capturing.')
   }
   private async setTargetWindow(binding: Binding, windowId: string | undefined, call: NativeCall): Promise<void> {
     if (binding.windowId !== windowId && binding.previewWanted) {
@@ -1545,6 +1577,7 @@ export class DesktopComputerHost implements ComputerHost {
         // catalogue. Only the recorded row gains a fresh semantic ref.
         binding.previous = undefined
         binding.previousScope = data.scope
+        binding.captureRestricted = true
         binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope,
           projection: 'local', localSource: data, rows: { visible: new Set([result.index]) } }
         return { appId: binding.id, app: binding.app?.name, scope: data.scope, sampledAt: data.sampledAt, windowId: data.windowId,
@@ -1560,7 +1593,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (binding.snapshot && (wait.status === 'timed_out' || wait.status === 'unsupported')) binding.snapshot.localSource = undefined
     return { ...published, wait }
   }
-  private publish(binding: Binding, data: ScopedObservation | undefined, controls: ExecutionControls, full = false, subtree = false, readiness?: WebReadiness): Record<string, unknown> {
+  private publish(binding: Binding, data: ScopedObservation | undefined, controls: ExecutionControls, full: boolean | 'withImage' = false, subtree = false, readiness?: WebReadiness): Record<string, unknown> {
     assertObservationTime(controls)
     this.assertObservationOwner(binding, binding.client)
     if (!data) return { ...this.describe(binding), complete: false, text: 'Choose a windowId from windows and call get_state. Use application scope only for app menus or popups.' }
@@ -1590,6 +1623,7 @@ export class DesktopComputerHost implements ComputerHost {
     const truncated = data.truncated || rendered.truncated || rendered.fieldTruncated
     const complete = !pending && !truncated
     const details = truncationDetails(data, rendered, pending)
+    const visual = full === 'withImage' ? visualContext(data, rendered.visibleIndices, complete) : undefined
     let page: PageState | undefined
     if (rendered.omittedRows?.length) {
       const layout = new Map(data.scope === 'application'
@@ -1613,7 +1647,7 @@ export class DesktopComputerHost implements ComputerHost {
     binding.previous = undefined
     return { ...header, snapshotId: id, baseRevision: rendered.baseRevision, mode: rendered.mode,
       ...(data.scope === 'window' ? { boundsInPoints: data.bounds, coordinateSpace: 'window-local-points' } : {}),
-      complete, truncated,
+      complete, truncated, ...(visual ? { visual } : {}),
       ...details, ...(page ? { nextCursor: page.cursor, omittedRows: page.omitted.length } : {}),
       text: rendered.text }
   }
@@ -1687,12 +1721,22 @@ function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
 function sameBounds(a: { x: number; y: number; width: number; height: number }, b: typeof a): boolean {
   return ['x', 'y', 'width', 'height'].every(key => Math.abs(a[key as keyof typeof a] - b[key as keyof typeof b]) < 1)
 }
-function screenshotImage(shot: z.infer<typeof screenshotSchema>): NonNullable<ComputerResponse['image']> {
-  const bytes = Buffer.from(shot.png, 'base64')
-  if (bytes.length < 24 || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) || bytes.readUInt32BE(16) !== shot.width || bytes.readUInt32BE(20) !== shot.height)
-    throw new ComputerError('DRIVER_LOST', 'Invalid native PNG.', 'unknown')
-  return { bytes, name: 'computer-window.png', sample: {
-    windowId: shot.windowId, revision: shot.revision, sampledAt: shot.sampledAt,
-    boundsInPoints: shot.bounds, imageSizeInPixels: { width: shot.width, height: shot.height },
-  } }
+type CaptureRequest = Extract<ComputerOperation, { operation: 'get_state' | 'screenshot' }>
+
+function restrictsCapture(input: ComputerOperation) {
+  return input.operation === 'find' || input.operation === 'read_content' ||
+    (input.operation === 'get_state' && input.rootRef !== undefined) ||
+    ((input.operation === 'get_state' || input.operation === 'wait_for') && isNarrowScope(input.scope))
+}
+
+function checkCaptureRequest(input: CaptureRequest, restricted?: boolean) {
+  const keys = ['operation', 'appId', 'windowId']
+  if (input.operation === 'get_state') {
+    if (input.includeScreenshot !== true || (input.scope !== undefined && input.scope !== 'window') || input.rootRef !== undefined)
+      throw new ComputerError('INVALID_INPUT', 'Combined screenshots require a complete window read.')
+    keys.push('scope', 'disableDiffing', 'includeScreenshot')
+  }
+  if (Object.keys(input).some(key => !keys.includes(key)))
+    throw new ComputerError('INVALID_INPUT', 'Unexpected screenshot option.')
+  if (restricted) throw new ComputerError('UNSUPPORTED', 'This scope cannot authorize a screenshot. Read a full window with get_state in a separate call first.')
 }

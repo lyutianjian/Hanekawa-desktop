@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/22"
+let protocolVersion = "hanekawa-computer/23"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -499,6 +499,9 @@ func requireAX() throws {
             guard let old = observedWindow, let priorBounds = observedBounds, let id = observedWindowID else { throw failure("STALE_SNAPSHOT", "Read a window snapshot before acting.") }
             let live = try window(id)
             guard CFEqual(live, old), let liveBounds = rect(live), sameRect(priorBounds, liveBounds) else { throw failure("WINDOW_CHANGED", "Window moved, resized or changed. Observe again.") }
+            if let number = observedCGWindowID {
+                try checkCaptureWindow(live, id: id, bounds: priorBounds, number: number)
+            }
             current = live; bounds = liveBounds
         }
         var element: AXUIElement?
@@ -629,6 +632,14 @@ func requireAX() throws {
         let from = CGPoint(x: bounds.minX + x, y: bounds.minY + y)
         let to = CGPoint(x: bounds.minX + endX, y: bounds.minY + endY)
         guard bounds.contains(from), bounds.contains(to) else { throw failure("INVALID_INPUT", "Drag points are outside the window.") }
+        if let number = observedCGWindowID {
+            let pid = try app().processIdentifier
+            let root = AXUIElementCreateApplication(pid)
+            for point in [from, to] {
+                _ = try resolvePointerTarget(appRoot: root, appPid: pid, axWindow: window, baseWindowID: number,
+                    baseBounds: bounds, screenPoint: point, captured: true)
+            }
+        }
         electronDragMonitor = TakeoverMonitor(pid: try app().processIdentifier, onTakeover: { [weak self] in
             MainActor.assumeIsolated {
                 self?.virtualCursor.hide()
@@ -850,9 +861,15 @@ func requireAX() throws {
                 guard let b = rect(element), bounds.intersects(b) else { throw failure("WINDOW_CHANGED", "Scroll target has no visible bounds.") }
                 point = CGPoint(x: b.intersection(bounds).midX, y: b.intersection(bounds).midY)
             }
-            let pointerTarget: DirectedWindowTarget? = (pointer && route != .foreground)
-                ? targetWindowID.map { resolvePointerTarget(appRoot: appRoot, appPid: target.processIdentifier, axWindow: window, baseWindowID: $0, baseBounds: bounds, screenPoint: point) }
-                : nil
+            var pointerTarget: DirectedWindowTarget?
+            if pointer, let number = targetWindowID, route != .foreground || observedCGWindowID != nil {
+                func resolve(_ location: CGPoint) throws -> DirectedWindowTarget {
+                    try resolvePointerTarget(appRoot: appRoot, appPid: target.processIdentifier, axWindow: window,
+                        baseWindowID: number, baseBounds: bounds, screenPoint: location, captured: observedCGWindowID != nil)
+                }
+                pointerTarget = try resolve(point)
+                if observedCGWindowID != nil, method == "drag" { _ = try resolve(destination) }
+            }
             if route == .backgroundSyntheticFocus, let targetWindowID {
                 try monitor.check()
                 _ = try app()
@@ -898,6 +915,12 @@ func requireAX() throws {
                 // Check every key, pointer pair and hold checkpoint on both routes.
                 try monitor.check()
                 _ = try app()
+                if pointer, let number = observedCGWindowID {
+                    guard let frame = cgWindowFrame(of: number, ownedBy: target.processIdentifier),
+                          sameRect(frame, bounds), rect(window) == bounds else {
+                        throw failure("WINDOW_CHANGED", "Capture window moved or disappeared during input.", "unknown")
+                    }
+                }
                 // A top-level rename field resizes as text arrives. Keyboard
                 // delivery follows its exact focus/identity, never coordinates.
                 if route == .foreground {
@@ -1045,33 +1068,50 @@ func requireAX() throws {
         performed = true
         return ["performed": true, "observeRequired": true, "delivery": delivery.rawValue]
     }
+    // AX identity, CG identity and geometry must all survive both samples
+    // and the next input. A different window can reuse the same rectangle.
+    func checkCaptureWindow(_ selected: AXUIElement, id: String, bounds: CGRect, number: CGWindowID) throws {
+        let pid = try app().processIdentifier
+        try WindowStillCapture.requireAccess()
+        guard id == selectedWindowId, rect(selected) == bounds,
+              stringAttribute(selected, kAXRoleAttribute) == kAXWindowRole,
+              (attribute(selected, kAXMinimizedAttribute) as? Bool) != true,
+              publicCGWindowID(pid: pid, bounds: bounds) == number else {
+            throw failure("WINDOW_CHANGED", "Cannot verify the selected window and its capture frame.")
+        }
+        if let axNumber = spiWindowID(selected) {
+            guard axNumber == number else { throw failure("WINDOW_CHANGED", "The AX window number changed.") }
+        } else {
+            // Geometry alone is insufficient if another AX window could
+            // map onto the same public capture surface.
+            for (other, element) in windows where other != id {
+                guard let frame = rect(element), !sameRect(frame, bounds) else {
+                    throw failure("WINDOW_CHANGED", "Ambiguous AX capture window.")
+                }
+            }
+        }
+    }
+
     func screenshot(_ input: [String: Any]) async throws -> [String: Any] {
         invalidate()
         guard #available(macOS 14.4, *) else { throw failure("UNSUPPORTED", "Window screenshots require macOS 14.4 or newer. AX remains available.") }
-        guard CGPreflightScreenCaptureAccess() else { throw failure("PERMISSION_REQUIRED", "Grant Screen Recording to Hanekawa in System Settings > Privacy & Security > Screen Recording.") }
-        guard let id = input["windowId"] as? String else { throw failure("INVALID_INPUT", "windowId is required.") }
+        try WindowStillCapture.requireAccess()
+        guard let id = input["windowId"] as? String,
+              let number = integer(input["windowNumber"]).flatMap(CGWindowID.init(exactly:)), number != 0 else {
+            throw failure("WINDOW_CHANGED", "A pinned capture window is required.")
+        }
         let selected = try window(id)
         guard let bounds = rect(selected) else { throw failure("WINDOW_CHANGED", "Window bounds unavailable.") }
         let pid = try app().processIdentifier
-        let shot = try await WindowStillCapture.capture(pid: pid, bounds: bounds)
+        try checkCaptureWindow(selected, id: id, bounds: bounds, number: number)
+        let shot = try await WindowStillCapture.capture(pid: pid, bounds: bounds, number: number)
         guard try app().processIdentifier == pid else { throw failure("PROCESS_CHANGED", "Application process changed during capture.") }
-        guard let current = rect(try window(id)), sameRect(bounds, current) else { throw failure("WINDOW_CHANGED", "Window changed during capture.") }
+        guard shot.windowNumber == number, CFEqual(try window(id), selected) else { throw failure("WINDOW_CHANGED", "Window changed during capture.") }
+        try checkCaptureWindow(selected, id: id, bounds: bounds, number: number)
         revision += 1; observedScope = "window"; observedWindow = selected; observedBounds = bounds; observedWindowID = id; observedCGWindowID = shot.windowNumber
         return ["revision": revision, "processId": pid, "windowId": id, "bounds": jsonRect(bounds), "sampledAt": shot.sampledAt, "windowNumber": shot.windowNumber,
             "width": shot.width, "height": shot.height, "png": shot.png]
     }
-}
-
-private let stdoutLock = NSLock()
-
-@discardableResult func writeJSONLine(_ body: [String: Any]) -> Bool {
-    guard let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]), data.count < 24 * 1024 * 1024,
-          let text = String(data: data, encoding: .utf8) else { return false }
-    stdoutLock.lock()
-    defer { stdoutLock.unlock() }
-    print(text)
-    fflush(stdout)
-    return true
 }
 
 #if !COMPUTER_FIXTURE
@@ -1222,6 +1262,8 @@ struct Main {
             if !error.candidates.isEmpty { detail["candidates"] = error.candidates.map { $0.listed() } }
             response["error"] = detail
         } catch { response["error"] = ["code": "NATIVE_ERROR", "message": "macOS operation failed: \(String(describing: error).prefix(500))", "delivery": "unknown"] }
-        return writeJSONLine(response)
+        return writeReply(response, id: id, method: method) {
+            if method != "set_preview" && method != "preview_activity" { session.invalidate() }
+        }
     }
 }
