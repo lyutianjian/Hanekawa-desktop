@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/20"
+let protocolVersion = "hanekawa-computer/21"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -117,6 +117,7 @@ func requireAX() throws {
     var nextWindow = 1
     var revision = 0
     var elements: [AXUIElement] = []
+    var ancestryLengths: [Int] = []
     var retainedForBatch = false
     var readableText: [Int: (fields: Set<String>, ancestors: [String])] = [:]
     var staticFingerprints: [[String]] = []
@@ -169,6 +170,7 @@ func requireAX() throws {
         panelSheets.removeAll()
         staticFingerprints.removeAll()
         elements.removeAll()
+        ancestryLengths.removeAll()
         fingerprints.removeAll()
         elementWindows.removeAll()
         elementBounds.removeAll()

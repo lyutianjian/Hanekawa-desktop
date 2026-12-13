@@ -114,10 +114,10 @@ struct ScopeProbe {
 
     private typealias Path = [(handle: AXUIElement, role: String)]
 
-    private func path(_ handle: AXUIElement) -> Path? {
+    private func path(_ handle: AXUIElement, limit: Int = 40) -> Path? {
         var chain: Path = []
         var cursor = handle
-        for _ in 0..<40 {
+        for _ in 0..<limit {
             guard let info = node(cursor) else { break }
             if let child = chain.last {
                 // Detached AX objects can keep their old parent. Verify the
@@ -143,7 +143,9 @@ struct ScopeProbe {
     // Re-check before a subtree read, action or text continuation, not just
     // at observation time. A detached object with a matching label is stale.
     func contains(_ handle: AXUIElement, in prior: ScopedRoots, expected: [AXUIElement]? = nil, revalidate: Bool = true) -> Bool {
-        guard let chain = path(handle), let index = chain.firstIndex(where: { prior.paths[$0.handle] != nil }) else { return false }
+        // Discovery keeps its original bounds. Only validation of a child
+        // beneath an already verified root can need the longer path.
+        guard let chain = path(handle, limit: ObservationPath.windowLimit), let index = chain.firstIndex(where: { prior.paths[$0.handle] != nil }) else { return false }
         let root = chain[index]
         let handles = chain.map(\.handle)
         guard prior.paths[root.handle] == Array(handles[index...]),
@@ -425,4 +427,30 @@ func testObservationScopes() {
     precondition(probe.resolve(.selection).roots.isEmpty)
     fields[table]?["AXSelectedRows"] = [] as CFArray
     precondition(probe.resolve(.selection).issue == "no_selection")
+
+    // Count the target, window AND application for both scope validation
+    // and action preflight. Keep the original focused-root discovery cap.
+    put(window, app, "AXWindow", [left])
+    fields[app]?["AXFocusedUIElement"] = button
+    fields[app]?["AXRole"] = "AXApplication" as CFString
+    for length in [63, 64, 65] {
+        let chain = (0..<(length - 4)).map { AXUIElementCreateApplication(pid_t(100 + $0)) }
+        put(left, window, "AXWebArea", [chain[0]])
+        for (i, handle) in chain.enumerated() {
+            put(handle, i == 0 ? left : chain[i - 1], "AXGroup", [i + 1 == chain.count ? button : chain[i + 1]])
+        }
+        put(button, chain.last!, "AXButton")
+        let deep = probe.resolve(.web)
+        precondition(probe.contains(button, in: deep) == (length <= 64))
+        precondition(ObservationPath.checkedLength(button, read: probe.read) == (length <= 64 ? length : nil))
+        precondition(probe.resolve(.focused).issue == "unavailable")
+        fields[chain[2]]?["AXChildren"] = [] as CFArray
+        precondition(!probe.contains(button, in: deep))
+        fields[chain[2]]?["AXChildren"] = [chain[3]] as CFArray
+        fields[chain[2]]?["AXSubrole"] = kAXSecureTextFieldSubrole as CFString
+        precondition(!probe.contains(button, in: deep) && ObservationPath.checkedLength(button, read: probe.read) == nil)
+        fields[chain[2]]?["AXSubrole"] = nil
+        fields[chain[2]]?["AXParent"] = chain[3]
+        precondition(!probe.contains(button, in: deep) && ObservationPath.checkedLength(button, read: probe.read) == nil)
+    }
 }

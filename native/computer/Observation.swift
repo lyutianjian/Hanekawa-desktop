@@ -64,16 +64,31 @@ func secure(_ element: AXUIElement) -> Bool {
     return rolePrivacy(pair) != .ordinary
 }
 
-func hasSecureAncestor(_ element: AXUIElement) -> Bool {
-    var current = element
-    for _ in 0..<40 {
-        if secure(current) { return true }
-        guard let parent = attribute(current, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
-        let next = unsafeBitCast(parent, to: AXUIElement.self)
-        if CFEqual(next, current) { return true }
-        current = next
+// Count handles, including the requested element and the application.
+// A window-relative path must reserve the last handle for the application.
+// Re-rooting changes displayed depth, never this absolute safety boundary.
+enum ObservationPath {
+    static let limit = 64
+    static let windowLimit = limit - 1
+    private static let metadata = (roleNames + [kAXParentAttribute]) as CFArray
+
+    static func checkedLength(_ element: AXUIElement, deadline: TimeInterval = .infinity,
+                              read: (AXUIElement, CFArray) throws -> [CFTypeRef] = readAttributes) -> Int? {
+        var current = element
+        var visited = Set<AXUIElement>()
+        for length in 1...limit {
+            guard visited.insert(current).inserted, ProcessInfo.processInfo.systemUptime < deadline,
+                  let values = try? read(current, metadata), values.count == 3, rolePrivacy(values) == .ordinary else { return nil }
+            if absentAXAttribute(values[2]) { return length }
+            guard CFGetTypeID(values[2]) == AXUIElementGetTypeID() else { return nil }
+            current = unsafeBitCast(values[2], to: AXUIElement.self)
+        }
+        return nil
     }
-    return true
+}
+
+func hasSecureAncestor(_ element: AXUIElement) -> Bool {
+    ObservationPath.checkedLength(element) == nil
 }
 
 private let coreNames = roleNames + [kAXIdentifierAttribute, "AXDOMIdentifier",
@@ -244,7 +259,7 @@ func panelService(_ pid: pid_t) -> Bool {
 
 func isAttached(_ element: AXUIElement, to ancestor: AXUIElement) -> Bool {
     var current = element
-    for _ in 0..<40 {
+    for _ in 0..<ObservationPath.limit {
         if CFEqual(current, ancestor) { return true }
         guard let parent = attribute(current, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
         current = unsafeBitCast(parent, to: AXUIElement.self)
@@ -353,13 +368,54 @@ enum ObservationLimit: String, CaseIterable {
     case node = "node_limit", depth = "depth_limit", time = "time_limit"
     case unknown = "native_unknown", unsafeRead = "unsafe_read"
     case rows = "row_limit", virtualized
+    case payload = "payload_limit"
+}
 
-    // Test only when about to visit another node. Hitting the exact
-    // boundary on the final leaf is not evidence that anything is missing.
-    static func stop(depth: Int, count: Int, expired: Bool) -> Self? {
-        if count >= 1500 { return .node }
-        if expired { return .time }
-        if depth > 36 { return .depth }
+// Local to a single walk. No per-app history, hidden follow-up request or
+// change to the scope resolver. The host opts in only for fresh AX reads
+// with room in its own deadline, never for polling or combined images.
+private struct CollectionBudget {
+    let deadline: TimeInterval
+    private let expandUntil: TimeInterval
+    private let ceiling: Int
+    private var nodeLimit = 1500
+    private var depthLimit = 36
+    private var reservedBytes = 0
+    private var busy = false
+    var expanded: Bool { nodeLimit > 1500 || depthLimit > 36 }
+
+    init(adaptive: Bool, targeted: Bool, start: TimeInterval, deadline: TimeInterval) {
+        self.deadline = deadline
+        // Leave 40% of the same budget for at most 40% more nodes,
+        // variable provider latency and scope validation.
+        expandUntil = adaptive ? start + (deadline - start) * 0.6 : -.infinity
+        ceiling = targeted ? 2100 : 1800
+    }
+
+    mutating func record(label: String, value: String, actions: [String], busy: Bool) {
+        // Reserve keys, numbers, geometry, bounded hints, role, clipping
+        // markers, etc. Charge variable strings at worst-case JSON escaping
+        // without serializing twice. Leave room under 24 MiB for the last
+        // node (<21 KiB), windows, envelope and adjacent pipe reads.
+        let units = actions.reduce(label.utf16.count + value.utf16.count) { $0 + $1.utf16.count }
+        reservedBytes += 4096 + units * 6
+        self.busy = self.busy || busy
+    }
+
+    // Called only on a genuinely new edge: an exact final leaf (including
+    // a duplicate root or an AX cycle after it) is not truncation evidence.
+    mutating func stop(depth: Int, count: Int, length: Int, now: TimeInterval, clean: Bool) -> ObservationLimit? {
+        if now >= deadline { return .time }
+        if length > ObservationPath.limit { return .unsafeRead }
+        if reservedBytes >= 21 * 1024 * 1024 { return .payload }
+        if count >= nodeLimit || depth > depthLimit {
+            if clean && !busy && now < expandUntil {
+                if count >= nodeLimit { nodeLimit = ceiling }
+                if depth > depthLimit { depthLimit = 48 }
+            }
+            if count >= nodeLimit { return .node }
+            if depth > depthLimit { return .depth }
+        }
         return nil
     }
 }
@@ -397,11 +453,59 @@ private struct ListSample<T: Hashable> {
     }
 }
 
+private func testCollectionBudget() {
+    // Synthetic pressures in provider order, with a deterministic clock.
+    // Exercise the production policy without contacting an AX application.
+    func sample(_ requested: Int, depth: (Int) -> Int = { _ in 1 }, adaptive: Bool = true,
+                targeted: Bool = false, seconds: Double = 0.0005, partialAt: Int? = nil,
+                busyAt: Int? = nil, heavy: Bool = false) -> (Int, ObservationLimit?, Bool) {
+        var budget = CollectionBudget(adaptive: adaptive, targeted: targeted, start: 0, deadline: 3)
+        let names = heavy ? Array(repeating: String(repeating: "x", count: 50), count: 32) : []
+        for i in 0..<requested {
+            let level = i == 0 ? 0 : depth(i)
+            if let reason = budget.stop(depth: level, count: i, length: 2 + level, now: Double(i) * seconds,
+                                        clean: i < (partialAt ?? Int.max)) {
+                return (i, reason, budget.expanded)
+            }
+            budget.record(label: "row", value: "", actions: names, busy: i == busyAt)
+        }
+        return (requested, nil, budget.expanded)
+    }
+    // No extra work on a dialog, a final leaf at a boundary, or a poll.
+    precondition(sample(12) == (12, nil, false))
+    precondition(sample(1500) == (1500, nil, false))
+    precondition(sample(1501, adaptive: false) == (1500, .node, false))
+    precondition(sample(37, depth: { $0 }) == (37, nil, false))
+    precondition(sample(38, depth: { $0 }, adaptive: false) == (37, .depth, false))
+    // Wide editor, explicit Finder subtree and deep nested controls.
+    precondition(sample(1800) == (1800, nil, true))
+    precondition(sample(1801) == (1800, .node, true))
+    precondition(sample(2100, targeted: true) == (2100, nil, true))
+    precondition(sample(2101, targeted: true) == (2100, .node, true))
+    precondition(sample(49, depth: { $0 }) == (49, nil, true))
+    precondition(sample(50, depth: { $0 }) == (49, .depth, true))
+    precondition(sample(1600, depth: { min(40, $0) }, partialAt: 50) == (1500, .node, true))
+    precondition(sample(1600, partialAt: 1499) == (1500, .node, false))
+    precondition(sample(1600, busyAt: 45) == (1500, .node, false))
+    precondition(sample(1600, seconds: 0.0015) == (1500, .node, false))
+    precondition(sample(1600, seconds: 0.002) == (1500, .time, false))
+    precondition(sample(1800, heavy: true) == (1606, .payload, true))
+    // A deep rootRef resets only the displayed depth. Another re-root
+    // cannot authorize the 65th handle at local depth one.
+    for rootLength in [48, 63, 64] {
+        var nested = CollectionBudget(adaptive: true, targeted: true, start: 0, deadline: 3)
+        for depth in 0...(65 - rootLength) {
+            let reason = nested.stop(depth: depth, count: depth, length: rootLength + depth, now: 0.1, clean: true)
+            precondition(reason == (rootLength + depth <= 64 ? nil : .unsafeRead))
+        }
+    }
+    var delayed = CollectionBudget(adaptive: true, targeted: true, start: 5, deadline: 6.5)
+    precondition(delayed.stop(depth: 1, count: 1500, length: 3, now: 5.5, clean: true) == nil)
+    precondition(delayed.stop(depth: 1, count: 1501, length: 3, now: 6.5, clean: true) == .time)
+}
+
 func testObservationLimits() {
-    precondition(ObservationLimit.stop(depth: 36, count: 1499, expired: false) == nil)
-    precondition(ObservationLimit.stop(depth: 37, count: 42, expired: false) == .depth)
-    precondition(ObservationLimit.stop(depth: 1, count: 1500, expired: false) == .node)
-    precondition(ObservationLimit.stop(depth: 0, count: 0, expired: true) == .time)
+    testCollectionBudget()
     func sample(_ count: Int?, aria: Int? = nil, children: [Int] = [1, 2], rows: [Int]? = [1, 2],
                 visible: [Int]? = [1, 2], observed: [Int]? = nil, directRows: Int = 2, busy: Bool = false) -> ListCoverage {
         ListSample(count: count, ariaCount: aria, rows: rows, visible: visible)
@@ -470,8 +574,14 @@ func testObservationLimits() {
             guard let resample, (1...1500).contains(resample), input["rootIndex"] == nil,
                   ["window", "web"].contains(input["scope"] as? String ?? "") else { throw failure("INVALID_INPUT", "Invalid AX resample budget.") }
         }
-        let resampleDeadline = resample.map { ProcessInfo.processInfo.systemUptime + Double($0) / 1000 }
-        let priorSheets = panelSheets
+        let adaptive = input["adaptive"] != nil
+        if adaptive {
+            guard let flag = input["adaptive"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue
+            else { throw failure("INVALID_INPUT", "Invalid AX budget option.") }
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        let resampleDeadline = resample.map { start + Double($0) / 1000 }
+        let priorSheets = panelSheets, priorLengths = ancestryLengths
         let priorElements = elements; let priorFingerprints = fingerprints
         let priorRoots = scopedRoots, priorPaths = scopedPaths
         let priorWindow = observedWindow; let priorScope = observedScope
@@ -505,6 +615,9 @@ func testObservationLimits() {
         let probe = narrow == nil ? nil : selected.map { ScopeProbe.live(pid: pid, window: $0, deadline: end) }
         // Leave a small part of this same budget for final scope validation.
         let deadline = probe == nil ? end : end - 0.1
+        var budget = CollectionBudget(adaptive: adaptive, targeted: narrow != nil || rootIndex != nil,
+                                      start: start, deadline: deadline)
+        var rootLength = selected == nil ? 1 : 2
         if let index = rootIndex {
             if let probe {
                 guard let priorRoots, priorRoots.scope == narrow, priorElements.indices.contains(index),
@@ -514,7 +627,8 @@ func testObservationLimits() {
             }
             guard oldRevision == revision, priorScope == scope, priorElements.indices.contains(index),
                   (scope == "application" || (priorWindow != nil && selected != nil && CFEqual(priorWindow!, selected!))),
-                  !hasSecureAncestor(priorElements[index]),
+                  priorLengths.indices.contains(index),
+                  let liveLength = ObservationPath.checkedLength(priorElements[index], deadline: deadline),
                   priorFingerprints[index] == (try? NodeAttributes(priorElements[index], probe: probe,
                       from: priorPaths[priorElements[index]]?.dropFirst().first).contentFingerprint) else { throw failure("STALE_SNAPSHOT", "Subtree reference expired.") }
             if let sheet = priorSheets[index] {
@@ -523,6 +637,7 @@ func testObservationLimits() {
                 }
             }
             root = priorElements[index]
+            rootLength = max(liveLength, priorLengths[index])
         }
         if let narrow, let probe {
             scopedRoots = rootIndex == nil ? probe.resolve(narrow) : priorRoots
@@ -538,15 +653,23 @@ func testObservationLimits() {
             identities.finish(complete: succeeded && limits.isEmpty && !nodes.isEmpty && rootIndex == nil)
             if !succeeded { invalidate() }
         }
-        var seen: [CFHashCode: [AXUIElement]] = [:]
+        var seen = Set<AXUIElement>()
         var foreignOwners: [pid_t: Bool] = [:]
         var web = WebEvidence()
-        var textParents: [AXUIElement: TextAncestors] = [:]
+        var textParents = TextAncestorCache()
         var expired: Bool { ProcessInfo.processInfo.systemUptime >= deadline }
-        func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, sheet: AXUIElement?, from: AXUIElement? = nil) {
-            let hash = CFHash(element)
-            guard !(seen[hash] ?? []).contains(where: { CFEqual($0, element) }) else { return }
-            seen[hash, default: []].append(element)
+        func visit(_ element: AXUIElement, _ depth: Int, _ parent: String?, length: Int, sheet: AXUIElement?, from: AXUIElement? = nil) -> Bool {
+            guard !seen.contains(element) else { return true }
+            if let reason = budget.stop(depth: depth, count: elements.count, length: length,
+                                        now: ProcessInfo.processInfo.systemUptime, clean: limits.isEmpty) {
+                limits.insert(reason)
+                return false
+            }
+            seen.insert(element)
+            walk(element, depth, parent, length: length, sheet: sheet, from: from)
+            return true
+        }
+        func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, length: Int, sheet: AXUIElement?, from: AXUIElement?) {
             var ownerPID: pid_t = 0
             guard AXUIElementGetPid(element, &ownerPID) == .success else { limits.insert(.unknown); return }
             var path: [AXUIElement]?
@@ -554,7 +677,8 @@ func testObservationLimits() {
                 // A same-process child can belong to another window. Check
                 // the actual AX parent edge before reading any content.
                 if let from {
-                    guard let parentPath = scopedPaths[from], let role = probe.childRole(element, of: from),
+                    guard let parentPath = scopedPaths[from], parentPath.count < ObservationPath.windowLimit,
+                          let role = probe.childRole(element, of: from),
                           narrow != .selection || !["AXRow", "AXListItem"].contains(role)
                     else { limits.insert(expired ? .time : .unsafeRead); return }
                     path = [element] + parentPath
@@ -597,7 +721,7 @@ func testObservationLimits() {
             // extras), not just the branch we happened to walk. Avoid extra
             // AX traffic for short fields and share parents within this read.
             let ancestors = !hosted && !password && attrs.hasLongText
-                ? try? textAncestors(element, root: selected ?? appRoot, pid: pid, cache: &textParents, deadline: deadline)
+                ? try? textAncestors(element, root: selected ?? appRoot, window: selected != nil, pid: pid, cache: &textParents, deadline: deadline)
                 : nil
             let content = attrs.projectContent(ancestors: ancestors)
             if !hosted && (attachedSheet == nil || role == "AXWebArea") {
@@ -613,8 +737,10 @@ func testObservationLimits() {
             }
             guard !expired else { limits.insert(.time); return }
             let actions = password ? [] : actionNames(element)
+            guard !expired else { limits.insert(.time); return }
             let index = elements.count
             elements.append(element)
+            ancestryLengths.append(length)
             if let path { scopedPaths[element] = path }
             staticFingerprints.append(attrs.staticFingerprint)
             fingerprints.append(attrs.contentFingerprint)
@@ -650,19 +776,28 @@ func testObservationLimits() {
             if hosted { node["hostedBy"] = "open_save_panel" }
             if let b = attrs.bounds { node["bounds"] = jsonRect(b) }
             nodes.append(node)
+            let activeIndicator = node["enabled"] as? Bool == true && (
+                (role == "AXBusyIndicator" && content.value != "0" && content.value != "false") ||
+                (role == "AXProgressIndicator" && (content.value.isEmpty || (Double(content.value) ?? 1) < 1)))
+            budget.record(label: content.label, value: content.value, actions: actions ?? [],
+                          busy: content.hints["busy"] as? Bool == true || activeIndicator)
             // Secure descendants stay opaque, including within hosted sheets.
             guard !password else { return }
             var incomplete = false
             var children = observationElements(attrs[kAXChildrenAttribute], incomplete: &incomplete) ?? []
             let list = attrs.listSample(incomplete: &incomplete)
             if attrs.failedTextRead || incomplete { limits.insert(.unknown) }
+            var extraLengths: [AXUIElement: Int] = [:]
             if CFEqual(element, appRoot) {
                 var extras: [AXUIElement] = []
                 for name in [kAXFocusedUIElementAttribute, kAXFocusedWindowAttribute, "AXExtrasMenuBar", kAXMenuBarAttribute] {
                     guard !expired else { limits.insert(.time); return }
                     if let extra = attribute(element, name), CFGetTypeID(extra) == AXUIElementGetTypeID() {
                         let child = unsafeBitCast(extra, to: AXUIElement.self)
-                        if !hasSecureAncestor(child) { extras.append(child) }
+                        if let absolute = ObservationPath.checkedLength(child, deadline: deadline) {
+                            extras.append(child)
+                            extraLengths[child] = max(absolute, length + 1)
+                        }
                     }
                 }
                 children = extras + windows.map { $0.1 } + children
@@ -700,12 +835,8 @@ func testObservationLimits() {
             }
             var directRows = 0
             for child in children {
-                if let reason = ObservationLimit.stop(depth: depth + 1, count: elements.count, expired: expired) {
-                    limits.insert(reason)
-                    break
-                }
                 let start = nodes.count
-                walk(child, depth + 1, identity, sheet: attachedSheet, from: element)
+                if !visit(child, depth + 1, identity, length: extraLengths[child] ?? length + 1, sheet: attachedSheet, from: element) { break }
                 if list != nil, start < nodes.count, nodes[start]["secure"] == nil, nodes[start]["hostedBy"] == nil,
                    let role = nodes[start]["role"] as? String, role == "AXRow" || role == "AXListItem" { directRows += 1 }
             }
@@ -725,13 +856,10 @@ func testObservationLimits() {
         if expired { limits.insert(.time) }
         else if rootIndex == nil, let roots = scopedRoots {
             for handle in roots.roots {
-                if let reason = ObservationLimit.stop(depth: 0, count: elements.count, expired: expired) {
-                    limits.insert(reason)
-                    break
-                }
-                walk(handle, 0, nil, sheet: nil)
+                guard let path = roots.paths[handle] else { limits.insert(.unsafeRead); continue }
+                if !visit(handle, 0, nil, length: path.count + 1, sheet: nil) { break }
             }
-        } else { walk(root, 0, nil, sheet: rootIndex.flatMap { priorSheets[$0] }) }
+        } else { _ = visit(root, 0, nil, length: rootLength, sheet: rootIndex.flatMap { priorSheets[$0] }) }
         if let roots = scopedRoots, roots.issue == nil, nodes.isEmpty, roots.text == nil {
             scopedRoots?.issue = "unavailable"
         }
@@ -755,7 +883,7 @@ func testObservationLimits() {
         // Tier 1 direct postToPid (without synthetic focus) stays limited to
         // complete non-Web native windows; Web/Electron and complex targets use
         // turn-scoped synthetic focus in ComputerBridge.
-        directKeyboardEligible = scope == "window" && selected != nil && rootIndex == nil && !truncated && !web.hasWebArea && webShell == nil && !webWake.attempted
+        directKeyboardEligible = scope == "window" && selected != nil && rootIndex == nil && !truncated && !budget.expanded && !web.hasWebArea && webShell == nil && !webWake.attempted
         let liveWindows = try listWindows()
         if let selected, let initial = bounds, let id {
             guard let live = windows.first(where: { $0.0 == id })?.1, CFEqual(selected, live),
@@ -786,7 +914,7 @@ func testObservationLimits() {
     }
 
     func observeWithScreenshot(_ input: [String: Any]) async throws -> [String: Any] {
-        guard input["scope"] == nil || input["scope"] as? String == "window", input["rootIndex"] == nil else {
+        guard input["scope"] == nil || input["scope"] as? String == "window", input["rootIndex"] == nil, input["adaptive"] == nil else {
             throw failure("INVALID_INPUT", "Combined screenshots require a complete window read.")
         }
         // Separate public API samples, deliberately not advertised as atomic.

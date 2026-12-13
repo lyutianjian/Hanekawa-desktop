@@ -47,45 +47,69 @@ private func textPage(_ text: String, offset: Int, length: Int) throws -> String
     return String(text[start..<end])
 }
 
-@MainActor extension AppSession {
-    // An AXWindow attribute is optional. Require a live, unbroken parent
-    // chain to the approved root before and after sampling the field.
-    func textAncestors(_ element: AXUIElement, root: AXUIElement, pid: pid_t,
-                       cache: inout [AXUIElement: TextAncestors], deadline: TimeInterval? = nil) throws -> TextAncestors {
+// Per-capture only. URL fingerprints are sparse: they cannot tell us
+// how far a cached parent is from the window. Count all handles, and
+// reject joins that would introduce a cycle across the cache boundary.
+struct TextAncestorCache {
+    private var entries: [AXUIElement: (path: Set<AXUIElement>, context: TextAncestors)] = [:]
+
+    mutating func resolve(_ element: AXUIElement, root: AXUIElement, window: Bool,
+                          deadline: TimeInterval = .infinity, owns: (AXUIElement) -> Bool,
+                          parent: (AXUIElement) -> AXUIElement?,
+                          inspect: (AXUIElement) throws -> NodeAttributes) throws -> TextAncestors {
+        let limit = window ? ObservationPath.windowLimit : ObservationPath.limit
         var current = element
         var chain: [AXUIElement] = []
-        var result = TextAncestors()
-        for _ in 0..<40 {
-            if let deadline, ProcessInfo.processInfo.systemUptime >= deadline { break }
-            var owner: pid_t = 0
-            guard AXUIElementGetPid(current, &owner) == .success, owner == pid else { break }
-            let cached = chain.isEmpty ? nil : cache[current]
-            if CFEqual(current, root) || cached != nil {
+        var seen = Set<AXUIElement>()
+        for _ in 0..<limit {
+            guard ProcessInfo.processInfo.systemUptime < deadline, owns(current), !seen.contains(current) else { break }
+            let cached = chain.isEmpty ? nil : entries[current]
+            if current == root || cached != nil {
+                var context = TextAncestors()
+                var path = Set<AXUIElement>()
                 if let cached {
-                    // The cached result already includes current itself.
-                    result = cached
-                    chain.removeLast()
+                    guard chain.count + cached.path.count <= limit, cached.path.isDisjoint(with: seen),
+                          cached.path.contains(root) else { break }
+                    path = cached.path
+                    context = cached.context
+                    chain.removeLast() // already inspected the cached parent
                 }
-                for parent in chain.reversed() {
-                    if let deadline, ProcessInfo.processInfo.systemUptime >= deadline {
+                for ancestor in chain.reversed() {
+                    guard ProcessInfo.processInfo.systemUptime < deadline else {
                         throw failure("WINDOW_CHANGED", "Text ancestry budget exhausted.")
                     }
-                    try result.include(NodeAttributes(textAncestor: parent))
-                    cache[parent] = result
+                    try context.include(inspect(ancestor))
+                    path.insert(ancestor)
+                    entries[ancestor] = (path, context)
                 }
-                return result
+                return context
             }
-            guard let parent = attribute(current, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
-            current = unsafeBitCast(parent, to: AXUIElement.self)
+            seen.insert(current)
+            guard let next = parent(current) else { break }
+            current = next
             chain.append(current)
         }
         throw failure("WINDOW_CHANGED", "Cannot verify text ownership and attachment. Refresh the AX snapshot.")
     }
+}
+
+@MainActor extension AppSession {
+    func textAncestors(_ element: AXUIElement, root: AXUIElement, window: Bool, pid: pid_t,
+                       cache: inout TextAncestorCache, deadline: TimeInterval = .infinity) throws -> TextAncestors {
+        try cache.resolve(element, root: root, window: window,
+                          deadline: deadline, owns: { handle in
+            var owner: pid_t = 0
+            return AXUIElementGetPid(handle, &owner) == .success && owner == pid
+        }, parent: { handle in
+            guard let value = attribute(handle, kAXParentAttribute), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return unsafeBitCast(value, to: AXUIElement.self)
+        }, inspect: { try NodeAttributes(textAncestor: $0) })
+    }
 
     func checkTextAttachment(_ element: AXUIElement, root: AXUIElement?, index: Int) throws {
         let pid = try app().processIdentifier
-        var cache: [AXUIElement: TextAncestors] = [:]
-        let context = try textAncestors(element, root: root ?? AXUIElementCreateApplication(pid), pid: pid, cache: &cache)
+        var cache = TextAncestorCache()
+        let context = try textAncestors(element, root: root ?? AXUIElementCreateApplication(pid), window: root != nil, pid: pid, cache: &cache)
         guard context.fingerprints == readableText[index]?.ancestors else {
             throw failure("STALE_SNAPSHOT", "The text ancestor targets changed. Refresh the AX snapshot.")
         }
@@ -121,6 +145,25 @@ func testReadText() throws {
     precondition(!sameTextSample(["é"], ["e\u{301}"]))
     func field(_ role: String, _ value: String) -> NodeAttributes {
         NodeAttributes(fixture: ["AXRole": role as CFString, "AXValue": value as CFString])
+    }
+    // Cold and shared-parent paths have exactly the same authorization
+    // even when NONE of the ancestors has an AXURL fingerprint.
+    for window in [true, false] {
+        for total in [63, 64, 65] {
+            let path = (0..<(total - (window ? 1 : 0))).map { AXUIElementCreateApplication(pid_t(100 + $0)) }
+            var parents = Dictionary(uniqueKeysWithValues: zip(path.dropFirst(), path))
+            var cache = TextAncestorCache()
+            func resolve(_ element: AXUIElement) -> Bool {
+                (try? cache.resolve(element, root: path[0], window: window, owns: { _ in true },
+                                    parent: { parents[$0] }, inspect: { _ in field("AXGroup", "") })) != nil
+            }
+            precondition(resolve(path.last!) == (total <= 64))
+            cache = TextAncestorCache()
+            precondition(resolve(path[45]))
+            precondition(resolve(path.last!) == (total <= 64))
+            parents[path[5]] = path[41] // a cycle into the cached path
+            precondition(!resolve(path[5]))
+        }
     }
     let prefix = String(repeating: "文", count: 479)
     let source = prefix + String(repeating: sample, count: 600)

@@ -4,7 +4,7 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/20', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/21', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
@@ -65,7 +65,7 @@ export const pageLeaseSchema = z.object({
   windows: z.array(windowSchema.pick({ id: true, bounds: true })).max(100),
 }).strict()
 export const textPageSchema = z.object({
-  revision: z.number().int().positive(), processId: z.number().int().positive(), index: z.number().int().min(0).max(1499),
+  revision: z.number().int().positive(), processId: z.number().int().positive(), index: z.number().int().min(0).max(2099),
   field: z.enum(['title', 'description', 'value']), offset: z.number().int().nonnegative(), total: textLength.max(1_048_576),
   text: z.string().min(1).max(4096).refine(wellFormed),
 }).strict().refine(page => page.offset + page.text.length <= page.total)
@@ -101,8 +101,8 @@ function validPreview(role: string, label: string, value: string, clipped?: z.in
 }
 
 export const nodeSchema = z.object({
-  index: z.number().int().min(0).max(1499), hostedBy: z.literal('open_save_panel').optional(),
-  identity: z.string().regex(/^n[1-9][0-9]*$/), depth: z.number().int().min(0).max(36),
+  index: z.number().int().min(0).max(2099), hostedBy: z.literal('open_save_panel').optional(),
+  identity: z.string().regex(/^n[1-9][0-9]*$/), depth: z.number().int().min(0).max(48),
   role: z.string().max(100), label: z.string().max(481).refine(wellFormed), value: z.string().max(480).refine(wellFormed),
   actions: z.array(z.string().max(100)).max(32), settable: z.boolean(),
   writableAttributes: z.array(z.enum(['AXValue', 'AXFocused', 'AXSelectedTextRange'])).max(3),
@@ -122,8 +122,23 @@ export const nodeSchema = z.object({
   return !node.hints?.url || ['AXLink', 'AXWebArea', 'AXDocument'].includes(node.role)
 }, 'Invalid secure AX field, clipped text or destination hint')
 export type ComputerNode = z.infer<typeof nodeSchema>
-const nativeReason = z.enum(['node_limit', 'depth_limit', 'time_limit', 'native_unknown', 'unsafe_read', 'row_limit', 'virtualized'])
-export const observationSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), scope: z.enum(['window', 'application', 'web', 'focused', 'selection']), sampledAt: z.number().finite().nonnegative(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), windows: z.array(windowSchema).max(100), bounds: boundsSchema.optional(), nodes: z.array(nodeSchema).max(1500), truncated: z.boolean(),
+// Keep the hard bounds and private stdio cost estimate aligned with
+// CollectionBudget in Observation.swift. A subtree is known from the request,
+// not inferred from a short response, its title or a model-supplied option.
+export function expandedCapture(nodes: ComputerNode[]) {
+  return nodes.length > 1500 || nodes.some(node => node.depth > 36)
+}
+
+export function validCaptureBudget(data: ComputerObservation, adaptive: boolean, subtree = false) {
+  if (!adaptive) return !expandedCapture(data.nodes)
+  const targeted = subtree || (data.scope !== 'window' && data.scope !== 'application')
+  const ceiling = targeted ? 2100 : 1800
+  return data.nodes.length <= ceiling &&
+    (!data.nativeReasons?.includes('node_limit') || data.nodes.length === 1500 || data.nodes.length === ceiling)
+}
+
+const nativeReason = z.enum(['node_limit', 'depth_limit', 'time_limit', 'payload_limit', 'native_unknown', 'unsafe_read', 'row_limit', 'virtualized'])
+export const observationSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), scope: z.enum(['window', 'application', 'web', 'focused', 'selection']), sampledAt: z.number().finite().nonnegative(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), windows: z.array(windowSchema).max(100), bounds: boundsSchema.optional(), nodes: z.array(nodeSchema).max(2100), truncated: z.boolean(),
   nativeReasons: nativeReason.array().min(1).max(nativeReason.options.length).optional(),
   webShell: z.enum(['ax_wake', 'web_shell']).optional(),
   scopeIssue: z.enum(['unavailable', 'no_web_area', 'no_selection']).optional(),
@@ -146,7 +161,7 @@ export const observationSchema = z.object({ revision: z.number().int().positive(
       ctx.addIssue({ code: 'custom', message: 'Invalid empty or scalar scope' })
   } else if (narrow) {
     const roots = o.nodes.filter(n => n.depth === 0)
-    if (!roots.length || o.nodes.some((n, index) => n.index !== index || !n.role || n.windowId !== o.windowId || n.hostedBy || n.secure ||
+    if (!roots.length || o.nodes.some(n => !n.role || n.windowId !== o.windowId || n.hostedBy || n.secure ||
         ['AXWindow', 'AXApplication', 'AXSystemWide', 'AXMenuBar', 'AXSecureTextField'].includes(n.role)) ||
         ((o.scopeSubtree || o.scope === 'focused') && roots.length !== 1) ||
         (!o.scopeSubtree && o.scope === 'web' && roots.some(n => n.role !== 'AXWebArea')) ||
@@ -159,8 +174,8 @@ export const observationSchema = z.object({ revision: z.number().int().positive(
   if (!narrow && o.scopeSubtree) ctx.addIssue({ code: 'custom', message: 'Unexpected scoped subtree' })
   const reasons = new Set(o.nativeReasons)
   if ((!o.truncated && !o.nodes.length && !o.scopeIssue && !o.selectedText) || o.truncated !== (reasons.size > 0) || reasons.size !== (o.nativeReasons?.length ?? 0) ||
-      (reasons.has('node_limit') && o.nodes.length !== 1500) ||
-      (reasons.has('depth_limit') && !o.nodes.some(n => n.depth === 36)) ||
+      (reasons.has('node_limit') && ![1500, 1800, 2100].includes(o.nodes.length)) ||
+      (reasons.has('depth_limit') && ![36, 48].includes(o.nodes.reduce((max, n) => Math.max(n.depth, max), 0))) ||
       reasons.has('row_limit') !== o.nodes.some(n => n.rowCount !== undefined) ||
       reasons.has('virtualized') !== o.nodes.some(n => n.virtualRows !== undefined))
     ctx.addIssue({ code: 'custom', message: 'Inconsistent native truncation evidence' })
@@ -168,7 +183,15 @@ export const observationSchema = z.object({ revision: z.number().int().positive(
   // one pass. An omitted, empty or collapsed branch is not evidence.
   const parents: ComputerNode[] = []
   const exposed = new Map<ComputerNode, number>()
-  for (const node of o.nodes) {
+  let reservedBytes = 0
+  const payload = 21 * 1024 * 1024
+  for (const [index, node] of o.nodes.entries()) {
+    if (reservedBytes >= payload || node.index !== index) {
+      ctx.addIssue({ code: 'custom', message: 'Invalid AX payload or address' })
+      break
+    }
+    const units = node.actions.reduce((sum, action) => sum + action.length, node.label.length + node.value.length)
+    reservedBytes += 4096 + 6 * units
     if (!Number.isInteger(node.depth) || node.depth < 0 || node.depth > parents.length) {
       ctx.addIssue({ code: 'custom', message: 'Invalid AX preorder depth' })
       break
@@ -189,9 +212,10 @@ export const observationSchema = z.object({ revision: z.number().int().positive(
     }
     parents.push(node)
   }
+  if (reasons.has('payload_limit') && reservedBytes < payload)
+    ctx.addIssue({ code: 'custom', message: 'Invalid AX payload limit' })
   if (o.nodes.some(node => node.virtualRows && node.virtualRows.exposed !== exposed.get(node)))
     ctx.addIssue({ code: 'custom', message: 'Unverified virtual row count' })
-  if (new Set(o.nodes.map(n => n.index)).size !== o.nodes.length) ctx.addIssue({ code: 'custom', message: 'Duplicate AX index' })
   if (new Set(o.nodes.map(n => n.identity)).size !== o.nodes.length) ctx.addIssue({ code: 'custom', message: 'Duplicate AX identity' })
   if (o.scope !== 'application' && (!o.bounds || !o.windowId || !o.windows.some(w => w.id === o.windowId))) ctx.addIssue({ code: 'custom', message: 'Missing selected window' })
   if (o.scope === 'application' && (o.windowId !== undefined || o.bounds !== undefined)) ctx.addIssue({ code: 'custom', message: 'Application observation cannot supply window coordinates' })

@@ -4,7 +4,7 @@ import { forumNodes } from './helpers/computerForum.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { project, renderObservation, renderPage } from '../src/desktop/computer/observation.js'
-import { nodeSchema, observationSchema, type ComputerNode } from '../src/desktop/computer/nativeSchema.js'
+import { nodeSchema, observationSchema, validCaptureBudget, type ComputerNode } from '../src/desktop/computer/nativeSchema.js'
 
 const first = 's11111111-1111-4111-8111-111111111111'
 const next = 's22222222-2222-4222-8222-222222222222'
@@ -682,5 +682,41 @@ test('wire rejects descendants of either secure marker before projecting any AX 
       assert.equal(observationSchema.safeParse({ ...sample, nodes: [root, opaque, { ...child, depth: 1 }] }).success,
         scope === 'window' || scope === 'application')
     }
+  }
+})
+
+test('expanded AX budgets require real boundary evidence, coherent addresses and an eligible request', () => {
+  const nodes = Array.from({ length: 2101 }, (_, i) => ({ ...make('n' + (i + 1), i), depth: i ? 1 : 0 }))
+  const frame = (count: number, reason?: string) => ({ revision: 1, processId: 123, sampledAt: 1,
+    scope: 'application', windows: [], nodes: nodes.slice(0, count), truncated: !!reason, nativeReasons: reason ? [reason] : undefined })
+  for (const count of [1500, 1800, 2100]) {
+    const leaf = observationSchema.parse(frame(count))
+    assert.equal(leaf.truncated, false)
+    assert.equal(validCaptureBudget(leaf, false), count === 1500)
+    assert.equal(validCaptureBudget(leaf, true), count <= 1800)
+    assert.ok(validCaptureBudget(leaf, true, true))
+    const limited = observationSchema.parse(frame(count, 'node_limit'))
+    assert.equal(validCaptureBudget(limited, true), count !== 2100)
+    assert.equal(validCaptureBudget(limited, true, true), count !== 1800)
+  }
+  for (const count of [1499, 1501, 1799, 1801, 2099, 2101])
+    assert.equal(observationSchema.safeParse(frame(count, 'node_limit')).success, false)
+  assert.equal(observationSchema.safeParse({ ...frame(1), nodes: [nodes[1500]] }).success, false)
+  assert.equal(observationSchema.safeParse({ ...frame(1501), nodes: nodes.slice(0, 1501).reverse() }).success, false)
+  assert.equal(observationSchema.safeParse(frame(1, 'payload_limit')).success, false)
+  for (const depth of [35, 36, 37, 47, 48, 49]) {
+    const deep = { ...frame(depth + 1), nodes: nodes.slice(0, depth + 1).map(n => ({ ...n, depth: n.index })) }
+    assert.equal(observationSchema.safeParse(deep).success, depth <= 48)
+    const partial = { ...deep, truncated: true, nativeReasons: ['depth_limit'] }
+    assert.equal(observationSchema.safeParse(partial).success, depth === 36 || depth === 48)
+  }
+  // Exact worst-case UTF-16 accounting from the native fixture. The last
+  // leaf can cross the reserve, but one further element cannot be issued.
+  const actions = Array(32).fill('x'.repeat(50))
+  const heavy = nodes.slice(0, 1607).map(n => ({ ...n, label: 'row', actions }))
+  for (const count of [1605, 1606, 1607]) {
+    const candidate = { ...frame(0, 'payload_limit'), nodes: heavy.slice(0, count) }
+    assert.equal(observationSchema.safeParse(candidate).success, count === 1606)
+    assert.equal(observationSchema.safeParse({ ...candidate, nativeReasons: undefined, truncated: false }).success, count <= 1606)
   }
 })

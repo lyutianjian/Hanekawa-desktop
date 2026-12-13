@@ -268,7 +268,7 @@ struct TextAncestors {
             throw failure("UNSUPPORTED", "Cannot verify text ancestor state.")
         }
         if let hash = node.targetFingerprint {
-            // At most two spellings per parent (40 hops); avoid repeated
+            // At most two spellings per parent (bounded ancestry); avoid repeated
             // full-text scans for a URL repeated on nested AX wrappers.
             for target in node.screeningTargets where !targets.contains(where: { $0.utf8.elementsEqual(target.utf8) }) {
                 targets.append(target)

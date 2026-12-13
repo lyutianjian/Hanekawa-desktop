@@ -250,7 +250,7 @@ function priority(row: Row, tail: Set<Row>) {
 function limited(rows: Row[], title: (shown: Row[]) => string) {
   const positions = new Map(rows.map((row, index) => [row, index]))
   const selected = new Set<Row>()
-  const markerCost = '\n… e1499–e1499 omitted (parent e1499)'.length
+  const markerCost = '\n… e2099–e2099 omitted (parent e2099)'.length
   // Reserve the full legend; omitting rows can only shorten it.
   let remaining = budget - title(rows).length - notice.length - 1 - markerCost
   // Keep a small trailing block per web area for navigation and footer controls.
@@ -385,7 +385,7 @@ export function truncationDetails(data: ComputerObservation, rendered: ReturnTyp
   if (data.nodes.length === 0) hints.push('Refresh get_state for the target window.')
   else if (rendered.truncated) hints.push('Use read_page with nextCursor, or get_state with rootRef for an omitted element or parent, not scrolling.')
   else if (raw.includes('depth_limit')) hints.push('Continue get_state from a deep parent with rootRef.')
-  else if (raw.some(r => r === 'time_limit' || r === 'node_limit' || r === 'row_limit'))
+  else if (raw.some(r => r === 'time_limit' || r === 'node_limit' || r === 'payload_limit' || r === 'row_limit'))
     hints.push('Narrow get_state with rootRef on the relevant branch or sampled list.')
   if (rendered.fieldTruncated && data.nodes.some(node => rendered.textIndices?.has(node.index) && node.enabled &&
       !node.hostedBy && computerTextFields.some(field => node.clipped?.[field]?.readable)))

@@ -359,7 +359,9 @@ test('narrow scopes are explicit readonly observations, never screenshots, physi
     assert.equal(tool.validateInput?.({ ...read, operation: 'click', ref }).ok, false)
     assert.equal(tool.validateInput?.({ operation: 'batch', appId, steps: [{ ...read, includeScreenshot: true }] }).ok, false)
   }
-  for (const suffix of ['00', '01', '1500', '1.0', '+1', '1e0', '', '1\n'])
+  for (const suffix of ['1499', '1500', '1799', '1800', '2099'])
+    assert.equal(tool.validateInput?.({ operation: 'get_state', appId, scope: 'focused', rootRef: snapshotId + ':e' + suffix }).ok, true)
+  for (const suffix of ['00', '01', '01500', '2100', '9999', '1.0', '+1', '1e0', '', '1\n'])
     assert.equal(tool.validateInput?.({ operation: 'get_state', appId, scope: 'focused', rootRef: snapshotId + ':e' + suffix }).ok, false)
   for (const scope of ['all', '', 'focus', null, false, 1, {}])
     assert.equal(tool.validateInput?.({ operation: 'get_state', appId, scope }).ok, false)

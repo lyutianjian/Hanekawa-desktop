@@ -9,7 +9,7 @@ import type { WorkActivity } from '../powerSave.js'
 import { ComputerOwnership } from './ownership.js'
 import { ComputerError, type Delivery } from './errors.js'
 import { ElectronDrag, electronDragViewportSchema } from './electronDrag.js'
-import { pageLeaseSchema, textPageSchema, acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
+import { expandedCapture, validCaptureBudget, pageLeaseSchema, textPageSchema, acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
 import { findElements } from './find.js'
 import { restrictedProjectionRoot } from './publicRows.js'
 import { readContent } from './reading.js'
@@ -45,7 +45,7 @@ interface Binding {
   lastRevision?: number
   snapshot?: {
     id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; webRoot?: boolean
-    canSeedDiff?: boolean; textIndices?: Set<number>; published?: boolean
+    canSeedDiff?: boolean; expanded?: boolean; textIndices?: Set<number>; published?: boolean
     find?: true; subtree?: boolean; restrictedProjection?: boolean; page?: PageState
     rows?: { visible: ReadonlySet<number>; omittedRoots?: ReadonlySet<number> }
   }
@@ -80,6 +80,15 @@ interface ExecutionControls extends NativeCall {
   markDispatched(): void
   acknowledge(delivery?: Delivery): void
 }
+
+// Parsing, rendering and projecting a large AX frame are synchronous. A
+// delayed setTimeout callback cannot certify that a result is still on time.
+// Use the same deadline adjusted for consent as the native request.
+function assertObservationTime(controls: ExecutionControls) {
+  controls.assertCurrent()
+  if (controls.remainingMs() <= 0) throw new ComputerError('ETIMEDOUT', 'AX observation deadline expired. Read fresh state.')
+}
+
 export interface DesktopComputerOptions {
   executable: string
   /** Absence rejects a caller after its pane has closed. Tests can omit this. */
@@ -513,11 +522,20 @@ export class DesktopComputerHost implements ComputerHost {
     const snapshot = binding.snapshot
     if (!snapshot || snapshot.id !== data.snapshotId || !snapshot.rows) return
 
+    const overdue = () => {
+      if (controls.remainingMs() > 0) return false
+      if (binding.snapshot === snapshot) {
+        binding.snapshot = undefined
+        binding.previous = undefined
+      }
+      return true
+    }
+    if (overdue()) throw new ComputerError('ETIMEDOUT', 'AX publication deadline expired. Read fresh state.')
     const commit = () => {
       // The snapshot object doubles as a generation token. A new read,
       // takeover, close or lock supersedes it, even if the appId is reused.
       if (controls.signal.aborted || binding.snapshot !== snapshot || this.bindings.get(binding.id) !== binding ||
-          binding.client !== client || client.isBroken || !binding.approved || binding.pausedReason || this.unavailable.size) return
+          binding.client !== client || client.isBroken || !binding.approved || binding.pausedReason || this.unavailable.size || overdue()) return
       snapshot.published = true
       if (snapshot.canSeedDiff) binding.previous = { snapshotId: snapshot.id, revision: snapshot.revision, nodes: snapshot.nodes }
     }
@@ -756,7 +774,7 @@ export class DesktopComputerHost implements ComputerHost {
       }
       if (input.operation === 'get_state') {
         if (input.includeScreenshot) return await this.observeWithScreenshot(binding, input, controls)
-        return ok(await this.observe(binding, input, controls))
+        return ok(await this.observe(binding, input, controls, !batchStep))
       }
       if (input.operation === 'wait_for') {
         const read = input.condition.kind === 'window' ? async (): Promise<ObservationSample> => {
@@ -788,7 +806,7 @@ export class DesktopComputerHost implements ComputerHost {
       // Consume references on every attempt, even a stale/unsupported action.
       const snapshot = binding.snapshot
       binding.snapshot = undefined
-      if (!snapshot || (snapshot.page && !snapshot.published)) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
+      if (!snapshot || ((snapshot.page || snapshot.expanded) && !snapshot.published)) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
       if ('index' in input || 'keepSnapshot' in input) throw new ComputerError('INVALID_INPUT', 'Use a published ref, not native action parameters.')
       if ((snapshot.find || snapshot.scope !== 'window') && computerWindowInputOperations.has(input.operation)) throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
       const { operation, appId: _, ...fields } = input
@@ -881,7 +899,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (issue) throw new ComputerError(issue.code, issue.message)
     for (const step of input.steps) {
       if ('index' in step || 'keepSnapshot' in step) throw new ComputerError('INVALID_INPUT', 'Use a published ref, not native action parameters.')
-      if (binding.snapshot?.page && !binding.snapshot.published && !computerObservationOperations.has(step.operation))
+      if ((binding.snapshot?.page || binding.snapshot?.expanded) && !binding.snapshot.published && !computerObservationOperations.has(step.operation))
         throw new ComputerError('STALE_SNAPSHOT', 'Read a published snapshot before acting.')
       if (binding.snapshot && (binding.snapshot.find || binding.snapshot.scope !== 'window') && computerWindowInputOperations.has(step.operation))
         throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
@@ -922,7 +940,7 @@ export class DesktopComputerHost implements ComputerHost {
         const delivery = delivered ? 'delivered_unverified' : e.delivery
         let live: Record<string, unknown> | undefined
         if (recoveryWindowId && recoveryWindowId === binding.windowId && e.code !== 'WINDOW_CHANGED' &&
-            e.code !== 'USER_TAKEOVER' && !signal.aborted && this.bindings.has(binding.id) && !binding.client.isBroken) {
+            e.code !== 'USER_TAKEOVER' && !signal.aborted && controls.remainingMs() > 0 && this.bindings.has(binding.id) && !binding.client.isBroken) {
           try {
             const refreshed = await this.observe(binding, { windowId: recoveryWindowId, disableDiffing: true }, controls)
             if (refreshed.windowId === recoveryWindowId) {
@@ -958,6 +976,7 @@ export class DesktopComputerHost implements ComputerHost {
     const raw = z.object({ screenshot: screenshotSchema, observation: observationSchema }).strict().parse(
       await this.captureScreenshot(binding, 'observe_with_screenshot', selected, controls))
     const { screenshot: shot, observation: observation } = raw
+    if (!validCaptureBudget(observation, false)) throw new ComputerError('DRIVER_LOST', 'Unexpected expanded AX screenshot. Bind again.')
     this.checkPID(binding, shot.processId); this.checkPID(binding, observation.processId)
     if (shot.windowId !== selected || observation.windowId !== selected || observation.scope !== 'window'
       || !observation.bounds || !sameBounds(shot.bounds, observation.bounds)) throw new ComputerError('WINDOW_CHANGED', 'Window changed between screenshot and AX sampling.')
@@ -986,7 +1005,7 @@ export class DesktopComputerHost implements ComputerHost {
   private async handleBindingFailure(binding: Binding, signal: AbortSignal, error: unknown): Promise<void> {
     binding.snapshot = undefined
     const code = (error as ComputerError).code
-    if (code === 'WINDOW_CHANGED') binding.previous = undefined
+    if (code === 'WINDOW_CHANGED' || code === 'ETIMEDOUT') binding.previous = undefined
     if (!this.isLockAbort(binding, signal) && (signal.aborted || binding.client.isBroken ||
       ['DRIVER_LOST', 'PROCESS_CHANGED', 'PERMISSION_REQUIRED'].includes(code) || error instanceof z.ZodError)) {
       await this.drop(binding)
@@ -1238,7 +1257,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (!Number.isInteger(index) || ref !== prefix + index || !snapshot.nodes.some(n => n.index === index))
       throw new ComputerError('STALE_SNAPSHOT', 'Element is not in the latest AX snapshot. Read get_state again.')
     const refs = snapshot.rows
-    if ((snapshot.page || snapshot.find || requirePublication || isNarrowScope(snapshot.scope)) && (!snapshot.published || !refs ||
+    if ((snapshot.page || snapshot.find || requirePublication || isNarrowScope(snapshot.scope) || snapshot.expanded) && (!snapshot.published || !refs ||
         (!refs.visible.has(index) && !(subtree && refs.omittedRoots?.has(index)))))
       throw new ComputerError('STALE_SNAPSHOT', 'Use a published row or expand the first omitted ref with rootRef.')
     return index
@@ -1266,7 +1285,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (scope !== 'application' && !binding.windowId)
       throw new ComputerError('WINDOW_CHANGED', 'Select a live window with get_state before ' + operation + '.')
     binding.previous = undefined
-    const data = await this.readObservation(binding, { operation, scope, rootRef }, controls)
+    const data = await this.readObservation(binding, { operation, scope, rootRef }, controls, true)
     if (!data) throw new ComputerError('WINDOW_CHANGED', 'No pinned window to observe.')
     controls.assertCurrent()
     this.assertObservationOwner(binding, binding.client)
@@ -1277,9 +1296,13 @@ export class DesktopComputerHost implements ComputerHost {
       sampledAt: data.sampledAt, revision: data.revision, baseRevision: null }
     // Unlike find, reading consumes the previous lease without issuing
     // a new one, even for a complete sample. No refs, cursor or diff base.
-    if (operation === 'read_content') return ok({ ...header, mode: 'content',
-      ...(rootRef === undefined ? {} : { subtree: true }), ...readContent(data, data.webRoot) })
+    if (operation === 'read_content') {
+      const content = readContent(data, data.webRoot)
+      assertObservationTime(controls)
+      return ok({ ...header, mode: 'content', ...(rootRef === undefined ? {} : { subtree: true }), ...content })
+    }
     const { result, visible, textIndices } = findElements(data, input.query, input.role, data.webRoot)
+    assertObservationTime(controls)
     const id = `s${randomUUID()}`
     if (visible) binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope, webRoot: data.webRoot,
       find: true, subtree: rootRef !== undefined, rows: { visible }, textIndices }
@@ -1322,8 +1345,7 @@ export class DesktopComputerHost implements ComputerHost {
     const offset = page.offset + rendered.rows.length
     const remainingRows = page.omitted.length - offset
     const nextCursor = remainingRows ? 'p' + randomUUID() : null
-    controls.assertCurrent()
-    if (controls.remainingMs() <= 0) throw new ComputerError('ETIMEDOUT', 'AX page deadline expired.')
+    assertObservationTime(controls)
     // A new publication generation, NOT a new AX snapshot. An earlier
     // callback cannot acknowledge this page even though the ID is unchanged.
     binding.snapshot = { ...snapshot, published: false, rows: { ...snapshot.rows, visible }, textIndices,
@@ -1355,7 +1377,7 @@ export class DesktopComputerHost implements ComputerHost {
     const page = textPageSchema.parse(await this.native(binding.client, 'read_text', {
       revision: snapshot.revision, index, field, offset, length,
     }, controls))
-    controls.assertCurrent()
+    assertObservationTime(controls)
     this.checkPID(binding, page.processId)
     const preview = field === 'value' ? node.value : field === 'title'
       ? node.label.slice(0, clip.shown) : node.label.slice(node.label.length - clip.shown)
@@ -1368,8 +1390,8 @@ export class DesktopComputerHost implements ComputerHost {
       field, offset, text: page.text, length: page.text.length, total: page.total, unit: 'utf16',
       nextOffset: end < page.total ? end : null, done: end === page.total })
   }
-  private async observe(binding: Binding, input: ObservationInput, controls: ExecutionControls): Promise<Record<string, unknown>> {
-    const first = await this.readObservation(binding, input, controls)
+  private async observe(binding: Binding, input: ObservationInput, controls: ExecutionControls, adaptive = !!input.onBind): Promise<Record<string, unknown>> {
+    const first = await this.readObservation(binding, input, controls, adaptive)
     const subtree = input.rootRef !== undefined
     const full = input.disableDiffing || subtree
     // A batch-failure refresh and a subtree read must not start a new
@@ -1377,7 +1399,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (!first?.windowId || (first.scope !== 'window' && first.scope !== 'web') || subtree || first.truncated || (!input.onBind && input.operation !== 'get_state'))
       return this.publish(binding, first, controls, full, subtree)
     const reason = webState(first)
-    if (!reason || reason === 'ready' || reason === 'web_partial') return this.publish(binding, first, controls, full)
+    if (!reason || reason === 'ready' || reason === 'web_partial' || expandedCapture(first.nodes)) return this.publish(binding, first, controls, full)
 
     const start = performance.now()
     const windowId = first.windowId, client = binding.client
@@ -1417,7 +1439,7 @@ export class DesktopComputerHost implements ComputerHost {
       return { windows }
     }
   }
-  private async readObservation(binding: Binding, input: ObservationInput, controls: ExecutionControls): Promise<ScopedObservation | undefined> {
+  private async readObservation(binding: Binding, input: ObservationInput, controls: ExecutionControls, adaptive = false): Promise<ScopedObservation | undefined> {
     const old = binding.snapshot
     binding.snapshot = undefined
     let rootIndex: number | undefined
@@ -1451,9 +1473,13 @@ export class DesktopComputerHost implements ComputerHost {
     if (windowScoped && rootIndex !== undefined && selected !== previousWindow) throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different window.')
     // The bounded window sample never requests AXManualAccessibility.
     // Subtrees and other scopes already skip that optional Chromium wake.
-    const sample = projection && scope === 'window' ? { resampleMs: 1500 } : {}
+    const short = projection && scope === 'window' && rootIndex === undefined
+    const options = rootIndex !== undefined ? { rootIndex, revision: old!.revision } : short ? { resampleMs: 1500 } : {}
+    // Reserve the full native window plus IPC/validation time. This is
+    // permission to spend unused budget, not a model-controlled override.
+    const grow = adaptive && controls.remainingMs() >= (short ? 1500 : 3000) + 750
     const data = await this.nativeObservation(binding, scope, selected,
-      rootIndex === undefined ? sample : { rootIndex, revision: old!.revision }, controls)
+      grow ? { ...options, adaptive: true } : options, controls)
     // Application AX also returns a live window list. Retire the selection
     // through the same path as a window switch, without dismissing PiP for
     // the session or treating a hidden surface/failed capture as closure.
@@ -1479,14 +1505,18 @@ export class DesktopComputerHost implements ComputerHost {
       throw new ComputerError('DRIVER_LOST', 'AX observation lost its binding. Bind again.')
   }
   private async nativeObservation(binding: Binding, scope: ComputerObservationScope, selected: string | undefined,
-    options: { rootIndex?: number; revision?: number; resampleMs?: number }, controls: ExecutionControls): Promise<ComputerObservation> {
+    options: { rootIndex?: number; revision?: number; resampleMs?: number; adaptive?: true }, controls: ExecutionControls): Promise<ComputerObservation> {
     const client = binding.client
-    const data = observationSchema.parse(await this.native(client, 'observe',
-      { scope, ...(selected ? { windowId: selected } : {}), ...options }, controls))
-    controls.assertCurrent()
+    assertObservationTime(controls)
+    const raw = await this.native(client, 'observe', { scope, ...(selected ? { windowId: selected } : {}), ...options }, controls)
+    assertObservationTime(controls)
+    const data = observationSchema.parse(raw)
+    assertObservationTime(controls)
     this.assertObservationOwner(binding, client)
     this.checkPID(binding, data.processId)
     if (data.scope !== scope || data.windowId !== selected) throw new ComputerError('WINDOW_CHANGED', 'Observed window changed.')
+    if (!validCaptureBudget(data, !!options.adaptive, options.rootIndex !== undefined))
+      throw new ComputerError('DRIVER_LOST', 'Unexpected AX collection budget. Bind again.')
     if (!!data.scopeSubtree !== (isNarrowScope(scope) && options.rootIndex !== undefined))
       throw new ComputerError('DRIVER_LOST', 'Unexpected scoped subtree. Bind again.')
     this.checkRevision(binding, data.revision)
@@ -1500,7 +1530,7 @@ export class DesktopComputerHost implements ComputerHost {
     return { ...this.publish(binding, sample.observation, controls, false, false, readiness), wait }
   }
   private publish(binding: Binding, data: ScopedObservation | undefined, controls: ExecutionControls, full = false, subtree = false, readiness?: WebReadiness): Record<string, unknown> {
-    controls.assertCurrent()
+    assertObservationTime(controls)
     this.assertObservationOwner(binding, binding.client)
     if (!data) return { ...this.describe(binding), complete: false, text: 'Choose a windowId from windows and call get_state. Use application scope only for app menus or popups.' }
     const id = `s${randomUUID()}`
@@ -1540,8 +1570,9 @@ export class DesktopComputerHost implements ComputerHost {
       page = { omitted: rendered.omittedRows, offset: 0, cursor: 'p' + randomUUID(), sampledAt: data.sampledAt,
         windowId: data.windowId, layout, readiness: readiness && { ...readiness }, reasons: [...details.truncationReasons] }
     }
+    assertObservationTime(controls)
     binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot, page,
-      canSeedDiff: complete && !subtree, textIndices: rendered.textIndices,
+      canSeedDiff: complete && !subtree, expanded: expandedCapture(data.nodes), textIndices: rendered.textIndices,
       subtree, restrictedProjection: data.restrictedProjection, rows: { visible: rendered.visibleIndices, omittedRoots: rendered.omittedRoots } }
     binding.previousScope = data.scope
     // Rendering is not delivery. Only the final accepted result can commit.
