@@ -14,7 +14,8 @@ export type WaitStatus = 'settled' | 'matched' | 'timed_out' | 'unsupported'
 // Loading is a document-root signal, not the size of the page, an
 // animated descendant or a list of known browser bundle identifiers.
 export function webState(data: ComputerObservation) {
-  if (data.scope !== 'window') return
+  if (data.scope === 'application') return
+  if (data.scopeIssue === 'no_web_area') return 'web_missing'
   if (data.webShell) return data.webShell
   let parentDepth: number | undefined, ready = false, busy = false
   for (const node of data.nodes) {
@@ -80,7 +81,11 @@ export function checkCondition(condition: ComputerWaitCondition, sample: Observa
     present = sample.windows.some(window => condition.windowId !== undefined
       ? window.id === condition.windowId : window.title.includes(condition.titleIncludes))
   } else {
-    if (!sample.observation) return 'unsupported'
+    if (!sample.observation || sample.observation.selectedText) return 'unsupported'
+    if (sample.observation.scopeIssue) {
+      if (sample.observation.scopeIssue === 'unavailable') return 'unsupported'
+      return // A missing root isn't a tree; keep polling, even for absence.
+    }
     let uncertain = sample.observation.truncated
     present = sample.observation.nodes.some(node => {
       if (condition.role !== undefined && node.role !== condition.role) return false
@@ -114,17 +119,17 @@ export async function pollObservation(read: () => Promise<ObservationSample>, ch
   let end = start + waitMs
   signal.throwIfAborted()
   if (busyBudgetMs !== undefined) await delay(40, undefined, { signal })
-  let pending: { processId: number; windowId: string; reason: WebReadiness['reason'] } | undefined
+  let pending: { processId: number; scope: ComputerObservation['scope']; windowId: string; reason: WebReadiness['reason'] } | undefined
   while (true) {
     let sample = await read()
     signal.throwIfAborted()
     // Both explicit waits and post-input settling must survive the gap
     // between documents. Never carry evidence over a window/owner change.
     const data = sample.observation
-    if (data?.scope === 'window' && data.windowId) {
+    if (data?.windowId && data.scope !== 'application') {
       const state = webState(data)
-      if (state === 'ready' || pending?.windowId !== data.windowId || pending.processId !== data.processId) pending = undefined
-      if (state && state !== 'ready') pending = { processId: data.processId, windowId: data.windowId, reason: state }
+      if (state === 'ready' || pending?.scope !== data.scope || pending.windowId !== data.windowId || pending.processId !== data.processId) pending = undefined
+      if (state && state !== 'ready') pending = { processId: data.processId, scope: data.scope, windowId: data.windowId, reason: state }
       if (pending) sample = { ...sample, pendingWeb: pending.reason }
     } else pending = undefined
     if (busyBudgetMs && isBusy(sample)) end = start + busyBudgetMs
@@ -151,7 +156,7 @@ export function stableObservation(): (sample: ObservationSample) => 'settled' | 
   let unchangedSince = 0
   return sample => {
     const data = sample.observation
-    if (!data || data.truncated || data.nodes.some(n => n.clipped)) return 'unsupported'
+    if (!data || data.scopeIssue || data.selectedText || data.truncated || data.nodes.some(n => n.clipped)) return 'unsupported'
     if (isBusy(sample)) { previous = undefined; return undefined }
     const current = JSON.stringify([data.scope, data.windowId, data.bounds, data.nodes])
     const now = performance.now()

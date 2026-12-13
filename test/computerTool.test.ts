@@ -343,3 +343,24 @@ test('read_text is a strict standalone readonly projection, not an AX attribute 
   assert.equal((await tool.execute(input, context)).ok, true)
   assert.deepEqual(calls[0]?.input, { ...input, length: 2048 })
 })
+
+test('narrow scopes are explicit readonly observations, never screenshots, physical actions or window waits', async () => {
+  const { tool, calls, context } = fixture()
+  for (const scope of ['web', 'focused', 'selection']) {
+    const read = { operation: 'get_state', appId, windowId: 'w1', scope }
+    assert.equal(tool.isReadOnlyInput?.(read), true)
+    assert.equal((await tool.execute(read, context)).ok, true)
+    assert.deepEqual(calls.at(-1)?.input, read)
+    const wait = { ...read, operation: 'wait_for', condition: { kind: 'element', role: 'AXButton', state: 'present' } }
+    assert.equal(tool.validateInput?.(wait).ok, true)
+    assert.equal(tool.isReadOnlyInput?.(wait), true)
+    assert.equal(tool.validateInput?.({ ...wait, condition: { kind: 'window', windowId: 'w1', state: 'present' } }).ok, false)
+    assert.equal(tool.validateInput?.({ ...read, includeScreenshot: true }).ok, false)
+    assert.equal(tool.validateInput?.({ ...read, operation: 'click', ref }).ok, false)
+    assert.equal(tool.validateInput?.({ operation: 'batch', appId, steps: [{ ...read, includeScreenshot: true }] }).ok, false)
+  }
+  for (const suffix of ['00', '01', '1500', '1.0', '+1', '1e0', '', '1\n'])
+    assert.equal(tool.validateInput?.({ operation: 'get_state', appId, scope: 'focused', rootRef: snapshotId + ':e' + suffix }).ok, false)
+  for (const scope of ['all', '', 'focus', null, false, 1, {}])
+    assert.equal(tool.validateInput?.({ operation: 'get_state', appId, scope }).ok, false)
+})

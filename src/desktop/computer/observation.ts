@@ -272,17 +272,21 @@ function limited(rows: Row[], title: (shown: Row[]) => string) {
   }
 
   const lines = [title([...selected])]
+  const omittedRoots = new Set<number>()
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!
     if (selected.has(row)) lines.push(row.line)
     else {
       while (i + 1 < rows.length && !selected.has(rows[i + 1]!)) i++
       const parent = row.parent ? ' (parent e' + row.parent.node.index + ')' : ''
+      // Only the explicitly named entry point is a read grant. The
+      // rest of the range is descriptive, never a set of action refs.
+      omittedRoots.add(row.node.index)
       lines.push('… e' + row.node.index + '–e' + rows[i]!.node.index + ' omitted' + parent)
     }
   }
   lines.push(notice)
-  return { text: lines.join('\n'), shown: [...selected] }
+  return { text: lines.join('\n'), shown: [...selected], omittedRoots }
 }
 
 // Describe the capabilities actually used in this tree. A small native dialog
@@ -315,14 +319,17 @@ export function renderObservation(snapshotId: string, revision: number, nodes: C
   if (previous && !nativeTruncated && !webPending && !fieldTruncated) {
     const { shown, lines } = changes(rows, previous)
     const text = [header + legend(shown) + `Diff: baseRevision=${previous.revision}. Use the new prefix for surviving indices.`, ...lines].join('\n')
-    if (text.length <= budget) return { text, truncated: false, fieldTruncated, mode: 'diff' as const, baseRevision: previous.revision }
+    // Surviving rows include unchanged published refs, not the folded
+    // native nodes beneath them. Never recover grants by parsing AX text.
+    if (text.length <= budget) return { text, truncated: false, fieldTruncated, mode: 'diff' as const, baseRevision: previous.revision,
+      visibleIndices: new Set(rows.map(row => row.node.index)) }
   }
   const fullTitle = (shown: Row[], omitted = false) => header + legend(shown) + (webPending || nativeTruncated || omitted ? 'Partial AX tree.' : fieldTruncated ? 'AX tree with clipped text.' : 'Full AX tree.')
   const title = fullTitle(rows)
   const truncated = rows.reduce((sum, row) => sum + row.line.length + 1, title.length) > budget
-  const { text, shown } = truncated ? limited(rows, shown => fullTitle(shown, true)) : { text: [title, ...rows.map(row => row.line)].join('\n'), shown: rows }
+  const { text, shown, omittedRoots } = truncated ? limited(rows, shown => fullTitle(shown, true)) : { text: [title, ...rows.map(row => row.line)].join('\n'), shown: rows, omittedRoots: undefined }
   const textIndices = fieldTruncated ? new Set(shown.filter(row => row.node.clipped).map(row => row.node.index)) : undefined
-  return { text, truncated, fieldTruncated, textIndices, mode: 'full' as const, baseRevision: null }
+  return { text, truncated, fieldTruncated, textIndices, visibleIndices: new Set(shown.map(row => row.node.index)), omittedRoots, mode: 'full' as const, baseRevision: null }
 }
 
 // Keep recovery separate from untrusted row text and from readiness.

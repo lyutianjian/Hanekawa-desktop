@@ -9,13 +9,15 @@ final class ElementIdentityRegistry {
         let identity: String
     }
     private var window: AXUIElement?
+    private var scope = "window"
     private var committed: [CFHashCode: [Entry]] = [:]
     private var current: [CFHashCode: [Entry]] = [:]
     private var nextIdentity = 1
 
-    func begin(window: AXUIElement, subtree: Bool = false) {
-        if subtree || self.window == nil || !CFEqual(self.window!, window) { committed.removeAll() }
+    func begin(window: AXUIElement, subtree: Bool = false, scope: String = "window") {
+        if subtree || self.scope != scope || self.window == nil || !CFEqual(self.window!, window) { committed.removeAll() }
         self.window = window
+        self.scope = scope
         current.removeAll()
     }
 

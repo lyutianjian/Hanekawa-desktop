@@ -4,7 +4,7 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/18', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/19', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
@@ -116,15 +116,42 @@ export const nodeSchema = z.object({
 }, 'Invalid secure AX field, clipped text or destination hint')
 export type ComputerNode = z.infer<typeof nodeSchema>
 const nativeReason = z.enum(['node_limit', 'depth_limit', 'time_limit', 'native_unknown', 'unsafe_read', 'row_limit', 'virtualized'])
-export const observationSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), scope: z.enum(['window', 'application']), sampledAt: z.number().finite().nonnegative(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), windows: z.array(windowSchema).max(100), bounds: boundsSchema.optional(), nodes: z.array(nodeSchema).max(1500), truncated: z.boolean(),
+export const observationSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), scope: z.enum(['window', 'application', 'web', 'focused', 'selection']), sampledAt: z.number().finite().nonnegative(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), windows: z.array(windowSchema).max(100), bounds: boundsSchema.optional(), nodes: z.array(nodeSchema).max(1500), truncated: z.boolean(),
   nativeReasons: nativeReason.array().min(1).max(nativeReason.options.length).optional(),
   webShell: z.enum(['ax_wake', 'web_shell']).optional(),
+  scopeIssue: z.enum(['unavailable', 'no_web_area', 'no_selection']).optional(),
+  scopeSubtree: z.literal(true).optional(),
+  selectedText: z.object({
+    start: z.number().int().min(0).max(1_048_575), length: z.number().int().min(1).max(4096),
+    text: z.string().min(1).max(4096).refine(wellFormed),
+  }).strict().refine(s => s.text.length === s.length && s.start + s.length <= 1_048_576).optional(),
 }).strict().superRefine((o, ctx) => {
   if (o.webShell && (o.scope !== 'window' || o.truncated || o.nodes[0]?.role !== 'AXWindow' || o.nodes[0]?.secure ||
       o.nodes.some(n => n.role === 'AXWebArea' && !n.secure && !n.hostedBy)))
     ctx.addIssue({ code: 'custom', message: 'Invalid web shell evidence' })
+  const narrow = o.scope !== 'window' && o.scope !== 'application'
+  // A scalar selection carries no element refs, neighbouring text or
+  // implicit read_text grant. Unavailable scopes never prove absence.
+  if (o.scopeIssue || o.selectedText) {
+    if (!narrow || o.nodes.length || (o.scopeSubtree && o.scopeIssue !== 'unavailable') ||
+        (o.selectedText && (o.scopeIssue || o.truncated || o.scopeSubtree || o.scope !== 'selection')) ||
+        (o.scopeIssue === 'no_web_area' && o.scope !== 'web') || (o.scopeIssue === 'no_selection' && o.scope !== 'selection'))
+      ctx.addIssue({ code: 'custom', message: 'Invalid empty or scalar scope' })
+  } else if (narrow) {
+    const roots = o.nodes.filter(n => n.depth === 0)
+    if (!roots.length || o.nodes.some((n, index) => n.index !== index || !n.role || n.windowId !== o.windowId || n.hostedBy || n.secure ||
+        ['AXWindow', 'AXApplication', 'AXSystemWide', 'AXMenuBar', 'AXSecureTextField'].includes(n.role)) ||
+        ((o.scopeSubtree || o.scope === 'focused') && roots.length !== 1) ||
+        (!o.scopeSubtree && o.scope === 'web' && roots.some(n => n.role !== 'AXWebArea')) ||
+        (o.scope === 'selection' && o.nodes.some(n => {
+          const row = n.role === 'AXRow' || n.role === 'AXListItem'
+          return !!n.selectedTextRange || (n.depth > 0 ? row : !o.scopeSubtree && !row)
+        })))
+      ctx.addIssue({ code: 'custom', message: 'Invalid scoped tree' })
+  }
+  if (!narrow && o.scopeSubtree) ctx.addIssue({ code: 'custom', message: 'Unexpected scoped subtree' })
   const reasons = new Set(o.nativeReasons)
-  if ((!o.truncated && !o.nodes.length) || o.truncated !== (reasons.size > 0) || reasons.size !== (o.nativeReasons?.length ?? 0) ||
+  if ((!o.truncated && !o.nodes.length && !o.scopeIssue && !o.selectedText) || o.truncated !== (reasons.size > 0) || reasons.size !== (o.nativeReasons?.length ?? 0) ||
       (reasons.has('node_limit') && o.nodes.length !== 1500) ||
       (reasons.has('depth_limit') && !o.nodes.some(n => n.depth === 36)) ||
       reasons.has('row_limit') !== o.nodes.some(n => n.rowCount !== undefined) ||
@@ -152,7 +179,7 @@ export const observationSchema = z.object({ revision: z.number().int().positive(
     ctx.addIssue({ code: 'custom', message: 'Unverified virtual row count' })
   if (new Set(o.nodes.map(n => n.index)).size !== o.nodes.length) ctx.addIssue({ code: 'custom', message: 'Duplicate AX index' })
   if (new Set(o.nodes.map(n => n.identity)).size !== o.nodes.length) ctx.addIssue({ code: 'custom', message: 'Duplicate AX identity' })
-  if (o.scope === 'window' && (!o.bounds || !o.windowId || !o.windows.some(w => w.id === o.windowId))) ctx.addIssue({ code: 'custom', message: 'Missing selected window' })
+  if (o.scope !== 'application' && (!o.bounds || !o.windowId || !o.windows.some(w => w.id === o.windowId))) ctx.addIssue({ code: 'custom', message: 'Missing selected window' })
   if (o.scope === 'application' && (o.windowId !== undefined || o.bounds !== undefined)) ctx.addIssue({ code: 'custom', message: 'Application observation cannot supply window coordinates' })
   if (o.nodes.some(n => n.windowId !== undefined && !o.windows.some(w => w.id === n.windowId))) ctx.addIssue({ code: 'custom', message: 'Unknown node window' })
 })

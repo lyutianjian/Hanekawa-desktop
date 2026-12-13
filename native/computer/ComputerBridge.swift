@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/18"
+let protocolVersion = "hanekawa-computer/19"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -127,6 +127,8 @@ func requireAX() throws {
     var elementWindows: [AXUIElement?] = []
     var elementBounds: [CGRect?] = []
     var observedScope: String?
+    var scopedRoots: ScopedRoots?
+    var scopedPaths: [AXUIElement: [AXUIElement]] = [:]
     var observedWindow: AXUIElement?
     var observedBounds: CGRect?
     var observedWindowID: String?
@@ -171,6 +173,8 @@ func requireAX() throws {
         elementWindows.removeAll()
         elementBounds.removeAll()
         observedScope = nil
+        scopedRoots = nil
+        scopedPaths.removeAll()
         observedWindow = nil
         observedBounds = nil
         observedWindowID = nil
@@ -489,7 +493,7 @@ func requireAX() throws {
         guard integer(input["revision"]) == revision, let scope = observedScope else { throw failure("STALE_SNAPSHOT", "Read fresh state before acting.") }
         var current: AXUIElement?
         var bounds: CGRect?
-        if scope == "window" {
+        if scope != "application" {
             guard let old = observedWindow, let priorBounds = observedBounds, let id = observedWindowID else { throw failure("STALE_SNAPSHOT", "Read a window snapshot before acting.") }
             let live = try window(id)
             guard CFEqual(live, old), let liveBounds = rect(live), sameRect(priorBounds, liveBounds) else { throw failure("WINDOW_CHANGED", "Window moved, resized or changed. Observe again.") }
@@ -500,12 +504,24 @@ func requireAX() throws {
         if let index = input["index"] {
             guard let i = integer(index), elements.indices.contains(i) else { throw failure("STALE_SNAPSHOT", "Invalid AX index.") }
             element = elements[i]
+            let scopedPath = scopedPaths[elements[i]]
+            var probe: ScopeProbe?
+            if let scope = NarrowScope(rawValue: scope) {
+                guard let current, let roots = scopedRoots, roots.scope == scope, let scopedPath else {
+                    throw failure("STALE_SNAPSHOT", "Element has no verified AX scope.")
+                }
+                let live = ScopeProbe.live(pid: try app().processIdentifier, window: current,
+                                           deadline: ProcessInfo.processInfo.systemUptime + 1)
+                guard live.contains(elements[i], in: roots, expected: scopedPath)
+                else { throw failure("STALE_SNAPSHOT", "Element left the requested AX scope.") }
+                probe = live
+            }
             if forText {
                 guard !retainedForBatch, input["keepSnapshot"] == nil else { throw failure("INVALID_INPUT", "Read text outside a batch.") }
                 try checkTextAttachment(element!, root: current, index: i)
             }
             guard !hasSecureAncestor(element!) else { throw failure("WINDOW_CHANGED", "Element is secure or missing.") }
-            let liveNode = try NodeAttributes(element!)
+            let liveNode = try NodeAttributes(element!, probe: probe, from: scopedPath?.dropFirst().first)
             guard !liveNode.secure else { throw failure("WINDOW_CHANGED", "Element became secure during validation.") }
             let batch = retainedForBatch || input["keepSnapshot"] as? Bool == true
             if batch {
@@ -531,8 +547,13 @@ func requireAX() throws {
                 try checkTextAttachment(element!, root: current, index: i)
                 sample = liveNode
             }
+            if let probe, let roots = scopedRoots, !probe.contains(elements[i], in: roots, expected: scopedPath) {
+                throw failure("STALE_SNAPSHOT", "AX scope changed during validation.")
+            }
         }
-        return (current, bounds, element, sample)
+        // Semantic refs and text continuations need the real window for
+        // validation, but must not authorize arbitrary window-local input.
+        return scope == "window" ? (current, bounds, element, sample) : (nil, nil, element, sample)
     }
     func electronDragViewport(_ input: [String: Any]) throws -> [String: Any] {
         let (window, bounds, _) = try checkedSnapshot(input)
@@ -1051,6 +1072,7 @@ struct Main {
         testElementIdentities()
         testWebAccessibility()
         testObservationLimits()
+        testObservationScopes()
         AppResolver.selfTest()
         testProcessIdentity()
         testApplicationBinding()

@@ -1,15 +1,15 @@
 import { z } from 'zod/v3'
 import { mergeField } from '../mergeSchemaField.js'
-import { computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerBatchStep, type ComputerOperation } from '../../runtime/protocol/computerHost.js'
+import { computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerBatchStep, type ComputerOperation } from '../../runtime/protocol/computerHost.js'
 import type { JsonSchema } from '../../harness/toolValidation.js'
 
 const text = (max = 4096, min = 0) => z.string().min(min).max(max).refine(s => !s.includes('\0'), 'NUL is not allowed')
 const appId = z.string().regex(/^app-[a-f0-9-]{36}$/).describe('Persistent app binding returned by bind; owned by this chat.')
 const windowId = z.string().regex(/^w[1-9][0-9]*$/).describe('Window handle from bind/get_state. Required to select among multiple windows.')
 const snapshotId = z.string().regex(/^s[a-f0-9-]{36}$/).describe('Latest AX or screenshot snapshotId, invalid after any attempted action.')
-const ref = z.string().regex(/^s[a-f0-9-]{36}:e[0-9]+$/).describe('Element ref from the latest AX observation, including its snapshot prefix.')
+const ref = z.string().regex(/^s[a-f0-9-]{36}:e(?:0|[1-9][0-9]{0,2}|1[0-4][0-9]{2})$/).describe('Element ref from the latest AX observation, including its snapshot prefix.')
 const timeoutMs = z.number().int().min(100).max(120_000).default(30_000).describe('Total deadline including queueing, in milliseconds; default 30000.')
-const scope = z.enum(['window', 'application']).describe('AX observation scope. Defaults to window. Application includes app-owned windows, menu bar and focused popups; cannot authorize physical input.')
+const scope = z.enum(computerObservationScopes).describe('AX scope: window (default), application (menus/popups), web (outer web areas), focused (focused control), selection (selected rows or exact text). Only window authorizes physical input.')
 const common = { appId, timeoutMs }
 export const BATCH_MAX_STEPS = 8
 const coordinate = z.number().finite().min(0).max(100000)
@@ -75,7 +75,9 @@ const singleInput = computerInputUnion.superRefine((input, ctx) => {
     ctx.addIssue({ code: 'custom', path: ['toX'], message: 'Drag distance must be at least two points.' })
   if ((input.operation === 'get_state' || input.operation === 'wait_for') && input.scope === 'application' && input.windowId !== undefined)
     ctx.addIssue({ code: 'custom', message: 'Application scope does not select a window', path: ['windowId'] })
-  if (input.operation === 'get_state' && input.includeScreenshot && (input.scope === 'application' || input.rootRef !== undefined))
+  if (input.operation === 'wait_for' && input.condition.kind === 'window' && isNarrowScope(input.scope))
+    ctx.addIssue({ code: 'custom', message: 'Narrow scopes support element conditions only', path: ['scope'] })
+  if (input.operation === 'get_state' && input.includeScreenshot && ((input.scope ?? 'window') !== 'window' || input.rootRef !== undefined))
     ctx.addIssue({ code: 'custom', message: 'Combined screenshots require a complete window read', path: ['includeScreenshot'] })
 })
 const batch = z.object({ operation: z.literal('batch'), ...common, windowId: windowId.optional(), snapshotId: snapshotId.optional(),

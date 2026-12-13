@@ -1,5 +1,10 @@
 /** Electron-free contract. Bindings and snapshots belong to the calling chat. */
-export type ComputerObservationScope = 'window' | 'application'
+export const computerObservationScopes = ['window', 'application', 'web', 'focused', 'selection'] as const
+export type ComputerObservationScope = typeof computerObservationScopes[number]
+
+export function isNarrowScope(scope: ComputerObservationScope | undefined) {
+  return scope === 'web' || scope === 'focused' || scope === 'selection'
+}
 
 export type ComputerWaitCondition =
   | { kind: 'element'; state: 'present' | 'absent'; role?: string; labelIncludes?: string; valueIncludes?: string }

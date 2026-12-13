@@ -164,6 +164,13 @@ extension NodeAttributes {
             mirroredAddress.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil)
     }
 
+    // A selected suffix must not sidestep the complete-field screening
+    // used by read_text, even when the selection itself is very short.
+    func permitsSelection(_ selected: String, in source: String, ancestors: TextAncestors) -> Bool {
+        !secure && textReadEnabled && textTargetKnown && source.utf16.count <= maxTextSource &&
+            [source, selected].allSatisfy { !unsafeAddress($0) && ancestors.permits($0) }
+    }
+
     var observationContent: ObservationContent { projectContent(ancestors: TextAncestors()) }
 
     func projectContent(ancestors: TextAncestors?) -> ObservationContent {

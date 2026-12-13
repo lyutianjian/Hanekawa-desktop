@@ -12,9 +12,9 @@ func ownerWindow(_ element: AXUIElement) -> AXUIElement? {
 private let roleNames = [kAXRoleAttribute, kAXSubroleAttribute]
 private let roleAttributes = roleNames as CFArray
 
-private enum RolePrivacy { case ordinary, secure, unknown }
+enum RolePrivacy { case ordinary, secure, unknown }
 
-private func rolePrivacy(_ values: [CFTypeRef]) -> RolePrivacy {
+func rolePrivacy(_ values: [CFTypeRef]) -> RolePrivacy {
     guard values.count >= 2, let role = values[0] as? String, !role.isEmpty else { return .unknown }
     if role == kAXSecureTextFieldSubrole { return .secure }
     if let subrole = values[1] as? String { return subrole == kAXSecureTextFieldSubrole ? .secure : .ordinary }
@@ -33,7 +33,7 @@ func absentAXAttribute(_ value: CFTypeRef) -> Bool {
 // Swift's NSArray -> [AXUIElement] bridge does not check the CF type
 // of each object. Never pass an unchecked entry to AX, including row
 // geometry probes. Keep validation bounded even for enormous providers.
-private func observationElements(_ raw: CFTypeRef?, incomplete: inout Bool) -> [AXUIElement]? {
+func observationElements(_ raw: CFTypeRef?, incomplete: inout Bool) -> [AXUIElement]? {
     guard let raw, !absentAXAttribute(raw) else { return nil }
     guard let array = raw as? NSArray else { incomplete = true; return nil }
     // Allow large lists to retain header, visible and trailing rows for
@@ -50,7 +50,7 @@ private func observationElements(_ raw: CFTypeRef?, incomplete: inout Bool) -> [
     return elements
 }
 
-private func readAttributes(_ element: AXUIElement, _ names: CFArray) throws -> [CFTypeRef] {
+func readAttributes(_ element: AXUIElement, _ names: CFArray) throws -> [CFTypeRef] {
     var result: CFArray?
     guard AXUIElementCopyMultipleAttributeValues(element, names, [], &result) == .success,
           let values = result as? [CFTypeRef], values.count == CFArrayGetCount(names) else {
@@ -91,11 +91,12 @@ private let listAttributes = (coreNames + [kAXRowCountAttribute, "AXARIARowCount
 
 struct NodeAttributes {
     private let values: [CFTypeRef]
-    init(_ element: AXUIElement, deadline: TimeInterval? = nil) throws {
+    init(_ element: AXUIElement, deadline: TimeInterval? = nil, probe: ScopeProbe? = nil, from parent: AXUIElement? = nil) throws {
         try self.init(inspectRows: deadline != nil, read: { names in
             if let deadline, ProcessInfo.processInfo.systemUptime >= deadline {
                 throw failure("WINDOW_CHANGED", "AX observation budget exhausted.")
             }
+            if let probe { return try probe.readNode(element, names: names, from: parent) }
             return try readAttributes(element, names)
         })
     }
@@ -136,8 +137,9 @@ struct NodeAttributes {
         let map = Dictionary(uniqueKeysWithValues: zip(names, sample))
         values = coreNames.map { map[$0] ?? NSNull() }
     }
-    init(fixture: [String: CFTypeRef]) {
-        values = coreNames.map { fixture[$0] ?? NSNull() }
+    init(fixture: [String: CFTypeRef]) { self.init(attributes: fixture) }
+    init(attributes: [String: CFTypeRef]) {
+        values = coreNames.map { attributes[$0] ?? NSNull() }
     }
     subscript(_ name: String) -> CFTypeRef { values[attributeIndex[name]!] }
     func text(_ name: String) -> String {
@@ -347,7 +349,7 @@ func testWebAccessibility() {
     }
 }
 
-private enum ObservationLimit: String, CaseIterable {
+enum ObservationLimit: String, CaseIterable {
     case node = "node_limit", depth = "depth_limit", time = "time_limit"
     case unknown = "native_unknown", unsafeRead = "unsafe_read"
     case rows = "row_limit", virtualized
@@ -466,11 +468,12 @@ func testObservationLimits() {
         let resample = integer(input["resampleMs"])
         if input["resampleMs"] != nil {
             guard let resample, (1...1500).contains(resample), input["rootIndex"] == nil,
-                  input["scope"] as? String == "window" else { throw failure("INVALID_INPUT", "Invalid AX resample budget.") }
+                  ["window", "web"].contains(input["scope"] as? String ?? "") else { throw failure("INVALID_INPUT", "Invalid AX resample budget.") }
         }
         let resampleDeadline = resample.map { ProcessInfo.processInfo.systemUptime + Double($0) / 1000 }
         let priorSheets = panelSheets
         let priorElements = elements; let priorFingerprints = fingerprints
+        let priorRoots = scopedRoots, priorPaths = scopedPaths
         let priorWindow = observedWindow; let priorScope = observedScope
         let rootIndex = integer(input["rootIndex"])
         let oldRevision = integer(input["revision"])
@@ -479,12 +482,17 @@ func testObservationLimits() {
         let pid = try app().processIdentifier
         let appRoot = AXUIElementCreateApplication(pid)
         let scope = input["scope"] as? String ?? "window"
-        guard ["window", "application"].contains(scope) else { throw failure("INVALID_INPUT", "Unknown observation scope.") }
+        let narrow = NarrowScope(rawValue: scope)
+        guard input["scope"] == nil || input["scope"] is String,
+              narrow != nil || ["window", "application"].contains(scope),
+              input["rootIndex"] == nil || rootIndex != nil else {
+            throw failure("INVALID_INPUT", "Unknown observation scope or invalid subtree.")
+        }
         var selected: AXUIElement?
         var bounds: CGRect?
         var root = appRoot
         let id = input["windowId"] as? String
-        if scope == "window" {
+        if scope != "application" {
             guard let id else { throw failure("INVALID_INPUT", "windowId is required.") }
             let window = try self.window(id)
             guard let frame = rect(window) else { throw failure("WINDOW_CHANGED", "Window bounds unavailable.") }
@@ -493,11 +501,22 @@ func testObservationLimits() {
             guard id == nil else { throw failure("INVALID_INPUT", "Application scope does not select a window.") }
             _ = try listWindows()
         }
+        let end = resampleDeadline ?? (ProcessInfo.processInfo.systemUptime + 3)
+        let probe = narrow == nil ? nil : selected.map { ScopeProbe.live(pid: pid, window: $0, deadline: end) }
+        // Leave a small part of this same budget for final scope validation.
+        let deadline = probe == nil ? end : end - 0.1
         if let index = rootIndex {
+            if let probe {
+                guard let priorRoots, priorRoots.scope == narrow, priorElements.indices.contains(index),
+                      let path = priorPaths[priorElements[index]],
+                      probe.contains(priorElements[index], in: priorRoots, expected: path)
+                else { throw failure("STALE_SNAPSHOT", "Subtree left the requested AX scope.") }
+            }
             guard oldRevision == revision, priorScope == scope, priorElements.indices.contains(index),
                   (scope == "application" || (priorWindow != nil && selected != nil && CFEqual(priorWindow!, selected!))),
                   !hasSecureAncestor(priorElements[index]),
-                  priorFingerprints[index] == (try? NodeAttributes(priorElements[index]).contentFingerprint) else { throw failure("STALE_SNAPSHOT", "Subtree reference expired.") }
+                  priorFingerprints[index] == (try? NodeAttributes(priorElements[index], probe: probe,
+                      from: priorPaths[priorElements[index]]?.dropFirst().first).contentFingerprint) else { throw failure("STALE_SNAPSHOT", "Subtree reference expired.") }
             if let sheet = priorSheets[index] {
                 guard let selected, isAttached(sheet, to: selected), isAttached(priorElements[index], to: sheet) else {
                     throw failure("WINDOW_CHANGED", "Panel detached before subtree observation.")
@@ -505,25 +524,47 @@ func testObservationLimits() {
             }
             root = priorElements[index]
         }
+        if let narrow, let probe {
+            scopedRoots = rootIndex == nil ? probe.resolve(narrow) : priorRoots
+        }
         revision += 1
         observedScope = scope; observedWindow = selected; observedBounds = bounds; observedWindowID = id; observedCGWindowID = nil
         var nodes: [[String: Any]] = []
         var limits = Set<ObservationLimit>()
+        if rootIndex == nil, let reason = scopedRoots?.limit { limits.insert(reason) }
         var succeeded = false
-        identities.begin(window: selected ?? appRoot, subtree: rootIndex != nil)
-        defer { identities.finish(complete: succeeded && limits.isEmpty && rootIndex == nil) }
-        let deadline = resampleDeadline ?? (ProcessInfo.processInfo.systemUptime + 3)
+        identities.begin(window: selected ?? appRoot, subtree: rootIndex != nil, scope: scope)
+        defer {
+            identities.finish(complete: succeeded && limits.isEmpty && !nodes.isEmpty && rootIndex == nil)
+            if !succeeded { invalidate() }
+        }
         var seen: [CFHashCode: [AXUIElement]] = [:]
         var foreignOwners: [pid_t: Bool] = [:]
         var web = WebEvidence()
         var textParents: [AXUIElement: TextAncestors] = [:]
         var expired: Bool { ProcessInfo.processInfo.systemUptime >= deadline }
-        func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, sheet: AXUIElement?) {
+        func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, sheet: AXUIElement?, from: AXUIElement? = nil) {
             let hash = CFHash(element)
             guard !(seen[hash] ?? []).contains(where: { CFEqual($0, element) }) else { return }
             seen[hash, default: []].append(element)
             var ownerPID: pid_t = 0
             guard AXUIElementGetPid(element, &ownerPID) == .success else { limits.insert(.unknown); return }
+            var path: [AXUIElement]?
+            if let probe {
+                // A same-process child can belong to another window. Check
+                // the actual AX parent edge before reading any content.
+                if let from {
+                    guard let parentPath = scopedPaths[from], let role = probe.childRole(element, of: from),
+                          narrow != .selection || !["AXRow", "AXListItem"].contains(role)
+                    else { limits.insert(expired ? .time : .unsafeRead); return }
+                    path = [element] + parentPath
+                } else {
+                    guard let roots = scopedRoots, let expected = rootIndex == nil ? roots.paths[element] : priorPaths[element],
+                          probe.contains(element, in: roots, expected: expected, revalidate: false)
+                    else { limits.insert(expired ? .time : .unsafeRead); return }
+                    path = expected
+                }
+            }
             let hosted = ownerPID != pid
             if hosted {
                 guard selected != nil, sheet != nil else { return }
@@ -533,7 +574,7 @@ func testObservationLimits() {
             AXUIElementSetMessagingTimeout(element, 0.25)
             // Unknown privacy suppresses the entire branch, not just a
             // field. A partial sample must never establish absence.
-            guard let attrs = try? NodeAttributes(element, deadline: deadline) else {
+            guard let attrs = try? NodeAttributes(element, deadline: deadline, probe: probe, from: path?.dropFirst().first) else {
                 limits.insert(expired ? .time : .unknown)
                 return
             }
@@ -542,7 +583,14 @@ func testObservationLimits() {
             let rawOwner = attrs[kAXWindowAttribute]
             let owner = CFGetTypeID(rawOwner) == AXUIElementGetTypeID() ? unsafeBitCast(rawOwner, to: AXUIElement.self) : nil
             let role = boundedText(attrs.text(kAXRoleAttribute), limit: 50)
-            let attachedSheet = !hosted && role == "AXSheet" && selected != nil ? element : sheet
+            if let narrow {
+                guard !attrs.secure, owner == nil || owner == selected,
+                      !["AXWindow", "AXApplication", "AXMenuBar", "AXSystemWide"].contains(role),
+                      depth != 0 || rootIndex != nil || narrow != .web || role == "AXWebArea",
+                      depth != 0 || rootIndex != nil || narrow != .selection || ["AXRow", "AXListItem"].contains(role)
+                else { limits.insert(.unsafeRead); return }
+            }
+            let attachedSheet = narrow == nil && !hosted && role == "AXSheet" && selected != nil ? element : sheet
             if let selected, let owner, attachedSheet == nil, !CFEqual(selected, owner) { return }
             let password = attrs.secure
             // Check the real AX parents (including for rootRef and focused
@@ -567,6 +615,7 @@ func testObservationLimits() {
             let actions = password ? [] : actionNames(element)
             let index = elements.count
             elements.append(element)
+            if let path { scopedPaths[element] = path }
             staticFingerprints.append(attrs.staticFingerprint)
             fingerprints.append(attrs.contentFingerprint)
             panelSheets.append(attachedSheet)
@@ -590,13 +639,14 @@ func testObservationLimits() {
             if attrs.preserveAXBoundary(actionsKnown: actions != nil) { node["preserve"] = true }
             if !content.hints.isEmpty { node["hints"] = content.hints }
             let value = attrs[kAXSelectedTextRangeAttribute]
-            if !password, CFGetTypeID(value) == AXValueGetTypeID() {
+            if narrow != .selection, !password, CFGetTypeID(value) == AXValueGetTypeID() {
                 var range = CFRange()
                 if AXValueGetValue(unsafeBitCast(value, to: AXValue.self), .cfRange, &range), range.location >= 0, range.length >= 0 {
                     node["selectedTextRange"] = ["start": range.location, "length": range.length]
                 }
             }
             if let owner, let handle = windows.first(where: { CFEqual($0.1, owner) })?.0 { node["windowId"] = handle }
+            if narrow != nil { node["windowId"] = id }
             if hosted { node["hostedBy"] = "open_save_panel" }
             if let b = attrs.bounds { node["bounds"] = jsonRect(b) }
             nodes.append(node)
@@ -632,7 +682,7 @@ func testObservationLimits() {
                     guard !expired else { limits.insert(.time); return }
                     var visible = (list == nil ? readRows(kAXVisibleRowsAttribute) : list?.visible) ?? []
                     if incomplete { limits.insert(.unknown) }
-                    if visible.isEmpty, let viewport = attrs.bounds {
+                    if narrow == nil, visible.isEmpty, let viewport = attrs.bounds {
                         for row in rows {
                             if visible.count == 60 || ProcessInfo.processInfo.systemUptime >= deadline { break }
                             if let frame = rect(row), viewport.intersects(frame) { visible.append(row) }
@@ -655,7 +705,7 @@ func testObservationLimits() {
                     break
                 }
                 let start = nodes.count
-                walk(child, depth + 1, identity, sheet: attachedSheet)
+                walk(child, depth + 1, identity, sheet: attachedSheet, from: element)
                 if list != nil, start < nodes.count, nodes[start]["secure"] == nil, nodes[start]["hostedBy"] == nil,
                    let role = nodes[start]["role"] as? String, role == "AXRow" || role == "AXListItem" { directRows += 1 }
             }
@@ -673,13 +723,24 @@ func testObservationLimits() {
             }
         }
         if expired { limits.insert(.time) }
-        else { walk(root, 0, nil, sheet: rootIndex.flatMap { priorSheets[$0] }) }
-        // A root skipped after an owner change is not an empty AX tree.
-        if nodes.isEmpty && limits.isEmpty { limits.insert(.unknown) }
+        else if rootIndex == nil, let roots = scopedRoots {
+            for handle in roots.roots {
+                if let reason = ObservationLimit.stop(depth: 0, count: elements.count, expired: expired) {
+                    limits.insert(reason)
+                    break
+                }
+                walk(handle, 0, nil, sheet: nil)
+            }
+        } else { walk(root, 0, nil, sheet: rootIndex.flatMap { priorSheets[$0] }) }
+        if let roots = scopedRoots, roots.issue == nil, nodes.isEmpty, roots.text == nil {
+            scopedRoots?.issue = "unavailable"
+        }
+        // An explicitly unavailable scope or a scalar selection is not a tree.
+        if nodes.isEmpty && limits.isEmpty && narrow == nil { limits.insert(.unknown) }
         let truncated = !limits.isEmpty
         var webShell: String?
         if web.hasWebArea { webWake.markWarm() }
-        if let selected, let id, rootIndex == nil, !truncated, nodes.first?["role"] as? String == "AXWindow",
+        if scope == "window", let selected, let id, rootIndex == nil, !truncated, nodes.first?["role"] as? String == "AXWindow",
            nodes.first?["secure"] == nil {
             AXUIElementSetMessagingTimeout(appRoot, 0.25)
             let waking = webWake.pending(window: id, smallShell: nodes.count <= 24,
@@ -694,7 +755,7 @@ func testObservationLimits() {
         // Tier 1 direct postToPid (without synthetic focus) stays limited to
         // complete non-Web native windows; Web/Electron and complex targets use
         // turn-scoped synthetic focus in ComputerBridge.
-        directKeyboardEligible = selected != nil && rootIndex == nil && !truncated && !web.hasWebArea && webShell == nil && !webWake.attempted
+        directKeyboardEligible = scope == "window" && selected != nil && rootIndex == nil && !truncated && !web.hasWebArea && webShell == nil && !webWake.attempted
         let liveWindows = try listWindows()
         if let selected, let initial = bounds, let id {
             guard let live = windows.first(where: { $0.0 == id })?.1, CFEqual(selected, live),
@@ -704,17 +765,30 @@ func testObservationLimits() {
             bounds = frame
             observedBounds = frame
         }
+        if let roots = scopedRoots, let probe, roots.issue == nil {
+            guard probe.stillCurrent(roots),
+                  rootIndex == nil || probe.contains(root, in: roots, expected: priorPaths[root], revalidate: false)
+            else { throw failure("STALE_SNAPSHOT", "AX scope changed during observation.") }
+        }
         _ = try app()
         succeeded = true
         var result: [String: Any] = ["revision": revision, "processId": pid, "scope": scope,
             "sampledAt": Date().timeIntervalSince1970 * 1000, "windows": liveWindows, "nodes": nodes, "truncated": truncated]
         if truncated { result["nativeReasons"] = ObservationLimit.allCases.filter(limits.contains).map(\.rawValue) }
         if let webShell { result["webShell"] = webShell }
+        if let roots = scopedRoots {
+            if let issue = roots.issue { result["scopeIssue"] = issue }
+            if let text = roots.text { result["selectedText"] = text.json }
+            if rootIndex != nil { result["scopeSubtree"] = true }
+        }
         if let id, let bounds { result["windowId"] = id; result["bounds"] = jsonRect(bounds) }
         return result
     }
 
     func observeWithScreenshot(_ input: [String: Any]) async throws -> [String: Any] {
+        guard input["scope"] == nil || input["scope"] as? String == "window", input["rootIndex"] == nil else {
+            throw failure("INVALID_INPUT", "Combined screenshots require a complete window read.")
+        }
         // Separate public API samples, deliberately not advertised as atomic.
         let shot = try await screenshot(input)
         guard let selected = observedWindow, let bounds = observedBounds, let capturedWindowID = observedCGWindowID else {

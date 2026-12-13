@@ -101,7 +101,7 @@ export function computerParams(step: ComputerStep, result?: ComputerResult): Com
   }
   add('应用', result?.app ?? computerText(step.input.app))
   add('窗口', result?.window ?? computerText(step.input.windowId))
-  add('范围', step.input.scope === 'application' ? '整个应用' : undefined)
+  add('范围', displayValue({ window: '窗口', application: '整个应用', web: '网页内容', focused: '焦点控件', selection: '选中内容' }, step.input.scope))
   add('投递方式', result?.delivery ?? (step.input.foreground === true ? '请求前台输入' : undefined))
   add('等待结果', step.operation === 'wait_for' ? result?.wait : undefined)
   const condition = computerObject(step.input.condition)

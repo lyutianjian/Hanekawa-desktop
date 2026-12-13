@@ -590,3 +590,34 @@ test('truncation wire requires distinct native causes and positive row and trave
   for (const reason of ['native_unknown', 'unsafe_read', 'time_limit'])
     assert.ok(observationSchema.safeParse({ ...result, nodes: [], nativeReasons: [reason] }).success, reason)
 })
+
+test('scoped wire pins owners and roots, rejects ambiguous empty states and forbids mixed selection data', () => {
+  const bounds = { x: 0, y: 0, width: 200, height: 200 }
+  const windows = ['w1', 'w2'].map(id => ({ id, bounds, role: 'AXWindow', title: 'same title' }))
+  const root = { ...make('n1', 0), role: 'AXWebArea', windowId: 'w1' }
+  const child = { ...make('n2', 1), depth: 1, windowId: 'w1' }
+  const sample = { revision: 1, processId: 128, sampledAt: 1, scope: 'web', windowId: 'w1',
+    bounds, windows, nodes: [root, child], truncated: false }
+  const scalar = { ...sample, scope: 'selection', nodes: [], selectedText: { text: '字😀', start: 481, length: 3 } }
+  for (const valid of [sample, scalar, { ...sample, scope: 'focused' },
+    { ...sample, scope: 'selection', nodes: [{ ...root, role: 'AXRow' }] },
+    { ...sample, scopeIssue: 'no_web_area', nodes: [] },
+    { ...sample, scope: 'selection', scopeIssue: 'no_selection', nodes: [] },
+    { ...sample, scopeSubtree: true, nodes: [{ ...root, role: 'AXButton' }] },
+  ]) assert.equal(observationSchema.safeParse(valid).success, true)
+  for (const invalid of [{ ...sample, scope: 'unknown' }, { ...sample, nodes: [] }, { ...sample, windowId: undefined },
+    { ...sample, nodes: [root, { ...child, windowId: 'w2' }] }, { ...sample, nodes: [root, { ...child, windowId: undefined }] },
+    { ...sample, nodes: [root, { ...child, hostedBy: 'open_save_panel' }] },
+    { ...sample, nodes: [{ ...root, role: 'AXWindow' }] }, { ...sample, scopeIssue: 'unavailable' },
+    { ...sample, scope: 'focused', nodes: [root, { ...child, depth: 0 }] },
+    { ...sample, scope: 'selection' }, { ...sample, scope: 'window', scopeSubtree: true },
+    { ...sample, scope: 'selection', nodes: [{ ...root, role: 'AXRow' }, { ...child, role: 'AXListItem' }] },
+    { ...sample, scope: 'selection', scopeSubtree: true, nodes: [{ ...root, role: 'AXGroup' }, { ...child, role: 'AXRow' }] },
+    { ...sample, scope: 'selection', nodes: [{ ...root, role: 'AXRow', selectedTextRange: { start: 1, length: 2 } }] },
+    { ...sample, scope: 'focused', nodes: [{ ...root, index: 241 }] },
+    { ...scalar, scope: 'focused' }, { ...scalar, nodes: [{ ...root, role: 'AXRow' }] },
+    { ...scalar, scopeIssue: 'no_selection' }, { ...scalar, selectedText: { ...scalar.selectedText, length: 2 } },
+    { ...scalar, selectedText: { text: 'x'.repeat(4097), start: 0, length: 4097 } },
+    { ...scalar, selectedText: { ...scalar.selectedText, value: 'surrounding text' } },
+  ]) assert.equal(observationSchema.safeParse(invalid).success, false)
+})

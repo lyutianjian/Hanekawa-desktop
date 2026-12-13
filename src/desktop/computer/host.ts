@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod/v3'
-import { computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerAppTarget, type ComputerHost, type ComputerRequest, type ComputerResponse, type ComputerOperation, type ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
+import { computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerAppTarget, type ComputerHost, type ComputerRequest, type ComputerResponse, type ComputerOperation, type ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
 import { ComputerClient } from './client.js'
 import { ComputerTrace } from './diagnostics.js'
 import type { WireComputerBinding, WireComputerPreview } from '../shellProtocol.js'
@@ -29,7 +29,11 @@ interface Binding {
   windowNumber?: number
   lastWindowId?: number
   lastRevision?: number
-  snapshot?: { id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; webRoot?: boolean; canSeedDiff?: boolean; textIndices?: Set<number>; published?: boolean }
+  snapshot?: {
+    id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; webRoot?: boolean
+    canSeedDiff?: boolean; textIndices?: Set<number>; published?: boolean
+    scopedRefs?: { visible: ReadonlySet<number>; omittedRoots?: ReadonlySet<number> }
+  }
   approved?: boolean
   pausedReason?: 'locked'
   previewWanted?: boolean
@@ -492,7 +496,7 @@ export class DesktopComputerHost implements ComputerHost {
     const client = binding.client
     this.assertObservationOwner(binding, client)
     const snapshot = binding.snapshot
-    if (!snapshot || snapshot.id !== data.snapshotId || (!snapshot.canSeedDiff && !snapshot.textIndices?.size)) return
+    if (!snapshot || snapshot.id !== data.snapshotId || (!snapshot.canSeedDiff && !snapshot.textIndices?.size && !snapshot.scopedRefs)) return
 
     const commit = () => {
       // The snapshot object doubles as a generation token. A new read,
@@ -726,6 +730,12 @@ export class DesktopComputerHost implements ComputerHost {
         return ok({ appId: binding.id, app: binding.app?.name, released: true })
       }
       if (input.operation === 'read_text') return await this.readText(binding, input, controls)
+      if (input.operation === 'get_state' || input.operation === 'wait_for') {
+        if (input.scope !== undefined && !computerObservationScopes.includes(input.scope))
+          throw new ComputerError('INVALID_INPUT', 'Unknown AX scope.')
+        if (input.operation === 'wait_for' && input.condition.kind === 'window' && isNarrowScope(input.scope))
+          throw new ComputerError('INVALID_INPUT', 'Narrow scopes support element conditions only.')
+      }
       if (input.operation === 'get_state') {
         if (input.includeScreenshot) return await this.observeWithScreenshot(binding, input, controls)
         return ok(await this.observe(binding, input, controls))
@@ -761,11 +771,13 @@ export class DesktopComputerHost implements ComputerHost {
       const snapshot = binding.snapshot
       binding.snapshot = undefined
       if (!snapshot) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
-      if (snapshot.scope === 'application' && computerWindowInputOperations.has(input.operation)) throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
+      if (snapshot.scope !== 'window' && computerWindowInputOperations.has(input.operation)) throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
       const { operation, appId: _, ...fields } = input
       const params: Record<string, unknown> = { ...fields, revision: snapshot.revision }
       if ('snapshotId' in input && input.snapshotId !== snapshot.id) throw new ComputerError('STALE_SNAPSHOT', 'Snapshot expired. Read the app again.')
       delete params.snapshotId
+      if (isNarrowScope(snapshot.scope) && (!('ref' in input) || typeof input.ref !== 'string'))
+        throw new ComputerError('STALE_SNAPSHOT', 'A published scoped ref is required.')
       if ('ref' in input && input.ref !== undefined) params.index = this.index(snapshot, input.ref)
       delete params.ref
       if (operation === 'click_at') { params.button ??= 'left'; params.clickCount ??= 1 }
@@ -849,10 +861,14 @@ export class DesktopComputerHost implements ComputerHost {
     const issue = computerBatchSnapshotIssue(input.steps, binding.snapshot?.id)
     if (issue) throw new ComputerError(issue.code, issue.message)
     for (const step of input.steps) {
-      if (binding.snapshot?.scope === 'application' && computerWindowInputOperations.has(step.operation))
+      if (binding.snapshot && binding.snapshot.scope !== 'window' && computerWindowInputOperations.has(step.operation))
         throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
       const ref = 'ref' in step ? step.ref : 'rootRef' in step ? step.rootRef : undefined
-      if (ref && binding.snapshot) this.index(binding.snapshot, ref)
+      if (!binding.snapshot && (!computerObservationOperations.has(step.operation) || ref !== undefined))
+        throw new ComputerError('STALE_SNAPSHOT', 'Read fresh state before submitting refs or input.')
+      if (isNarrowScope(binding.snapshot?.scope) && !computerObservationOperations.has(step.operation) && typeof ref !== 'string')
+        throw new ComputerError('STALE_SNAPSHOT', 'A published scoped ref is required.')
+      if (ref !== undefined && binding.snapshot) this.index(binding.snapshot, ref, step.operation === 'get_state')
     }
     // Avoid completing an initial action when the text alone cannot fit.
     textStartWindow(input, controls)
@@ -861,6 +877,11 @@ export class DesktopComputerHost implements ComputerHost {
     let delivered = false
     const stepControls = { ...controls, acknowledge: () => { delivered = true; controls.acknowledge() } }
     let last: ComputerResponse = ok({})
+    // An error may refresh only the original live window. Never use an
+    // absent snapshot or a pending scoped read to authorize a broader one.
+    const recoveryWindowId = binding.snapshot?.scope === 'window' && !isNarrowScope(binding.previousScope) &&
+      !input.steps.some(step => 'scope' in step && step.scope !== undefined && step.scope !== 'window')
+      ? binding.windowId : undefined
     for (const [index, step] of input.steps.entries()) {
       try {
         controls.assertCurrent()
@@ -878,9 +899,12 @@ export class DesktopComputerHost implements ComputerHost {
         const e = cause instanceof ComputerError ? cause : new ComputerError('DRIVER_LOST', message(cause), 'unknown')
         const delivery = delivered ? 'delivered_unverified' : e.delivery
         let live: Record<string, unknown> | undefined
-        if (e.code !== 'USER_TAKEOVER' && !signal.aborted && this.bindings.has(binding.id) && !binding.client.isBroken) {
-          try { live = await this.observe(binding, { disableDiffing: true }, controls) }
-          catch (refreshError) {
+        if (recoveryWindowId && recoveryWindowId === binding.windowId && e.code !== 'WINDOW_CHANGED' &&
+            e.code !== 'USER_TAKEOVER' && !signal.aborted && this.bindings.has(binding.id) && !binding.client.isBroken) {
+          try {
+            const refreshed = await this.observe(binding, { windowId: recoveryWindowId, disableDiffing: true }, controls)
+            if (refreshed.windowId === recoveryWindowId) live = refreshed
+          } catch (refreshError) {
             binding.previous = undefined
             await this.handleBindingFailure(binding, signal, refreshError)
           }
@@ -896,7 +920,7 @@ export class DesktopComputerHost implements ComputerHost {
   }
   private async observeWithScreenshot(binding: Binding, input: Extract<ComputerOperation, { operation: 'get_state' }>, controls: ExecutionControls): Promise<ComputerResponse> {
     binding.snapshot = undefined; binding.previous = undefined
-    if (input.scope === 'application' || input.rootRef !== undefined) throw new ComputerError('INVALID_INPUT', 'Combined screenshots require a complete window read.')
+    if ((input.scope ?? 'window') !== 'window' || input.rootRef !== undefined) throw new ComputerError('INVALID_INPUT', 'Combined screenshots require a complete window read.')
     const selected = await this.requireCaptureWindow(binding, input.windowId, controls)
     const raw = z.object({ screenshot: screenshotSchema, observation: observationSchema }).strict().parse(
       await this.captureScreenshot(binding, 'observe_with_screenshot', selected, controls))
@@ -1175,10 +1199,15 @@ export class DesktopComputerHost implements ComputerHost {
     binding.background = background
     this.changed()
   }
-  private index(snapshot: NonNullable<Binding['snapshot']>, ref: string): number {
+  private index(snapshot: NonNullable<Binding['snapshot']>, ref: string, subtree = false): number {
     const prefix = `${snapshot.id}:e`
-    const index = Number(ref.slice(prefix.length))
-    if (!ref.startsWith(prefix) || !Number.isInteger(index) || !snapshot.nodes.some(n => n.index === index)) throw new ComputerError('STALE_SNAPSHOT', 'Element is not in the latest AX snapshot. Read get_state again.')
+    const index = typeof ref === 'string' ? Number(ref.slice(prefix.length)) : NaN
+    if (!Number.isInteger(index) || ref !== prefix + index || !snapshot.nodes.some(n => n.index === index))
+      throw new ComputerError('STALE_SNAPSHOT', 'Element is not in the latest AX snapshot. Read get_state again.')
+    const refs = snapshot.scopedRefs
+    if (isNarrowScope(snapshot.scope) && (!snapshot.published || !refs ||
+        (!refs.visible.has(index) && !(subtree && refs.omittedRoots?.has(index)))))
+      throw new ComputerError('STALE_SNAPSHOT', 'Use a published row or expand the first omitted ref with rootRef.')
     return index
   }
   // A continuation projects one field of an already published snapshot.
@@ -1219,8 +1248,8 @@ export class DesktopComputerHost implements ComputerHost {
     const subtree = input.rootRef !== undefined
     const full = input.disableDiffing || subtree
     // A batch-failure refresh and a subtree read must not start a new
-    // readiness loop. Only normal full-window observations opt in.
-    if (!first?.windowId || subtree || first.truncated || (!input.onBind && input.operation !== 'get_state'))
+    // readiness loop. Only window/web reads opt in.
+    if (!first?.windowId || (first.scope !== 'window' && first.scope !== 'web') || subtree || first.truncated || (!input.onBind && input.operation !== 'get_state'))
       return this.publish(binding, first, controls, full, subtree)
     const reason = webState(first)
     if (!reason || reason === 'ready' || reason === 'web_partial') return this.publish(binding, first, controls, full)
@@ -1234,7 +1263,7 @@ export class DesktopComputerHost implements ComputerHost {
         if (binding.windowId !== windowId) throw new ComputerError('WINDOW_CHANGED', 'Window changed during AX readiness.')
         // No selectWindow, re-open, input or fallback to another window.
         // A failed native read consumes the old refs as usual.
-        const next = await this.nativeObservation(binding, 'window', windowId, { resampleMs }, { ...controls, signal })
+        const next = await this.nativeObservation(binding, first.scope, windowId, { resampleMs }, { ...controls, signal })
         if (!first.bounds || !next.bounds || !sameBounds(first.bounds, next.bounds))
           throw new ComputerError('WINDOW_CHANGED', 'Window moved or resized during AX readiness.')
         return next
@@ -1267,18 +1296,28 @@ export class DesktopComputerHost implements ComputerHost {
     const old = binding.snapshot
     binding.snapshot = undefined
     let rootIndex: number | undefined
-    if (input.rootRef) {
+    if (input.rootRef !== undefined) {
       if (!old) throw new ComputerError('STALE_SNAPSHOT', 'rootRef requires a current AX snapshot.')
-      rootIndex = this.index(old, input.rootRef)
+      rootIndex = this.index(old, input.rootRef, true)
     }
     const scope = input.scope ?? (input.rootRef ? old?.scope : undefined) ?? 'window'
     if (scope === 'application' && input.windowId !== undefined) throw new ComputerError('INVALID_INPUT', 'Application scope does not select a window.')
     if (rootIndex !== undefined && scope !== old!.scope) throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different observation scope.')
     const previousWindow = binding.windowId
-    const selected = scope === 'window' ? await this.selectWindow(binding, input.windowId, controls, input.onBind) : undefined
-    if ((scope === 'window' && previousWindow !== selected) || binding.previousScope !== scope) binding.previous = undefined
-    if (scope === 'window' && !selected) return undefined
-    if (scope === 'window' && rootIndex !== undefined && selected !== previousWindow) throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different window.')
+    const windowScoped = scope !== 'application'
+    // A closed pin must not turn a retry into consent to observe the
+    // remaining (possibly unrelated) sole window.
+    if (isNarrowScope(scope) && !previousWindow && !input.windowId)
+      throw new ComputerError('WINDOW_CHANGED', 'Choose a live windowId for this AX scope.')
+    if (windowScoped && rootIndex !== undefined && input.windowId !== undefined && input.windowId !== previousWindow)
+      throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different window.')
+    const selected = windowScoped ? await this.selectWindow(binding, input.windowId, controls, input.onBind) : undefined
+    if ((windowScoped && previousWindow !== selected) || binding.previousScope !== scope) binding.previous = undefined
+    if (windowScoped && !selected) {
+      if (isNarrowScope(scope)) throw new ComputerError('WINDOW_CHANGED', 'Choose a live windowId for this AX scope.')
+      return undefined
+    }
+    if (windowScoped && rootIndex !== undefined && selected !== previousWindow) throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different window.')
     const data = await this.nativeObservation(binding, scope, selected,
       rootIndex === undefined ? {} : { rootIndex, revision: old!.revision }, controls)
     // Application AX also returns a live window list. Retire the selection
@@ -1306,6 +1345,8 @@ export class DesktopComputerHost implements ComputerHost {
     this.assertObservationOwner(binding, client)
     this.checkPID(binding, data.processId)
     if (data.scope !== scope || data.windowId !== selected) throw new ComputerError('WINDOW_CHANGED', 'Observed window changed.')
+    if (!!data.scopeSubtree !== (isNarrowScope(scope) && options.rootIndex !== undefined))
+      throw new ComputerError('DRIVER_LOST', 'Unexpected scoped subtree. Bind again.')
     this.checkRevision(binding, data.revision)
     this.updateWindows(binding, data.windows)
     return data
@@ -1324,16 +1365,36 @@ export class DesktopComputerHost implements ComputerHost {
     const web = webState(data)
     if (!readiness && web && web !== 'ready') readiness = { status: 'pending', reason: web, resamples: 0 }
     const pending = !!readiness && readiness.status !== 'ready'
-    const rendered = renderObservation(id, data.revision, data.nodes, full ? undefined : binding.previous, data.webRoot, data.truncated, pending)
+    const header = { ...this.describe(binding), scope: data.scope, sampledAt: data.sampledAt, windowId: data.windowId,
+      revision: data.revision, ...(readiness ? { readiness } : {}),
+      // Even titles and bounds of unrelated windows are outside the scope.
+      ...(isNarrowScope(data.scope) ? { windows: [{ id: data.windowId }] } : {}) }
+    if (data.scopeIssue || data.selectedText) {
+      binding.previous = undefined
+      binding.previousScope = data.scope
+      const selection = data.selectedText
+      return { ...header, mode: 'full', baseRevision: null, complete: !!selection && !pending, truncated: data.truncated,
+        truncationReasons: data.nativeReasons ?? [], ...(selection
+          ? { text: selection.text, selectedTextRange: { start: selection.start, length: selection.length }, unit: 'utf16' }
+          : { scopeIssue: data.scopeIssue, text: 'No verified content for this AX scope. Do not infer element absence.' }) }
+    }
+    // A different focused control, selection or WebArea set is a different
+    // root, even when its displayed labels and window haven't changed.
+    const rootIds = (nodes: ComputerNode[]) => nodes.filter(node => !node.depth).map(node => node.identity).join(',')
+    const previous = binding.previous
+    const sameRoots = !isNarrowScope(data.scope) || !previous || rootIds(previous.nodes) === rootIds(data.nodes)
+    const rendered = renderObservation(id, data.revision, data.nodes, full || !sameRoots ? undefined : previous, data.webRoot, data.truncated, pending)
     const truncated = data.truncated || rendered.truncated || rendered.fieldTruncated
     const complete = !pending && !truncated
     binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot,
-      canSeedDiff: complete && !subtree, textIndices: rendered.textIndices }
+      canSeedDiff: complete && !subtree, textIndices: rendered.textIndices,
+      scopedRefs: isNarrowScope(data.scope) ? { visible: rendered.visibleIndices, omittedRoots: rendered.omittedRoots } : undefined }
     binding.previousScope = data.scope
     // Rendering is not delivery. Only the final accepted result can commit.
     binding.previous = undefined
-    return { ...this.describe(binding), snapshotId: id, scope: data.scope, sampledAt: data.sampledAt, windowId: data.windowId, revision: data.revision, baseRevision: rendered.baseRevision, mode: rendered.mode, ...(data.scope === 'window' ? { boundsInPoints: data.bounds, coordinateSpace: 'window-local-points' } : {}),
-      complete, truncated, ...(readiness ? { readiness } : {}),
+    return { ...header, snapshotId: id, baseRevision: rendered.baseRevision, mode: rendered.mode,
+      ...(data.scope === 'window' ? { boundsInPoints: data.bounds, coordinateSpace: 'window-local-points' } : {}),
+      complete, truncated,
       ...truncationDetails(data, rendered, pending),
       text: rendered.text }
   }
