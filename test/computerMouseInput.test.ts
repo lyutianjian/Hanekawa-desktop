@@ -21,9 +21,9 @@ macTest('native helper verifies mouse dispatch and projects synthetic AX values 
   // initialization. No events are posted, windows opened or targets activated.
   const { stdout } = await run(join(scratch, 'desktop/computer/native/hanekawa-computer'), ['--self-test'], { timeout: 15_000 })
   const { observationSamples, ...checks } = JSON.parse(stdout)
-  assert.deepEqual(checks, { passed: true, protocol: 'hanekawa-computer/14',
+  assert.deepEqual(checks, { passed: true, protocol: 'hanekawa-computer/15',
     scope: 'protocol helpers only; no GUI access', mouseInputChecks: 8 })
-  const nodes = nodeSchema.array().length(11).parse(observationSamples)
+  const nodes = nodeSchema.array().length(20).parse(observationSamples)
   assert.equal(nodes[4]?.secure, true)
   assert.equal(nodes[5]?.secure, undefined)
   assert.equal(nodes[5]?.role, 'AXStaticText')
@@ -35,6 +35,24 @@ macTest('native helper verifies mouse dispatch and projects synthetic AX values 
   assert.match(state.text, /placeholder="搜文档 🔍"/)
   assert.match(state.text, /webArea "Title:播报" busy/)
   assert.doesNotMatch(stdout, /session123|ABC123456789DEF|private|secret|auth#|[?&]session=/)
+  // Raw semantic attributes, including sanitized identifiers and two
+  // different clipped titles, reach the renderer as only a preservation bit.
+  const [plain, item, row, form, region, icon, caption, clippedText, clippedButton] = nodes.slice(11)
+  assert.equal(plain!.preserve, undefined)
+  assert.ok(nodes.slice(12).every(n => n.preserve && !n.hints))
+  assert.equal(clippedText!.label.length, 99)
+  assert.equal(clippedText!.label, clippedButton!.label)
+  const window = { ...plain!, role: 'AXWindow', index: 0, identity: 'n1' }
+  const button = { ...clippedButton!, depth: 1, actions: ['AXPress'], label: 'Save', preserve: undefined }
+  const text = { ...caption!, depth: 2, preserve: undefined }
+  const view = (...children: typeof nodes) => renderObservation('s11111111-1111-4111-8111-111111111111', 1, [window, ...children]).text
+  assert.doesNotMatch(view({ ...plain!, depth: 1 }, text), /e11 group/)
+  for (const group of [item!, row!, form!, region!]) assert.ok(view({ ...group, depth: 1 }, text).includes('e' + group.index + ' group'))
+  assert.match(view(button, { ...icon!, depth: 2 }, text), /e16 image/)
+  assert.match(view(button, { ...caption!, depth: 2 }), /e17 text/)
+  assert.match(view({ ...button, label: clippedText!.label }, { ...clippedText!, depth: 2 }), /e18 text/)
+  assert.match(view({ ...clippedButton!, depth: 1, actions: ['AXPress'] }, { ...text, value: clippedButton!.label }), /e17 text/)
+  assert.doesNotMatch(state.text, /preserve|private/)
   const observation = { nodes, revision: 1, processId: 1, scope: 'application' as const, sampledAt: 1, windows: [], truncated: false }
   for (const matcher of [{ labelIncludes: 'PR:123' }, { labelIncludes: 'Title:播报' }, { valueIncludes: '/r/swift' }])
     assert.equal(checkCondition({ kind: 'element', state: 'present', ...matcher }, { windows: [], observation }), 'matched')

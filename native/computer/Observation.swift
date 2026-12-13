@@ -18,13 +18,16 @@ private func rolePrivacy(_ values: [CFTypeRef]) -> RolePrivacy {
     guard values.count >= 2, let role = values[0] as? String, !role.isEmpty else { return .unknown }
     if role == kAXSecureTextFieldSubrole { return .secure }
     if let subrole = values[1] as? String { return subrole == kAXSecureTextFieldSubrole ? .secure : .ordinary }
-    if CFGetTypeID(values[1]) == CFNullGetTypeID() { return .ordinary }
-    // Optional attributes commonly return an AX error sentinel. Transient
-    // failures are not evidence that it is safe to read the element.
+    return absentAXAttribute(values[1]) ? .ordinary : .unknown
+}
+
+// Transient failures are not evidence that an attribute is absent.
+private func absentAXAttribute(_ value: CFTypeRef) -> Bool {
+    if CFGetTypeID(value) == CFNullGetTypeID() { return true }
     var error = AXError.failure
-    guard CFGetTypeID(values[1]) == AXValueGetTypeID(),
-          AXValueGetValue(unsafeBitCast(values[1], to: AXValue.self), .axError, &error) else { return .unknown }
-    return error == .attributeUnsupported || error == .noValue ? .ordinary : .unknown
+    guard CFGetTypeID(value) == AXValueGetTypeID(),
+          AXValueGetValue(unsafeBitCast(value, to: AXValue.self), .axError, &error) else { return false }
+    return error == .attributeUnsupported || error == .noValue
 }
 
 private func readAttributes(_ element: AXUIElement, _ names: CFArray) throws -> [CFTypeRef] {
@@ -100,6 +103,38 @@ struct NodeAttributes {
     }
     var privacyUnknown: Bool { rolePrivacy(values) == .unknown }
     var secure: Bool { rolePrivacy(values) != .ordinary }
+    // Only a boolean crosses the wire. A sanitized or absent display hint
+    // is not proof that a wrapper or caption has no semantic identity.
+    func preserveAXBoundary(actionsKnown: Bool) -> Bool {
+        guard !secure else { return false }
+        let role = text(kAXRoleAttribute)
+        let candidate = role == "AXGroup" || role == "AXStaticText" || role == "AXImage"
+        guard candidate || ["AXButton", "AXLink", "AXHeading", "AXRadioButton", "AXCheckBox", "AXPopUpButton"].contains(role) else { return false }
+        if !actionsKnown { return true }
+        // Check raw UTF-16 lengths, not the projected prefix: a grapheme
+        // crossing the cap may leave fewer than 100 units on the wire.
+        for name in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+            let raw = self[name]
+            if let string = raw as? NSString {
+                if string.length > (name == kAXValueAttribute ? 200 : 100) { return true }
+            } else if CFGetTypeID(raw) != CFNumberGetTypeID() && !absentAXAttribute(raw) { return true }
+        }
+        guard candidate else { return false }
+        for name in [kAXEnabledAttribute, kAXSelectedAttribute, kAXElementBusyAttribute, "AXBusy"] {
+            let raw = self[name]
+            if !(raw is NSNumber) && !absentAXAttribute(raw) { return true }
+        }
+        for name in [kAXSubroleAttribute, kAXIdentifierAttribute, "AXDOMIdentifier", kAXHelpAttribute,
+                     kAXPlaceholderValueAttribute, kAXURLAttribute, kAXSelectedTextRangeAttribute,
+                     kAXExpandedAttribute, kAXDisclosingAttribute, "AXChecked"] {
+            let raw = self[name]
+            if !absentAXAttribute(raw) && (raw as? String) != "" { return true }
+        }
+        let description = self[kAXRoleDescriptionAttribute]
+        if absentAXAttribute(description) { return false }
+        guard let kind = description as? String else { return true }
+        return !kind.isEmpty && kind != NSAccessibility.Role(rawValue: role).description(with: nil)
+    }
     var structuralKey: [String] {
         if secure { return roleNames.map(text) }
         let key = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, "AXDOMIdentifier"].map(text)
@@ -289,9 +324,10 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
             let identity = identities.identify(element, structuralKey: attrs.structuralKey, parent: parent)
             var node: [String: Any] = ["index": index, "identity": identity, "depth": depth, "role": role, "label": content.label,
                 "value": content.value,
-                "actions": actions, "settable": writable.contains(kAXValueAttribute), "writableAttributes": writable,
+                "actions": actions ?? [], "settable": writable.contains(kAXValueAttribute), "writableAttributes": writable,
                 "enabled": (attrs[kAXEnabledAttribute] as? Bool) ?? true]
             if password { node["secure"] = true }
+            if attrs.preserveAXBoundary(actionsKnown: actions != nil) { node["preserve"] = true }
             if !content.hints.isEmpty { node["hints"] = content.hints }
             let value = attrs[kAXSelectedTextRangeAttribute]
             if !password, CFGetTypeID(value) == AXValueGetTypeID() {

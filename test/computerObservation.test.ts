@@ -4,7 +4,7 @@ import { forumNodes } from './helpers/computerForum.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderObservation } from '../src/desktop/computer/observation.js'
-import { nodeSchema, type ComputerNode } from '../src/desktop/computer/nativeSchema.js'
+import { nodeSchema, observationSchema, type ComputerNode } from '../src/desktop/computer/nativeSchema.js'
 
 const first = 's11111111-1111-4111-8111-111111111111'
 const next = 's22222222-2222-4222-8222-222222222222'
@@ -383,9 +383,126 @@ test('secure AX wire nodes always require redaction and never carry control capa
   assert.ok(nodeSchema.safeParse({ ...secure, role: 'AXStaticText', label: 'literal text' }).success)
   assert.ok(nodeSchema.safeParse({ ...secure, role: 'AXButton', value: '', actions: ['AXPress'] }).success)
   for (const role of ['AXSecureTextField', 'AXTextField']) {
-    for (const fields of [{ label: 'Private' }, { value: 'Private' }, { actions: ['AXPress'] }, { writableAttributes: ['AXValue'] },
+    for (const fields of [{ preserve: true }, { label: 'Private' }, { value: 'Private' }, { actions: ['AXPress'] }, { writableAttributes: ['AXValue'] },
       { selectedTextRange: { start: 0, length: 1 } }, { settable: true }, { hints: { kind: 'search field' } }])
       assert.equal(nodeSchema.safeParse({ ...secure, secure: true, role, ...fields }).success, false)
   }
   assert.equal(nodeSchema.safeParse({ ...secure, label: 'Private', value: 'Private' }).success, false)
+})
+
+type NodeSpec = [depth: number, role: string, label?: string, fields?: Partial<ComputerNode>]
+function tree(...specs: NodeSpec[]): ComputerNode[] {
+  return specs.map(([depth, role, label = '', fields], index) => nodeSchema.parse({
+    ...make('n' + (index + 1), index, label), depth, role, windowId: 'w1', actions: [], ...fields,
+  }))
+}
+
+test('native layout chains yield to real editor and button refs without changing raw nodes or action bounds', () => {
+  const bounds = { x: 3, y: 4, width: 100, height: 20 }
+  const nodes = tree(
+    [0, 'AXWindow', 'Preferences'], [1, 'AXSheet'], [2, 'AXDialog'], [3, 'AXForm', 'Profile'],
+    [4, 'AXGroup', 'Name'], [5, 'AXStaticText', 'Name'], [5, 'AXGroup'], [6, 'AXGroup'],
+    [7, 'AXTextField', '', { bounds, settable: true, writableAttributes: ['AXValue'], hints: { placeholder: 'Name' } }],
+    [4, 'AXGroup'], [5, 'AXButton', 'Save', { bounds, actions: ['AXPress'], hints: { identifier: 'saveButton' } }],
+    [6, 'AXImage', 'Save'], [6, 'AXStaticText', '', { value: 'Save' }],
+    [4, 'AXButton', 'Save', { actions: ['AXPress'] }], [5, 'AXStaticText', 'Save'],
+  )
+  const original = structuredClone(nodes)
+  const state = renderObservation(first, 1, nodes)
+  assert.deepEqual(nodes, original)
+  const kept = [0, 1, 2, 3, 4, 5, 8, 10, 13]
+  assert.deepEqual(computerRows(state).map(({ ref, role, label, value, windowId }) => [ref, role, label, value, windowId]),
+    kept.map(i => [first + ':e' + i, nodes[i]!.role, nodes[i]!.label, nodes[i]!.value, 'w1']))
+  const visible = rows(state.text)
+  assert.equal(visible.get(8), '\t'.repeat(5) + 'textField windowId=w1 placeholder="Name" writable=AXValue bounds=' + JSON.stringify(bounds))
+  assert.equal(visible.get(10), '\t'.repeat(4) + 'button "Save" windowId=w1 identifier="saveButton" bounds=' + JSON.stringify(bounds))
+  const subtree = nodes.slice(6, 9).map(n => ({ ...n, depth: n.depth - 5 }))
+  assert.deepEqual([...rows(renderObservation(first, 1, subtree).text).keys()], [6, 8], 'never remove a subtree root')
+})
+
+test('record boundaries, contextual actions and incomplete ancestry take precedence over wrapper removal', () => {
+  for (const surface of ['AXWindow', 'AXWebArea']) {
+    for (const role of ['AXTable', 'AXRow', 'AXColumn', 'AXGrid', 'AXList', 'AXOutline', 'AXBrowser', 'AXMenu', 'AXCustom']) {
+      const nodes = tree([0, surface], [1, role], [2, 'AXGroup'], [3, 'AXStaticText', '42'], [2, 'AXGroup'], [3, 'AXStaticText', '42'])
+      assert.equal(rows(renderObservation(first, 1, nodes).text).size, nodes.length, role)
+    }
+    const nodes = tree([0, surface], [1, 'AXGroup'], [2, 'AXButton', 'Reply', { actions: ['AXPress'] }])
+    assert.deepEqual([...rows(renderObservation(first, 1, nodes).text).keys()], [0, 2])
+    const variants: Partial<ComputerNode>[] = [
+      { actions: ['AXShowMenu'] }, { actions: ['AXPress'] }, { actions: ['custom'] }, { hints: { kind: 'article' } },
+      { hints: { selected: true } }, { hints: { expanded: false } }, { hints: { busy: true } }, { enabled: false },
+      { label: 'Author' }, { value: '0' }, { preserve: true }, { hostedBy: 'open_save_panel' }, { windowId: 'w2' },
+      { selectedTextRange: { start: 0, length: 0 } }, { writableAttributes: ['AXFocused'] }, { settable: true },
+    ]
+    if (surface === 'AXWindow') variants.push({ actions: ['AXScrollToVisible'] }, { actions: ['AXShowMenu', 'AXScrollToVisible'] })
+    for (const field of variants) {
+      const changed = [nodes[0]!, { ...nodes[1]!, ...field }, nodes[2]!]
+      assert.equal(rows(renderObservation(first, 1, changed).text).size, 3, JSON.stringify(field))
+    }
+    for (const field of [{ hostedBy: 'open_save_panel' as const }, { windowId: 'w2' }])
+      assert.equal(rows(renderObservation(first, 1, [nodes[0]!, nodes[1]!, { ...nodes[2]!, ...field }]).text).size, 3)
+    const gap = [...nodes, { ...make('n4', 3), depth: 4 }]
+    assert.equal(rows(renderObservation(first, 1, gap).text).size, 4)
+  }
+})
+
+test('same-title icon echoes fold only as complete passive captions; transitions round-trip in either direction', () => {
+  for (const surface of ['AXWindow', 'AXWebArea']) {
+    const nodes = tree([0, surface], [1, 'AXButton', 'Save', { actions: ['AXPress'] }], [2, 'AXStaticText', 'Save'], [2, 'AXImage', 'Save'])
+    assert.deepEqual([...rows(renderObservation(first, 1, nodes).text).keys()], [0, 1])
+    const variants: Partial<ComputerNode>[] = [
+      { role: 'AXStaticText' }, { role: 'AXLink' }, { role: 'AXGroup' }, { actions: ['AXShowMenu'] },
+      { actions: ['AXPress'] }, { preserve: true }, { hints: { help: 'Status' } }, { value: 'New' }, { label: 'save' }, { enabled: false },
+    ]
+    for (const variant of variants) {
+      const changed = [...nodes.slice(0, 3), { ...nodes[3]!, ...variant }]
+      assert.equal(rows(renderObservation(first, 1, changed).text).size, 4, JSON.stringify(variant))
+      for (const [before, after] of [[nodes, changed], [changed, nodes]] as const) {
+        const diff = renderObservation(next, 2, after, { snapshotId: first, revision: 1, nodes: before })
+        assert.equal(diff.mode, 'diff')
+        assert.deepEqual([...restore(before, diff.text)], [...rows(renderObservation(next, 2, after).text)])
+      }
+    }
+    const clipped = nodes.map(n => ({ ...n, label: 'x'.repeat(100) }))
+    assert.equal(rows(renderObservation(first, 1, clipped).text).size, 4)
+  }
+})
+
+test('identical authors, replies and actions stay inside their own groups; anonymous multi-child groups are not layout', () => {
+  const post: NodeSpec[] = [
+    [1, 'AXGroup'], [2, 'AXGroup', 'Author'], [3, 'AXLink', 'Same', { actions: ['AXPress'] }],
+    [4, 'AXImage', 'Same'], [4, 'AXStaticText', 'Same'], [2, 'AXStaticText', 'Same'],
+    [2, 'AXGroup'], [3, 'AXButton', 'Reply', { actions: ['AXPress'] }], [3, 'AXButton', 'Like', { actions: ['AXPress'] }],
+  ]
+  const nodes = tree([0, 'AXWebArea'], ...post, ...post, [1, 'AXGroup', 'A B'], [2, 'AXStaticText', 'A'], [2, 'AXStaticText', 'B'])
+  const visible = rows(renderObservation(first, 1, nodes).text)
+  assert.deepEqual([...visible.keys()], [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21])
+  for (const [index, line] of visible) assert.equal(line.search(/\S/), nodes[index]!.depth)
+})
+
+test('layout-heavy native surfaces meet the output budget without dropping controls or renumbering them', () => {
+  const fields: NodeSpec[] = [[0, 'AXWindow'], [1, 'AXToolbar']]
+  for (let i = 0; i < 200; i++) {
+    const title = 'Item ' + i
+    fields.push([2, 'AXGroup'], [3, 'AXGroup'], [4, 'AXButton', title, { actions: ['AXPress'] }],
+      [5, 'AXImage', title], [5, 'AXStaticText', title])
+  }
+  const nodes = tree(...fields)
+  const state = renderObservation(first, 1, nodes)
+  assert.ok(!state.truncated && state.text.length <= 28_000)
+  assert.deepEqual([...rows(state.text).keys()], [0, 1, ...Array.from({ length: 200 }, (_, i) => 4 + 5 * i)])
+  const partial = renderObservation(next, 2, nodes, { snapshotId: first, revision: 1, nodes }, false, true)
+  assert.equal(partial.mode, 'full')
+  assert.ok(partial.truncated && partial.text.length <= 28_000)
+  assert.match(partial.text, /e2 group windowId=w1/)
+})
+
+test('the wire accepts subtree roots, siblings and ascents but rejects orphan nodes and skipped parents', () => {
+  const parse = (...depths: number[]) => observationSchema.safeParse({
+    revision: 1, processId: 1, sampledAt: 1, scope: 'application', windows: [], truncated: false,
+    nodes: depths.map((depth, i) => ({ ...make('n' + (i + 1), i), depth })),
+  })
+  for (const valid of [[0], [0, 1, 1, 2, 3, 1, 0], [0, 0, 0]]) assert.equal(parse(...valid).success, true)
+  for (const invalid of [[1], [0, 2], [0, 1, 1, 3], [0, 1, 2, 0, 2]]) assert.equal(parse(...invalid).success, false)
+  for (const preserve of [false, 1, 'private']) assert.equal(nodeSchema.safeParse({ ...make('n1', 0), preserve }).success, false)
 })

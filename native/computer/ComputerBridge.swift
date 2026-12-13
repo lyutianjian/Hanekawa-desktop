@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/14"
+let protocolVersion = "hanekawa-computer/15"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -102,10 +102,10 @@ func jsonRect(_ r: CGRect) -> [String: Double] { ["x": r.minX, "y": r.minY, "wid
 func sameRect(_ a: CGRect, _ b: CGRect) -> Bool {
     abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && abs(a.width - b.width) < 1 && abs(a.height - b.height) < 1
 }
-func actionNames(_ element: AXUIElement) -> [String] {
+func actionNames(_ element: AXUIElement) -> [String]? {
     var names: CFArray?
-    guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
-    return Array((names as? [String] ?? []).prefix(32)).map { boundedText($0, limit: 50) }
+    guard AXUIElementCopyActionNames(element, &names) == .success, let list = names as? [String] else { return nil }
+    return list.prefix(32).map { boundedText($0, limit: 50) }
 }
 func requireAX() throws {
     guard AXIsProcessTrusted() else { throw failure("PERMISSION_REQUIRED", "Grant Accessibility to Hanekawa (or Electron/its launching terminal during development) in System Settings > Privacy & Security > Accessibility.") }
@@ -590,7 +590,7 @@ func requireAX() throws {
         case "click", "perform_action":
             guard let element else { throw failure("INVALID_INPUT", "An element ref is required.") }
             let action = method == "click" ? kAXPressAction : input["action"] as? String ?? ""
-            guard actionNames(element).contains(action) else { throw failure("UNSUPPORTED", "Element does not expose the requested AX action. Read its actions list.") }
+            guard actionNames(element)?.contains(action) == true else { throw failure("UNSUPPORTED", "Element does not expose the requested AX action. Read its actions list.") }
             showElement(element, cue: .click)
             status = AXUIElementPerformAction(element, action as CFString)
         case "focus", "select_text":
@@ -618,7 +618,7 @@ func requireAX() throws {
             guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue else { throw failure("UNSUPPORTED", "AXValue is not writable.") }
             showElement(element, cue: .typing)
             status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
-            if status == .success, input["confirm"] as? Bool == true, actionNames(element).contains("AXConfirm") {
+            if status == .success, input["confirm"] as? Bool == true, actionNames(element)?.contains("AXConfirm") == true {
                 status = AXUIElementPerformAction(element, "AXConfirm" as CFString)
             }
         case "click_at", "press_key", "type_text", "scroll", "paste", "drag", "move":

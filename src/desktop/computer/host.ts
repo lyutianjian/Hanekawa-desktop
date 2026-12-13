@@ -1229,7 +1229,7 @@ export class DesktopComputerHost implements ComputerHost {
     controls.assertCurrent()
     if (!data) return { ...this.describe(binding), complete: false, text: 'Choose a windowId from windows and call get_state. Use application scope only for app menus or popups.' }
     const id = `s${randomUUID()}`
-    const rendered = renderObservation(id, data.revision, data.nodes, full || data.truncated ? undefined : binding.previous, data.webRoot)
+    const rendered = renderObservation(id, data.revision, data.nodes, full ? undefined : binding.previous, data.webRoot, data.truncated)
     binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot,
       canSeedDiff: !data.truncated && !rendered.truncated && !subtree }
     binding.previousScope = data.scope

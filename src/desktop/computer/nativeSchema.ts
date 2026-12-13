@@ -4,7 +4,7 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/14', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/15', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
@@ -56,15 +56,19 @@ export const nodeSchema = z.object({
   writableAttributes: z.array(z.enum(['AXValue', 'AXFocused', 'AXSelectedTextRange'])).max(3),
   selectedTextRange: z.object({ start: z.number().int().nonnegative(), length: z.number().int().nonnegative() }).strict().optional(),
   windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), enabled: z.boolean(), bounds: boundsSchema.optional(),
-  secure: z.literal(true).optional(), hints: hintsSchema.optional(),
+  secure: z.literal(true).optional(), preserve: z.literal(true).optional(), hints: hintsSchema.optional(),
 }).strict().refine(node => {
   if (node.role === 'AXSecureTextField' || node.secure)
     return node.label === '[secure field]' && node.value === '[redacted]' && !node.actions.length &&
-      !node.settable && !node.writableAttributes.length && !node.selectedTextRange && !node.hints
+      !node.settable && !node.writableAttributes.length && !node.selectedTextRange && !node.preserve && !node.hints
   return !node.hints?.url || ['AXLink', 'AXWebArea', 'AXDocument'].includes(node.role)
 }, 'Invalid secure AX field or destination hint')
 export type ComputerNode = z.infer<typeof nodeSchema>
 export const observationSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), scope: z.enum(['window', 'application']), sampledAt: z.number().finite().nonnegative(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), windows: z.array(windowSchema).max(100), bounds: boundsSchema.optional(), nodes: z.array(nodeSchema).max(1500), truncated: z.boolean() }).strict().superRefine((o, ctx) => {
+  // All reads (including a rootRef) start at depth zero. Siblings and
+  // arbitrary ascents are valid; a descent cannot skip a parent.
+  if (o.nodes.some((node, i) => node.depth > (i ? o.nodes[i - 1]!.depth + 1 : 0)))
+    ctx.addIssue({ code: 'custom', message: 'Invalid AX preorder depth' })
   if (new Set(o.nodes.map(n => n.index)).size !== o.nodes.length) ctx.addIssue({ code: 'custom', message: 'Duplicate AX index' })
   if (new Set(o.nodes.map(n => n.identity)).size !== o.nodes.length) ctx.addIssue({ code: 'custom', message: 'Duplicate AX identity' })
   if (o.scope === 'window' && (!o.bounds || !o.windowId || !o.windows.some(w => w.id === o.windowId))) ctx.addIssue({ code: 'custom', message: 'Missing selected window' })

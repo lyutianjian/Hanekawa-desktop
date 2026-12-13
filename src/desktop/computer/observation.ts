@@ -80,37 +80,62 @@ function describe(node: ComputerNode, web: boolean, parent?: Row) {
   return parts.join(' ')
 }
 
-function passiveWebChild(node: ComputerNode, parent: ComputerNode) {
-  // WebKit advertises the context menu and scroll-to-visible even on plain text.
-  return node.enabled && !node.hints && !node.hostedBy && node.windowId === parent.windowId && !node.selectedTextRange
-    && !node.writableAttributes.length && node.actions.every(action => action === 'AXShowMenu' || action === 'AXScrollToVisible')
-}
-
 interface Branch {
   node: ComputerNode
   children: Branch[]
   web: boolean
 }
 
-// Only discard a whole description when it adds no control, state or text.
-// Named descendants are compared in reading order after their own duplicates fold.
-function repeatsDescription(parent: ComputerNode, children: Branch[]) {
+// An anonymous group can itself be an item, column or menu entry. Only
+// unwrap content under known layout owners, not arbitrary application roles.
+const layoutOwners = new Set([
+  'AXWindow', 'AXSheet', 'AXDialog', 'AXToolbar', 'AXScrollArea', 'AXSplitGroup', 'AXGroup',
+  'AXWebArea', 'AXDocument', 'AXForm', 'AXCell', 'AXListItem', 'AXHeading', 'AXLink', 'AXButton',
+])
+const captionOwners = new Set(['AXButton', 'AXLink', 'AXRadioButton', 'AXCheckBox', 'AXPopUpButton'])
+
+function passive({ node, web }: Branch, parent: ComputerNode) {
+  if (!node.enabled || node.preserve || parent.preserve || node.hints || node.hostedBy || parent.hostedBy || node.windowId !== parent.windowId
+    || node.secure || node.settable || node.selectedTextRange || node.writableAttributes.length) return false
+  // Only WebKit's generic scroll / menu+scroll affordances are presentation
+  // noise. A standalone context menu, or any native action, owns a ref.
+  return !node.actions.length || (web && node.actions.includes('AXScrollToVisible')
+    && node.actions.every(action => action === 'AXShowMenu' || action === 'AXScrollToVisible'))
+}
+
+// Drop a complete caption, never a matching subset of siblings. A native
+// control must expose AXPress and a real text caption, not just an image or
+// a value that happens to match. Keep named groups and all item boundaries.
+function repeatsDescription({ node: parent, children, web }: Branch) {
   if (!children.length || (!parent.label && !parent.value)) return false
-  const parts: string[] = []
-  function collect({ node, children: nested }: Branch): boolean {
-    if (!passiveWebChild(node, parent)) return false
-    if (node.role !== 'AXStaticText' && node.role !== 'AXImage' && node.role !== 'AXGroup') return false
+  if (web && parent.role === 'AXGroup') {
+    // A group may be a post, form or row, not an aggregate caption.
+    if (parent.hints || children.length !== 1 || children[0]!.node.role !== 'AXStaticText') return false
+  } else if (!(web && parent.role === 'AXHeading') && !captionOwners.has(parent.role)) return false
+  if (!web && (!parent.label || !parent.actions.includes('AXPress'))) return false
+
+  const parts: { role: string; text: string }[] = []
+  function collect(child: Branch): boolean {
+    if (!passive(child, parent)) return false
+    const { node, children: nested } = child
+    if (node.role === 'AXGroup') {
+      if (!web || node.label) return false
+      if (nested.length) return !node.value && nested.every(collect)
+      // Some WebKit controls repeat their caption on a value-only group.
+    } else if (nested.length || (node.role !== 'AXStaticText' && node.role !== 'AXImage')) return false
     const text = node.value || node.label
-    if (nested.length) return node.role === 'AXGroup' && !text && nested.every(collect)
-    if (node.label && node.label !== text) return false
-    if (text) parts.push(text)
+    if ((node.label && node.label !== text) || (!text && node.role !== 'AXImage')) return false
+    parts.push({ role: node.role, text })
     return true
   }
   if (!children.every(collect)) return false
-  if (!parts.length) return !!parent.label && parent.actions.includes('AXPress')
-  // Native labels may share a truncated prefix at the 100-character limit.
-  const combined = parts.join(' ')
-  return combined.length < 100 && (combined === parent.label || combined === parent.value)
+  // An icon and a text label can independently echo the same short title.
+  // Never deduplicate equal texts, separate links, or long clipped prefixes.
+  if (parts.length === 2 && parts.some(p => p.role === 'AXImage') && parts.some(p => p.role === 'AXStaticText')
+    && parent.label.length < 100 && parts.every(p => p.text === parent.label)) return true
+  if (!web && (parts.length !== 1 || parts[0]!.role !== 'AXStaticText')) return false
+  const combined = parts.map(p => p.text).filter(Boolean).join(' ')
+  return !!combined && combined.length < 100 && (combined === parent.label || (web && combined === parent.value))
 }
 
 // A rootRef read starts at depth zero. Recover its ancestry from the source
@@ -128,20 +153,24 @@ export function isWebSubtree(nodes: ComputerNode[], rootIndex: number) {
 }
 
 function fold(branch: Branch, parent?: ComputerNode): Branch {
-  const { node, web } = branch
+  const { node } = branch
   branch.children = branch.children.map(child => fold(child, node))
-  if (!web) return branch
-  if (parent && node.role === 'AXGroup' && !node.label && !node.value
-    && branch.children.length === 1 && passiveWebChild(node, parent)) return branch.children[0]!
-  if (repeatsDescription(node, branch.children)) branch.children = []
+  if (parent && node.role === 'AXGroup' && !node.label && !node.value && layoutOwners.has(parent.role)
+    && branch.children.length === 1 && passive(branch, parent)) {
+    const child = branch.children[0]!
+    if (!child.node.hostedBy && child.node.windowId === node.windowId) return child
+  }
+  if (repeatsDescription(branch)) branch.children = []
   return branch
 }
 
 // Only fold the display tree. Native indices remain the action addresses.
-function project(nodes: ComputerNode[], webRoot = false): Row[] {
+function project(nodes: ComputerNode[], webRoot = false, partial = false): Row[] {
   const roots: Branch[] = []
   const stack: Branch[] = []
   for (const node of nodes) {
+    // Missing siblings or ancestors invalidate single-child and whole-caption proofs.
+    if (node.depth > stack.length) partial = true
     stack.length = node.depth
     const parent = stack.at(-1)
     const web = webRoot || node.role === 'AXWebArea' || !!parent?.web
@@ -161,7 +190,7 @@ function project(nodes: ComputerNode[], webRoot = false): Row[] {
     rows.push(row)
     for (const child of children) append(child, row)
   }
-  for (const root of roots) append(fold(root))
+  for (const root of roots) append(partial ? root : fold(root))
   return rows
 }
 
@@ -262,10 +291,11 @@ function legend(rows: Row[]) {
   return parts.length ? parts.join(' ') + '. ' : ''
 }
 
-export function renderObservation(snapshotId: string, revision: number, nodes: ComputerNode[], previous?: ObservationBaseline, webRoot = false) {
-  const rows = project(nodes, webRoot)
+export function renderObservation(snapshotId: string, revision: number, nodes: ComputerNode[], previous?: ObservationBaseline,
+  webRoot = false, nativeTruncated = false) {
+  const rows = project(nodes, webRoot, nativeTruncated)
   const header = `snapshotId=${snapshotId}; revision=${revision}; ref=<snapshotId>:e<index>; `
-  if (previous) {
+  if (previous && !nativeTruncated) {
     const { shown, lines } = changes(rows, previous)
     const text = [header + legend(shown) + `Diff: baseRevision=${previous.revision}. Use the new prefix for surviving indices.`, ...lines].join('\n')
     if (text.length <= budget) return { text, truncated: false, mode: 'diff' as const, baseRevision: previous.revision }

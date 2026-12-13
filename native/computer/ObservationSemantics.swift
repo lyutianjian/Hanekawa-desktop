@@ -195,6 +195,8 @@ func testObservationSemantics() -> [[String: Any]] {
             }
         })
         precondition(field.privacyUnknown == (status == .cannotComplete))
+        let group = sample("AXGroup", ["AXIdentifier": sentinel])
+        precondition(group.preserveAXBoundary(actionsKnown: true) == (status == .cannotComplete))
         precondition(reads == (field.privacyUnknown ? 1 : 2))
     }
     var calls = 0
@@ -289,16 +291,28 @@ func testObservationSemantics() -> [[String: Any]] {
     precondition(sample("AXButton", ["AXRoleDescription": "toggle button"]).observationContent.hints["kind"] as? String == "toggle button")
     precondition(sample("AXStaticText", ["AXExpanded": false, "AXIdentifier": "saveButton", "AXURL": raw]).observationContent.hints.isEmpty)
     precondition(sample("AXSlider", ["AXValue": 1, "AXSelected": false, "AXExpanded": "false", "AXBusy": false]).observationContent.hints.isEmpty)
+    let plain = sample("AXGroup", [:])
+    precondition(!plain.preserveAXBoundary(actionsKnown: true) && plain.preserveAXBoundary(actionsKnown: false))
+    let prefix = String(repeating: "x", count: 99)
+    let boundaries = [
+        plain, sample("AXGroup", ["AXSubrole": "AXListItem", "AXRoleDescription": "group"]),
+        sample("AXGroup", ["AXIdentifier": "privateRow"]), sample("AXGroup", ["AXDOMIdentifier": "privateForm"]),
+        sample("AXGroup", ["AXRoleDescription": "privateRegion"]),
+        sample("AXImage", ["AXTitle": "Save", "AXIdentifier": "privateIcon"]),
+        sample("AXStaticText", ["AXValue": "Save", "AXIdentifier": "privateCell"]),
+        sample("AXStaticText", ["AXTitle": prefix + "😀"]), sample("AXButton", ["AXTitle": prefix + "👋"]),
+    ]
     let examples = [link, sample("AXLink", ["AXTitle": "PR:123", "AXValue": "/r/swift"]),
                     sample("AXWebArea", ["AXTitle": "Title:播报", "AXBusy": true]), sample("AXTextField", field),
                     sample("AXSecureTextField", ["AXTitle": "secret", "AXValue": "private"]),
                     sample("AXStaticText", ["AXTitle": "[secure field]", "AXValue": "[redacted]"]),
-                    sample("AXTextField", ["AXSubrole": "AXSecureTextField", "AXValue": "private"])] + echoes
+                    sample("AXTextField", ["AXSubrole": "AXSecureTextField", "AXValue": "private"])] + echoes + boundaries
     return examples.enumerated().map { index, attrs in
         let projection = attrs.observationContent
         var node: [String: Any] = ["index": index, "identity": "n\(index + 1)", "depth": 0, "role": attrs.text(kAXRoleAttribute),
             "label": projection.label, "value": projection.value, "actions": [], "settable": false, "enabled": true, "writableAttributes": []]
         if attrs.secure { node["secure"] = true }
+        if attrs.preserveAXBoundary(actionsKnown: true) { node["preserve"] = true }
         if !projection.hints.isEmpty { node["hints"] = projection.hints }
         return node
     }
