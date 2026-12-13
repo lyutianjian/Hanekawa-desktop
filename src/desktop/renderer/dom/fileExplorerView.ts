@@ -37,6 +37,8 @@ export class FileExplorerPanel {
     }
   }
   retain(sessionIds: ReadonlySet<string>): void { for (const id of this.workspaces.keys()) if (!sessionIds.has(id)) this.release(id) }
+  updateEditors(): void { for (const workspace of this.workspaces.values()) workspace.updateEditors() }
+  find(): boolean { return this.active?.find() ?? false }
   refresh(): void { void this.active?.refresh() }
   hasPending(sessionId: string): boolean { return this.workspaces.get(sessionId)?.hasPending() ?? false }
   async guard(action: string, includes: (sessionId: string) => boolean = () => true): Promise<boolean> {

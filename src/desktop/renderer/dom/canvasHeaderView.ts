@@ -1,6 +1,7 @@
 import type { CanvasHeaderMenuItem, CanvasHeaderView } from '../model/canvasHeader.js'
 import { renameCommit } from '../model/canvasHeader.js'
 import { append, el, reconcile, show } from './dom.js'
+import { icon } from './icons.js'
 import { button } from './controls.js'
 import { dismissable } from './dismiss.js'
 import { followPointer, rovingFocus } from './focus.js'
@@ -77,8 +78,10 @@ export function createCanvasHeaderView(
   const menuHeading = el('div', 'canvas-menu-heading')
   menuHeading.setAttribute('role', 'none')
   const locationLabel = el('span', 'btn-label')
-  const openLocation = button('canvas-open-location', '', '', actions.onOpenLocation, { icon: 'external' })
-  openLocation.appendChild(locationLabel)
+  const openLocation = button('canvas-open-location', '', '', actions.onOpenLocation)
+  const locationImage = el('img', 'editor-app-icon')
+  locationImage.alt = ''
+  const fallbackIcon = icon('file-code')
   // The thread crumb is persistent for the same reason the title input is: it
   // repaints with every snapshot. Its parts are built once and only updated.
   const crumb = el('div', 'canvas-breadcrumb')
@@ -234,6 +237,8 @@ export function createCanvasHeaderView(
       }
 
       locationLabel.textContent = view.openLocationLabel
+      if (view.openLocationIcon && locationImage.getAttribute('src') !== view.openLocationIcon) locationImage.src = view.openLocationIcon
+      reconcile(openLocation, [view.openLocationIcon ? locationImage : fallbackIcon, locationLabel])
       openLocation.title = view.openLocationTitle
       openLocation.setAttribute('aria-label', view.openLocationTitle)
       reconcile(rightControls, [openLocation])

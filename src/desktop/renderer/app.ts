@@ -99,7 +99,7 @@ import {
   type SettingsProbeRequest,
   type SkillFileAction,
 } from './model/settings.js'
-import type { SettingsChange, WireShellProbeEndpointResult } from '../shellProtocol.js'
+import type { SettingsChange, WireEditor, WireShellProbeEndpointResult } from '../shellProtocol.js'
 import {
   THEME_STORAGE_KEY,
   parseThemePreference,
@@ -354,6 +354,26 @@ const composer = createComposerView({
   onLoadContextBreakdown: () => activePane()?.client.getContextBreakdown() ?? Promise.resolve({}),
 })
 const form = required<HTMLFormElement>('input-row')
+const editorPreference = 'hanekawa.preferredEditor'
+let editorRequest = 0
+let editorOptions: WireEditor[] = []
+async function refreshEditors(preferred = localStorage.getItem(editorPreference) ?? undefined): Promise<void> {
+  const request = ++editorRequest
+  const options = await shellClient.editorOptions(preferred)
+  if (request !== editorRequest) return
+  editorOptions = options
+  renderCanvasHeader()
+  filesPanel.updateEditors()
+}
+
+const editorPicker = {
+  options: () => editorOptions,
+  select: async (name: string) => {
+    localStorage.setItem(editorPreference, name)
+    await refreshEditors(name)
+  },
+}
+
 const filesPanel = new FileExplorerPanel(required('files-view'), (error) => reportError({ action: '文件操作' }, error))
 const sidebarContainer = required('sidebar')
 const canvas = required('canvas')
@@ -1550,6 +1570,7 @@ function renderCanvasHeader(): void {
   const info = activeLaneInfo()
   const thread = activeThread()
   canvasHeader.render(canvasHeaderView({
+    editor: editorOptions.find(editor => editor.selected),
     lane: info,
     ...(info?.coordinationRole === undefined ? {} : { role: info.coordinationRole }),
     ...(thread === undefined
@@ -2229,7 +2250,7 @@ function renderSubagents(): void {
   filesPanel.retain(new Set(shellClient.getLanes().map((lane) => lane.sessionId)))
   const fileSession = activePane()?.client.getSession()
   show(required('files-view'), onFiles)
-  filesPanel.render(onFiles && fileSession && activePane() ? { client: activePane()!.client, sessionId: fileSession.id, label: activeLaneInfo()?.projectName ?? '工作目录' } : undefined)
+  filesPanel.render(onFiles && fileSession && activePane() ? { editors: editorPicker, client: activePane()!.client, sessionId: fileSession.id, label: activeLaneInfo()?.projectName ?? '工作目录' } : undefined)
   show(browserMaximize, onBrowser || onFiles)
   document.body.classList.toggle('browser-maximized', (onBrowser || onFiles) && browserMaximized)
   renderComputerPip()
@@ -2472,7 +2493,13 @@ window.addEventListener('pagehide', () => {
   for (const pane of paneSessions.values()) pane.dispose()
 })
 
-window.addEventListener('focus', () => filesPanel.refresh())
+function detectLocalEditors(): void {
+  void refreshEditors().catch(error => reportError({ action: '检测编辑器' }, error))
+}
+window.addEventListener('focus', () => {
+  filesPanel.refresh()
+  detectLocalEditors()
+})
 shellClient.onPrepareFileQuit(() => filesPanel.guard('退出应用'))
 
 // --- the rail's drag handle ---------------------------------------------------
@@ -2747,7 +2774,7 @@ document.addEventListener('keydown', (event) => {
       && overlayVisible(coveredScene()) && !activePane()?.rewind && !activePane()?.shellState().hasOverlay
       && !(event.target instanceof HTMLElement && event.target.closest('.cm-editor'))) {
       event.preventDefault()
-      activePane()?.findInTranscript()
+      if (!filesPanel.find()) activePane()?.findInTranscript()
       return
     }
     // Settings first, and for the same reason: it answers `'none'` without the
@@ -3024,6 +3051,7 @@ async function pullTopology(): Promise<void> {
   // The history pull is *not* repeated here: `panes()` applies the lane list
   // synchronously, which fires `onLanes` above, which already owns that trigger.
   const lanes = await shellClient.panes()
+  detectLocalEditors()
   // Repaint the native overlay now that a round trip has proved the transport
   // is up. The module-eval call above happens before anything has answered, and
   // `main.ts` opens the window on the dark chrome unconditionally — so a light

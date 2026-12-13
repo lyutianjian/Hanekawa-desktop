@@ -1,7 +1,7 @@
 import { EditorState } from '@codemirror/state'
 import { EditorView, drawSelection, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
-import { search, searchKeymap, highlightSelectionMatches } from '@codemirror/search'
+import { search, highlightSelectionMatches, selectNextOccurrence } from '@codemirror/search'
 import { HighlightStyle, syntaxHighlighting, bracketMatching } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import { javascript } from '@codemirror/lang-javascript'
@@ -15,6 +15,7 @@ import { FileEditorBuffer, FILE_SAVE_LABELS, type TextDocument } from '../model/
 import type { WorkspaceFile, WorkspaceSaveResult } from '../../../runtime/protocol/workspaceFiles.js'
 import { el, replace } from './dom.js'
 import { button } from './controls.js'
+import { openFileFind } from './fileFind.js'
 import { fileMarkdownNode } from './markdownView.js'
 
 const theme = EditorView.theme({
@@ -22,7 +23,7 @@ const theme = EditorView.theme({
   '.cm-scroller': { fontFamily: 'var(--font-mono)', overflow: 'auto' },
   '.cm-content': { caretColor: 'var(--text-primary)', padding: '12px 0' },
   '.cm-gutters': { backgroundColor: 'var(--surface-card)', color: 'var(--text-tertiary)', border: 'none' },
-  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--surface-hover)' },
+  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'color-mix(in srgb, var(--surface-hover) 55%, transparent)' },
   '&.cm-focused': { outline: 'none' },
   '.cm-cursor': { borderLeftColor: 'var(--text-primary)' },
   '.cm-panels': { color: 'var(--text-primary)', backgroundColor: 'var(--surface-card)' },
@@ -51,39 +52,39 @@ function language(path: string) {
 export class FileEditorView {
   readonly element = el('div', 'file-document')
   readonly buffer: FileEditorBuffer
-  private readonly toolbar = el('div', 'file-document-toolbar')
-  private readonly status = el('span', 'file-save-status')
+  readonly status = button('file-button file-save-status', '', '立即保存（⌘S / Ctrl+S）', () => { void this.buffer.flush() })
   private readonly notice = el('div', 'file-conflict')
   private readonly code = el('div', 'file-code')
   private readonly preview = el('div', 'file-markdown md')
   private readonly difference = el('pre', 'file-difference')
   private readonly editor: EditorView
+  readonly markdown: boolean
+  private findBar?: ReturnType<typeof openFileFind>
   private previewing: boolean
   private updating = false
   private lastPreview = ''
   private lastNotice = ''
   private disposed = false
 
-  constructor(file: TextDocument, save: (content: string, revision: string) => Promise<WorkspaceSaveResult>, changed: () => void, private readonly decorateMarkdown: (node: HTMLElement, content: string) => void) {
-    this.previewing = /\.(md|markdown)$/i.test(file.path)
+  constructor(private readonly findHost: HTMLElement, file: TextDocument, save: (content: string, revision: string) => Promise<WorkspaceSaveResult>, changed: () => void, private readonly decorateMarkdown: (node: HTMLElement, content: string) => void) {
+    this.markdown = /\.(md|markdown)$/i.test(file.path)
+    this.previewing = this.markdown
+    this.preview.tabIndex = 0
     this.buffer = new FileEditorBuffer(file, save, () => { this.render(); changed() })
     this.editor = new EditorView({ parent: this.code, state: EditorState.create({ doc: file.content, extensions: [
       theme, lineNumbers(), drawSelection(), highlightActiveLine(), history(), bracketMatching(),
       search(), highlightSelectionMatches(), syntaxHighlighting(highlighting), language(file.path),
-      keymap.of([{ key: 'Mod-s', run: () => { void this.buffer.flush(); return true } }, ...searchKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab]),
+      keymap.of([
+        { key: 'Mod-s', run: () => { void this.buffer.flush(); return true } },
+        { key: 'Mod-f', run: () => { this.find(); return true } },
+        { key: 'Mod-d', run: selectNextOccurrence },
+        ...defaultKeymap, ...historyKeymap, indentWithTab,
+      ]),
       EditorView.domEventHandlers({ compositionstart: () => { this.buffer.composition(true) }, compositionend: () => { this.buffer.composition(false) } }),
       EditorView.updateListener.of((update) => { if (update.docChanged && !this.updating) this.buffer.edit(update.state.doc.toString()) }),
     ] }) })
-    const toggle = button('file-button', '源码', '切换 Markdown 预览与源码', () => {
-      this.previewing = !this.previewing
-      toggle.textContent = this.previewing ? '源码' : '预览'
-      this.render()
-      if (!this.previewing) this.editor.focus()
-    })
-    toggle.hidden = !/\.(md|markdown)$/i.test(file.path)
-    this.toolbar.append(toggle, button('file-button', '保存', '立即保存（⌘S / Ctrl+S）', () => { void this.buffer.flush() }), this.status)
     this.difference.hidden = true
-    this.element.append(this.toolbar, this.notice, this.difference, this.code, this.preview)
+    this.element.append(this.notice, this.difference, this.code, this.preview)
     this.render()
   }
 
@@ -91,6 +92,7 @@ export class FileEditorView {
     if (this.disposed) return
     const buffer = this.buffer
     this.status.textContent = FILE_SAVE_LABELS[buffer.status]
+    this.status.setAttribute('aria-label', `${this.status.textContent}，立即保存`)
     this.status.dataset.state = buffer.status
     this.code.hidden = this.previewing
     this.preview.hidden = !this.previewing
@@ -98,11 +100,13 @@ export class FileEditorView {
       this.lastPreview = buffer.content
       replace(this.preview, fileMarkdownNode(buffer.content))
       this.decorateMarkdown(this.preview, buffer.content)
+      this.findBar?.refresh()
     }
     if (this.editor.state.doc.toString() !== buffer.content) {
       this.updating = true
       this.editor.dispatch({ changes: { from: 0, to: this.editor.state.doc.length, insert: buffer.content }, selection: { anchor: Math.min(this.editor.state.selection.main.head, buffer.content.length) } })
       this.updating = false
+      if (!this.previewing) this.findBar?.refresh()
     }
     const notice = `${buffer.status}:${buffer.error}:${buffer.disk?.kind === 'text' ? buffer.disk.revision : buffer.disk?.kind ?? ''}`
     if (notice === this.lastNotice) return
@@ -123,6 +127,24 @@ export class FileEditorView {
   }
 
   refresh(read: () => Promise<WorkspaceFile>): Promise<void> { return this.buffer.refresh(read) }
-  focus(): void { if (!this.previewing) this.editor.focus(); this.editor.requestMeasure() }
-  dispose(): void { this.disposed = true; this.buffer.dispose(); this.editor.destroy(); this.element.remove() }
+  get rendered(): boolean { return this.previewing }
+
+  togglePreview(): void {
+    this.findBar?.close()
+    this.previewing = !this.previewing
+    this.render()
+    this.focus()
+  }
+
+  find(): void {
+    if (this.findBar) { this.findBar.select(); return }
+    this.findBar = openFileFind(this.findHost, this.previewing ? this.preview : this.editor, () => { this.findBar = undefined })
+  }
+
+  blur(): void { this.findBar?.close() }
+  focus(): void {
+    if (this.previewing) this.preview.focus({ preventScroll: true })
+    else { this.editor.focus(); this.editor.requestMeasure() }
+  }
+  dispose(): void { this.blur(); this.disposed = true; this.buffer.dispose(); this.editor.destroy(); this.element.remove() }
 }

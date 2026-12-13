@@ -1,3 +1,4 @@
+import { workspaceActions } from './workspaceFiles.js'
 import { z } from 'zod/v3'
 import { VALID_EFFORT_LEVELS } from '../../config/effort.js'
 import type { PermissionMode } from '../../harness/permissions.js'
@@ -139,7 +140,7 @@ const COMMAND_SCHEMAS = {
   'workspace-read': z.object({ type: z.literal('workspace-read'), id: commandId, sessionId: z.string(), path: z.string() }).strict(),
   'workspace-save': z.object({ type: z.literal('workspace-save'), id: commandId, sessionId: z.string(), path: z.string(), content: z.string().max(5 * 1024 * 1024), expectedRevision: z.string() }).strict(),
   'workspace-watch': z.object({ type: z.literal('workspace-watch'), id: commandId, sessionId: z.string(), paths: z.array(z.string()).max(128) }).strict(),
-  'workspace-open': z.object({ type: z.literal('workspace-open'), id: commandId, sessionId: z.string(), path: z.string() }).strict(),
+  'workspace-open': z.object({ type: z.literal('workspace-open'), id: commandId, sessionId: z.string(), path: z.string().min(1), action: z.enum(workspaceActions) }).strict(),
   'workspace-pdf-resource': z.object({ type: z.literal('workspace-pdf-resource'), id: commandId, sessionId: z.string(), kind: z.enum(['cMapUrl', 'standardFontDataUrl', 'wasmUrl']), name: z.string() }).strict(),
   'file-suggestions': z
     .object({

@@ -1,4 +1,4 @@
-import type { WireLaneInfo } from '../../shellProtocol.js'
+import type { WireEditor, WireLaneInfo } from '../../shellProtocol.js'
 import type { ThreadTone } from './coordinationStatus.js'
 
 /**
@@ -63,6 +63,7 @@ export interface CanvasHeaderView {
   readonly menuItems: readonly CanvasHeaderMenuItem[]
   /** True while the title is being edited; the header swaps the label for an input. */
   readonly renaming: boolean
+  readonly openLocationIcon?: string
   readonly openLocationLabel: string
   readonly openLocationTitle: string
   /** Present on a thread session; replaces the title while not renaming. */
@@ -88,6 +89,7 @@ const EMPTY: CanvasHeaderView = {
 }
 
 export function canvasHeaderView(input: {
+  editor?: WireEditor
   lane: WireLaneInfo | undefined
   menuOpen: boolean
   renaming: boolean
@@ -144,8 +146,9 @@ export function canvasHeaderView(input: {
     menuItems,
     renaming: input.renaming,
     // Names the editor it hands off to: 「打开位置」 read as "show in Finder".
-    openLocationLabel: 'VS Code',
-    openLocationTitle: `在 VS Code 中打开 ${lane.projectName}`,
+    openLocationIcon: input.editor?.icon,
+    openLocationLabel: input.editor?.name ?? '默认应用',
+    openLocationTitle: `在 ${input.editor?.name ?? '默认应用'} 中打开 ${lane.projectName}`,
     breadcrumb: input.role === 'thread' && input.thread
       ? {
           backLabel: '← 协调',

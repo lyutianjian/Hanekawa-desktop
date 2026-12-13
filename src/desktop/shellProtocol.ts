@@ -94,7 +94,10 @@ export type WireComputerPreview = { appId: string; streamId: number } & (
 export interface WireMacOSPermissions { accessibility: boolean; screenRecording: boolean; listenEvent: boolean }
 export type ComputerPermissionTarget = 'accessibility' | 'screenRecording' | 'inputMonitoring'
 
+export interface WireEditor { name: string; icon?: string; selected: boolean }
+
 export type ShellCommand =
+  | { type: 'editor-options'; id: string; preferred?: string }
   | { type: 'computer-release'; id: string; appId: string }
   | { type: 'computer-set-preview'; id: string; appId: string; enabled: boolean }
   | { type: 'computer-preview-surface'; id: string; lane: string | null }
@@ -181,7 +184,7 @@ export type ShellCommand =
    */
   | { type: 'rename-session'; id: string; projectRoot: string; sessionId: string; title: string }
   /**
-   * Opens the project's directory in VS Code (`code <cwd>`), the canvas
+   * Opens the project's directory in the selected editor, the canvas
    * header's "open location" — or, with `target`, one file inside it at one
    * line.
    *

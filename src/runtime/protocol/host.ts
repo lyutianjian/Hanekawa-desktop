@@ -1,3 +1,4 @@
+import type { WorkspaceAction } from './workspaceFiles.js'
 import { WorkspaceFiles, readPdfResource } from '../../services/workspaceFiles/workspaceFiles.js'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -239,6 +240,7 @@ export interface SessionHostDeps {
    * directory picker; the host neither waits for it nor learns the outcome.
    */
   onOpenProject?: () => void
+  onWorkspaceAction?: (file: string, action: Exclude<WorkspaceAction, 'path'>) => Promise<boolean>
   /**
    * Opens a registered attachment's cached original (an `open-attachment`
    * resolved to its on-disk path). The shell owns the OS surface —
@@ -344,6 +346,7 @@ export class SessionHost implements CoordinationLaneControl {
   private readonly onPaneClosed: (paneId: string) => void
   private readonly onFocusPane: ((paneId: string) => boolean) | undefined
   private readonly onOpenProject: (() => void) | undefined
+  private readonly onWorkspaceAction: SessionHostDeps['onWorkspaceAction']
   private readonly onOpenAttachment: ((filePath: string) => void | Promise<void>) | undefined
   private readonly describePanes: (() => WirePaneInfo[]) | undefined
   private readonly onPaneListChanged: (() => void) | undefined
@@ -410,6 +413,7 @@ export class SessionHost implements CoordinationLaneControl {
     this.onPaneClosed = deps.onPaneClosed
     this.onFocusPane = deps.onFocusPane
     this.onOpenProject = deps.onOpenProject
+    this.onWorkspaceAction = deps.onWorkspaceAction
     this.onOpenAttachment = deps.onOpenAttachment
     this.describePanes = deps.describePanes
     this.onPaneListChanged = deps.onPaneListChanged
@@ -903,9 +907,9 @@ export class SessionHost implements CoordinationLaneControl {
         return readPdfResource(command.kind, command.name)
       case 'workspace-open': {
         const target = await this.filesFor(command.sessionId).resolve(command.path)
-        if (!this.onOpenAttachment) throw new Error('无法打开外部应用')
-        await this.onOpenAttachment(target)
-        return { ok: true }
+        if (command.action === 'path') return target
+        if (!this.onWorkspaceAction) throw new Error('当前环境不支持文件操作')
+        return this.onWorkspaceAction(target, command.action)
       }
       case 'hello': {
         const records = [...this.ledger.list()]

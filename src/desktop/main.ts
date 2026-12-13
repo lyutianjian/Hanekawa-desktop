@@ -133,7 +133,8 @@ import type { CoordinationLaneControl } from '../runtime/protocol/coordinationHo
 import { ConfigService } from '../config/service.js'
 import type { CoordinationDays } from '../config/coordination.js'
 import { migrateCoordinationSettings } from '../config/coordinationMigration.js'
-import { openInEditor } from './openInEditor.js'
+import { LocalEditors, macIconResource } from './localEditors.js'
+import { workspaceActions } from './workspaceActions.js'
 import { appMenuTemplate, isPageMenuChord } from './appMenu.js'
 import { contextMenuTemplate } from './contextMenu.js'
 import type { WireMenuAction } from './shellProtocol.js'
@@ -1181,6 +1182,18 @@ async function createShell(): Promise<Shell> {
   // and each lane's occupant is a SessionHost wired straight back into it.
   // `shellHost` is assigned below; every callback here fires long after.
   let shellHost: ShellHost<RuntimeHost, SessionPane, SessionWorkspace> | undefined
+  const editors = new LocalEditors(
+    async file => {
+      const image = process.platform === 'darwin' && file.endsWith('.app')
+        ? await nativeImage.createThumbnailFromPath(await macIconResource(file), { width: 64, height: 64 })
+        : await app.getFileIcon(file, { size: 'normal' })
+      return image.toDataURL()
+    },
+    async file => {
+      const error = await electronShell.openPath(file)
+      if (error) throw new Error(error)
+    },
+  )
   const host = new ShellHost<RuntimeHost, SessionPane, SessionWorkspace>({
     mux,
     directory,
@@ -1238,6 +1251,7 @@ async function createShell(): Promise<Shell> {
         // Electron-free, so `shell.openPath` lives here. The path is
         // host-derived from a registered `(session, imageId)` pair — never a
         // renderer-supplied `file://` value.
+        onWorkspaceAction: workspaceActions(window, editors),
         onOpenAttachment: async (filePath) => {
           const error = await electronShell.openPath(filePath)
           if (error) throw new Error(error)
@@ -1334,7 +1348,8 @@ async function createShell(): Promise<Shell> {
     // not installed" comes back as a `fail` the renderer writes into the
     // transcript, instead of a native box no test can see. A `target` (T15) is
     // one search hit's file and line, already resolved and bounded host-side.
-    onOpenInEditor: (cwd, target) => openInEditor(cwd, target),
+    onEditorOptions: preferred => editors.list(preferred),
+    onOpenInEditor: (cwd, target) => editors.open(cwd, target),
     // The overlay is drawn by the OS, so the renderer — where the theme
     // preference lives — cannot repaint it itself. `setTitleBarOverlay` only
     // exists on Windows; elsewhere the command still answers `ok`, because the

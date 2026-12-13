@@ -1272,11 +1272,11 @@ body:has(> #browser-panel.files:not([hidden])) { background-size: calc(var(--fil
 /* The same 36px head as 改动 and 线程, so the ✕ and 放大 laid over its right
    end share one centre line with every other panel's. */
 .file-explorer-header { display: flex; align-items: center; gap: var(--space-2); height: 36px; padding: 0 76px 0 var(--space-3); border-bottom: 1px solid var(--border-subtle); }
-.file-explorer-title { font-size: var(--type-ui); font-weight: 600; margin-right: auto; }
+.file-explorer-title { flex: none; font-size: var(--type-ui); font-weight: 600; }
 .file-button { border: 0; background: transparent; color: var(--text-secondary); padding: 4px 7px; border-radius: var(--radius-sm); font: inherit; font-size: var(--type-meta); cursor: pointer; white-space: nowrap; }
 .file-button:hover { background: var(--surface-hover); color: var(--text-primary); }
 .file-workspace-body { display: flex; min-height: 0; flex: 1; }
-.file-document-column { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.file-document-column { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .file-tree-column { display: flex; flex-direction: column; width: var(--file-tree-width); flex: 0 0 var(--file-tree-width); min-height: 0; padding: var(--space-2) var(--space-1) 0; overflow: hidden; }
 .file-tree { min-height: 0; flex: 1; --trees-fg-override: var(--text-primary); --trees-fg-muted-override: var(--text-tertiary); --trees-bg-override: var(--surface-card); --trees-bg-muted-override: var(--surface-hover); --trees-font-family-override: var(--font-ui); --trees-font-size-override: var(--type-dense); --trees-selected-bg-override: var(--surface-active); --trees-border-color-override: var(--border-subtle); --trees-border-radius-override: var(--radius-row); }
 /* A hairline inset from both ends, strengthening under the pointer. A 1px seam
@@ -1300,7 +1300,7 @@ body:has(> #browser-panel.files:not([hidden])) { background-size: calc(var(--fil
    place the panel still looked like an embedded editor. The strip has no
    hairline of its own — the breadcrumb row below owns the first line — and an
    empty strip takes no height at all. */
-.file-tabs { display: flex; align-items: center; gap: 2px; padding: var(--space-1); overflow-x: auto; flex-shrink: 0; }
+.file-tabs { display: flex; flex: 1; align-items: center; gap: 2px; padding: var(--space-1); overflow-x: auto; min-width: 0; scrollbar-width: none; }
 .file-tabs:empty { display: none; }
 .file-tab { display: flex; align-items: center; flex: 0 1 auto; min-width: 80px; height: var(--control-md); padding: 0 2px 0 var(--space-2); border-radius: var(--radius-row); color: var(--text-secondary); }
 .file-tab:hover { background: var(--surface-hover); }
@@ -1315,11 +1315,123 @@ body:has(> #browser-panel.files:not([hidden])) { background-size: calc(var(--fil
 .file-tab-close { display: inline-flex; align-items: center; justify-content: center; width: var(--control-xs); height: var(--control-xs); margin-left: var(--space-1); border-radius: var(--radius-sm); color: var(--text-tertiary); }
 .file-tab-close:hover { background: var(--surface-active); color: var(--text-primary); }
 .file-tab.selected .file-tab-close:hover { background: var(--surface-hover); }
-.file-breadcrumb { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-3); color: var(--text-secondary); font-size: var(--type-meta); min-height: 32px; border-bottom: 1px solid var(--border-subtle); }
-.file-current-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editor-app-icon { width: 18px; height: 18px; object-fit: contain; flex: none; }
+.file-breadcrumb {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 6px var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--type-meta);
+  border-bottom: var(--hairline) solid var(--border-subtle);
+}
+.file-current-path {
+  flex: 1;
+  min-width: 0;
+  margin-inline: var(--space-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.file-tool, .file-primary, .file-open-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: var(--control-lg);
+  border-radius: var(--radius-pill);
+  background: var(--surface-hover);
+}
+.file-tool { width: var(--control-lg); padding: 0; }
+.file-tool .icon { width: 16px; height: 16px; }
+.file-tool[aria-pressed="true"] { color: var(--accent-info); background: var(--surface-active); }
+.file-primary { gap: var(--space-1); padding: 0 var(--space-1) 0 var(--space-2); border-start-end-radius: 0; border-end-end-radius: 0; color: var(--text-primary); }
+.file-open-group .file-tool { width: var(--control-sm); border-start-start-radius: 0; border-end-start-radius: 0; }
+.file-tool:hover, .file-primary:hover, .file-tool[aria-expanded="true"] { background: var(--surface-active); color: var(--text-primary); }
+.file-action-menu {
+  position: absolute;
+  top: 100%;
+  right: var(--space-2);
+  z-index: var(--z-popover);
+  width: min(200px, 90%);
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: var(--space-1);
+  border-radius: var(--radius-md);
+  border: var(--hairline) solid var(--border-subtle);
+  background: var(--surface-card);
+  box-shadow: var(--shadow-float);
+}
+.file-action-menu hr { margin: var(--space-1) var(--space-2); border: 0; border-top: var(--hairline) solid var(--border-subtle); }
+.file-menu-item { display: flex; align-items: center; text-align: left; gap: var(--space-2); width: 100%; padding: var(--menu-row-padding); color: var(--text-primary); font-size: var(--type-dense); }
+.file-menu-item .btn-label { flex: 1; }
+.file-menu-item .btn-label:first-child { margin-left: 26px; }
+.file-menu-item .icon { width: 18px; }
+.file-menu-item:focus { background: var(--surface-active); outline: none; }
+.file-document { position: relative; isolation: isolate; }
+.file-find-host {
+  position: absolute;
+  z-index: var(--z-pinned);
+  top: var(--space-2);
+  inset-inline: 0;
+  margin-inline: auto;
+  width: min(352px, calc(100% - 2 * var(--space-2)));
+}
+.file-find-host:empty { display: none; }
+.file-find-host.below-match { top: auto; bottom: var(--space-2); }
+.file-find {
+  display: flex;
+  padding: 3px;
+  gap: 2px;
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-subtle), var(--shadow-float);
+}
+.file-find-rows { min-width: 0; flex: 1; }
+.file-find-row, .file-find-field { display: flex; align-items: center; gap: 1px; }
+.file-find-row + .file-find-row::after { content: ''; width: calc(var(--control-xs) + 42px); }
+.file-find-row + .file-find-row { margin-top: var(--space-1); }
+.file-find-field {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 3px 0 var(--space-2);
+  background: var(--surface-base);
+  border-radius: var(--radius-row);
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-subtle);
+}
+.file-find-field:focus-within { box-shadow: inset 0 0 0 var(--hairline) var(--border-strong); }
+.file-find-field:has([aria-invalid="true"]) { outline: var(--hairline) solid var(--text-danger); }
+.file-find-field input { flex: 1; min-width: 0; padding: 0; background: transparent; border: 0; outline: none; font: inherit; font-size: var(--type-dense); color: var(--text-primary); }
+.file-find-tool {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--control-xs);
+  height: var(--control-xs);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.file-find-tool .icon { width: 15px; height: 15px; }
+.file-find-tool:hover:enabled, .file-find-tool[aria-pressed="true"] { background: var(--surface-active); color: var(--text-primary); }
+.file-find-tool[aria-pressed="true"] .icon { color: var(--accent-info); }
+.file-find-tool:disabled { opacity: var(--opacity-disabled); cursor: default; }
+.file-find-tool[aria-expanded] { height: auto; width: var(--control-xs); }
+.file-find-tool[aria-expanded="true"] .icon { transform: rotate(90deg); }
+.file-find-count { flex: 0 0 42px; text-align: center; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; color: var(--text-secondary); font-size: var(--type-meta); font-variant-numeric: tabular-nums; }
+.file-document .cm-editor .cm-selectionBackground { background: var(--selection-bg); }
+.file-document .cm-editor .cm-selectionMatch { background: var(--surface-active); }
+.file-document ::highlight(file-hit) { background-color: var(--selection-bg); color: var(--text-primary); }
 .file-content { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
-.file-document-toolbar, .file-preview-controls { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); padding: var(--space-1); font-size: var(--type-meta); border-bottom: 1px solid var(--border-subtle); }
-.file-save-status { color: var(--text-tertiary); margin-left: auto; padding-right: var(--space-1); font-size: var(--type-meta); }
+.file-preview-controls { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); padding: var(--space-1); font-size: var(--type-meta); border-bottom: 1px solid var(--border-subtle); }
+.file-save-status { color: var(--text-tertiary); margin-left: auto; flex: none; font-size: var(--type-meta); }
 .file-save-status[data-state="error"], .file-save-status[data-state="conflict"] { color: var(--accent-warn); }
 /* Rows, not bands: a full-width fill squared off its own corners inside a card
    whose every other surface is rounded. */

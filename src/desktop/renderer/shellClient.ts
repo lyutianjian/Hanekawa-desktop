@@ -24,6 +24,7 @@ import type {
   WireShellSessionsResult,
   WireShellUsageStatsResult,
   WireShellModelNamesResult,
+  WireEditor,
   WireEditorTarget,
   WireBrowserRect,
   WireBrowserTabInfo,
@@ -268,6 +269,10 @@ export class ShellClient {
       projectRoot,
       ...(target === undefined ? {} : { target }),
     }) as Promise<WireShellOpenInEditorResult>
+  }
+
+  async editorOptions(preferred?: string): Promise<WireEditor[]> {
+    return this.send({ type: 'editor-options', id: crypto.randomUUID(), preferred }) as Promise<WireEditor[]>
   }
 
   async probeEndpoint(

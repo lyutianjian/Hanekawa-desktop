@@ -104,6 +104,7 @@ import {
   type WireModelInfo,
   type WirePermissionGroup,
   type WirePermissionsInfo,
+  type WireEditor,
   type WireEditorTarget,
   type SettingsChange,
   type WireShellCoordinationOkResult,
@@ -350,6 +351,7 @@ export interface ShellHostDeps<
   createOccupant: (attach: LaneAttach<P, PaneT, W>) => LaneOccupant
   /** `open-project` hand-off. A shell that cannot open projects rejects the command. */
   onOpenProject?: () => void
+  onEditorOptions?: (preferred?: string) => Promise<WireEditor[]>
   /**
    * `open-in-editor` hand-off, given the project's real `cwd` — and, since T15,
    * one file inside it at one line (`target.path` already resolved to an
@@ -822,6 +824,7 @@ const SHELL_COMMAND_SCHEMAS = {
     })
     .strict(),
   'file-quit-result': z.object({ type: z.literal('file-quit-result'), id: commandId, requestId: z.string(), approved: z.boolean() }).strict(),
+  'editor-options': z.object({ type: z.literal('editor-options'), id: commandId, preferred: z.string().max(64).optional() }).strict(),
   'open-in-editor': z
     .object({
       type: z.literal('open-in-editor'),
@@ -1458,6 +1461,7 @@ export class ShellHost<
         return this.probeEndpoint(command)
       case 'rename-session':
         return this.renameSession(command.projectRoot, command.sessionId, command.title)
+      case 'editor-options': return this.deps.onEditorOptions?.(command.preferred) ?? []
       case 'open-in-editor':
         return this.openInEditor(command.projectRoot, command.target)
       case 'read-skill':

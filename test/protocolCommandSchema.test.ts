@@ -21,7 +21,7 @@ const SAMPLES = {
   'workspace-read': { type: 'workspace-read', id: '1', sessionId: 's', path: 'a.txt' },
   'workspace-save': { type: 'workspace-save', id: '1', sessionId: 's', path: 'a.txt', content: 'new', expectedRevision: 'hash' },
   'workspace-watch': { type: 'workspace-watch', id: '1', sessionId: 's', paths: [''] },
-  'workspace-open': { type: 'workspace-open', id: '1', sessionId: 's', path: 'a.pdf' },
+  'workspace-open': { type: 'workspace-open', action: 'editor', id: '1', sessionId: 's', path: 'a.pdf' },
   'workspace-pdf-resource': { type: 'workspace-pdf-resource', id: '1', sessionId: 's', kind: 'cMapUrl', name: 'a.bcmap' },
   hello: { type: 'hello', id: '1' },
   submit: { type: 'submit', id: '1', input: 'hi' },

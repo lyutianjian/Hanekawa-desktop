@@ -2,6 +2,7 @@ import { FileTree } from '@pierre/trees'
 import type { SessionClient } from '../../../runtime/protocol/client.js'
 import type { WorkspaceEntry } from '../../../runtime/protocol/workspaceFiles.js'
 import { approveFileClose, workspaceRelativeLink, type FileCloseTarget } from '../model/fileEditor.js'
+import { FileToolbar, type EditorPicker } from './fileToolbar.js'
 import { FileEditorView } from './fileEditorView.js'
 import { createFilePreview, imageDataUrl } from './filePreviewView.js'
 import { el, replace } from './dom.js'
@@ -15,13 +16,15 @@ interface FileTab {
   dispose(): void
 }
 
-export interface FileWorkspaceBinding { client: SessionClient; sessionId: string; label: string }
+export interface FileWorkspaceBinding { editors: EditorPicker; client: SessionClient; sessionId: string; label: string }
 
 export class FileWorkspace {
   readonly element = el('div', 'file-workspace')
   readonly tabs = new Map<string, FileTab>()
+  private readonly findHost = el('div', 'file-find-host')
+  private readonly saveSlot = el('div', 'file-save-slot')
   private readonly tabBar = el('div', 'file-tabs')
-  private readonly breadcrumb = el('div', 'file-breadcrumb')
+  private readonly toolbar: FileToolbar
   private readonly content = el('div', 'file-content')
   private readonly notice = el('div', 'file-notice')
   private readonly treeHost = el('div', 'file-tree')
@@ -44,20 +47,25 @@ export class FileWorkspace {
   private pathsSignature = ''
 
   constructor(readonly binding: FileWorkspaceBinding, private readonly report: (error: unknown) => void) {
-    const header = el('div', 'file-explorer-header', el('span', 'file-explorer-title', '文件'))
+    const header = el('div', 'file-explorer-header', el('span', 'file-explorer-title', '文件'), this.tabBar, this.saveSlot)
     const browser = el('div', 'file-tree-column')
     const body = el('div', 'file-workspace-body')
-    const left = el('div', 'file-document-column', this.tabBar, this.breadcrumb, this.content)
+    const left = el('div', 'file-document-column', this.content, this.findHost)
     const divider = el('div', 'file-tree-resizer')
-    const toggle = button('file-button', '目录', '显示或隐藏文件目录', () => this.element.classList.toggle('file-tree-hidden'))
+    this.toolbar = new FileToolbar({
+      editors: binding.editors,
+      run: (path, action) => binding.client.openWorkspaceFile(binding.sessionId, path, action),
+      refresh: () => this.refresh(),
+      tree: visible => this.element.classList.toggle('file-tree-hidden', !visible),
+      report,
+    })
     let narrow = false
     this.resize = new ResizeObserver(([entry]) => {
       if (!entry || entry.contentRect.width === 0) return
       const next = entry.contentRect.width < 400
-      if (next !== narrow) { narrow = next; this.element.classList.toggle('file-tree-hidden', narrow) }
+      if (next !== narrow) { narrow = next; this.toolbar.showTree(!narrow) }
     })
     this.resize.observe(this.element)
-    header.append(toggle, button('file-button', '刷新', '重新读取文件与目录', () => { void this.refresh() }))
     this.filter.placeholder = '筛选文件…'
     this.filter.setAttribute('aria-label', '按文件名或相对路径筛选')
     this.filter.addEventListener('input', (event) => { if (!(event as InputEvent).isComposing) this.queueSearch() })
@@ -106,9 +114,10 @@ export class FileWorkspace {
     divider.addEventListener('pointerup', (event) => { if (divider.hasPointerCapture(event.pointerId)) divider.releasePointerCapture(event.pointerId); remember() })
     divider.addEventListener('keydown', (event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); setWidth(width + (event.key === 'ArrowLeft' ? 10 : -10)); remember() } })
     body.append(left, divider, browser)
-    this.element.append(header, this.notice, body)
+    this.element.append(header, this.toolbar.element, this.notice, body)
     this.element.addEventListener('keydown', (event) => {
       if (event.isComposing) return
+      if (!event.defaultPrevented && !event.shiftKey && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && this.find()) event.preventDefault()
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void this.flush() }
       // The tree has its own Shadow DOM keymap; editor shortcuts must not reach the chat.
       event.stopPropagation()
@@ -189,7 +198,7 @@ export class FileWorkspace {
         const file = await this.binding.client.readWorkspaceFile(this.binding.sessionId, path)
         if (this.disposed || sequence !== this.opening) return
         if (file.kind === 'text') {
-          const editor = new FileEditorView(file,
+          const editor = new FileEditorView(this.findHost, file,
             (content, revision) => this.binding.client.saveWorkspaceFile(this.binding.sessionId, path, content, revision),
             () => { this.paintTabLabels() },
             (node) => this.decorateMarkdown(node, path))
@@ -201,6 +210,7 @@ export class FileWorkspace {
         this.showNotice('')
       } catch (error) { if (!this.disposed && sequence === this.opening) this.showNotice(String(error)); return }
     }
+    if (this.selected !== path) this.tabs.get(this.selected ?? '')?.editor?.blur()
     this.selected = path
     this.paintTabs()
     this.updateWatch()
@@ -238,14 +248,20 @@ export class FileWorkspace {
       if (tab.element.parentNode !== this.content) this.content.append(tab.element)
     }
     this.paintTabLabels()
-    replace(this.breadcrumb, el('span', 'file-current-path', `${this.binding.label}${this.selected ? ` / ${this.selected}` : ''}`))
-    if (this.selected) {
-      const path = this.selected
-      this.breadcrumb.append(button('file-button', '外部打开', '使用系统应用打开此文件', () => { void this.binding.client.openWorkspaceFile(this.binding.sessionId, path).catch(this.report) }))
-    }
+    const editor = this.tabs.get(this.selected ?? '')?.editor
+    replace(this.saveSlot, editor?.status)
+    this.toolbar.render(this.selected, editor)
     this.content.querySelector('.file-empty-selection')?.remove()
     if (!this.tabs.size) this.content.append(el('div', 'file-empty file-empty-selection', '从右侧目录树选择文件'))
     this.tabs.get(this.selected ?? '')?.editor?.focus()
+  }
+
+  updateEditors(): void { this.toolbar.updateEditors() }
+
+  find(): boolean {
+    const editor = this.tabs.get(this.selected ?? '')?.editor
+    editor?.find()
+    return !!editor
   }
 
   private paintTabLabels(): void {
@@ -308,7 +324,16 @@ export class FileWorkspace {
   }
 
   hasPending(): boolean { return [...this.tabs.values()].some((tab) => tab.editor?.buffer.needsReview) }
-  setVisible(visible: boolean): void { this.hidden = !visible; if (!visible) void this.flush(); else void this.refresh(); this.updateWatch() }
-  dispose(): void { this.disposed = true; this.off(); this.resize.disconnect(); this.binding.client.setFileGuard(undefined); clearTimeout(this.searchTimer); this.tree.cleanUp(); for (const tab of this.tabs.values()) tab.dispose(); this.tabs.clear(); this.element.remove() }
+  setVisible(visible: boolean): void {
+    this.hidden = !visible
+    if (visible) void this.refresh()
+    else {
+      this.toolbar.dismiss()
+      this.tabs.get(this.selected ?? '')?.editor?.blur()
+      void this.flush()
+    }
+    this.updateWatch()
+  }
+  dispose(): void { this.disposed = true; this.toolbar.dismiss(); this.off(); this.resize.disconnect(); this.binding.client.setFileGuard(undefined); clearTimeout(this.searchTimer); this.tree.cleanUp(); for (const tab of this.tabs.values()) tab.dispose(); this.tabs.clear(); this.element.remove() }
 }
 

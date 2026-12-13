@@ -1,4 +1,4 @@
-import type { WorkspaceFilesChanged, WorkspaceListing, WorkspaceFile, WorkspaceSaveResult, WorkspaceSearchResult, PdfResourceKind } from './workspaceFiles.js'
+import type { WorkspaceAction, WorkspaceFilesChanged, WorkspaceListing, WorkspaceFile, WorkspaceSaveResult, WorkspaceSearchResult, PdfResourceKind } from './workspaceFiles.js'
 import { randomUUID } from 'node:crypto'
 import type { SessionRecord, TaskDisplaySnapshot, UsageCost } from '../../harness/types.js'
 import type { MessageQueuePriority, PersistedQueuedMessage } from '../../harness/types.js'
@@ -115,8 +115,8 @@ export class SessionClient {
   watchWorkspaceFiles(sessionId: string, paths: string[]): Promise<{ error?: string }> {
     return this.send({ type: 'workspace-watch', id: randomUUID(), sessionId, paths }) as Promise<{ error?: string }>
   }
-  openWorkspaceFile(sessionId: string, path: string): Promise<unknown> {
-    return this.send({ type: 'workspace-open', id: randomUUID(), sessionId, path })
+  openWorkspaceFile(sessionId: string, path: string, action: WorkspaceAction): Promise<boolean | string> {
+    return this.send({ type: 'workspace-open', id: randomUUID(), sessionId, path, action }) as Promise<boolean | string>
   }
   readPdfResource(sessionId: string, kind: PdfResourceKind, name: string): Promise<Uint8Array> {
     return this.send({ type: 'workspace-pdf-resource', id: randomUUID(), sessionId, kind, name }) as Promise<Uint8Array>
