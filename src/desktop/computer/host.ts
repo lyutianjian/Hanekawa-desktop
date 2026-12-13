@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod/v3'
-import { findRolePattern, validFindQuery, computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerAppTarget, type ComputerHost, type ComputerRequest, type ComputerResponse, type ComputerOperation, type ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
+import { pageCursorPattern, findRolePattern, validFindQuery, computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerAppTarget, type ComputerHost, type ComputerRequest, type ComputerResponse, type ComputerOperation, type ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
 import { ComputerClient } from './client.js'
 import { ComputerTrace } from './diagnostics.js'
 import type { WireComputerBinding, WireComputerPreview } from '../shellProtocol.js'
@@ -9,9 +9,9 @@ import type { WorkActivity } from '../powerSave.js'
 import { ComputerOwnership } from './ownership.js'
 import { ComputerError, type Delivery } from './errors.js'
 import { ElectronDrag, electronDragViewportSchema } from './electronDrag.js'
-import { textPageSchema, acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
+import { pageLeaseSchema, textPageSchema, acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
 import { findElements, restrictedFindRoot } from './find.js'
-import { isWebSubtree, renderObservation, truncationDetails, type ObservationBaseline } from './observation.js'
+import { isWebSubtree, renderObservation, renderPage, truncationDetails, type Row, type ObservationBaseline } from './observation.js'
 import { checkCondition, pollObservation, stableObservation, webState, sampleWebReadiness, type WebReadiness, type ObservationSample } from './wait.js'
 
 type ScopedObservation = ComputerObservation & { webRoot?: boolean; restrictedFind?: boolean }
@@ -24,6 +24,17 @@ interface ObservationInput {
   operation?: 'get_state' | 'find'
 }
 
+interface PageState {
+  omitted: readonly Row[]
+  offset: number
+  cursor: string | null
+  sampledAt: number
+  windowId?: string
+  layout: Map<string, ComputerWindow['bounds']>
+  readiness?: WebReadiness
+  reasons: string[]
+}
+
 interface Binding {
   id: string; sessionId: string; lane: string; client: ComputerClient
   app?: z.infer<typeof helloSchema>; windowId?: string
@@ -33,7 +44,7 @@ interface Binding {
   snapshot?: {
     id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; webRoot?: boolean
     canSeedDiff?: boolean; textIndices?: Set<number>; published?: boolean
-    find?: true; subtree?: boolean; restrictedFind?: boolean
+    find?: true; subtree?: boolean; restrictedFind?: boolean; page?: PageState
     rows?: { visible: ReadonlySet<number>; omittedRoots?: ReadonlySet<number> }
   }
   approved?: boolean
@@ -732,6 +743,7 @@ export class DesktopComputerHost implements ComputerHost {
         return ok({ appId: binding.id, app: binding.app?.name, released: true })
       }
       if (input.operation === 'find') return await this.find(binding, input, controls)
+      if (input.operation === 'read_page') return await this.readPage(binding, input, controls)
       if (input.operation === 'read_text') return await this.readText(binding, input, controls)
       if (input.operation === 'get_state' || input.operation === 'wait_for') {
         if (input.scope !== undefined && !computerObservationScopes.includes(input.scope))
@@ -773,7 +785,8 @@ export class DesktopComputerHost implements ComputerHost {
       // Consume references on every attempt, even a stale/unsupported action.
       const snapshot = binding.snapshot
       binding.snapshot = undefined
-      if (!snapshot) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
+      if (!snapshot || (snapshot.page && !snapshot.published)) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state or screenshot before acting.')
+      if ('index' in input || 'keepSnapshot' in input) throw new ComputerError('INVALID_INPUT', 'Use a published ref, not native action parameters.')
       if ((snapshot.find || snapshot.scope !== 'window') && computerWindowInputOperations.has(input.operation)) throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
       const { operation, appId: _, ...fields } = input
       const params: Record<string, unknown> = { ...fields, revision: snapshot.revision }
@@ -858,12 +871,15 @@ export class DesktopComputerHost implements ComputerHost {
     controls: ExecutionControls): Promise<ComputerResponse> {
     const { signal } = controls
     if (!input.steps.length || input.steps.length > 8 || input.steps.some(s => s.appId !== binding.id ||
-      ['status', 'list_apps', 'bind', 'release', 'launch', 'batch', 'read_text', 'find'].includes(s.operation))) throw new ComputerError('INVALID_INPUT', 'Expected 1–8 steps on the selected binding.')
+      ['status', 'list_apps', 'bind', 'release', 'launch', 'batch', 'read_page', 'read_text', 'find'].includes(s.operation))) throw new ComputerError('INVALID_INPUT', 'Expected 1–8 steps on the selected binding.')
     if ((input.windowId && !computerObservationOperations.has(input.steps[0]!.operation) && input.windowId !== binding.windowId) || (input.snapshotId && input.snapshotId !== binding.snapshot?.id))
       throw new ComputerError('STALE_SNAPSHOT', 'Batch window or snapshot expired.')
     const issue = computerBatchSnapshotIssue(input.steps, binding.snapshot?.id)
     if (issue) throw new ComputerError(issue.code, issue.message)
     for (const step of input.steps) {
+      if ('index' in step || 'keepSnapshot' in step) throw new ComputerError('INVALID_INPUT', 'Use a published ref, not native action parameters.')
+      if (binding.snapshot?.page && !binding.snapshot.published && !computerObservationOperations.has(step.operation))
+        throw new ComputerError('STALE_SNAPSHOT', 'Read a published snapshot before acting.')
       if (binding.snapshot && (binding.snapshot.find || binding.snapshot.scope !== 'window') && computerWindowInputOperations.has(step.operation))
         throw new ComputerError('UNSUPPORTED', 'Physical input requires a window snapshot. Read get_state with window scope first.')
       const ref = 'ref' in step ? step.ref : 'rootRef' in step ? step.rootRef : undefined
@@ -906,7 +922,18 @@ export class DesktopComputerHost implements ComputerHost {
             e.code !== 'USER_TAKEOVER' && !signal.aborted && this.bindings.has(binding.id) && !binding.client.isBroken) {
           try {
             const refreshed = await this.observe(binding, { windowId: recoveryWindowId, disableDiffing: true }, controls)
-            if (refreshed.windowId === recoveryWindowId) live = refreshed
+            if (refreshed.windowId === recoveryWindowId) {
+              // A failed receipt is not acknowledged, so it cannot offer
+              // a usable continuation or seed a later page grant.
+              if (refreshed.nextCursor) {
+                delete refreshed.snapshotId
+                delete refreshed.nextCursor
+                delete refreshed.omittedRows
+                refreshed.nextRead = 'Refresh get_state before using refs or reading omitted rows.'
+                binding.snapshot = undefined
+              }
+              live = refreshed
+            }
           } catch (refreshError) {
             binding.previous = undefined
             await this.handleBindingFailure(binding, signal, refreshError)
@@ -1208,7 +1235,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (!Number.isInteger(index) || ref !== prefix + index || !snapshot.nodes.some(n => n.index === index))
       throw new ComputerError('STALE_SNAPSHOT', 'Element is not in the latest AX snapshot. Read get_state again.')
     const refs = snapshot.rows
-    if ((snapshot.find || requirePublication || isNarrowScope(snapshot.scope)) && (!snapshot.published || !refs ||
+    if ((snapshot.page || snapshot.find || requirePublication || isNarrowScope(snapshot.scope)) && (!snapshot.published || !refs ||
         (!refs.visible.has(index) && !(subtree && refs.omittedRoots?.has(index)))))
       throw new ComputerError('STALE_SNAPSHOT', 'Use a published row or expand the first omitted ref with rootRef.')
     return index
@@ -1242,6 +1269,55 @@ export class DesktopComputerHost implements ComputerHost {
     return ok({ appId: binding.id, app: binding.app?.name, scope, windowId: data.windowId,
       sampledAt: data.sampledAt, revision: data.revision, mode: 'find', baseRevision: null,
       ...(visible?.size ? { snapshotId: id } : {}), ...result })
+  }
+  // A cursor selects only the next undisplayed rows of one projection.
+  // The helper validates ownership/geometry, never receives a cursor,
+  // samples fresh content or mutates the native snapshot.
+  private async readPage(binding: Binding, input: Extract<ComputerOperation, { operation: 'read_page' }>, controls: ExecutionControls) {
+    if (Object.keys(input).some(key => !['operation', 'appId', 'snapshotId', 'cursor'].includes(key)) ||
+        typeof input.cursor !== 'string' || !pageCursorPattern.test(input.cursor))
+      throw new ComputerError('INVALID_INPUT', 'Use only the published snapshotId and nextCursor.')
+    const snapshot = binding.snapshot
+    const page = snapshot?.page
+    if (!snapshot?.published || !snapshot.rows || !page || page.cursor !== input.cursor || snapshot.id !== input.snapshotId ||
+        binding.lastRevision !== snapshot.revision || (snapshot.scope !== 'application' && binding.windowId !== page.windowId))
+      throw new ComputerError('STALE_SNAPSHOT', 'Use the latest nextCursor from the current AX snapshot.')
+    const client = binding.client
+    const lease = pageLeaseSchema.parse(await this.native(client, 'verify_page', { revision: snapshot.revision }, controls))
+    controls.assertCurrent()
+    this.assertObservationOwner(binding, client)
+    this.checkPID(binding, lease.processId)
+    if (binding.snapshot !== snapshot || lease.revision !== snapshot.revision || lease.scope !== snapshot.scope)
+      throw new ComputerError('STALE_SNAPSHOT', 'AX snapshot changed. Read the same scope again.')
+    if (lease.windowId !== page.windowId || lease.windows.length !== page.layout.size ||
+        new Set(lease.windows.map(w => w.id)).size !== page.layout.size ||
+        lease.windows.some(w => !page.layout.has(w.id) || !sameBounds(page.layout.get(w.id)!, w.bounds)))
+      throw new ComputerError('WINDOW_CHANGED', 'Window layout changed. Refresh the same AX scope.')
+
+    const { id, scope, revision } = snapshot
+    const rendered = renderPage(id, revision, page.omitted, page.offset)
+    if (!rendered) throw new ComputerError('UNSUPPORTED', 'AX row exceeds the display budget. Narrow get_state with rootRef.')
+    const visible = new Set(snapshot.rows.visible)
+    const textIndices = new Set(snapshot.textIndices)
+    for (const { node } of rendered.rows) {
+      visible.add(node.index)
+      if (node.clipped) textIndices.add(node.index)
+    }
+    const offset = page.offset + rendered.rows.length
+    const remainingRows = page.omitted.length - offset
+    const nextCursor = remainingRows ? 'p' + randomUUID() : null
+    controls.assertCurrent()
+    if (controls.remainingMs() <= 0) throw new ComputerError('ETIMEDOUT', 'AX page deadline expired.')
+    // A new publication generation, NOT a new AX snapshot. An earlier
+    // callback cannot acknowledge this page even though the ID is unchanged.
+    binding.snapshot = { ...snapshot, published: false, rows: { ...snapshot.rows, visible }, textIndices,
+      page: { ...page, offset, cursor: nextCursor } }
+    return ok({ appId: binding.id, app: binding.app?.name, snapshotId: id, scope, revision, windowId: page.windowId, sampledAt: page.sampledAt,
+      mode: 'page', baseRevision: null, complete: false, truncated: true, truncationReasons: [...page.reasons],
+      ...(page.readiness ? { readiness: { ...page.readiness } } : {}),
+      returnedRows: rendered.rows.length, remainingRows, nextCursor, text: rendered.text,
+      nextRead: nextCursor ? 'Use read_page with nextCursor for the remaining captured rows.'
+        : 'No more output-budget omissions. Other limits still apply. Refresh the same scope for current evidence.' })
   }
   // A continuation projects one field of an already published snapshot.
   // It cannot observe a new scope, seed a diff, or address an omitted row.
@@ -1427,7 +1503,19 @@ export class DesktopComputerHost implements ComputerHost {
     const rendered = renderObservation(id, data.revision, data.nodes, full || !sameRoots ? undefined : previous, data.webRoot, data.truncated, pending)
     const truncated = data.truncated || rendered.truncated || rendered.fieldTruncated
     const complete = !pending && !truncated
-    binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot,
+    const details = truncationDetails(data, rendered, pending)
+    let page: PageState | undefined
+    if (rendered.omittedRows?.length) {
+      const layout = new Map(data.scope === 'application'
+        ? data.windows.map(w => [w.id, { ...w.bounds }] as const)
+        : [[data.windowId!, { ...data.bounds! }]])
+      if ((data.scope === 'application' && layout.size !== data.windows.length) ||
+          data.nodes.some((node, index) => node.index !== index || (node.windowId && !layout.has(node.windowId))))
+        throw new ComputerError('DRIVER_LOST', 'Invalid AX addresses or ownership for pagination. Bind again.')
+      page = { omitted: rendered.omittedRows, offset: 0, cursor: 'p' + randomUUID(), sampledAt: data.sampledAt,
+        windowId: data.windowId, layout, readiness: readiness && { ...readiness }, reasons: [...details.truncationReasons] }
+    }
+    binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot, page,
       canSeedDiff: complete && !subtree, textIndices: rendered.textIndices,
       subtree, restrictedFind: data.restrictedFind, rows: { visible: rendered.visibleIndices, omittedRoots: rendered.omittedRoots } }
     binding.previousScope = data.scope
@@ -1436,7 +1524,7 @@ export class DesktopComputerHost implements ComputerHost {
     return { ...header, snapshotId: id, baseRevision: rendered.baseRevision, mode: rendered.mode,
       ...(data.scope === 'window' ? { boundsInPoints: data.bounds, coordinateSpace: 'window-local-points' } : {}),
       complete, truncated,
-      ...truncationDetails(data, rendered, pending),
+      ...details, ...(page ? { nextCursor: page.cursor, omittedRows: page.omitted.length } : {}),
       text: rendered.text }
   }
 }

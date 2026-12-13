@@ -391,3 +391,21 @@ test('find is a standalone readonly element lookup with bounded, literal input a
   }
   assert.equal(calls.length, 3)
 })
+
+test('read_page accepts only one exact cursor and snapshot, never native options, indexes or batch steps', async () => {
+  const { tool, context, calls } = fixture()
+  const input = { operation: 'read_page', appId, snapshotId, cursor: 'p11111111-1111-4111-8111-111111111111' }
+  assert.equal(tool.validateInput?.(input).ok, true)
+  assert.equal(tool.isReadOnlyInput?.(input), true)
+  assert.equal(tool.getToolUseSummary?.(input), '续读界面元素')
+  assert.ok(computerApiInputSchema.properties?.cursor)
+  assert.ok((await tool.execute(input, context)).ok)
+  assert.deepEqual(calls[0]?.input, input)
+  for (const invalid of [
+    ...['', 'e1', 1, undefined, snapshotId, input.cursor + '\n'].map(cursor => ({ ...input, cursor })),
+    { ...input, snapshotId: undefined }, { ...input, appId: undefined }, { ...input, scope: 'window' },
+    { ...input, ref }, { ...input, offset: 0 }, { ...input, rootRef: ref }, { ...input, windowId: 'w1' },
+    { ...input, pageSize: 10 }, { operation: 'batch', appId, steps: [input] },
+  ]) assert.equal((await tool.execute(invalid, context)).errorCode, 'invalid_input')
+  assert.equal(calls.length, 1)
+})

@@ -10,6 +10,7 @@ export type ComputerWaitCondition =
   | { kind: 'element'; state: 'present' | 'absent'; role?: string; labelIncludes?: string; valueIncludes?: string }
   | ({ kind: 'window'; state: 'present' | 'absent' } & ({ windowId: string; titleIncludes?: never } | { titleIncludes: string; windowId?: never }))
 
+export const pageCursorPattern = /^p[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 export const maxFindQuery = 200
 export const findRolePattern = /^AX[A-Za-z0-9_]{1,98}$/
 export function validFindQuery(value: string) {
@@ -34,6 +35,7 @@ export type ComputerOperation =
   | { operation: 'get_state'; appId: string; windowId?: string; disableDiffing?: boolean; rootRef?: string; scope?: ComputerObservationScope; includeScreenshot?: boolean }
   | { operation: 'find'; appId: string; query?: string; role?: string; scope?: ComputerObservationScope; rootRef?: string }
   | { operation: 'wait_for'; appId: string; windowId?: string; condition: ComputerWaitCondition; waitMs: number; scope?: ComputerObservationScope }
+  | { operation: 'read_page'; appId: string; snapshotId: string; cursor: string }
   | { operation: 'read_text'; appId: string; ref: string; field: typeof computerTextFields[number]; offset: number; length: number }
   | { operation: 'screenshot'; appId: string; windowId?: string }
   | { operation: 'click'; appId: string; ref: string }
@@ -51,7 +53,7 @@ export type ComputerOperation =
   | { operation: 'batch'; appId: string; windowId?: string; snapshotId?: string; steps: ComputerBatchStep[] }
   | { operation: 'release'; appId: string }
 
-export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'find' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
+export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'find' | 'read_page' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
 
 export type ComputerDelivery = 'ax_semantic' | 'bg_post_to_pid' | 'bg_synthetic_focus' | 'bg_chromium' | 'fg_physical'
 
@@ -106,7 +108,7 @@ export interface ComputerDiagnostics {
   requestId: string; sessionId: string; operation: string; appId?: string; snapshotId?: string
   queueMs: number; hostElapsedMs: number; nativeRequests: number; observations: number
   stages: Record<string, { count: number; elapsedMs: number }>
-  textChars?: number; imageBytes?: number; mode?: 'full' | 'diff' | 'find'
+  textChars?: number; imageBytes?: number; mode?: 'full' | 'diff' | 'find' | 'page'
   errorCode?: string; delivery?: ComputerDelivery; verified?: boolean
 }
 /** A capture's geometry belongs to that sample, not the last observation in

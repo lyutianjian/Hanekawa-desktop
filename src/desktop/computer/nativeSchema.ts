@@ -4,7 +4,7 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/19', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/20', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
@@ -57,6 +57,13 @@ const clippedField = (ordinary: number, limit: number) => z.object({
 const clippedSchema = z.object({
   title: clippedField(100, 240).optional(), description: clippedField(100, 240).optional(), value: clippedField(200, 480).optional(),
 }).strict().refine(c => !!(c.title || c.description || c.value))
+// Only a receipt for the original snapshot's lease. No fresh rows or titles.
+export const pageLeaseSchema = z.object({
+  revision: z.number().int().positive(), processId: z.number().int().positive(),
+  scope: z.enum(['window', 'application', 'web', 'focused', 'selection']),
+  windowId: windowSchema.shape.id.optional(),
+  windows: z.array(windowSchema.pick({ id: true, bounds: true })).max(100),
+}).strict()
 export const textPageSchema = z.object({
   revision: z.number().int().positive(), processId: z.number().int().positive(), index: z.number().int().min(0).max(1499),
   field: z.enum(['title', 'description', 'value']), offset: z.number().int().nonnegative(), total: textLength.max(1_048_576),
@@ -168,6 +175,13 @@ export const observationSchema = z.object({ revision: z.number().int().positive(
     }
     parents.length = node.depth
     const parent = parents.at(-1)
+    // The native walk stops at a secure placeholder. Reject the entire
+    // frame at its first impossible edge, before any consumer (including
+    // wait, find and continuation pages) can see or grant a descendant.
+    if (parent?.secure || parent?.role === 'AXSecureTextField') {
+      ctx.addIssue({ code: 'custom', message: 'Secure AX fields must be leaves' })
+      break
+    }
     if (parent?.virtualRows) {
       if (node.secure || node.hostedBy || (node.role !== 'AXRow' && node.role !== 'AXListItem'))
         ctx.addIssue({ code: 'custom', message: 'Invalid exposed AX row' })

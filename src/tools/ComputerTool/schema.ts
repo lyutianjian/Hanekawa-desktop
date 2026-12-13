@@ -1,6 +1,6 @@
 import { z } from 'zod/v3'
 import { mergeField } from '../mergeSchemaField.js'
-import { findRolePattern, maxFindQuery, validFindQuery, computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerBatchStep, type ComputerOperation } from '../../runtime/protocol/computerHost.js'
+import { pageCursorPattern, findRolePattern, maxFindQuery, validFindQuery, computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerBatchStep, type ComputerOperation } from '../../runtime/protocol/computerHost.js'
 import type { JsonSchema } from '../../harness/toolValidation.js'
 
 const text = (max = 4096, min = 0) => z.string().min(min).max(max).refine(s => !s.includes('\0'), 'NUL is not allowed')
@@ -46,6 +46,9 @@ const computerInputUnion = z.discriminatedUnion('operation', [
     rootRef: ref.optional().describe('Search this published subtree only; inherits its scope.'),
   }).strict(),
   z.object({ operation: z.literal('wait_for'), ...common, windowId: windowId.optional(), scope: scope.optional(), condition, waitMs: z.number().int().min(100).max(60_000).default(5000).describe('Local polling budget, default 5000ms. In-flight native reads remain subject to the total timeoutMs deadline.') }).strict(),
+  z.object({ operation: z.literal('read_page'), ...common, snapshotId,
+    cursor: z.string().regex(pageCursorPattern).describe('Latest nextCursor for output-budget omissions in this AX snapshot. Standalone only.'),
+  }).strict(),
   z.object({ operation: z.literal('read_text'), ...common, ref,
     field: z.enum(computerTextFields).describe('Clipped field marked on this AX row; not the combined label. Standalone only.'),
     offset: z.number().int().min(0).max(maxTextSource - 1).describe('Zero-based UTF-16 start at a character boundary; use 0, shown count or nextOffset.'),
@@ -90,7 +93,7 @@ const singleInput = computerInputUnion.superRefine((input, ctx) => {
 })
 const batch = z.object({ operation: z.literal('batch'), ...common, windowId: windowId.optional(), snapshotId: snapshotId.optional(),
   steps: z.array(z.record(z.unknown())).min(1).max(BATCH_MAX_STEPS) }).strict()
-const reads = new Set(['status', 'list_apps', 'find', 'read_text', 'get_state', 'wait_for', 'screenshot', 'release'])
+const reads = new Set(['status', 'list_apps', 'find', 'read_page', 'read_text', 'get_state', 'wait_for', 'screenshot', 'release'])
 
 export const computerInputSchema = z.discriminatedUnion('operation', [...computerInputUnion.options, batch]).transform((input, ctx) => {
   if (input.operation !== 'batch') {
@@ -117,7 +120,7 @@ export const computerInputSchema = z.discriminatedUnion('operation', [...compute
     }
     const { timeoutMs: _, ...step } = result.data
     switch (step.operation) {
-      case 'find': case 'read_text':
+      case 'find': case 'read_page': case 'read_text':
         ctx.addIssue({ code: 'custom', path: [...path, 'operation'], message: 'Use ' + step.operation + ' in a separate call.' }); break
       case 'list_apps': case 'status': case 'bind': case 'launch': case 'release':
         ctx.addIssue({ code: 'custom', path: [...path, 'operation'], message: 'A batch accepts observations and actions on one binding.' }); break

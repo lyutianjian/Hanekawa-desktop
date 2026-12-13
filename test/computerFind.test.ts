@@ -87,12 +87,16 @@ test('find omits unsafe fields and targets before matching, counting and showing
     element('AXButton', 1, 'token:needle'),
     element('AXLink', 1, 'Help', { hints: { url: 'needle.org/docs' } }),
     element('AXSecureTextField', 1, '[secure field]', { value: '[redacted]', secure: true }),
-    element('AXButton', 2, 'needle'),
+    element('AXButton', 1, 'needle'),
     element('AXGroup', 1, 'Foreign', { windowId: 'w2' }),
     element('AXButton', 2, 'needle'),
     element('AXButton', 1, 'needle', { hostedBy: 'open_save_panel' }),
     element('AXButton', 1, 'needle', { clipped: { title: { shown: 6, total: 101, readable: false } } }),
   ])
+  // A secure parent is now rejected at the wire boundary. Also exercise
+  // find's independent protection against malformed in-memory trees.
+  data.nodes[6]!.depth = 2
+  assert.equal(observationSchema.safeParse(data).success, false)
   for (const query of ['needle', 'secure field', 'redacted', 'host.org', 'Foreign']) {
     const result = findElements(data, query).result
     assert.deepEqual(result.find, { status: 'incomplete', matched: 0, shown: 0 })

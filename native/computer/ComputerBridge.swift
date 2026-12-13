@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/19"
+let protocolVersion = "hanekawa-computer/20"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -555,6 +555,42 @@ func requireAX() throws {
         // validation, but must not authorize arbitrary window-local input.
         return scope == "window" ? (current, bounds, element, sample) : (nil, nil, element, sample)
     }
+    // Validate the lease only. The host already holds the exact sanitized
+    // display rows. Never re-observe content, dispatch input or replace refs.
+    func verifyPage(_ input: [String: Any]) throws -> [String: Any] {
+        guard Set(input.keys) == ["id", "method", "revision"], !retainedForBatch,
+              let scope = observedScope, !elements.isEmpty else {
+            throw failure("STALE_SNAPSHOT", "No AX snapshot for continuation.")
+        }
+        _ = try checkedSnapshot(input)
+        let pid = try app().processIdentifier
+        var result: [String: Any] = ["revision": revision, "processId": pid, "scope": scope]
+        if scope == "application" {
+            // No selected window in application scope. Recheck the entire
+            // original layout on the host, including non-selected owners.
+            result["windows"] = try listWindows().map { $0.filter { $0.key == "id" || $0.key == "bounds" } }
+        } else {
+            guard let id = observedWindowID, id == selectedWindowId,
+                  let window = observedWindow, let bounds = observedBounds else {
+                throw failure("WINDOW_CHANGED", "Pinned AX window changed.")
+            }
+            if let narrow = NarrowScope(rawValue: scope) {
+                let probe = ScopeProbe.live(pid: pid, window: window, deadline: ProcessInfo.processInfo.systemUptime + 1)
+                // For a rootRef observation elements[0] may be *below* the
+                // original scope roots. Verify that exact path as well.
+                guard let roots = scopedRoots, roots.scope == narrow, probe.stillCurrent(roots),
+                      let path = scopedPaths[elements[0]],
+                      probe.contains(elements[0], in: roots, expected: path, revalidate: false) else {
+                    throw failure("STALE_SNAPSHOT", "AX scope changed since observation.")
+                }
+            }
+            result["windowId"] = id
+            result["windows"] = [["id": id, "bounds": jsonRect(bounds)]]
+        }
+        _ = try app()
+        return result
+    }
+
     func electronDragViewport(_ input: [String: Any]) throws -> [String: Any] {
         let (window, bounds, _) = try checkedSnapshot(input)
         guard let window, let bounds, stringAttribute(window, kAXRoleAttribute) == kAXWindowRole else {
@@ -1164,6 +1200,7 @@ struct Main {
             case "set_preview": result = try await session.setPreview(input)
             case "preview_activity": result = try session.updatePreviewActivity(input)
             case "observe": result = try await session.observe(input)
+            case "verify_page": result = try session.verifyPage(input)
             case "read_text": result = try session.readText(input)
             case "observe_with_screenshot": result = try await session.observeWithScreenshot(input)
             case "electron_drag_viewport": result = try session.electronDragViewport(input)

@@ -171,6 +171,14 @@ async function renderResponse(response: ComputerResponse, input: ComputerInput, 
     result = { ok: true, content: '', metadata: { display: { summary: computerSummary(input) } } }
   }
   const observation = data ? { ...data, attachedSizeInPixels, batch: result.ok ? batch : undefined } : envelope.data
+  // An attachment fault can prevent an otherwise valid tree from being
+  // acknowledged. Do not advertise a cursor that the host cannot accept.
+  if (!result.ok && data?.nextCursor && observation) {
+    const receipt = computerObject(observation)!
+    delete receipt.nextCursor
+    delete receipt.omittedRows
+    receipt.nextRead = 'Refresh the same AX scope before using refs or reading omitted rows.'
+  }
   if (result.ok) {
     result.content = serializeReceipt({ ...envelope, data: observation, diagnostics }, budget)
   } else if (batch || error) {
@@ -189,6 +197,11 @@ function serializeReceipt(envelope: Record<string, unknown>, budget: number): st
   const full = JSON.stringify(envelope)
   if (full.length <= budget) return full
   const data = computerObject(envelope.data)
+  if (data?.mode === 'page' && typeof data.text === 'string') {
+    // AX continuation carries no window catalogue. Preserve the cursor and
+    // every row even if a second round of JSON escaping exceeds the budget.
+    return JSON.stringify({ ...envelope, data: { ...data, text: undefined, axTextLines: data.text.split('\n').length } }) + '\n' + data.text
+  }
   if (!data || !Array.isArray(data.windows)) return full
   const windows = data.windows.map(window => {
     const item = computerObject(window)

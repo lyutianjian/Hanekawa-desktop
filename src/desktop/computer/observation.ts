@@ -329,7 +329,41 @@ export function renderObservation(snapshotId: string, revision: number, nodes: C
   const truncated = rows.reduce((sum, row) => sum + row.line.length + 1, title.length) > budget
   const { text, shown, omittedRoots } = truncated ? limited(rows, shown => fullTitle(shown, true)) : { text: [title, ...rows.map(row => row.line)].join('\n'), shown: rows, omittedRoots: undefined }
   const textIndices = fieldTruncated ? new Set(shown.filter(row => row.node.clipped).map(row => row.node.index)) : undefined
-  return { text, truncated, fieldTruncated, textIndices, visibleIndices: new Set(shown.map(row => row.node.index)), omittedRoots, mode: 'full' as const, baseRevision: null }
+  const visibleIndices = new Set(shown.map(row => row.node.index))
+  // Keep only the complement of the actual display projection in preorder.
+  // Neither raw indices inside a gap nor a fresh projection of its subtree
+  // can recover the folded rows, web context and original omission boundaries.
+  const omittedRows = truncated ? rows.filter(row => !visibleIndices.has(row.node.index)) : undefined
+  return { text, truncated, fieldTruncated, textIndices, visibleIndices, omittedRows, omittedRoots, mode: 'full' as const, baseRevision: null }
+}
+
+// A page is part of the same historical observation, never an incremental
+// tree diff. Gaps may be discontinuous. Identify the exact displayed parent
+// (always on an earlier line/page) and any owner elided by web compression.
+export function renderPage(snapshotId: string, revision: number, omitted: readonly Row[], start: number) {
+  const rows: Row[] = []
+  const lines: string[] = []
+  const header = `snapshotId=${snapshotId}; revision=${revision}; ref=<snapshotId>:e<index>; Omitted AX rows (captured, not live). `
+  let length = header.length
+  for (let i = start; i < omitted.length && rows.length < 64; i++) {
+    const row = omitted[i]!
+    const parent = row.parent
+    const owner = row.node.windowId
+    const line = row.line + (parent ? ' parent=e' + parent.node.index : '') +
+      (row.web && owner && owner === parent?.node.windowId ? ' windowId=' + owner : '')
+    length += line.length + 1
+    if (length > budget) break
+    rows.push(row)
+    lines.push(line)
+  }
+  // A shorter prefix may use a different legend. Never split a row or
+  // silently advance past one that won't fit even on an empty page.
+  while (rows.length) {
+    const text = [header + legend(rows), ...lines].join('\n')
+    if (text.length <= budget) return { text, rows }
+    rows.pop()
+    lines.pop()
+  }
 }
 
 // Keep recovery separate from untrusted row text and from readiness.
@@ -343,7 +377,7 @@ export function truncationDetails(data: ComputerObservation, rendered: ReturnTyp
   if (raw.includes('unsafe_read')) hints.push('Leave privacy-unverified branches unread.')
   if (raw.includes('native_unknown')) hints.push('AX evidence is incomplete; do not infer absence.')
   if (data.nodes.length === 0) hints.push('Refresh get_state for the target window.')
-  else if (rendered.truncated) hints.push('Use get_state with rootRef for an omitted element or parent, not scrolling.')
+  else if (rendered.truncated) hints.push('Use read_page with nextCursor, or get_state with rootRef for an omitted element or parent, not scrolling.')
   else if (raw.includes('depth_limit')) hints.push('Continue get_state from a deep parent with rootRef.')
   else if (raw.some(r => r === 'time_limit' || r === 'node_limit' || r === 'row_limit'))
     hints.push('Narrow get_state with rootRef on the relevant branch or sampled list.')

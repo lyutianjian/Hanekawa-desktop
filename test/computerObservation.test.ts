@@ -3,7 +3,7 @@ import { assertRestoredDiff, refFromCompleteDiff } from '../scripts/computer-nat
 import { forumNodes } from './helpers/computerForum.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { renderObservation } from '../src/desktop/computer/observation.js'
+import { project, renderObservation, renderPage } from '../src/desktop/computer/observation.js'
 import { nodeSchema, observationSchema, type ComputerNode } from '../src/desktop/computer/nativeSchema.js'
 
 const first = 's11111111-1111-4111-8111-111111111111'
@@ -620,4 +620,67 @@ test('scoped wire pins owners and roots, rejects ambiguous empty states and forb
     { ...scalar, selectedText: { text: 'x'.repeat(4097), start: 0, length: 4097 } },
     { ...scalar, selectedText: { ...scalar.selectedText, value: 'surrounding text' } },
   ]) assert.equal(observationSchema.safeParse(invalid).success, false)
+})
+
+test('AX pages are exactly the ordered complement of the priority display, not expanded gaps or folded captions', () => {
+  for (const web of [false, true]) {
+    const nodes: ComputerNode[] = []
+    function add(role: string, depth: number, label: string, actions: string[] = []) {
+      const i = nodes.length
+      nodes.push({ ...make('n' + (i + 1), i, label), role, depth, windowId: 'w1', actions })
+    }
+    add(web ? 'AXWebArea' : 'AXWindow', 0, 'Document')
+    add(web ? 'AXGroup' : 'AXTable', 1, 'Results')
+    for (let i = 0; i < 430; i++) {
+      const title = i + ' '.repeat(2) + '标签'.repeat(38)
+      add('AXButton', 2, title, ['AXPress'])
+      add('AXStaticText', 3, title)
+      if (i % 11 === 0) add(web ? 'AXHeading' : 'AXButton', 1, 'Section ' + i)
+    }
+    const initial = renderObservation(first, 1, nodes)
+    assert.ok(initial.omittedRows && initial.omittedRoots && initial.omittedRoots.size > 1)
+    const visible = rows(initial.text)
+    const expected = project(nodes).filter(row => !visible.has(row.node.index))
+    assert.equal(expected.length, initial.omittedRows.length)
+    const seen: number[] = []
+    while (seen.length < expected.length) {
+      const page: NonNullable<ReturnType<typeof renderPage>> = renderPage(first, 1, initial.omittedRows, seen.length)!
+      assert.ok(page.text.length <= 28_000 && page.rows.length > 0 && page.rows.length <= 64)
+      assert.doesNotMatch(page.text, /\be\d+ text /)
+      const parsed = rows(page.text)
+      for (const [index, line] of parsed) {
+        const original = expected[seen.length]!
+        assert.equal(index, original.node.index)
+        assert.ok(line.startsWith(original.line.replace(/^([\t]*)e\d+ /, '$1')))
+        assert.ok(line.includes('parent=e' + original.parent!.node.index))
+        assert.equal(line.match(/windowId=w1/g)?.length, 1)
+        seen.push(index)
+      }
+      assert.equal(parsed.size, page.rows.length)
+    }
+    assert.deepEqual(seen, expected.map(row => row.node.index))
+    assert.equal(renderPage(first, 1, initial.omittedRows, seen.length), undefined)
+    assert.equal(renderObservation(first, 1, nodes.slice(0, 10)).omittedRows, undefined)
+  }
+})
+
+test('wire rejects descendants of either secure marker before projecting any AX scope', () => {
+  const bounds = { x: 0, y: 0, width: 200, height: 200 }
+  const windows = [{ id: 'w1', bounds, role: 'AXWindow', title: 'Document' }]
+  for (const scope of ['window', 'application', 'web', 'focused', 'selection']) {
+    const sample = { scope, revision: 1, processId: 1, sampledAt: 1, windows, truncated: false,
+      ...(scope !== 'application' ? { windowId: 'w1', bounds } : {}) }
+    const root = { ...make('n1', 0), role: scope === 'selection' ? 'AXRow' : 'AXWebArea', windowId: 'w1' }
+    const field = { ...make('n2', 1), depth: 1, windowId: 'w1', actions: [], label: '[secure field]', value: '[redacted]' }
+    const child = { ...make('n3', 2), depth: 2, windowId: 'w1' }
+    assert.ok(observationSchema.safeParse({ ...sample, nodes: [root, { ...field, role: 'AXGroup' }, child] }).success)
+    for (const marker of [{ role: 'AXSecureTextField' }, { role: 'AXTextField', secure: true }]) {
+      const opaque = { ...field, ...marker }
+      const invalid = observationSchema.safeParse({ ...sample, nodes: [root, opaque, child] })
+      assert.ok(!invalid.success && invalid.error.issues.some(issue => issue.message === 'Secure AX fields must be leaves'))
+      // Broad scopes may contain an opaque leaf and its ordinary sibling.
+      assert.equal(observationSchema.safeParse({ ...sample, nodes: [root, opaque, { ...child, depth: 1 }] }).success,
+        scope === 'window' || scope === 'application')
+    }
+  }
 })
