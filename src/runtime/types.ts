@@ -1,3 +1,4 @@
+import type { TaskInput } from './protocol/scheduledTasks.js'
 import type { SessionReferenceHost } from './protocol/sessionReferences.js'
 import type { AgentLoop, ActiveModelRuntime, AgentRunOverrides } from '../harness/loop.js'
 import type { PlanModeManager } from '../harness/planModeManager.js'
@@ -46,6 +47,8 @@ export interface McpConnectionStatus {
 }
 
 export interface BootstrapOptions {
+  /** Applies to the bootstrap session only. */
+  scheduledMode?: TaskInput['mode']
   cwd: string
   /** Already initialized: resolving `session` requires it. */
   store: SessionStore
@@ -111,7 +114,7 @@ export interface ProjectRuntime {
    * Opens an independent scope for `session`: its own UI bridges, permission
    * gate and prompt-section cache. Callers must `dispose()` what they open.
    */
-  openScope(session: SessionMeta): Promise<SessionScope>
+  openScope(session: SessionMeta, scheduledMode?: TaskInput['mode']): Promise<SessionScope>
   /**
    * The settings the runtime is currently running on — merged, and live: it is
    * the same object `reloadSettings()` replaces. Read it rather than re-reading

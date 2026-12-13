@@ -57,6 +57,13 @@ export type IconName =
   | 'dot'
   | 'check'
   | 'check-check'
+  | 'calendar-clock'
+  | 'timer'
+  | 'list-filter'
+  | 'search'
+  | 'arrow-down-up'
+  | 'pencil'
+  | 'play'
   | 'clock'
   | 'spinner'
   | 'send'
@@ -229,6 +236,13 @@ const ICONS = {
   check: ['M20 6 9 17l-5-5'],
   // The「最近」filter. A folder would say "project", which is the one thing the
   // global workspace is not.
+  'calendar-clock': ['M16 14v2.2l1.6 1', 'M16 2v3', 'M21 7.338V5a2 2 0 00-2-2H5a2 2 0 00-2 2v14a2 2 0 002 2h2.338', 'M3 9h5.859', 'M8 2v3', ['circle', { cx: 16, cy: 16, r: 6 }]],
+  'timer': [['line', { x1: 10, x2: 14, y1: 2, y2: 2 }], ['line', { x1: 12, x2: 15, y1: 14, y2: 11 }], ['circle', { cx: 12, cy: 14, r: 8 }]],
+  'list-filter': ['M2 5h20', 'M6 12h12', 'M9 19h6'],
+  'search': ['m21 21-4.34-4.34', ['circle', { cx: 11, cy: 11, r: 8 }]],
+  'arrow-down-up': ['m3 16 4 4 4-4', 'M7 20V4', 'm21 8-4-4-4 4', 'M17 4v16'],
+  'pencil': ['M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z', 'm15 5 4 4'],
+  'play': ['M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z'],
   clock: [RING, 'M12 6v6l4 2'],
   // loader-circle: an open ring, so a CSS rotation reads as spinning.
   spinner: ['M21 12a9 9 0 1 1-6.219-8.56'],

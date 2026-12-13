@@ -1,3 +1,5 @@
+import type { Scheduler } from '../runtime/scheduled/scheduler.js'
+import { taskActionSchema } from '../runtime/protocol/scheduledTaskSchema.js'
 import { randomUUID } from 'node:crypto'
 import { createSessionReferenceHost } from '../runtime/sessionReferences.js'
 import { z } from 'zod/v3'
@@ -344,6 +346,7 @@ export interface ShellHostDeps<
 > {
   /** The mux both sides of the window share. `SHELL_LANE` is claimed here. */
   mux: LaneMux
+  scheduler?: Pick<Scheduler, 'command' | 'onChange'>
   directory: ProjectDirectory<P, W>
   /** Mints lane keys. Monotonic and never reused — `/clear` and `/resume` must not move it. */
   nextLaneKey: () => string
@@ -780,6 +783,8 @@ const SHELL_COMMAND_SCHEMAS = {
   'session-suggestions': z.object({ type: z.literal('session-suggestions'), id: commandId, query: z.string(), projectRoot: z.string().optional(), sessionId: z.string().optional() }).strict(),
   'resolve-session-reference': z.object({ type: z.literal('resolve-session-reference'), id: commandId, ref: z.string() }).strict(),
   'list-sessions': z.object({ type: z.literal('list-sessions'), id: commandId }).strict(),
+  'task-catalog': z.object({ type: z.literal('task-catalog'), id: commandId }).strict(),
+  'scheduled-tasks': z.object({ type: z.literal('scheduled-tasks'), id: commandId, action: taskActionSchema }).strict(),
   'usage-stats': z.object({ type: z.literal('usage-stats'), id: commandId }).strict(),
   'model-names': z.object({ type: z.literal('model-names'), id: commandId }).strict(),
   'delete-session': z
@@ -1081,11 +1086,13 @@ export class ShellHost<
   }
 
 
+  private unwatchTasks?: () => void
   private unwatchComputer?: () => void
   private unwatchComputerPreview?: () => void
   constructor(private readonly deps: ShellHostDeps<P, PaneT, W>) {
     this.channel = deps.mux.lane(SHELL_LANE)
     this.channel.onMessage(this.handleMessage)
+    this.unwatchTasks = deps.scheduler?.onChange(() => this.post({ type: 'scheduled-tasks-changed' }))
     this.unwatchComputer = deps.computer?.onStateChange?.(() => this.broadcastComputer())
     this.unwatchComputerPreview = deps.computer?.onPreview?.(event => this.post(event))
     // No `onClose`: a dead shell lane means the renderer is gone, and window
@@ -1287,7 +1294,7 @@ export class ShellHost<
    * Any new root-keyed command goes through here or {@link ensureEntryForRoot},
    * never through `knownCwdForRoot` alone.
    */
-  private async cwdForRoot(projectRoot: string): Promise<string | undefined> {
+  async cwdForRoot(projectRoot: string): Promise<string | undefined> {
     const open = this.deps.directory.get(projectRoot)
     if (open) return open.cwd
     return (await this.knownCwdForRoot(projectRoot))
@@ -1447,6 +1454,24 @@ export class ShellHost<
       }
       case 'list-sessions':
         return this.listSessions()
+      case 'task-catalog': {
+        const [roots, { models }] = await Promise.all([this.knownRoots(), this.modelNames()])
+        return {
+          models,
+          projects: roots.map(cwd => ({
+            root: projectRootKey(cwd), path: getDefaultWorkingDir(cwd),
+            name: isGlobalWorkspaceRoot(cwd) ? '无项目会话' : projectDisplayName(cwd),
+          })),
+        }
+      }
+      case 'scheduled-tasks': {
+        if (!this.deps.scheduler) throw new Error('定时任务服务不可用')
+        const { action } = command
+        if (action.kind === 'save' && !await this.cwdForRoot(action.input.projectRoot)) {
+          throw new Error('项目已移除，请重新选择')
+        }
+        return this.deps.scheduler.command(action)
+      }
       case 'usage-stats':
         return this.usageStats()
       case 'model-names':
@@ -2450,6 +2475,7 @@ export class ShellHost<
 
   /** Drops the pending pushes; the window (and its renderer) is gone. */
   dispose(): void {
+    this.unwatchTasks?.()
     this.unwatchComputer?.()
     this.unwatchComputerPreview?.()
     this.fileQuit?.settle(false)

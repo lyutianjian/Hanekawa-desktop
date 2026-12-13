@@ -49,12 +49,8 @@ import { desktopShortcut, isPrimaryModifier } from './desktopShortcuts.js'
  */
 export const CREATE_BLOCKED_HINT = '先回应当前会话里的授权请求或提问'
 
-/** The nav row that turns the「最近」filter on and off. */
-export const SIDEBAR_RECENT_LABEL = '最近'
 /** The three things the list can say when it has no rows to draw. */
 export const SIDEBAR_EMPTY_TEXT = '还没有会话'
-/** The「最近」filter is on and the global workspace has no history yet. */
-export const SIDEBAR_EMPTY_RECENT_TEXT = '还没有无项目会话'
 export const SIDEBAR_NO_MATCHES_TEXT = '没有匹配的会话'
 /** The first read of the history failed and there is nothing older to show. */
 export const SIDEBAR_LOAD_FAILED_TEXT = '读取会话失败'
@@ -268,7 +264,7 @@ export function visibleGroupRows(group: SidebarGroup): readonly SidebarRow[] {
 export interface SidebarView {
   /**
    * The pinned section above the groups: one entry per coordination project, in
-   * workspace order. Empty while recent-only is on.
+   * workspace order.
    */
   readonly pinned: readonly SidebarCoordinationGroup[]
   readonly groups: readonly SidebarGroup[]
@@ -299,14 +295,7 @@ export interface SidebarView {
   readonly searchQuery: string
   /** A search is active but matched nothing — distinct from an empty project. */
   readonly noMatches: boolean
-  /**
-   * The「最近」filter is on, so only the global workspace's group is listed.
-   *
-   * A filter and not a destination: it opens nothing and creates nothing, which
-   * is what makes it safe to leave on — the sessions that belong to no project
-   * are simply the only ones on screen until it is turned off.
-   */
-  readonly recentOnly: boolean
+  readonly scheduledOpen: boolean
   /** The projects page is up, so the nav's「项目」item wears its on-state. */
   readonly projectsOpen: boolean
   /** Whether the history has been read yet; see {@link SidebarListLoad}. */
@@ -446,14 +435,7 @@ export interface SidebarState {
   readonly expandedProjects: ReadonlySet<string>
   /** Whether the footer's `?` panel is open. */
   readonly helpOpen: boolean
-  /**
-   * Show only the global workspace — the sessions that belong to no project.
-   *
-   * Renderer-local and deliberately not persisted, for the reason
-   * `collapsedProjects` is not: it is a view the user is standing in, and a
-   * filter that survived a restart would look like every project had vanished.
-   */
-  readonly recentOnly: boolean
+  readonly scheduledOpen: boolean
   readonly projectsOpen: boolean
   readonly listLoad: SidebarListLoad
   /**
@@ -485,7 +467,7 @@ export function createSidebarState(overrides: Partial<SidebarState> = {}): Sideb
     collapsedProjects: new Set(),
     expandedProjects: new Set(),
     helpOpen: false,
-    recentOnly: false,
+    scheduledOpen: false,
     projectsOpen: false,
     listLoad: 'ready',
     coordination: new Map(),
@@ -630,9 +612,7 @@ export function sidebarView(state: SidebarState): SidebarView {
     if (matches(row)) bucket.rows.push(row)
   }
 
-  const coordination = state.recentOnly
-    ? []
-    : coordinationGroupsOf(state, summaryById, laneBySession, active?.paneId, needle)
+  const coordination = coordinationGroupsOf(state, summaryById, laneBySession, active?.paneId, needle)
   for (const group of coordination) if (group.coordinator?.active) activeHasRow = true
 
   // Drop only what the *search* emptied. Without a query an empty bucket keeps
@@ -651,11 +631,7 @@ export function sidebarView(state: SidebarState): SidebarView {
 
   const searching = needle !== ''
   const groups = [...byProject.entries()]
-    // The「最近」filter, applied before the search's own: it selects *which
-    // workspaces* are on screen, so a project group emptied by it is not an
-    // empty project — it is not being listed at all.
     .filter(([projectRoot]) => !state.removingProjects.has(projectRoot))
-    .filter(([, bucket]) => !state.recentOnly || bucket.isGlobal)
     .filter(([, bucket]) => !searching || bucket.rows.length > 0)
     .map(([projectRoot, bucket]) =>
       groupOf(projectRoot, bucket.projectName, bucket.rows, {
@@ -708,7 +684,7 @@ export function sidebarView(state: SidebarState): SidebarView {
     searchQuery: state.searchQuery,
     noMatches: nothing && searching,
     helpOpen: state.helpOpen,
-    recentOnly: state.recentOnly,
+    scheduledOpen: state.scheduledOpen,
     projectsOpen: state.projectsOpen,
     listLoad: state.listLoad,
   }
@@ -911,8 +887,7 @@ export type SidebarIntent =
   | { kind: 'open-coordinator'; projectRoot: string }
   /** Open or close the footer's `?` panel. */
   | { kind: 'toggle-help' }
-  /** Show only the sessions that belong to no project, or every workspace again. */
-  | { kind: 'toggle-recent' }
+  | { kind: 'toggle-scheduled' }
   /** Show or leave the projects page. Renderer-local. */
   | { kind: 'toggle-projects' }
   | { kind: 'request-delete'; sessionId: string }
@@ -1119,9 +1094,7 @@ export function sidebarRenderSignature(view: SidebarView): string {
     // Signed, or the panel opens and the render guard swallows the repaint —
     // the failure this signature exists to prevent.
     view.helpOpen ? 'h' : '-',
-    // Signed for the same reason: the nav row carries an on-state, and the
-    // empty text it produces is different from the plain one.
-    view.recentOnly ? 'r' : '-',
+    view.scheduledOpen ? 's' : '-',
     view.projectsOpen ? 'o' : '-',
     `l:${view.listLoad}`,
     String(view.selectedIndex),

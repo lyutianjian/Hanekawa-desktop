@@ -18,7 +18,7 @@ const AGENT_TOOL_NAME = 'Agent'
 export class ToolRegistry {
   private readonly baseTools: readonly Tool[]
   private readonly toolsByServer = new Map<string, Tool[]>()
-  private readonly runtimeToolSets = new Map<Tool[], { role?: CoordinationRole; overrides: readonly Tool[] }>()
+  private readonly runtimeToolSets = new Map<Tool[], { role?: CoordinationRole; scheduled: boolean; overrides: readonly Tool[] }>()
 
   constructor(baseTools: readonly Tool[]) {
     this.baseTools = baseTools
@@ -28,13 +28,13 @@ export class ToolRegistry {
    * A fresh array of the currently known tools. The caller appends its
    * per-runtime Agent tool and then calls `register` to keep it in sync.
    */
-  buildRuntimeTools(role?: CoordinationRole): Tool[] {
-    return [...this.baseFor(role), ...[...this.toolsByServer.values()].flat()]
+  buildRuntimeTools(role?: CoordinationRole, scheduled = false): Tool[] {
+    return [...this.baseFor(role, scheduled), ...[...this.toolsByServer.values()].flat()]
   }
 
   /** Starts tracking `tools`; later MCP changes rewrite it in place. */
-  register(tools: Tool[], role?: CoordinationRole, overrides: readonly Tool[] = []): void {
-    this.runtimeToolSets.set(tools, { role, overrides })
+  register(tools: Tool[], role?: CoordinationRole, overrides: readonly Tool[] = [], scheduled = false): void {
+    this.runtimeToolSets.set(tools, { role, overrides, scheduled })
   }
 
   /** Stops tracking `tools`. Called from `AgentSession.dispose`. */
@@ -68,13 +68,13 @@ export class ToolRegistry {
     this.refresh()
   }
 
-  private baseFor(role: CoordinationRole | undefined): Tool[] {
-    return this.baseTools.filter((tool) => toolAvailableForRole(tool, role))
+  private baseFor(role: CoordinationRole | undefined, scheduled: boolean): Tool[] {
+    return this.baseTools.filter((tool) => (!tool.mainSessionOnly || (!role && !scheduled)) && toolAvailableForRole(tool, role))
   }
 
   private refresh(): void {
     const mcpTools = [...this.toolsByServer.values()].flat()
-    for (const [tools, { role, overrides }] of this.runtimeToolSets) {
+    for (const [tools, { role, overrides, scheduled }] of this.runtimeToolSets) {
       // The Agent tool is built per runtime, so it is not in `baseTools` and has
       // to be lifted out and put back.
       //
@@ -86,7 +86,7 @@ export class ToolRegistry {
       // before a server connected, and tool order is part of the prompt-cache
       // key — the two runtimes would then cache differently.
       const agentTool = tools.find((tool) => tool.name === AGENT_TOOL_NAME)
-      const baseTools = this.baseFor(role).map((tool) => overrides.find((override) => override.name === tool.name) ?? tool)
+      const baseTools = this.baseFor(role, scheduled).map((tool) => overrides.find((override) => override.name === tool.name) ?? tool)
       tools.splice(0, tools.length, ...baseTools, ...mcpTools)
       if (agentTool) tools.push(agentTool)
     }

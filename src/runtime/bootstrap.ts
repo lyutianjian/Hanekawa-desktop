@@ -342,7 +342,7 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
   // Every scope currently open. `reloadSettings` has to reach all of them, and
   // `shutdown` has to release all of them.
   const scopes = new Set<SessionScope>()
-  const openScope = async (target: SessionMeta): Promise<SessionScope> => {
+  const openScope = async (target: SessionMeta, scheduledMode?: BootstrapOptions['scheduledMode']): Promise<SessionScope> => {
     // A new session starts from the settings as they are on disk now, not from
     // the snapshot this project booted with. The default model, the effort level
     // and the startup permission mode are global last-pick-wins preferences, so
@@ -358,7 +358,7 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
       // fixed.
       console.error(`[hanekawa] Warning: settings could not be reloaded for a new session: ${error instanceof Error ? error.message : String(error)}`)
     }
-    const created = await createSessionScope(scopeDeps, target)
+    const created = await createSessionScope(scopeDeps, target, scheduledMode)
     // Wrapped rather than handed a deregister callback: the scope has no reason
     // to know it is being tracked, and this keeps the set private to bootstrap.
     const scope: SessionScope = {
@@ -372,7 +372,7 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
     return scope
   }
 
-  const initialScope = await openScope(session)
+  const initialScope = await openScope(session, options.scheduledMode)
 
   return {
     ...initialScope,

@@ -842,6 +842,7 @@ export interface Tool {
   name: string
   /** When set, the tool is offered only to sessions with one of these roles. Absent means available to everyone. */
   sessionRoles?: readonly CoordinationRole[]
+  mainSessionOnly?: boolean
   description: string
   inputSchema: ZodTypeAny
   apiInputSchema?: JsonSchema

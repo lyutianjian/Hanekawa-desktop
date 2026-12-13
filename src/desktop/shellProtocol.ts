@@ -126,6 +126,8 @@ export type ShellCommand =
   | { type: 'resolve-session-reference'; id: string; ref: string }
   /** Per-day token and activity buckets over every project's metrics — the home page's statistics card. */
   | { type: 'usage-stats'; id: string }
+  | { type: 'task-catalog'; id: string }
+  | { type: 'scheduled-tasks'; id: string; action: import('../runtime/protocol/scheduledTasks.js').TaskAction }
   /** Every configured model key with its API id, for drawing recorded ids by their display names. */
   | { type: 'model-names'; id: string }
   /**
@@ -809,6 +811,7 @@ export type ShellEvent =
    * The window gained or lost focus. The renderer dims its title bar and
    * sidebar headings while inactive, which both platforms' own apps do.
    */
+  | { type: 'scheduled-tasks-changed' }
   | { type: 'window-focus'; focused: boolean }
   | { type: 'reply'; id: string; result: unknown }
   | { type: 'fail'; id: string; message: string }

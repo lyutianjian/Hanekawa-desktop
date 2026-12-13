@@ -71,6 +71,10 @@ import {
   type OpenDialogOptions,
 } from 'electron'
 import { existsSync } from 'node:fs'
+import { Scheduler } from '../runtime/scheduled/scheduler.js'
+import { TaskStore } from '../runtime/scheduled/store.js'
+import { submitTask } from '../runtime/scheduled/execute.js'
+import type { TaskInput } from '../runtime/protocol/scheduledTasks.js'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { SessionStore, type SessionMeta } from '../sessions/service.js'
@@ -126,6 +130,7 @@ import { createBrowserTool } from '../tools/BrowserTool/BrowserTool.js'
 import { DesktopComputerHost } from './computer/host.js'
 import { watchComputerDesktop } from './computer/lifecycle.js'
 import { createComputerTool } from '../tools/ComputerTool/ComputerTool.js'
+import { createScheduledTaskTool } from '../tools/ScheduledTaskTool/ScheduledTaskTool.js'
 import { createCoordinationTools } from '../tools/coordinationTools.js'
 import { CoordinationService } from '../runtime/coordination/service.js'
 import { CoordinationWakeEngine } from '../runtime/coordination/wakeEngine.js'
@@ -266,6 +271,7 @@ const directory = new ProjectDirectory({
 const browserTabs = new BrowserTabHost()
 /** The single window's shell, once the first project has opened it. */
 let shell: Shell | undefined
+
 let creatingShell: Promise<Shell> | undefined
 let systemEnding = false
 let checkingFileQuit = false
@@ -566,6 +572,7 @@ if (!app.requestSingleInstanceLock()) {
     try {
       await migrateCoordinationOnce()
       await openProject(await resolveStartupProject())
+      scheduler.start()
     } catch (error) {
       if (error instanceof RuntimeStartupError) {
         dialog.showErrorBox('Hanekawa 无法启动', error.message)
@@ -783,6 +790,39 @@ function runMenuAction(action: WireMenuAction): void {
   else if (action === 'open-project') void openProjectInteractive()
 }
 
+const scheduler = new Scheduler(new TaskStore(join(getGlobalHanekawaDir(), 'scheduled-tasks.json')), executeScheduledTask)
+
+async function executeScheduledTask(task: TaskInput, onSession: (id: string) => void) {
+  if (!shell || !canAcceptAction()) throw new Error('桌面窗口暂不可用')
+  const { host } = shell
+  const cwd = await host.cwdForRoot(task.projectRoot)
+  if (!cwd || !existsSync(cwd)) throw new Error('任务目录不存在或已移除，请重新选择')
+  const { entry, session } = await ensureProject(cwd, { task })
+  // A cold bootstrap already owns a draft. A warm project needs its own scope.
+  const pane = session
+    ? entry.workspace.paneForSession(session.id)!
+    : entry.workspace.adopt(
+        await entry.project.openScope(entry.project.store.createDraft(task.name), task.mode),
+        { modelKey: task.model },
+      )
+  const sessionId = pane.getSession().id
+  const { lane } = await host.openLane(entry, { sessionId, activate: false })
+  try {
+    if (!canAcceptAction() || shell?.host !== host) throw new Error('桌面窗口已关闭')
+    pane.runtimeSlot.requireCurrent()
+    onSession(sessionId)
+    return await submitTask(pane.controller, task.instructions)
+  } catch (error) {
+    host.detachLane(lane, 'scheduled-task-start-failed')
+    throw error
+  }
+}
+
+interface ProjectOpenOptions {
+  sessionId?: string
+  task?: TaskInput
+}
+
 /**
  * Brings a project into the process — bootstrap, pane, directory, registry —
  * without opening a lane.
@@ -807,7 +847,7 @@ function runMenuAction(action: WireMenuAction): void {
  */
 async function ensureProject(
   cwd: string,
-  options: { sessionId?: string } = {},
+  options: ProjectOpenOptions = {},
 ): Promise<{ entry: ProjectEntry; session: SessionMeta | undefined }> {
   if (isExiting()) throw new Error('应用正在退出。')
   const open = directory.get(cwd)
@@ -831,7 +871,7 @@ const bootstrapping = new Map<string, Promise<{ entry: ProjectEntry; session: Se
 
 async function bootstrapProject(
   cwd: string,
-  options: { sessionId?: string },
+  options: ProjectOpenOptions,
 ): Promise<{ entry: ProjectEntry; session: SessionMeta }> {
   await startupEnv.ready()
   // A macOS Dock reopen can land while the last window's close is still
@@ -859,13 +899,14 @@ async function bootstrapProject(
     if (!named) throw new Error(`Session not found: ${options.sessionId}`)
     session = named
   } else {
-    session = store.createDraft()
+    session = store.createDraft(options.task?.name)
   }
 
   const project = await bootstrap({
     cwd,
     store,
     session,
+    scheduledMode: options.task?.mode,
     confirmMcpTrust: promptTrustMcpServer,
     listSessionProjectRoots: async () => [...await loadRecentProjects(), ...directory.entries().map((entry) => entry.cwd)],
     getSessionLiveState: (sessionId) => {
@@ -876,7 +917,7 @@ async function bootstrapProject(
     // The coordination tools ride along: they reach the shell through
     // `CoordinationService`, and `Tool.sessionRoles` keeps each one to the
     // coordinator or thread sessions it belongs to.
-    extraTools: [browserTool, computerTool, ...coordinationTools],
+    extraTools: [browserTool, computerTool, ...coordinationTools, createScheduledTaskTool(scheduler, projectRootKey(cwd))],
   })
 
   if (isExiting()) {
@@ -890,7 +931,7 @@ async function bootstrapProject(
   // scope without rebuilding it (which `open` would). Handing the session back
   // alongside the entry is what lets `openProject` open its lane *on this
   // pane*, rather than minting a second draft and leaving this one lane-less.
-  workspace.adopt(project)
+  workspace.adopt(project, { modelKey: options.task?.model })
   const entry = directory.add(project, workspace)
 
   // The registry is the desktop's memory of "added projects": it decides the
@@ -1196,6 +1237,7 @@ async function createShell(): Promise<Shell> {
   )
   const host = new ShellHost<RuntimeHost, SessionPane, SessionWorkspace>({
     mux,
+    scheduler,
     directory,
     nextLaneKey: () => `${++laneCounter}`,
     onPreventSleepChanged: (enabled) => powerSave.setEnabled(enabled),
@@ -1464,6 +1506,7 @@ async function createShell(): Promise<Shell> {
 
 async function teardown(): Promise<void> {
   try {
+    await scheduler.stop()
     await computerHost.dispose()
     // Lanes first, in the fixed order inside `workspace.close`
     // (`interrupt('exit')` → controller → slot → scope), then the projects: a

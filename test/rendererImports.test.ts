@@ -47,6 +47,8 @@ const ALLOWED_SHARED_IMPORTS = [
   '../../../runtime/permissionPresentation.js',
   '../../../runtime/planPresentation.js',
   '../../../runtime/rewindPresentation.js',
+  // Local calendar arithmetic shared by the task form and the desktop scheduler.
+  '../../../runtime/schedule.js',
   '../../../runtime/suggestions/commandSuggestions.js',
   // The pure half of `@` file completion. `fileSuggestions.js` is the other half
   // and is *not* here: it value-imports `node:fs/promises`, which is why the two

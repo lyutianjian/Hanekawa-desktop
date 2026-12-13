@@ -267,6 +267,7 @@ export function filterToolsForSubAgent(
   }
 
   return tools.filter((tool) => {
+    if (tool.mainSessionOnly) return false
     if (allowedMcpServers) {
       const mcpServer = mcpServerNameForTool(tool.name)
       if (mcpServer && !allowedMcpServers.has(mcpServer)) return false

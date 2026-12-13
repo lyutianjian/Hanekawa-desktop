@@ -3,13 +3,11 @@ import { SESSION_REFERENCE_MIME } from '../model/sessionReferenceTransfer.js'
 import { relativeTime } from '../model/timeLabel.js'
 import {
   SIDEBAR_COLLAPSE_FALLBACK_MS,
-  SIDEBAR_EMPTY_RECENT_TEXT,
   SIDEBAR_EMPTY_TEXT,
   sidebarHint,
   SIDEBAR_LOAD_FAILED_TEXT,
   SIDEBAR_NO_MATCHES_TEXT,
   CREATE_BLOCKED_HINT,
-  SIDEBAR_RECENT_LABEL,
   activateRow,
   coordinationCountsText,
   newSessionIntent,
@@ -1030,7 +1028,7 @@ export function createSidebarView(
       view.rows.forEach((row, index) => indices.set(row.sessionId, index))
       const indexOf = (row: SidebarRow): number => indices.get(row.sessionId) ?? -1
 
-      const navSignature = [view.canCreate, view.projectsOpen, view.recentOnly].join()
+      const navSignature = [view.canCreate, view.projectsOpen, view.scheduledOpen].join()
       if (navSignature !== drawnNav) {
         drawnNav = navSignature
         const items = [
@@ -1057,14 +1055,12 @@ export function createSidebarView(
             () => onIntent({ kind: 'toggle-projects' }),
             { icon: 'network' },
           ),
-          // A filter, not a destination: it opens nothing, so unlike the two rows
-          // above it stays enabled while a blocking dialog is up.
           button(
-            `sidebar-nav-item${view.recentOnly ? ' on' : ''}`,
-            SIDEBAR_RECENT_LABEL,
-            view.recentOnly ? '显示全部工作区' : '只看不属于任何项目的会话',
-            () => onIntent({ kind: 'toggle-recent' }),
-            { icon: 'clock' },
+            `sidebar-nav-item${view.scheduledOpen ? ' on' : ''}`,
+            '定时任务',
+            view.scheduledOpen ? '回到会话' : '管理定时任务',
+            () => onIntent({ kind: 'toggle-scheduled' }),
+            { icon: 'calendar-clock' },
           ),
         ]
         items.forEach((node, index) => { node.dataset.focusKey = `nav:${index}` })
@@ -1136,9 +1132,7 @@ export function createSidebarView(
         }
         if (view.listLoad === 'loading') return skeletonRows()
         if (view.listLoad === 'failed') return [loadFailedNode(() => onIntent({ kind: 'retry-load' }))]
-        // The filter's own empty state: "还没有会话" under a「最近」that is
-        // switched on reads as every project having disappeared.
-        return [el('div', 'sidebar-empty', view.recentOnly ? SIDEBAR_EMPTY_RECENT_TEXT : SIDEBAR_EMPTY_TEXT)]
+        return [el('div', 'sidebar-empty', SIDEBAR_EMPTY_TEXT)]
       }
       reconcile(list, listChildren())
 

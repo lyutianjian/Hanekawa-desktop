@@ -1,3 +1,4 @@
+import type { ScheduledTask, TaskAction, TaskCatalog } from '../../runtime/protocol/scheduledTasks.js'
 import type { SessionReferenceInfo, SessionSearchResult } from '../../runtime/protocol/sessionReferences.js'
 import type { RuntimeChannel } from '../../runtime/protocol/channel.js'
 import { PendingRequests } from '../../runtime/protocol/pendingRequests.js'
@@ -184,6 +185,16 @@ export class ShellClient {
       type: 'list-sessions',
       id: crypto.randomUUID(),
     }) as Promise<WireShellSessionsResult>
+  }
+
+  onTasksChanged?: () => void
+
+  async taskCatalog(): Promise<TaskCatalog> {
+    return this.send({ type: 'task-catalog', id: crypto.randomUUID() }) as Promise<TaskCatalog>
+  }
+
+  async scheduledTasks(action: TaskAction): Promise<ScheduledTask[]> {
+    return this.send({ type: 'scheduled-tasks', id: crypto.randomUUID(), action }) as Promise<ScheduledTask[]>
   }
 
   async usageStats(): Promise<WireShellUsageStatsResult> {
@@ -582,6 +593,9 @@ export class ShellClient {
         return
       case 'menu-action':
         for (const listener of [...this.menuListeners]) listener(event.action)
+        return
+      case 'scheduled-tasks-changed':
+        this.onTasksChanged?.()
         return
       case 'window-focus':
         for (const listener of [...this.focusListeners]) listener(event.focused)

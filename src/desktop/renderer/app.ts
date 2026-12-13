@@ -115,6 +115,7 @@ import { button } from './dom/controls.js'
 import { closeAllDismissables, closeTopDismissable, hasOpenDismissable, onPressOutside } from './dom/dismiss.js'
 import { createCanvasHeaderView } from './dom/canvasHeaderView.js'
 import { createSettingsView } from './dom/settingsView.js'
+import { createScheduledPage } from './dom/scheduledPage.js'
 import { createProjectsPageView } from './dom/projectsPageView.js'
 import { projectCards } from './model/projectsPage.js'
 import { createDockedCard } from './dom/dockedCard.js'
@@ -465,6 +466,7 @@ function attachPaneSession(lane: string): void {
       // state only — the view's own signature guard absorbs the ticks that
       // change nothing, and the filesystem pull hangs off `turn-end` below.
       renderSidebar()
+      if (canvasPage === 'scheduled') scheduledPage.refreshWaiting()
       // The header names the active session, and a `/clear` or a rename moves
       // that name without any lane opening or closing.
       renderCanvasHeader()
@@ -584,7 +586,7 @@ function attachPaneSession(lane: string): void {
 }
 
 function activateLane(lane: string): void {
-  leaveProjects()
+  leavePage()
   if (!paneSessions.has(lane) || activeLane === lane) return
   // Whatever the route in — the sidebar, `Ctrl+T`, the title bar menu, a lane the
   // host opened and asked us to focus — a session coming on screen is the end of
@@ -722,9 +724,9 @@ let mergeBarShown = false
 
 function visibleErrorPlaces(): ReadonlySet<ErrorPlace> {
   const places = new Set<ErrorPlace>()
-  if (projectsOpen) places.add('projects-page')
+  if (canvasPage === 'projects') places.add('projects-page')
   // Both sit in the canvas, which the projects screen replaces and the settings scrim covers.
-  const canvasShown = !settingsState.open && !projectsOpen
+  const canvasShown = !settingsState.open && !canvasPage
   if (threadListShown && canvasShown) places.add('thread-panel')
   if (mergeBarShown && canvasShown) places.add('merge-bar')
   return places
@@ -740,7 +742,7 @@ function reportError(site: ErrorSite, error: unknown): void {
   switch (errorPlace(site, visibleErrorPlaces())) {
     case 'projects-page':
       projectsError = text
-      renderProjects()
+      renderCanvasPage()
       return
     case 'thread-panel':
       showThreadNotice(text, 'error')
@@ -760,15 +762,6 @@ function reportError(site: ErrorSite, error: unknown): void {
 
 /** History, as last pulled. Kept so a repaint never has to reach the host. */
 let projects: readonly SidebarProjectSessions[] = []
-/**
- * The global workspace's root key, from `list-sessions`.
- *
- * Held separately because `projects` cannot carry it: the global group is
- * filtered out of the list until it is open or has history, and「不在项目中工作」
- * needs to name it in exactly that case. Never derived from the display name —
- * the renderer is not allowed to string-match `最近`.
- */
-let globalRoot: string | undefined
 /** What the user last asked the rail to be. */
 let collapsed = false
 /** Where the rail has got to. Lags `collapsed` by one animation. */
@@ -796,8 +789,6 @@ let collapsedProjects: ReadonlySet<string> = new Set()
 /** The workspaces showing their whole session list rather than the newest few. */
 let expandedProjects: ReadonlySet<string> = new Set()
 let helpOpen = false
-/** The「最近」filter: only the sessions that belong to no project. Not persisted. */
-let recentOnly = false
 /** Whether the history has been read yet; until it has, the rail draws skeleton rows. */
 let listLoad: SidebarListLoad = 'loading'
 /** The title bar's open menu, if any. Window-level, like the bar itself. */
@@ -827,8 +818,8 @@ function currentSidebarState(): SidebarState {
     collapsedProjects,
     expandedProjects,
     helpOpen,
-    recentOnly,
-    projectsOpen,
+    scheduledOpen: canvasPage === 'scheduled',
+    projectsOpen: canvasPage === 'projects',
     listLoad,
     coordination: coordinationByRoot,
   })
@@ -837,7 +828,7 @@ function currentSidebarState(): SidebarState {
 function renderSidebar(): void {
   const view = buildSidebarView(currentSidebarState())
   sidebar.render(view)
-  renderProjects()
+  renderCanvasPage()
   // The bar's two live fields are the sidebar's: whether the rail is collapsed,
   // and whether anything may be opened right now. One call site, so they cannot
   // drift apart — the bar's own signature guard absorbs the repaints.
@@ -851,19 +842,9 @@ function renderSidebar(): void {
   })
 }
 
-/**
- * Makes one workspace's group visible in the rail, without moving anything else.
- *
- * The two ways a group can be off screen are answered separately because they
- * are different states: a folded group is unfolded, and the「最近」filter — which
- * lists *only* the global workspace — is turned off when the project being
- * revealed is not that workspace. The rail's own collapse is left alone: a user
- * who collapsed the sidebar asked for the canvas, and a switch is not a reason
- * to overrule that.
- */
+/** Expand a group without changing the rail width. */
 function revealProject(projectRoot: string): void {
   collapsedProjects = toggleProject(collapsedProjects, projectRoot, false)
-  if (recentOnly && projectRoot !== globalRoot) recentOnly = false
   renderSidebar()
 }
 
@@ -874,7 +855,7 @@ function sideRail() {
   const info = activeLaneInfo()
   return sideRailView({
     modes: view.modes,
-    open: view.open && !projectsOpen ? view.mode : undefined,
+    open: view.open && !canvasPage ? view.mode : undefined,
     running: (pane?.client.getBackgroundTasks().some((task) => task.status === 'running') ?? false)
       || (pane?.subagents().some((entry) => entry.status === 'running' || entry.status === 'awaiting-approval') ?? false),
     blockedThreads: info === undefined ? 0 : coordinationCounts(coordinationByRoot.get(info.projectRoot)?.threads ?? []).blocked,
@@ -910,7 +891,6 @@ async function refreshSessions(): Promise<void> {
       for (const root of coordinationByRoot.keys()) {
         if (!projects.some((project) => project.projectRoot === root)) coordinationByRoot.delete(root)
       }
-      globalRoot = result.globalRoot
       renderSidebar()
       // The empty state's project switcher reads this list, and nothing else
       // repaints an idle pane — a project added while the Hero is up would
@@ -945,7 +925,7 @@ async function openSessionReference(ref: string): Promise<void> {
   try {
     const source = await shellClient.resolveSessionReference(ref)
     leaveSettings()
-    leaveProjects()
+    leavePage()
     runSidebarIntent({ kind: 'open', projectRoot: source.projectRoot, sessionId: source.sessionId })
   } catch (error) {
     reportError({ action: '打开引用会话' }, error)
@@ -987,7 +967,7 @@ function runSidebarIntent(intent: SidebarIntent): void {
       // ends up moving. Waiting for the host's round trip (or for the early
       // return below) would leave the click looking like it did nothing.
       leaveSettings()
-      leaveProjects()
+      leavePage()
       // The unsent new session is the one「新会话」always returns to — it has no
       // row to click, so this is the only way back to its typed prompt. Its
       // project is the latest `+`: another project's `+` moves all of its input to a new
@@ -1031,7 +1011,7 @@ function runSidebarIntent(intent: SidebarIntent): void {
       void shellClient.openProject().catch((error) => reportError({ action: '打开项目' }, error))
       return
     case 'open-settings':
-      leaveProjects()
+      leavePage()
       runSettingsIntent({ kind: 'open' })
       return
     case 'toggle-collapse':
@@ -1104,15 +1084,10 @@ function runSidebarIntent(intent: SidebarIntent): void {
       void refreshSessions()
       return
     case 'toggle-projects':
-      if (projectsOpen) leaveProjects()
-      else openProjects()
+      togglePage('projects')
       return
-    case 'toggle-recent':
-      recentOnly = !recentOnly
-      // The cursor indexes the *visible* rows, and the filter has just changed
-      // which those are — keeping it would point at a different session.
-      selectedIndex = -1
-      renderSidebar()
+    case 'toggle-scheduled':
+      togglePage('scheduled')
       return
     case 'request-delete':
       pendingDelete = intent.sessionId
@@ -1372,7 +1347,7 @@ const computerPip = createComputerPipView(required('computer-pip'), canvas, requ
 shellClient.onComputerPreview(computerPip.accept)
 
 function renderComputerPip() {
-  const occluded = settingsState.open || projectsOpen || imageViewerOpen ||
+  const occluded = settingsState.open || !!canvasPage || imageViewerOpen ||
     document.body.classList.contains('browser-maximized')
   const info = occluded ? undefined : activeLaneInfo()
   computerPip.render(info?.lane ?? null, info?.sessionId, computerBindings)
@@ -1682,7 +1657,15 @@ const canvasHeader = createCanvasHeaderView(required('canvas-header'), {
  * Fills the canvas with one card per coordination project. Unlike settings the
  * sidebar stays up, and any lane activation ends it — the same choke point.
  */
-let projectsOpen = false
+type CanvasPage = 'projects' | 'scheduled'
+let canvasPage: CanvasPage | undefined
+const scheduledNode = required('scheduled')
+const scheduledPage = createScheduledPage(scheduledNode, shellClient, {
+  activeRoot: () => activeLaneInfo()?.projectRoot,
+  open: (projectRoot, sessionId) => runSidebarIntent({ kind: 'open', projectRoot, sessionId }),
+  waiting: id => [...paneSessions.values()].some(pane => pane.client.getSession()?.id === id && pane.shellState().hasOverlay),
+  error: error => reportError({ action: '定时任务' }, error),
+})
 let projectsError: string | undefined
 const projectsNode = required('projects')
 projectsNode.tabIndex = -1
@@ -1697,31 +1680,36 @@ const projectsPage = createProjectsPageView(projectsNode, {
   },
 })
 
-function renderProjects(): void {
-  projectsNode.hidden = !projectsOpen
-  canvas.classList.toggle('projects-open', projectsOpen)
-  document.body.classList.toggle('projects-open', projectsOpen)
-  if (projectsOpen) {
+function renderCanvasPage(): void {
+  projectsNode.hidden = canvasPage !== 'projects'
+  scheduledNode.hidden = canvasPage !== 'scheduled'
+  canvas.classList.toggle('projects-open', !!canvasPage)
+  document.body.classList.toggle('projects-open', !!canvasPage)
+  if (canvasPage === 'projects') {
     const canCreate = !(activePane()?.shellState().hasOverlay ?? false)
     projectsPage.render(projectCards(projects, coordinationByRoot, removingProjects, Date.now()), projectsError, canCreate)
   }
 }
 
-function openProjects(): void {
+function togglePage(page: CanvasPage): void {
+  if (canvasPage === page) return leavePage()
+  if (canvasPage === 'scheduled') scheduledPage.close()
   leaveSettings()
   closeAllDismissables()
-  projectsOpen = true
+  canvasPage = page
   projectsError = undefined
   renderSidebar()
   renderBrowser()
+  if (page === 'scheduled') return scheduledPage.open()
   // Into the page: the composer behind it is hidden, and Escape must reach the page.
   const first = projectsNode.querySelector<HTMLElement>('.project-card, .projects-new')
   ;(first ?? projectsNode).focus()
 }
 
-function leaveProjects(): void {
-  if (!projectsOpen) return
-  projectsOpen = false
+function leavePage(): void {
+  if (!canvasPage) return
+  if (canvasPage === 'scheduled') scheduledPage.close()
+  canvasPage = undefined
   renderSidebar()
   renderBrowser()
   composer.focus()
@@ -2104,7 +2092,7 @@ function renderBrowser(): void {
     open: browserPanelShown(),
     // The settings screen and the image viewer own the window; a page painted
     // beside them would be the one thing on screen they do not cover.
-    occluded: settingsState.open || projectsOpen || imageViewerOpen,
+    occluded: settingsState.open || !!canvasPage || imageViewerOpen,
     nativeOccluded: computerPopoverOpen && browserMaximized,
   })
   renderSubagents()
@@ -2240,7 +2228,7 @@ function showThreadNotice(text: string, tone?: 'error'): void {
 function renderSubagents(): void {
   const input = sidePanelInput()
   const view = sidePanelView(input)
-  const visible = view.open && !projectsOpen
+  const visible = view.open && !canvasPage
   show(sidePanel, visible)
   show(sideResizer, visible)
   for (const mode of ['tasks', 'threads', 'changes', 'files'] as const) sidePanel.classList.toggle(mode, view.mode === mode)
@@ -2479,7 +2467,8 @@ document.addEventListener('visibilitychange', syncMotion)
 const timeTicker = setInterval(() => {
   if (document.hidden) return
   activePane()?.refreshTimes()
-  if (projectsOpen) renderProjects()
+  if (canvasPage === 'scheduled') scheduledPage.refreshTimes()
+  else if (canvasPage === 'projects') renderCanvasPage()
   else renderSubagents()
 }, RELATIVE_TIME_REFRESH_MS)
 // Decoded once the window is idle, so the first turn's mark grows in rather than starting as a dot.
@@ -2670,7 +2659,7 @@ browserResizer.addEventListener('keydown', (event) => {
 onPressOutside([form], () => {
   const pane = activePane()
   // The composer is covered by these screens, so nothing of it is on show to dismiss.
-  if (!pane || settingsState.open || projectsOpen) return false
+  if (!pane || settingsState.open || !!canvasPage) return false
   const state = pane.shellState()
   const hasSurface = state.hasSurface || state.hasCommandView
   if (state.completions !== 'none') pane.closeCompletions()
@@ -2702,7 +2691,7 @@ const composerInput = required<HTMLTextAreaElement>('input')
 function coveredScene(): OverlayScene {
   return {
     paneActive: activePane()?.isActive() === true,
-    screen: settingsState.open || projectsOpen,
+    screen: settingsState.open || !!canvasPage,
     viewer: imageViewerOpen,
   }
 }
@@ -2751,6 +2740,7 @@ document.addEventListener('keydown', (event) => {
   // pinyin letters, Escape cancels them. 229 covers the commit keydown some
   // platforms report with `isComposing` already false.
   if (event.isComposing || event.keyCode === 229) return
+  if (canvasPage === 'scheduled' && !settingsState.open && scheduledPage.handleKey(event)) return
   const chord = {
     key: event.key,
     shiftKey: event.shiftKey,
@@ -2826,7 +2816,7 @@ document.addEventListener('keydown', (event) => {
         const intent = settingsKeyToIntent(chord, settingsState)
         if (intent.kind !== 'none') runSettingsIntent(intent)
       } else {
-        leaveProjects()
+        leavePage()
       }
       return
     case 'accept-completion':

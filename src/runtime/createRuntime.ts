@@ -115,6 +115,7 @@ export interface CreateRuntimeDeps {
   workingDir?: string
   /** The session's coordination role, which filters the tool set. */
   role?: CoordinationRole
+  scheduled?: boolean
   config: ConfigService
   store: SessionStore
   /**
@@ -326,7 +327,7 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       ? { type: 'disabled' }
       : { type: 'adaptive' }
 
-    const runtimeTools = toolRegistry.buildRuntimeTools(role)
+    const runtimeTools = toolRegistry.buildRuntimeTools(role, deps.scheduled)
     const modelCatalog = config.listSelectableModels()
     const agentDefinitions = getAgentDefinitions()
     const threadSelection = resolveSessionModelSelection(config, { coordination: { role: 'thread' } }, { defaultEffort: 'high' })
@@ -390,7 +391,7 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       ...(attachmentBytes ? { attachmentBytes } : {}),
     }))
 
-    toolRegistry.register(runtimeTools, role, toolOverrides)
+    toolRegistry.register(runtimeTools, role, toolOverrides, deps.scheduled)
     const runtimeToolRunner = new ToolRunner(runtimeTools, permissionGate, {
       onRecord: async (record) => {
         await recordStream.append(record)

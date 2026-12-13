@@ -1,3 +1,4 @@
+import type { TaskInput } from './protocol/scheduledTasks.js'
 import { mkdirSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
@@ -65,6 +66,7 @@ export interface SessionScopeDeps {
 export async function createSessionScope(
   deps: SessionScopeDeps,
   session: SessionMeta,
+  scheduledMode?: TaskInput['mode'],
 ): Promise<SessionScope> {
   const settings = deps.getSettings()
   const role = sessionRoleOf(session)
@@ -97,8 +99,8 @@ export async function createSessionScope(
       ...(memoryDir ? { memoryDir } : {}),
       userInstructionsFile: getUserInstructionsPath(),
       ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
-      mode: initialPermissionMode(role, settings.permissions?.mode ?? 'default'),
-      lockMode: role === 'coordinator',
+      mode: initialPermissionMode(role, scheduledMode ?? settings.permissions?.mode ?? 'default'),
+      lockMode: role === 'coordinator' || scheduledMode === 'readonly',
       persistRule: (rule) => persistPermissionRule(deps.cwd, rule),
     },
   )
@@ -123,6 +125,7 @@ export async function createSessionScope(
     ...(memoryDir ? { memoryDir } : {}),
     memoryRevisions: deps.memoryRevisions,
     toolRegistry: deps.toolRegistry,
+    scheduled: scheduledMode !== undefined,
     promptSections,
     permissionGate,
     backgroundTasks: deps.backgroundTasks,

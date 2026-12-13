@@ -536,7 +536,7 @@ test('the global workspace is marked from the wire, never from its name', () => 
   assert.deepEqual(view.groups.map((group) => group.isGlobal), [true, false])
 })
 
-test('the recent filter lists the global workspace and nothing else', () => {
+test('scheduled tasks leave both project and global sessions reachable', () => {
   const state = stateWith({
     projects: [
       {
@@ -547,27 +547,14 @@ test('the recent filter lists the global workspace and nothing else', () => {
       },
       project('/a', 'alpha', [session('a1', { title: 'work' })]),
     ],
-    recentOnly: true,
+    scheduledOpen: true,
   })
   const view = sidebarView(state)
 
-  assert.deepEqual(view.groups.map((group) => group.projectRoot), ['/home/me'])
-  // The cursor and `Ctrl+1`–`9` index what is on screen, so a filtered-away row
-  // must not be reachable from either.
-  assert.deepEqual(view.rows.map((row) => row.sessionId), ['g1'])
-  assert.equal(view.recentOnly, true)
-  // Off again, both workspaces are back — the filter drops nothing on the way.
-  assert.equal(sidebarView({ ...state, recentOnly: false }).groups.length, 2)
-})
-
-test('the recent filter with nothing loose is an empty state of its own', () => {
-  const view = sidebarView(
-    stateWith({ projects: [project('/a', 'alpha', [session('a1')])], recentOnly: true }),
-  )
-
-  // `isEmpty`, not `noMatches`: nothing was searched for. The view says which
-  // empty it is, and `dom/sidebarView.ts` picks the sentence from `recentOnly`.
-  assert.deepEqual([view.isEmpty, view.noMatches], [true, false])
+  assert.deepEqual(view.groups.map((group) => group.projectRoot), ['/home/me', '/a'])
+  assert.deepEqual(view.rows.map((row) => row.sessionId), ['g1', 'a1'])
+  assert.equal(view.scheduledOpen, true)
+  assert.equal(sidebarView({ ...state, scheduledOpen: false }).groups.length, 2)
 })
 
 test('the heading carries its own menu and confirmation state', () => {
@@ -1032,7 +1019,7 @@ test('the signature moves for everything the view draws', () => {
     ['the fold mid-animation', { ...base, collapsed: true, collapsePhase: 'collapsing' }],
     // The nav row carries an on-state and the empty text changes with it, so an
     // unsigned filter is a click the render guard swallows.
-    ['the recent filter', { ...base, recentOnly: true }],
+    ['scheduled page', { ...base, scheduledOpen: true }],
   ]
   for (const [what, state] of moved) {
     assert.notEqual(of(state), reference, `expected ${what} to move the signature`)
@@ -1229,12 +1216,6 @@ test('search keeps a pinned entry only when its coordinator matches', () => {
   assert.equal(miss.noMatches, true)
   const hit = sidebarView(coordState({ searchQuery: '项目' }, sampleThreads))
   assert.equal(hit.pinned[0]!.coordinator?.sessionId, 'coord')
-})
-
-test('recentOnly hides the section', () => {
-  const view = sidebarView(coordState({ recentOnly: true }, sampleThreads))
-  assert.equal(view.pinned.length, 0)
-  assert.ok(!view.rows.some((row) => row.sessionId === 't1'))
 })
 
 test('a project with threads but no coordinator is still pinned; the signature covers its counts', () => {

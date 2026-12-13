@@ -962,7 +962,7 @@ test('the first-level actions are rows under the search box', (t) => {
   render(viewOf())
 
   const nav = region(root(), 'sidebar-nav')
-  assert.deepEqual(nav.children.map((child) => child.text), ['新建会话', '打开项目…', '项目调度', '最近'])
+  assert.deepEqual(nav.children.map((child) => child.text), ['新建会话', '打开项目…', '项目调度', '定时任务'])
   // Rows, not the bordered pills they used to be: they belong to the same column
   // of destinations the session rows are in.
   assert.deepEqual(nav.children.map((child) => child.classes), [
@@ -976,16 +976,15 @@ test('the first-level actions are rows under the search box', (t) => {
   stub.click(nav.children[1]?.node)
   stub.click(nav.children[2]?.node)
   stub.click(nav.children[3]?.node)
-  assert.deepEqual(intents.map((intent) => intent.kind), ['new', 'open-project', 'toggle-projects', 'toggle-recent'])
+  assert.deepEqual(intents.map((intent) => intent.kind), ['new', 'open-project', 'toggle-projects', 'toggle-scheduled'])
 })
 
-test('the recent filter says it is on, and unlike the other two rows never disables', (t) => {
+test('scheduled tasks show their selected state', (t) => {
   const { render, root } = mount(t)
-  render(viewOf({ recentOnly: true, canCreate: false }))
+  render(viewOf({ scheduledOpen: true, canCreate: false }))
 
   const rows = region(root(), 'sidebar-nav').children
   assert.deepEqual(rows.map((child) => child.classes.includes('on')), [false, false, false, true])
-  // A filter opens nothing, so a blocking dialog is no reason to withhold it.
   assert.deepEqual(rows.map((child) => child.disabled), [true, true, false, false])
 })
 

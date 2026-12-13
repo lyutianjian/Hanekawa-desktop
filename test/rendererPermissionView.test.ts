@@ -320,3 +320,17 @@ test('critical file reads override safe tool metadata and Enter declines without
   assert.deepEqual(permissionKeyToIntent({ key: 'Enter' }, view), { kind: 'answer', action: 'deny' })
   assert.deepEqual(permissionIndexToIntent(0, view.options), { kind: 'answer', action: 'allow' })
 })
+
+test('scheduled task approval shows the whole prompt and the effective default permission', () => {
+  const instructions = '检查提交'.repeat(100) + '最后报告缺少的测试'
+  const view = permissionViewModel({
+    request: dto({ toolName: 'ScheduledTask', input: {
+      action: 'create', name: '日报', instructions, schedule: { kind: 'weekdays', time: '09:00' },
+    } }),
+    selectedIndex: 0,
+  })
+  assert.equal(view.title, '创建定时任务')
+  assert.match(view.inputBlock.content, /工作日 09:00/)
+  assert.match(view.inputBlock.content, /只读/)
+  assert.ok(view.inputBlock.content.endsWith(instructions))
+})

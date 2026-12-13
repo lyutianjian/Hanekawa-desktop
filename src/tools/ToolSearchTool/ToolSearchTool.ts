@@ -44,7 +44,9 @@ function compileTermPatterns(terms: string[]): Map<string, RegExp> {
   const patterns = new Map<string, RegExp>()
   for (const term of terms) {
     if (!patterns.has(term)) {
-      patterns.set(term, new RegExp(`\\b${escapeRegExp(term)}\\b`))
+      // JS word boundaries are ASCII-only. Han queries also match within a phrase.
+      const literal = escapeRegExp(term)
+      patterns.set(term, /\p{Script=Han}/u.test(term) ? new RegExp(literal) : new RegExp(`\\b${literal}\\b`))
     }
   }
   return patterns

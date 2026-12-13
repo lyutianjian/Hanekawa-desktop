@@ -2354,8 +2354,6 @@ body.resizing #browser-resizer::after { opacity: 1; }
   cursor: pointer;
 }
 .sidebar-nav-item:hover:enabled:not(.on) { color: var(--text-primary); background: var(--surface-hover); }
-/* The「最近」filter while it is on. Same idiom as `.sidebar-help.open`: a filled
-   row, because the state is one the user has to be able to see they are in. */
 .sidebar-nav-item.on { color: var(--text-primary); background: var(--surface-active); }
 .sidebar-nav-item:disabled { opacity: var(--opacity-disabled); cursor: default; }
 /* The footer settings entry: gear + name, sized to its content. */
@@ -9439,6 +9437,7 @@ body.projects-open #browser-resizer,
 
 /* --- projects page ----------------------------------------------------------
    Fills the canvas (the sidebar stays up, so its「项目」item can close it again). */
+#scheduled,
 #projects {
   flex: 1 1 auto;
   min-height: 0;
@@ -9872,3 +9871,119 @@ body.projects-open #browser-resizer,
   background: var(--surface-scrim-strong);
   color: var(--surface-knob);
 }
+
+/* Scheduled tasks share the canvas with project coordination. */
+#scheduled { outline: none; }
+.st-list, .st-details { max-width: 904px; padding: var(--space-7) var(--space-6); margin: 0 auto; }
+.st-line { display: flex; align-items: center; gap: var(--space-2); }
+.st-list h1 { flex: 1; margin: 0; font-size: var(--type-display); font-weight: 600; }
+.st-tools { gap: var(--space-1); flex-wrap: wrap; }
+.st-tools .st-primary { margin-left: var(--space-2); }
+.st-empty { display: grid; justify-items: center; margin-top: clamp(72px, 19vh, 220px); text-align: center; }
+.st-empty > .icon { width: 64px; height: 64px; stroke-width: 1.25; }
+.st-empty h2, .st-head h2 { font-size: var(--type-heading); font-weight: 600; margin: var(--space-5) 0 0; }
+.st-empty p { color: var(--text-secondary); margin: var(--space-2) 0 var(--space-5); }
+.st-button, .st-card, .st-input, .st-select {
+  color: inherit;
+  font: inherit;
+  border: 0;
+  background: var(--surface-base);
+  border-radius: var(--radius-row);
+  min-width: 0;
+}
+.st-button, .st-card, .st-select { cursor: pointer; }
+.st-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  min-height: var(--control-lg);
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--type-dense);
+}
+.st-link { color: var(--text-secondary); background: transparent; padding: var(--space-1) var(--space-2); }
+.st-button:hover:enabled, .st-card:hover { background: var(--surface-hover); }
+.st-button:disabled { opacity: var(--opacity-disabled); cursor: default; }
+.st-primary, .st-primary:hover:enabled { color: var(--surface-base); background: var(--text-primary); }
+.st-primary:hover:enabled { opacity: 0.86; }
+.st-muted, .st-notice { color: var(--text-secondary); font-size: var(--type-dense); }
+.st-danger { color: var(--text-danger); }
+.st-filters { margin-top: var(--space-4); flex-wrap: wrap; }
+.st-filters .st-input { flex: 1 1 180px; }
+.st-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  gap: var(--space-4);
+  margin: var(--space-6) 0;
+}
+.st-card {
+  display: grid;
+  text-align: left;
+  gap: var(--space-1);
+  border-radius: var(--radius-md);
+  padding: var(--space-4);
+  background: var(--surface-card);
+}
+.st-card > *, .st-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.st-card strong { font-size: var(--type-body); font-weight: 600; }
+.st-crumb {
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  gap: var(--space-1);
+}
+.st-crumb > .icon { color: var(--text-tertiary); }
+.st-name { margin-right: auto; padding-inline: var(--space-1); }
+.st-details { display: flex; gap: var(--space-6); flex-wrap: wrap; overflow-wrap: anywhere; }
+.st-details dl { flex: 1 1 260px; min-width: 0; margin: 0; }
+.st-details dl + dl { flex-grow: 2; }
+.st-details dt { color: var(--text-secondary); font-size: var(--type-dense); margin-bottom: var(--space-2); }
+.st-details dd { margin: 0 0 var(--space-5); white-space: pre-wrap; flex-wrap: wrap; user-select: text; }
+.st-details dd > .icon { display: inline-block; vertical-align: middle; }
+.st-history { display: grid; gap: var(--space-1); }
+.st-history .st-link { justify-content: space-between; text-align: left; }
+.st-dialog {
+  width: min(640px, 94vw);
+  max-height: 94vh;
+  margin: auto;
+  padding: var(--space-5);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  background: var(--surface-canvas);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-modal);
+}
+.st-dialog::backdrop { background: var(--surface-scrim); }
+.st-head { justify-content: space-between; margin-bottom: var(--space-4); }
+.st-head h2 { font-size: var(--type-title); margin: 0; }
+.st-confirm { overflow-wrap: anywhere; }
+.st-form {
+  display: grid;
+  gap: var(--space-5);
+  width: min(660px, 90%);
+  margin: var(--space-7) auto;
+}
+.st-dialog .st-form { width: 100%; margin: 0; gap: var(--space-4); }
+.st-form > *, .st-field { min-width: 0; }
+.st-form > .st-danger:empty { display: none; }
+.st-notice { padding: var(--space-3) var(--space-4); border: 1px solid var(--border-strong); border-radius: var(--radius-md); }
+.st-field { display: grid; gap: var(--space-2); font-size: var(--type-dense); }
+.st-input, .st-select { padding: 6px var(--space-2); font-size: var(--type-ui); max-width: 100%; }
+.st-input:focus, .st-select:focus-visible { outline: 1px solid var(--focus-ring); }
+textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: auto; resize: none; }
+.st-env { flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
+.st-picker { position: relative; display: flex; align-items: center; max-width: 35%; color: var(--text-secondary); }
+.st-picker:first-child { margin-right: auto; max-width: 45%; }
+.st-picker .icon { position: absolute; left: var(--space-1); pointer-events: none; }
+.st-picker .icon:last-child { left: auto; right: var(--space-1); width: 12px; }
+.st-picker .st-select {
+  appearance: none;
+  background: transparent;
+  padding: 6px 20px 6px 22px;
+  font-size: var(--type-dense);
+  text-overflow: ellipsis;
+}
+.st-picker .st-select:hover { background: var(--surface-hover); color: var(--text-primary); }
+.st-schedule { flex-wrap: wrap; }
+.st-cron { width: 178px; font-family: var(--font-mono); }
+.st-actions { justify-content: flex-end; }

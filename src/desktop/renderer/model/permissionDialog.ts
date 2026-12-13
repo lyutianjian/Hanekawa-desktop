@@ -1,3 +1,4 @@
+import { taskApproval } from './scheduledTasks.js'
 import {
   defaultPermissionIndex,
   destructiveWarningsForRequest,
@@ -77,13 +78,16 @@ export function permissionViewModel(input: {
   const total = input.total ?? 1
   const activeIndex = input.activeIndex ?? 0
   const tone = permissionToneForRequest(request)
+  const task = request.toolName === 'ScheduledTask' ? taskApproval(request.input) : undefined
 
   return {
-    title: formatPermissionPreviewTitle(request, UI_LOCALE),
+    title: task?.title ?? formatPermissionPreviewTitle(request, UI_LOCALE),
     metadata: formatPermissionMetadata(request, activeIndex, total, UI_LOCALE),
-    reason: formatPermissionReason(request, UI_LOCALE),
+    reason: task && request.source === 'mode' ? task.reason : formatPermissionReason(request, UI_LOCALE),
     tone,
-    inputBlock: formatPermissionInputBlock(request, UI_LOCALE),
+    inputBlock: task
+      ? { kind: 'json', label: '任务信息', content: task.content }
+      : formatPermissionInputBlock(request, UI_LOCALE),
     warnings,
     denialStreakNote: denialStreakNote(request.denialStreak),
     options,
