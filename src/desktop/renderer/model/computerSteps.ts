@@ -138,7 +138,7 @@ export function computerRuns(step: ComputerStep, result?: ComputerResult, images
     const child = readComputerStep(input) ?? computerStepOf(receipt).computer
     const row = computerRow(child, result)
     let status: ComputerRun['status'] = result ? 'unknown' : 'pending'
-    if (receipt?.ok === false || index === failedIndex) status = 'failed'
+    if (receipt?.ok === false || receipt?.attachmentError || index === failedIndex) status = 'failed'
     else if (receipt?.ok === true || index < completed) status = 'done'
     else if (failedIndex !== undefined && index > failedIndex) status = 'skipped'
     const image = typeof receipt?.imageIndex === 'number' ? images[receipt.imageIndex - 1] : undefined

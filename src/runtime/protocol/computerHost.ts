@@ -92,11 +92,22 @@ export interface ComputerDiagnostics {
   textChars?: number; imageBytes?: number; mode?: 'full' | 'diff'
   errorCode?: string; delivery?: ComputerDelivery; verified?: boolean
 }
+/** A capture's geometry belongs to that sample, not the last observation in
+ * a batch. The attachment store, not the host, knows the eventual send size. */
+export interface ComputerScreenshot {
+  bytes: Buffer
+  name: string
+  sample: {
+    windowId: string; revision: number; sampledAt: number
+    boundsInPoints: { x: number; y: number; width: number; height: number }
+    imageSizeInPixels: { width: number; height: number }
+  }
+}
 export interface ComputerResponse {
   diagnostics?: ComputerDiagnostics
   envelope: { ok: boolean; [key: string]: unknown }
-  image?: { bytes: Buffer; name: string }
-  stepImages?: { bytes: Buffer; name: string; step: number }[]
+  image?: ComputerScreenshot
+  stepImages?: (ComputerScreenshot & { step: number })[]
 }
 export interface ComputerHost {
   run(request: ComputerRequest): Promise<ComputerResponse>

@@ -7,7 +7,9 @@ import { EventEmitter } from 'node:events'
 import sharp from 'sharp'
 import { PermissionGate } from '../src/harness/permissions.js'
 import { ToolRunner } from '../src/harness/toolRunner.js'
-import type { ToolResultRecord } from '../src/harness/types.js'
+import type { ToolContext, ToolResultRecord } from '../src/harness/types.js'
+import { assertNoImageBytes, makeImageAttachmentRef } from './helpers/imageFixtures.js'
+import { computerResultOf, computerRuns, computerStepOf } from '../src/desktop/renderer/model/computerSteps.js'
 import { createComputerTool } from '../src/tools/ComputerTool/ComputerTool.js'
 import { DesktopComputerHost } from '../src/desktop/computer/host.js'
 import { ComputerClient } from '../src/desktop/computer/client.js'
@@ -1975,4 +1977,211 @@ nativeTest('an unwritten Computer result or an obsolete write acknowledgement ca
   assert.equal(old.mode, 'full')
   assert.equal(fresh.mode, 'full')
   assert.equal(data(await f.run(read, 'chat-1', { turnId: 'one' })).baseRevision, fresh.revision)
+})
+
+nativeTest('screenshot requests require a live window, never silently selecting another target', async t => {
+  const f = await fixture(t, {
+    windows: [...windows, { ...windows[0], id: 'w2', title: 'Second' }],
+    hooks: "if(q.method==='list_windows'&&fs.existsSync(log+'.closed'))liveWindows=windows.slice(1);",
+  })
+  const { appId, snapshotId } = await f.bind()
+  assert.equal(snapshotId, undefined, 'multi-window bind still offers a choice')
+  const shot = { operation: 'screenshot', appId } as const
+  await assert.rejects(f.run(shot), { code: 'WINDOW_CHANGED', delivery: 'not_delivered' })
+  await f.run({ operation: 'get_state', appId, windowId: 'w1' })
+  await writeFile(join(f.root, 'events.closed'), '')
+  for (const request of [shot, { operation: 'get_state', appId, includeScreenshot: true }] as const) {
+    await assert.rejects(f.run({ ...request, windowId: 'w1' }), { code: 'WINDOW_CHANGED', delivery: 'not_delivered' })
+  }
+  const batch = await f.run({ operation: 'batch', appId, steps: [{ ...shot, windowId: 'w1' }, { ...shot, windowId: 'w2' }] })
+  assert.equal(batch.envelope.ok, false)
+  assert.equal((batch.envelope.error as { code: string }).code, 'WINDOW_CHANGED')
+  assert.deepEqual(batch.envelope.batch, { completedSteps: 0, failedStepIndex: 0, skippedSteps: 1,
+    liveSnapshotId: data(batch).snapshotId, steps: [{ index: 0, operation: 'screenshot', ok: false, delivery: 'not_delivered' }] })
+  assert.equal((await f.events()).some(e => e.method === 'screenshot' || e.method === 'observe_with_screenshot'), false)
+  const gone = await f.run({ operation: 'wait_for', appId, waitMs: 100, condition: { kind: 'window', windowId: 'w1', state: 'absent' } })
+  assert.equal(data(gone).wait?.status, 'matched')
+  const recovered = await f.run({ ...shot, windowId: 'w2' })
+  assert.ok(recovered.image?.bytes.length)
+  assert.equal(data(recovered).windowId, 'w2')
+})
+
+nativeTest('application AX retires a closed preview target without losing consent or overriding manual dismissal', async t => {
+  for (const dismissed of [false, true]) {
+    const f = await fixture(t, { hooks: `
+      if(q.method==='set_target_window'){send({ok:true,background:true,windowNumber:q.windowId?9:undefined});return;}
+      if(q.method==='observe' && q.scope==='application' && fs.existsSync(log+'.closed'))liveWindows=[];` })
+    f.host.setPreviewSurface('chat-1')
+    f.host.setPreviewVisible(true)
+    const { appId } = data(await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { approveApp: async () => true }))
+    await f.host.setPreviewByUser(appId, true)
+    const before = f.host.listActiveBindings()[0]!.previewStreamId
+    assert.ok(before)
+    const read = { operation: 'get_state', appId, scope: 'application' } as const
+    await f.run(read)
+    assert.equal(f.host.listActiveBindings()[0]!.previewStreamId, before)
+    if (dismissed) await f.host.setPreviewByUser(appId, false)
+    await writeFile(join(f.root, 'events.closed'), '')
+    const app = data(await f.run(read))
+    assert.ok(app.snapshotId)
+    assert.equal(app.windowId, undefined)
+    assert.equal(f.host.hasApprovedBinding('chat-1', appId), true)
+    assert.equal(f.host.listActiveBindings()[0]!.previewOpen, false)
+    const other = await f.bind('other')
+    const next = f.host.listActiveBindings().find(b => b.appId === other.appId)!
+    assert.equal(next.previewOpen, !dismissed)
+    if (!dismissed) assert.ok(next.previewStreamId && next.previewStreamId !== before)
+    assert.equal(data(await f.run({ operation: 'click', appId, ref: `${app.snapshotId}:e0` })).wait?.status, 'settled')
+    assert.ok((await f.events()).some(e => e.method === 'set_preview' && !e.enabled))
+  }
+})
+
+function shotContext(f: Awaited<ReturnType<typeof fixture>>, failure?: { index: number; throws: boolean }): ToolContext {
+  let index = 0
+  return { cwd: f.root, sessionId: 'chat-1', readFiles: new Set(), getSupportsImageInput: () => true, imageAttachments: {
+    async importImage(sessionId, _bytes, name) {
+      index++
+      if (failure?.index === index) {
+        if (failure.throws) throw new Error('fixture store unavailable')
+        return { ok: false, reason: 'store-write-failed', message: 'fixture store unavailable' }
+      }
+      const ref = makeImageAttachmentRef({ name, ownerSessionId: sessionId, id: 'shot-' + index, width: index * 2, height: index * 3 })
+      return { ok: true, value: { ref, metadata: { originalWidth: 8, originalHeight: 6, sentWidth: ref.width, sentHeight: ref.height, localPath: '/scratch/shot.png' }, animated: false } }
+    },
+  } }
+}
+
+nativeTest('batch screenshots keep their own capture geometry and flag superseded samples as historical', async t => {
+  const f = await fixture(t, {
+    windows: [...windows, { ...windows[0], id: 'w2', title: 'Second' }],
+    hooks: `if(q.method==='screenshot'){
+      const width=q.windowId==='w1' ? 400+revision : 800;
+      send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds:{...bounds,width},windowNumber:9,width:8,height:6,png});return;
+    }`,
+  })
+  const { appId } = await f.bind()
+  const shot = { operation: 'screenshot', windowId: 'w1' }
+  const tool = createComputerTool(f.host)
+  const result = await tool.execute({ operation: 'batch', appId, steps: [
+    shot, { ...shot, windowId: 'w2' }, shot, { operation: 'get_state', scope: 'application' },
+  ] }, shotContext(f))
+  assert.equal(result.ok, true)
+  assert.equal(result.images?.length, 3)
+  const { data: state } = JSON.parse(result.content.split('\n')[0]!)
+  assert.equal(state.boundsInPoints, undefined)
+  const captures = state.batch.steps.slice(0, 3)
+  for (const [index, step] of captures.entries()) {
+    assert.equal(step.imageIndex, index + 1)
+    assert.equal(step.screenshot.windowId, ['w1', 'w2', 'w1'][index])
+    assert.equal(step.screenshot.revision, index + 1)
+    assert.equal(step.screenshot.boundsInPoints.width, [400, 800, 402][index])
+    assert.deepEqual(step.screenshot.imageSizeInPixels, { width: 8, height: 6 })
+    assert.deepEqual(step.screenshot.attachedSizeInPixels, { width: (index + 1) * 2, height: (index + 1) * 3 })
+    assert.equal(step.screenshot.historical, true)
+  }
+  assert.equal(result.content.match(/Historical observation/g)?.length, 3)
+  assert.doesNotMatch(result.content, /click_at uses/)
+  assertNoImageBytes(result)
+  const current = await tool.execute({ operation: 'batch', appId, steps: [shot, shot] }, shotContext(f))
+  const final = JSON.parse(current.content.split('\n')[0]!).data.batch.steps[1].screenshot
+  assert.equal(final.historical, false)
+  assert.match(current.content, /window-local points/)
+})
+
+nativeTest('attachment faults keep valid pictures, exact step status, delivered input and an unacknowledged AX baseline', async t => {
+  for (const failure of [{ index: 2, throws: false }, { index: 1, throws: true }, { index: 2, throws: true }]) {
+    const f = await fixture(t, { hooks: combinedHook() })
+    const { appId, snapshotId } = await f.bind()
+    const input = { operation: 'batch', appId, steps: [
+      { operation: 'click', ref: `${snapshotId}:e0` }, { operation: 'screenshot' }, { operation: 'get_state', includeScreenshot: true },
+    ] }
+    const tool = createComputerTool(f.host)
+    const gate = new PermissionGate(async () => true, [], { mode: 'bypass', cwd: f.root })
+    const runner = new ToolRunner([tool], gate, { onRecord: async () => {} })
+    const result = await runner.run({ id: 'attach', name: 'Computer', input }, shotContext(f, failure), undefined, 'one')
+    assert.equal(result.ok, false)
+    assert.equal(result.images?.length, 1)
+    assert.ok(result.content.length <= 40_000)
+    const parsed = computerResultOf(result.content, true, result.errorDetails)
+    assert.match(parsed.error ?? '', /fixture store unavailable/)
+    assert.doesNotMatch(result.content, /DRIVER_LOST|Bind again/)
+    assert.equal(parsed.batch?.completedSteps, 3)
+    const details = result.errorDetails as { code: string; disposition: unknown }
+    assert.equal(details.code, 'ATTACHMENT_FAILED')
+    assert.deepEqual(details.disposition, { delivery: 'delivered_unverified', retry: 'unsafe' })
+    const runs = computerRuns(computerStepOf(input).computer, parsed, result.images)
+    assert.equal(runs[failure.index]!.status, 'failed')
+    assert.equal(runs[failure.index]!.image, undefined)
+    assert.equal(runs[3 - failure.index]!.image?.id, result.images[0]!.id)
+    assert.equal(runs[0]!.status, 'done')
+    assert.match(parsed.axText ?? '', /AXButton/)
+    assert.equal((await f.events()).filter(e => e.method === 'click').length, 1)
+    const read = data(await f.run({ operation: 'get_state', appId }, 'chat-1', { turnId: 'one' }))
+    assert.equal(read.mode, 'full')
+    assert.equal(read.baseRevision, null)
+    assertNoImageBytes(result)
+  }
+})
+
+nativeTest('a single combined read only seeds a direct caller’s diff after its image is delivered', async t => {
+  const f = await fixture(t, { hooks: combinedHook() })
+  const { appId } = await f.bind()
+  const tool = createComputerTool(f.host)
+  const read = { operation: 'get_state', appId } as const
+  const combined = { ...read, includeScreenshot: true }
+  const failed = await tool.execute(combined, shotContext(f, { index: 1, throws: true }))
+  assert.equal(failed.ok, false)
+  assert.equal(failed.images, undefined)
+  assert.match(computerResultOf(failed.content, true).axText ?? '', /AXButton/)
+  assert.equal(data(await f.run(read)).mode, 'full')
+  const success = await tool.execute(combined, shotContext(f))
+  assert.equal(success.ok, true)
+  const { data: current } = JSON.parse(success.content.split('\n')[0]!)
+  assert.deepEqual(current.attachedSizeInPixels, { width: 2, height: 3 })
+  assert.equal(data(await f.run(read)).baseRevision, current.revision)
+})
+
+nativeTest('native batch failure remains primary if an earlier attachment also fails', async t => {
+  const f = await fixture(t)
+  const { appId } = await f.bind()
+  const input = { operation: 'batch', appId, steps: [
+    { operation: 'screenshot' }, { operation: 'screenshot', windowId: 'w2' }, { operation: 'get_state' },
+  ] }
+  const result = await createComputerTool(f.host).execute(input, shotContext(f, { index: 1, throws: true }))
+  assert.equal(result.ok, false)
+  assert.equal((result.errorDetails as { code: string }).code, 'WINDOW_CHANGED')
+  assert.equal(result.errorCode, 'not_found')
+  const parsed = computerResultOf(result.content, true, result.errorDetails)
+  assert.match(parsed.error ?? '', /requested window/)
+  assert.match(parsed.error ?? '', /fixture store unavailable/)
+  assert.equal(parsed.batch?.completedSteps, 1)
+  const steps = computerRuns(computerStepOf(input).computer, parsed, result.images)
+  assert.deepEqual(steps.map(step => step.status), ['failed', 'failed', 'skipped'])
+  assert.ok(steps.every(step => !step.image))
+})
+
+nativeTest('attachment failures budget the error, 8 capture receipts, escaped AX rows and captions together', async t => {
+  const f = await fixture(t, {
+    windows: Array.from({ length: 100 }, (_, i) => ({ ...windows[0], id: 'w' + (i + 1), title: 'T-'.repeat(248) })),
+    hooks: combinedHook(`observation.nodes=Array.from({length:22},(_,index)=>({...observation.nodes[0],
+      index,identity:'n'+(index+1),value:index===21?'END-OF-TREE':'"'.repeat(500)}));`),
+  })
+  const { appId } = await f.bind()
+  const input = { operation: 'batch', appId, windowId: 'w1', steps: [
+    ...Array.from({ length: 7 }, () => ({ operation: 'screenshot' })), { operation: 'get_state', includeScreenshot: true },
+  ] }
+  const result = await createComputerTool(f.host).execute(input, shotContext(f, { index: 3, throws: false }))
+  assert.equal(result.ok, false)
+  assert.ok(result.content.length <= 40_000)
+  assert.equal(result.images?.length, 7)
+  const header = JSON.parse(result.content.split('\n').find(line => line.startsWith('{'))!)
+  assert.equal(header.ok, false)
+  assert.equal(header.data.windows.length, 100)
+  assert.equal(header.data.revision, header.batch.steps[7].screenshot.revision + 1)
+  assert.equal(header.batch.steps[2].imageIndex, undefined)
+  assert.equal(header.batch.steps[7].imageIndex, 7)
+  const parsed = computerResultOf(result.content, true, result.errorDetails)
+  assert.match(parsed.axText ?? '', /END-OF-TREE/)
+  assert.doesNotMatch(parsed.axText ?? '', /Historical observation/)
+  assertNoImageBytes(result)
 })

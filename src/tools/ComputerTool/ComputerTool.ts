@@ -2,7 +2,7 @@ import type { Tool, ToolContext, ToolResult } from '../../harness/types.js'
 import { validateComputerInput } from './validate.js'
 import type { ComputerAppCandidate, ComputerAppTarget, ComputerHost, ComputerRequest, ComputerResponse, ComputerDiagnostics } from '../../runtime/protocol/computerHost.js'
 import { computerActionLabel, computerObject } from '../../runtime/computerPresentation.js'
-import { formatImageCaption } from '../imageFile.js'
+import { attachScreenshots } from './screenshots.js'
 import { COMPUTER_TOOL_NAME, DESCRIPTION } from './prompt.js'
 import { computerApiInputSchema, computerInputSchema, isComputerRead, requiresComputerInputApproval, usesOnlyBackgroundWindowInput, type ComputerInput } from './schema.js'
 
@@ -41,22 +41,36 @@ export function createComputerTool(host: ComputerHost): Tool {
       const { timeoutMs, ...input } = parsed.data
       if (context.abortSignal?.aborted) return failed('ABORTED', 'Computer operation cancelled before dispatch.', 'not_delivered')
       const operations = input.operation === 'batch' ? input.steps : [input]
-      if (operations.some(op => op.operation === 'screenshot' || (op.operation === 'get_state' && op.includeScreenshot)) && (context.getSupportsImageInput?.() !== true || !context.imageAttachments)) {
+      const needsImage = operations.some(op => op.operation === 'screenshot' || (op.operation === 'get_state' && op.includeScreenshot))
+      if (needsImage && (context.getSupportsImageInput?.() !== true || !context.imageAttachments)) {
         return { ok: false, content: 'Screenshots require an image-capable model and an attachment store. Use get_state or switch models.', errorCode: 'precondition_failed' }
       }
       const approveApp = appApproverFor(context)
+      let response: ComputerResponse
+      let acknowledge: (() => void) | undefined
+      const afterResultRecorded: ComputerRequest['afterResultRecorded'] = needsImage
+        ? commit => { acknowledge = commit }
+        : context.afterResultRecorded
       try {
-        return await renderResponse(await host.run({ sessionId: context.sessionId, input, timeoutMs,
+        response = await host.run({ sessionId: context.sessionId, input, timeoutMs,
           ...(context.currentTurnId ? { turnId: context.currentTurnId } : {}),
           ...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }),
           ...(approveApp === undefined ? {} : { approveApp }),
-          ...(context.afterResultRecorded ? { afterResultRecorded: context.afterResultRecorded } : {}),
-        }), parsed.data, context)
+          ...(afterResultRecorded ? { afterResultRecorded } : {}),
+        })
       } catch (error) {
         const e = error as { code?: string; delivery?: string; diagnostics?: ComputerDiagnostics; candidates?: ComputerAppCandidate[] }
         return failed(e?.code ?? (context.abortSignal?.aborted ? 'ABORTED' : 'DRIVER_LOST'),
           error instanceof Error ? error.message : String(error), e?.delivery ?? 'unknown', e?.diagnostics, e?.candidates)
       }
+      const result = await renderResponse(response, parsed.data, context)
+      // A successful AX read can still fail delivery. Direct callers have no
+      // record hook, so defer their baseline until attachments are ready too.
+      if (acknowledge && result.ok && result.content.length <= RESULT_BUDGET && !context.abortSignal?.aborted) {
+        if (context.afterResultRecorded) context.afterResultRecorded(acknowledge)
+        else acknowledge()
+      }
+      return result
     },
   }
 }
@@ -109,6 +123,7 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
     DESKTOP_UNAVAILABLE: 'precondition_failed', DESKTOP_LOCKED_PAUSED: 'precondition_failed',
   }
   const recovery: Record<string, string> = {
+    ATTACHMENT_FAILED: 'Do not replay completed input. Refresh the window and request a separate screenshot if needed.',
     PERMISSION_REQUIRED: 'Use status to check OS permissions and System Settings links; the user must grant the missing permission, then bind again.',
     APP_ACCESS_DENIED: 'Do not retry binding this application unless the user explicitly asks to allow it.',
     STALE_SNAPSHOT: 'Call get_state with the same appId and use its new snapshot/ref.',
@@ -128,7 +143,7 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
   const suggestions = candidates?.length ? '\nCandidates\n' + candidates.map(candidate =>
     `- ${candidate.name} (${candidate.bundleId}, ${candidate.isRunning ? 'running' : 'installed'})${candidate.appPath ? ` — ${candidate.appPath}` : ''}`).join('\n') : ''
   return { ok: false, content: `${message}${suggestions}\nDelivery: ${delivery}. ${next}${delivery === 'not_delivered' ? '' : ' The action may already have happened; do not blindly repeat it.'}`,
-    errorCode: codes[code] ?? 'execution_failed', errorDetails: { code, ...(candidates?.length ? { candidates } : {}), ...(diagnostics ? { diagnostics } : {}), disposition: { delivery, retry: delivery === 'not_delivered' && code !== 'DESKTOP_LOCKED_PAUSED' && code !== 'INPUT_BUDGET' ? 'safe' : 'unsafe' } } }
+    errorCode: codes[code] ?? 'execution_failed', errorDetails: { code, ...(candidates?.length ? { candidates } : {}), ...(diagnostics ? { diagnostics } : {}), disposition: { delivery, retry: delivery === 'not_delivered' && !['DESKTOP_LOCKED_PAUSED', 'INPUT_BUDGET', 'ATTACHMENT_FAILED'].includes(code) ? 'safe' : 'unsafe' } } }
 }
 function computerSummary(input: ComputerInput): string {
   const { operation, ...fields } = input
@@ -137,40 +152,27 @@ function computerSummary(input: ComputerInput): string {
 }
 
 async function renderResponse(response: ComputerResponse, input: ComputerInput, context: ToolContext): Promise<ToolResult> {
-  const metadata = { display: { summary: computerSummary(input) } }
+  const { envelope, diagnostics } = response
+  const { images, suffix, batch, error, attachedSizeInPixels } = await attachScreenshots(response, context)
+  const data = computerObject(envelope.data)
+  const budget = RESULT_BUDGET - suffix.length
   let result: ToolResult
-  if (!response.envelope.ok) {
-    const e = response.envelope.error as { code?: string; message?: string; disposition?: { delivery?: string } } | undefined
-    result = failed(e?.code ?? 'DRIVER_LOST', e?.message ?? JSON.stringify(response.envelope), e?.disposition?.delivery ?? 'unknown', response.diagnostics)
-    const batch = response.envelope.batch as Record<string, unknown> | undefined
-    if (batch) {
-      result.errorDetails = { ...(result.errorDetails as Record<string, unknown>), ...batch }
-      result.content += '\n' + serializeReceipt({ batch, data: response.envelope.data }, RESULT_BUDGET - result.content.length - 1)
-    }
+  if (!envelope.ok) {
+    const e = envelope.error as { code?: string; message?: string; disposition?: { delivery?: string } } | undefined
+    result = failed(e?.code ?? 'DRIVER_LOST', e?.message ?? JSON.stringify(envelope), e?.disposition?.delivery ?? 'unknown', diagnostics)
+    if (error) result.content += '\n' + error
+  } else if (error) {
+    result = failed('ATTACHMENT_FAILED', error, typeof batch?.delivery === 'string' ? batch.delivery : 'not_delivered', diagnostics)
   } else {
-    result = { ok: true, content: '', metadata }
+    result = { ok: true, content: '', metadata: { display: { summary: computerSummary(input) } } }
   }
-  const screenshots = [...response.stepImages ?? [], ...(response.image ? [response.image] : [])]
-  const captions: string[] = []
-  const images: NonNullable<ToolResult['images']> = []
-  const start = performance.now()
-  for (const screenshot of screenshots) {
-    const imported = await context.imageAttachments!.importImage(context.sessionId, screenshot.bytes, screenshot.name)
-    if (!imported.ok) {
-      const content = result.content || JSON.stringify(response.envelope)
-      return { ...result, ok: false, content: `${content}\nCannot attach screenshot: ${imported.message}`, errorCode: result.errorCode ?? 'execution_failed' }
-    }
-    const { ref, metadata: image } = imported.value
-    images.push(ref)
-    const caption = formatImageCaption({ name: ref.name, animated: false, orientedOriginalWidth: image.originalWidth,
-      orientedOriginalHeight: image.originalHeight, width: ref.width, height: ref.height,
-      scaleX: image.originalWidth / ref.width, scaleY: image.originalHeight / ref.height,
-    }, { index: images.length, localPath: image.localPath })
-    captions.push(`${caption}\nAttached size: ${ref.width}×${ref.height}. click_at uses window-local points: multiply image x/y by boundsInPoints.width/${ref.width} and boundsInPoints.height/${ref.height}.`)
+  const observation = data ? { ...data, attachedSizeInPixels, batch: result.ok ? batch : undefined } : envelope.data
+  if (result.ok) {
+    result.content = serializeReceipt({ ...envelope, data: observation, diagnostics }, budget)
+  } else if (batch || error) {
+    result.errorDetails = { ...computerObject(result.errorDetails), ...batch, ...(error ? { attachmentError: error } : {}) }
+    result.content += '\n' + serializeReceipt({ ok: false, batch, data: observation }, budget - result.content.length - 1)
   }
-  if (images.length && response.diagnostics) response.diagnostics.stages.attachment_import = { count: images.length, elapsedMs: Math.round(performance.now() - start) }
-  const suffix = images.length ? '\n' + captions.join('\n') : ''
-  if (result.ok) result.content = serializeReceipt({ ...response.envelope, ...(response.diagnostics ? { diagnostics: response.diagnostics } : {}) }, RESULT_BUDGET - suffix.length)
   if (images.length) { result.images = images; result.content += suffix }
   return result
 }

@@ -13,7 +13,7 @@ All operations below take appId.
 
 Observe and wait
 - get_state [windowId, scope, disableDiffing, rootRef, includeScreenshot]. scope defaults to window. application scope includes the menu bar, windows and focused popups and accepts semantic actions only. Omit windowId in application scope. Use rootRef from the latest snapshot to expand a subtree. includeScreenshot requires an image-capable model and window scope without rootRef. AX and image samples have independent revisions.
-- screenshot [windowId] returns an image and a fresh coordinate snapshot. Convert attached-image x and y to window-local points by multiplying by boundsInPoints.width / attached image width and boundsInPoints.height / attached image height.
+- screenshot [windowId] requires a live selected window and returns an image and a fresh coordinate snapshot. Convert attached-image x and y to window-local points by multiplying by boundsInPoints.width / attached image width and boundsInPoints.height / attached image height.
 - wait_for [windowId, scope, waitMs (100–60000, default 5000)] with condition {kind:"element", state:"present"|"absent", role?, labelIncludes?, valueIncludes?} or {kind:"window", state:"present"|"absent", windowId or titleIncludes}. Supply an element matcher. All matchers must match one node, and text matching is case-sensitive. Element absence requires a complete tree. Window waits return window evidence. Read get_state before acting on it.
 
 Prefer AX actions with a current ref
@@ -31,6 +31,7 @@ Window input takes a current snapshotId and window-local points
 ## Snapshots and batches
 Use only the newest snapshotId and refs (s<snapshot UUID>:e<index>). Every action attempt consumes the snapshot. A diff applies to baseRevision of the last published state. Clear deletions and move sources from the old snapshot before applying rows, then use the new prefix for every surviving index. Use disableDiffing:true for a full tree.
 Use batch with 1–8 known steps [windowId, snapshotId]. Steps inherit the binding and default snapshot. Put all actions before any observations. Once get_state, wait_for or screenshot replaces the snapshot, only observations without rootRef may follow; use a separate call for more input. Exclude lifecycle calls and nested batches. On failure inspect completedSteps, skippedSteps, and fresh state.
+Each batch image has its own step.screenshot geometry and imageIndex. Historical images are for observation only. Refresh that window before input. An attachmentError does not undo completed steps; do not replay them.
 Successful actions sample fresh AX state. Settled means the observed structure stabilized. Use wait_for to verify delayed business changes. Check complete/truncated and expand a subtree when needed.
 On WINDOW_CHANGED or STALE_SNAPSHOT, call get_state with the same appId. On PROCESS_CHANGED, bind again. After DESKTOP_LOCKED_PAUSED, wait for unlock and refresh the same appId. After DESKTOP_UNAVAILABLE, wait for the desktop and bind again. Inspect the live UI before repeating actions with unknown or delivered_unverified delivery.
 

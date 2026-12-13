@@ -715,17 +715,17 @@ export class DesktopComputerHost implements ComputerHost {
       }
       if (input.operation === 'screenshot') {
         binding.snapshot = undefined; binding.previous = undefined
-        const selected = await this.selectWindow(binding, input.windowId, controls)
-        if (!selected) return ok(this.describe(binding))
+        const selected = await this.requireCaptureWindow(binding, input.windowId, controls)
         const shot = screenshotSchema.parse(await this.captureScreenshot(binding, 'screenshot', selected, controls))
         controls.assertCurrent()
         this.checkPID(binding, shot.processId)
         if (shot.windowId !== selected) throw new ComputerError('WINDOW_CHANGED', 'Captured window changed.')
         this.checkRevision(binding, shot.revision)
-        const bytes = pngBytes(shot)
+        const image = screenshotImage(shot)
         const id = `s${randomUUID()}`
         binding.snapshot = { id, revision: shot.revision, nodes: [], scope: 'window' }
-        return { envelope: { ok: true, data: { ...this.describe(binding), snapshotId: id, revision: shot.revision, sampledAt: shot.sampledAt, windowId: shot.windowId, windowNumber: shot.windowNumber, boundsInPoints: shot.bounds, imageSizeInPixels: { width: shot.width, height: shot.height }, coordinateSpace: 'window-local-points' } }, image: { bytes, name: 'computer-window.png' } }
+        return { envelope: { ok: true, data: { ...this.describe(binding), ...image.sample, snapshotId: id,
+          windowNumber: shot.windowNumber, coordinateSpace: 'window-local-points' } }, image }
       }
       // Consume references on every attempt, even a stale/unsupported action.
       const snapshot = binding.snapshot
@@ -867,8 +867,7 @@ export class DesktopComputerHost implements ComputerHost {
   private async observeWithScreenshot(binding: Binding, input: Extract<ComputerOperation, { operation: 'get_state' }>, controls: ExecutionControls): Promise<ComputerResponse> {
     binding.snapshot = undefined; binding.previous = undefined
     if (input.scope === 'application' || input.rootRef !== undefined) throw new ComputerError('INVALID_INPUT', 'Combined screenshots require a complete window read.')
-    const selected = await this.selectWindow(binding, input.windowId, controls)
-    if (!selected) return ok(this.describe(binding))
+    const selected = await this.requireCaptureWindow(binding, input.windowId, controls)
     const raw = z.object({ screenshot: screenshotSchema, observation: observationSchema }).strict().parse(
       await this.captureScreenshot(binding, 'observe_with_screenshot', selected, controls))
     const { screenshot: shot, observation: observation } = raw
@@ -876,11 +875,11 @@ export class DesktopComputerHost implements ComputerHost {
     if (shot.windowId !== selected || observation.windowId !== selected || observation.scope !== 'window'
       || !observation.bounds || !sameBounds(shot.bounds, observation.bounds)) throw new ComputerError('WINDOW_CHANGED', 'Window changed between screenshot and AX sampling.')
     this.checkRevision(binding, shot.revision); this.checkRevision(binding, observation.revision)
-    const bytes = pngBytes(shot)
+    const image = screenshotImage(shot)
     this.updateWindows(binding, observation.windows)
     return { envelope: { ok: true, data: { ...this.publish(binding, observation, controls, true),
       screenshot: { revision: shot.revision, sampledAt: shot.sampledAt, windowId: shot.windowId, processId: shot.processId, windowNumber: shot.windowNumber },
-      atomic: false, imageSizeInPixels: { width: shot.width, height: shot.height } } }, image: { bytes, name: 'computer-window.png' } }
+      atomic: false, imageSizeInPixels: image.sample.imageSizeInPixels } }, image }
   }
   private isAppApproved(sessionId: string, lane: string, bundleId: string): boolean {
     const entry = this.approvedApps.get(sessionId)
@@ -1111,6 +1110,13 @@ export class DesktopComputerHost implements ComputerHost {
     if (!next) binding.previous = undefined
     return next
   }
+  private async requireCaptureWindow(binding: Binding, explicit: string | undefined, controls: ExecutionControls): Promise<string> {
+    const requested = explicit ?? binding.windowId
+    const selected = await this.selectWindow(binding, explicit, controls)
+    if (selected) return selected
+    const reason = requested ? 'The requested window is no longer available.' : 'No window is selected.'
+    throw new ComputerError('WINDOW_CHANGED', reason + ' Use get_state to choose a live windowId before capturing.')
+  }
   private async setTargetWindow(binding: Binding, windowId: string | undefined, call: NativeCall): Promise<void> {
     if (binding.windowId !== windowId && binding.previewWanted) {
       binding.previewWanted = false
@@ -1175,6 +1181,12 @@ export class DesktopComputerHost implements ComputerHost {
     if (data.scope !== scope || data.windowId !== selected) throw new ComputerError('WINDOW_CHANGED', 'Observed window changed.')
     this.checkRevision(binding, data.revision)
     this.updateWindows(binding, data.windows)
+    // Application AX also returns a live window list. Retire the selection
+    // through the same path as a window switch, without dismissing PiP for
+    // the session or treating a hidden surface/failed capture as closure.
+    if (scope === 'application' && binding.windowId && !data.windows.some(window => window.id === binding.windowId)) {
+      await this.setTargetWindow(binding, undefined, controls)
+    }
     return data
   }
   private publish(binding: Binding, data: ComputerObservation | undefined, controls: ExecutionControls, full = false, subtree = false): Record<string, unknown> {
@@ -1258,9 +1270,12 @@ function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
 function sameBounds(a: { x: number; y: number; width: number; height: number }, b: typeof a): boolean {
   return ['x', 'y', 'width', 'height'].every(key => Math.abs(a[key as keyof typeof a] - b[key as keyof typeof b]) < 1)
 }
-function pngBytes(shot: z.infer<typeof screenshotSchema>): Buffer {
+function screenshotImage(shot: z.infer<typeof screenshotSchema>): NonNullable<ComputerResponse['image']> {
   const bytes = Buffer.from(shot.png, 'base64')
   if (bytes.length < 24 || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) || bytes.readUInt32BE(16) !== shot.width || bytes.readUInt32BE(20) !== shot.height)
     throw new ComputerError('DRIVER_LOST', 'Invalid native PNG.', 'unknown')
-  return bytes
+  return { bytes, name: 'computer-window.png', sample: {
+    windowId: shot.windowId, revision: shot.revision, sampledAt: shot.sampledAt,
+    boundsInPoints: shot.bounds, imageSizeInPixels: { width: shot.width, height: shot.height },
+  } }
 }

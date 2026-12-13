@@ -106,7 +106,8 @@ test('stopped calls never reach the host', async () => {
   assert.equal(calls.length, 0)
 })
 test('screenshots import real pixels, keep coordinate mapping and never record base64', async () => {
-  const { tool, calls, context } = fixture({ envelope: { ok: true, data: { snapshotId, boundsInPoints: { x: -100, y: 20, width: 800, height: 600 } } }, image: { bytes: Buffer.from('pixels'), name: 'computer-window.png' } })
+  const sample = { windowId: 'w1', revision: 2, sampledAt: 123, boundsInPoints: { x: -100, y: 20, width: 800, height: 600 }, imageSizeInPixels: { width: 800, height: 600 } }
+  const { tool, calls, context } = fixture({ envelope: { ok: true, data: { snapshotId, ...sample } }, image: { bytes: Buffer.from('pixels'), name: 'computer-window.png', sample } })
   assert.equal((await tool.execute({ operation: 'screenshot', appId }, context)).errorCode, 'precondition_failed')
   assert.equal(calls.length, 0)
   const image = makeImageAttachmentRef({ name: 'computer-window.png' })
