@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/21"
+let protocolVersion = "hanekawa-computer/22"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"

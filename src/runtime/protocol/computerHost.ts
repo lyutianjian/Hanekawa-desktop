@@ -109,7 +109,7 @@ export interface ComputerDiagnostics {
   requestId: string; sessionId: string; operation: string; appId?: string; snapshotId?: string
   queueMs: number; hostElapsedMs: number; nativeRequests: number; observations: number
   stages: Record<string, { count: number; elapsedMs: number }>
-  textChars?: number; imageBytes?: number; mode?: 'full' | 'diff' | 'find' | 'page' | 'content'
+  textChars?: number; imageBytes?: number; mode?: 'full' | 'diff' | 'find' | 'page' | 'content' | 'local'
   errorCode?: string; delivery?: ComputerDelivery; verified?: boolean
 }
 /** A capture's geometry belongs to that sample, not the last observation in

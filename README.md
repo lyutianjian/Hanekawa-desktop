@@ -685,7 +685,7 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 
 例如 `shift 旧快照ID:e3..e8 -> e4..e9` 表示这六行的内容不变，旧 e5 现在是 e6。只合并身份、归属、展示内容及层级不变、按原顺序连续平移的已展示行，不跨折叠空洞，不按同名猜测身份。先从旧树取出所有移动和 shift 来源，统一清除来源及删除项，再按新索引填入平移行与显式行，最后统一使用新快照前缀。看不到基线或不能确定新编号时，先在同一范围用 `disableDiffing: true` 重新观察。未展示的折叠行、未确认发布或失败结果中的引用不能操作；批次失败时的观察仅供核对。
 
-窗口移动、缩放或关闭等变化返回 `WINDOW_CHANGED`，用原 `appId` 调用 `get_state` 即可刷新。进程退出或身份变化返回 `PROCESS_CHANGED`，需要重新绑定。原生协议为 `hanekawa-computer/21`。构建时会核对本文、宿主 schema 和 macOS helper 自检报告的协议版本。升级后需重新构建 helper 并重启。
+窗口移动、缩放或关闭等变化返回 `WINDOW_CHANGED`，用原 `appId` 调用 `get_state` 即可刷新。进程退出或身份变化返回 `PROCESS_CHANGED`，需要重新绑定。原生协议为 `hanekawa-computer/22`。构建时会核对本文、宿主 schema 和 macOS helper 自检报告的协议版本。升级后需重新构建 helper 并重启。
 
 `get_state` 另有 `scope: "application"`，读取该应用的菜单栏、聚焦的弹出界面及窗口；无需先选窗口，也可用于没有窗口的应用。`wait_for` 的元素条件也可指定该 scope。应用观察不提供窗口坐标，不能用于物理输入；需要点击坐标或按键时，先用默认 `scope: "window"` 选择窗口并重新观察。切换 scope 返回完整树。当前窗口内的系统文件面板可通过 `hostedBy=open_save_panel` 识别。安全字段先通过角色和子角色检查，已识别的安全字段不读取内容，也不展开其后代。Electron 空壳窗口在批准后按需唤醒。
 
@@ -731,6 +731,10 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 `press / menu / scroll` 表示 `AXPress / AXShowMenu / AXScrollToVisible`。编号后的首个字段是角色（如 `menu` 表示菜单本身，后置的 `menu` 才是动作）。图例只针对本次显示的行。树头列出的角色默认有 `press`，没有时明确标记 `no-press`；`disabled` 仍表示禁用。角色后的 `*` 代表同时有 `menu` 和 `scroll`。例如 `link* "下一页"` 支持三种动作。其他动作保留原名，实际执行仍由原生控件校验。`focus` 表示可写 `AXFocused`，`@0` 表示选区从 0 开始且长度为 0。`writable` 列出可写属性（限 `AXValue / AXFocused / AXSelectedTextRange`）。网页节点省略与父行相同的 `windowId`。`focus` 单独设置可写 `AXFocused`，不隐式激活应用或发送按键。`select_text` 单独设置可写的 AX 文本选区：`selection: {start, length}` 使用 UTF-16 单位，零长度用于移动光标；`selection: {text, prefix?, suffix?, selectionType?}` 查找唯一的精确文本，前后文必须相邻。重复、未找到、越界或切开 emoji 代理对时在修改前拒绝；不自动改走键盘。结果包含可读取的 `selectedTextRange`。选择和设置字段值不等于追加输入；现有 `type_text` 仍发送 Unicode 键盘事件。范围/匹配规则已通过无 GUI 自检及自有 AppKit 控件的实际选区读回。 `type_text` 在当前光标处输入或替换当前选区，长度上限是 4096 个 UTF-16 单元；每个 Unicode 字素使用成对的按下/释放事件，显式清空修饰键标志并核对编码，不改剪贴板。后台输入在排队后按字素数预估预算，包含批次内所有后台文本；默认总时限 30 秒，2000 或 4096 个 ASCII 字符会在首键前以 `INPUT_BUDGET` 拒绝。可拆小或显式设置更长的 `timeoutMs`（最多 120 秒）。焦点准备后再次核对首键时间，实际速度受目标应用影响；不会自动延长时限、重输或改用粘贴。中途失败若有原生回执会说明已派发的 UTF-16 数量，这不是应用内容读回结果，不能据此重复输入。混合中文、emoji、组合字符、换行与长 emoji 的事件编码及中断规则通过无 GUI 自检；自有 AppKit 控件的实际混合文本输入、选区替换、cmd+a 和拒绝聚焦分支已通过独立状态读回；不能据此扩大为所有应用或输入法均已验证。
 
 动作后不再固定等待 120ms，而是在 40ms 后开始采样，后续间隔 80ms。完整 AX 树连续至少 200ms 不变时返回 `wait.status: settled`；默认使用 1000ms 的局部采样预算，遇到明确的 `busy` 状态或活跃加载指示器可延长到 2500ms，持续变化返回 `timed_out`，原生观察不完整或字段被截断时返回 `unsupported`。三种结果都保留最后观察；`action.verified` 仍为 false，界面暂时稳定不证明业务完成。内部采样只在最终结果发布一次新引用和差分，不重复写入模型上下文。
+
+动作后优先保留已有的短差分。没有完整展示基线时（一次完整的 `find` 命中、仅因输出预算省略部分行、或上次已返回局部结果），单独执行不带确认的 `set_value`、按数字范围的 `select_text` 或点击复选框/开关，可能只回传目标行（`mode: local`，最多 2048 个 UTF-16 单元）。仅限从窗口根开始的完整原生样本（包括窗口中的网页）。窄范围 web 看不到外层弹窗，仍在原范围常规回传，不额外读取窗口。每次采样都要保持同一窗口、作用域、目标身份和其他节点不变，且最后看到目标值、选区或勾选状态确实变化。文档的原始 AXURL 只在 helper 内参与身份比较，不输出原地址和指纹。缺乏文档身份依据、同名同类控件、导航、模态界面、忙碌、截断、其他控件变化、未稳定或未看到目标变化时走常规观察。批次和坐标输入不使用局部回传。
+
+`local` 是有意限定的视图（`complete: false`，`truncated: false`，`baseRevision: null`），不代表全局状态、业务成功或其他元素不存在。只可用 `local.ref` 操作或展开该控件；其他旧引用、翻页游标和物理输入权限均不沿用。需要上下文时在原作用域重新 `get_state`，要用键鼠先读取窗口。这只减少回传正文，仍执行原有的稳定性采样和权限检查，不减少原生调用或重试输入。
 
 `wait_for` 是只读操作，可等待元素出现/消失（`role`、`labelIncludes`、`valueIncludes`，所填条件须在同一节点满足），或窗口出现/关闭（`windowId` 或 `titleIncludes`）。窗口级元素条件需要先选择窗口，应用菜单可指定 `scope: "application"`；窗口标题条件不自动选中匹配窗口。字符串片段大小写敏感，只匹配实际暴露的 AX 文本前缀，不能读取安全字段或证明整篇长文的内容。返回 `wait.status: matched / timed_out / unsupported`；原生截断树不能证明元素消失；字段截断时也不能据此断言未显示的文字不存在。`waitMs` 默认 5000ms、范围 100–60000，用于限制继续采样；已开始的 AX 请求和全部排队、动作、采样仍共用原有 `timeoutMs` 总截止时间。局部超时保留最后快照；总截止时间到期继续报错并回收 helper。等待不重复投递动作。例如：
 

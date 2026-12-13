@@ -21,7 +21,7 @@ export class ComputerTrace {
       if (typeof result?.appId === 'string') this.data.appId = result.appId
       if (typeof result?.snapshotId === 'string') this.data.snapshotId = result.snapshotId
       if (typeof result?.text === 'string') this.data.textChars = result.text.length
-      if (result?.mode === 'full' || result?.mode === 'diff' || result?.mode === 'find' || result?.mode === 'page' || result?.mode === 'content') this.data.mode = result.mode
+      if (result?.mode === 'full' || result?.mode === 'diff' || result?.mode === 'find' || result?.mode === 'page' || result?.mode === 'content' || result?.mode === 'local') this.data.mode = result.mode
       this.data.imageBytes = (response.image?.bytes.length ?? 0) + (response.stepImages?.reduce((sum, image) => sum + image.bytes.length, 0) ?? 0)
       if (!response.envelope.ok) {
         const failure = response.envelope.error as { code?: string } | undefined

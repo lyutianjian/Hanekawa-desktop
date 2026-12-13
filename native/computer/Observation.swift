@@ -95,7 +95,7 @@ private let coreNames = roleNames + [kAXIdentifierAttribute, "AXDOMIdentifier",
     kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXEnabledAttribute, kAXWindowAttribute,
     kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXChildrenAttribute,
     kAXURLAttribute, kAXRoleDescriptionAttribute, kAXHelpAttribute, kAXPlaceholderValueAttribute,
-    kAXSelectedAttribute, kAXExpandedAttribute, kAXDisclosingAttribute, "AXChecked", kAXElementBusyAttribute, "AXBusy"]
+    kAXSelectedAttribute, kAXExpandedAttribute, kAXDisclosingAttribute, "AXChecked", kAXElementBusyAttribute, "AXBusy", kAXModalAttribute]
 private let attributeIndex = Dictionary(uniqueKeysWithValues: coreNames.enumerated().map { ($1, $0) })
 private let coreAttributes = coreNames as CFArray
 private let webAttributes = (coreNames + ["AXLoaded"]) as CFArray
@@ -504,8 +504,20 @@ private func testCollectionBudget() {
     precondition(delayed.stop(depth: 1, count: 1501, length: 3, now: 6.5, clean: true) == .time)
 }
 
+// A WebArea can be moved under a sheet without changing its own AX
+// subtree or URL. Do not inspect outside a requested scope to prove this:
+// only an actual window-root walk can rule out surrounding modal changes.
+private func canGuardLocalAction(scope: String, subtree: Bool) -> Bool {
+    scope == "window" && !subtree
+}
+
 func testObservationLimits() {
     testCollectionBudget()
+    precondition(canGuardLocalAction(scope: "window", subtree: false))
+    precondition(!canGuardLocalAction(scope: "window", subtree: true))
+    for scope in ["web", "focused", "selection", "application"] {
+        precondition(!canGuardLocalAction(scope: scope, subtree: false))
+    }
     func sample(_ count: Int?, aria: Int? = nil, children: [Int] = [1, 2], rows: [Int]? = [1, 2],
                 visible: [Int]? = [1, 2], observed: [Int]? = nil, directRows: Int = 2, busy: Bool = false) -> ListCoverage {
         ListSample(count: count, ariaCount: aria, rows: rows, visible: visible)
@@ -656,6 +668,7 @@ func testObservationLimits() {
         var seen = Set<AXUIElement>()
         var foreignOwners: [pid_t: Bool] = [:]
         var web = WebEvidence()
+        var localGuard = canGuardLocalAction(scope: scope, subtree: rootIndex != nil)
         var textParents = TextAncestorCache()
         var expired: Bool { ProcessInfo.processInfo.systemUptime >= deadline }
         func visit(_ element: AXUIElement, _ depth: Int, _ parent: String?, length: Int, sheet: AXUIElement?, from: AXUIElement? = nil) -> Bool {
@@ -750,7 +763,9 @@ func testObservationLimits() {
                 if let selected, CFEqual(selected, current) { return bounds }
                 return rect(current)
             })
-            let identity = identities.identify(element, structuralKey: attrs.structuralKey, parent: parent)
+            let observationKey = attrs.observationKey
+            if !observationKey.allowsLocal || hosted { localGuard = false }
+            let identity = identities.identify(element, structuralKey: observationKey.key, parent: parent)
             var node: [String: Any] = ["index": index, "identity": identity, "depth": depth, "role": role, "label": content.label,
                 "value": content.value,
                 "actions": actions ?? [], "settable": writable.contains(kAXValueAttribute), "writableAttributes": writable,
@@ -904,6 +919,7 @@ func testObservationLimits() {
             "sampledAt": Date().timeIntervalSince1970 * 1000, "windows": liveWindows, "nodes": nodes, "truncated": truncated]
         if truncated { result["nativeReasons"] = ObservationLimit.allCases.filter(limits.contains).map(\.rawValue) }
         if let webShell { result["webShell"] = webShell }
+        if localGuard, !truncated, webShell == nil, !nodes.isEmpty { result["localGuard"] = true }
         if let roots = scopedRoots {
             if let issue = roots.issue { result["scopeIssue"] = issue }
             if let text = roots.text { result["selectedText"] = text.json }

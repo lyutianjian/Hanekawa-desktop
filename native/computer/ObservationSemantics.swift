@@ -116,6 +116,24 @@ extension NodeAttributes {
         return String(hash.finalize())
     }
 
+    // Local post-action evidence needs more than a sanitized URL hint.
+    // Bind document identity (and therefore its descendants) to the exact
+    // private destination, without publishing the digest or reading it again.
+    // Missing/invalid evidence disables the optimization, never the AX read.
+    var observationKey: (key: [String], allowsLocal: Bool) {
+        let key = structuralKey
+        guard !secure else { return (key, false) }
+        let subrole = text(kAXSubroleAttribute).lowercased()
+        let role = text(kAXRoleAttribute)
+        let ordinary = (absentAXAttribute(self[kAXModalAttribute]) || flag(kAXModalAttribute) == false)
+            && !["dialog", "sheet", "alert", "popover"].contains(where: { subrole.contains($0) })
+            && !["AXDialog", "AXSheet", "AXAlert", "AXPopover", "AXMenu", "AXSystemDialog"].contains(role)
+        guard role == "AXWebArea" || role == "AXDocument" else { return (key, ordinary) }
+        guard textTargetKnown, let raw = observationTarget, destinationHint(raw) != nil,
+              let fingerprint = targetFingerprint else { return (key, false) }
+        return (key + [fingerprint], ordinary)
+    }
+
     private func flag(_ name: String) -> Bool? {
         guard let value = self[name] as? NSNumber else { return nil }
         switch value.doubleValue {
@@ -328,6 +346,18 @@ func testObservationSemantics() -> [[String: Any]] {
     let link = sample("AXLink", ["AXURL": NSURL(string: raw)!, "AXTitle": "关于本站", "AXDescription": raw, "AXValue": raw])
     let content = link.observationContent
     precondition(content.label == "关于本站" && content.value.isEmpty && content.hints["url"] as? String == "docs.example.org/about")
+    for role in ["AXWebArea", "AXDocument"] {
+        let page = sample(role, ["AXURL": raw])
+        let next = sample(role, ["AXURL": raw + "x"])
+        precondition(page.observationContent.hints["url"] as? String == next.observationContent.hints["url"] as? String)
+        precondition(page.observationKey.allowsLocal && page.observationKey.key != next.observationKey.key)
+        precondition(page.observationKey.key == sample(role, ["AXURL": raw]).observationKey.key)
+        precondition(!sample(role, [:]).observationKey.allowsLocal)
+        precondition(!sample(role, ["AXURL": "file:///tmp/private"]).observationKey.allowsLocal)
+    }
+    precondition(sample("AXTextField", [:]).observationKey.allowsLocal)
+    precondition(!sample("AXGroup", ["AXModal": true]).observationKey.allowsLocal)
+    precondition(!sample("AXWindow", ["AXSubrole": "AXSystemDialog"]).observationKey.allowsLocal)
     let sameRelative = "docs"
     let baseA = NSURL(string: sameRelative, relativeTo: URL(string: "https://a.example.org/"))!
     let baseB = NSURL(string: sameRelative, relativeTo: URL(string: "https://b.example.org/"))!
