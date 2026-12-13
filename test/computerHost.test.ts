@@ -3159,3 +3159,201 @@ nativeTest('retry after a lost scope pin requires an explicit new window, even w
   assert.equal((await f.events()).filter(event => event.method === 'observe').length, 1)
   assert.equal(data(await f.run({ ...read, windowId: 'w2' })).windowId, 'w2')
 })
+
+nativeTest('ToolRunner find returns a fresh, single-sample web excerpt and only the displayed target is actionable', async t => {
+  const f = await scopeFixture(t, `if(q.scope==='web') result.nodes=[web,
+    {...item, role:'AXGroup',label:'Pages',actions:[]},
+    ...['1','2','下一页'].map((label,i)=>({...item,role:'AXLink',label,depth:2,index:i+2,identity:'n'+(i+3)})),
+    {...item,role:'AXStaticText',label:'下一页',depth:3,index:5,identity:'n6',value:'',actions:[]}];`)
+  const { appId } = await f.bind()
+  const run = computerRunner(f, async () => {})
+  const source = data(await f.run({ operation: 'get_state', appId, scope: 'web' }))
+  const before = (await f.events()).length
+  const lookup = { operation: 'find', appId, query: '下一页' } as const
+  const { data: found, diagnostics } = JSON.parse((await run(lookup)).content)
+  assert.notEqual(found.snapshotId, source.snapshotId)
+  assert.deepEqual(found.find, { status: 'matched', matched: 1, shown: 1 })
+  assert.equal(found.scope, 'web')
+  assert.equal(diagnostics.observations, 1)
+  assert.equal(diagnostics.mode, 'find')
+  assert.match(found.text, /e4 link "下一页".*\n  in: webArea "Article" > group "Pages"; before: link "1", link "2"/)
+  assert.doesNotMatch(JSON.stringify(found), /private window|other window|w2|boundsInPoints|coordinateSpace|e[1235] (link|group|text)/)
+  const calls = (await f.events()).slice(before)
+  assert.deepEqual(calls.map(e => [e.method, e.windowId]), [['observe', 'w1']])
+  assert.doesNotMatch(JSON.stringify([calls, diagnostics]), /下一页/)
+  await f.run({ operation: 'click', appId, ref: found.snapshotId + ':e4' })
+  const [click] = (await f.events()).filter(e => e.method === 'click')
+  assert.deepEqual([click?.index, click?.revision], [4, found.revision])
+  await assert.rejects(f.run({ operation: 'click', appId, ref: found.snapshotId + ':e4' }), { code: 'STALE_SNAPSHOT' })
+  assert.equal((await f.events()).filter(e => e.method === 'click').length, 1)
+})
+
+nativeTest('find searches beyond get_state output gaps but cannot inherit guessed, unrecorded or foreign roots', async t => {
+  const nodes = Array.from({ length: 400 }, (_, index) => ({ ...node, index, identity: 'n' + (index + 1),
+    label: index === 300 ? 'Needle' : 'x'.repeat(100), value: 'v'.repeat(150) }))
+  const f = await fixture(t, { hooks: textHooks(nodes) })
+  const state = await f.bind()
+  const { appId } = state
+  assert.equal(state.truncated, true)
+  assert.doesNotMatch(state.text, /Needle/)
+  const lookup = { operation: 'find', appId, query: 'Needle', scope: 'window' } as const
+  await assert.rejects(f.run({ ...lookup, rootRef: state.snapshotId + ':e300' }), { code: 'STALE_SNAPSHOT' })
+  await assert.rejects(f.run(lookup, 'different-chat'), { code: 'SESSION_CLOSED' })
+  const found = data(await f.run(lookup))
+  assert.match(found.text, /e300 button "Needle"/)
+  assert.equal(found.complete, true)
+  assert.equal((await f.events()).filter(e => e.method === 'observe').at(-1)?.resampleMs, 1500)
+  await assert.rejects(f.run({ ...lookup, rootRef: found.snapshotId + ':e299' }), { code: 'STALE_SNAPSHOT' })
+  const recorded = data(await f.host.run({ sessionId: 'chat-1', timeoutMs: 5000, input: lookup, afterResultRecorded: () => {} }))
+  await assert.rejects(f.run({ operation: 'click', appId, ref: recorded.snapshotId + ':e300' }), { code: 'STALE_SNAPSHOT' })
+  const window = await f.host.run({ sessionId: 'chat-1', timeoutMs: 5000, input: { operation: 'get_state', appId }, afterResultRecorded: () => {} })
+  await assert.rejects(f.run({ ...lookup, rootRef: data(window).snapshotId + ':e0' }), { code: 'STALE_SNAPSHOT' })
+  assert.equal((await f.events()).filter(e => e.method === 'observe').length, 4)
+})
+
+nativeTest('find grants neither hidden or adjacent indices nor window input, including batch preflight and repeated searches', async t => {
+  const f = await fixture(t, { hooks: textHooks([
+    { ...node, role: 'AXGroup', label: 'Preferences', actions: [] },
+    { ...node, depth: 1, index: 1, identity: 'n2', label: 'Reset' },
+    { ...node, depth: 1, index: 2, identity: 'n3', label: 'Apply' },
+  ]) })
+  const { appId, snapshotId } = await f.bind()
+  const input = { operation: 'find', appId, scope: 'window', query: 'Apply' } as const
+  const find = async () => data(await f.run(input))
+  const hit = await find()
+  assert.match(hit.text, /before: button "Reset"/)
+  assert.doesNotMatch(hit.text, /e1 button/)
+  const click = (id: string, index: number) => ({ operation: 'click', appId, ref: id + ':e' + index } as const)
+  await assert.rejects(f.run(click(snapshotId, 2)), { code: 'STALE_SNAPSHOT' })
+  await assert.rejects(f.run(click((await find()).snapshotId, 1)), { code: 'STALE_SNAPSHOT' })
+  const batch = (await find()).snapshotId
+  await assert.rejects(f.run({ operation: 'batch', appId, steps: [click(batch, 2), click(batch, 1)] }), { code: 'STALE_SNAPSHOT' })
+  await assert.rejects(f.run({ operation: 'get_state', appId, rootRef: (await find()).snapshotId + ':e1' }), { code: 'STALE_SNAPSHOT' })
+  await assert.rejects(f.run({ operation: 'press_key', appId, snapshotId: (await find()).snapshotId, key: 'a' }), { code: 'UNSUPPORTED' })
+  const press = { operation: 'press_key', appId, snapshotId: (await find()).snapshotId, key: 'a' } as const
+  await assert.rejects(f.run({ operation: 'batch', appId, steps: [click(press.snapshotId, 2), press] }), { code: 'UNSUPPORTED' })
+  const last = await find()
+  const miss = data(await f.run({ ...input, query: 'missing' }))
+  assert.equal(miss.snapshotId, undefined)
+  await assert.rejects(f.run(click(last.snapshotId, 2)), { code: 'STALE_SNAPSHOT' })
+  await find()
+  const fresh = data(await f.run({ operation: 'get_state', appId }))
+  assert.equal(fresh.mode, 'full')
+  assert.equal(fresh.baseRevision, null)
+  assert.equal((await f.events()).some(e => ['click', 'press_key', 'screenshot'].includes(e.method)), false)
+})
+
+nativeTest('find validates the original scope and subtree revision; no silent broadening on a retry, unavailable root or invalid input', async t => {
+  const f = await scopeFixture(t, `if(q.scope==='selection'){result.nodes=[];result.selectedText={text:'private',length:7,start:1};}`)
+  const { appId } = await f.bind()
+  const input = { operation: 'find', appId, query: 'same label' } as const
+  const found = data(await f.run({ ...input, scope: 'web' }))
+  const detail = data(await f.run({ ...input, rootRef: found.snapshotId + ':e1' })) as ScopedReceipt
+  assert.match(detail.text, /e0 button/)
+  assert.equal(detail.scope, 'web')
+  const observed = (await f.events()).at(-1)!
+  assert.deepEqual([observed.revision, Reflect.get(observed, 'rootIndex')], [found.revision, 1])
+  await assert.rejects(f.run(input), { code: 'STALE_SNAPSHOT' })
+  const second = data(await f.run({ ...input, scope: 'web' }))
+  await assert.rejects(f.run({ ...input, scope: 'window', rootRef: second.snapshotId + ':e1' }), { code: 'STALE_SNAPSHOT' })
+  const scalar = data(await f.run({ ...input, scope: 'selection' }))
+  assert.equal(scalar.snapshotId, undefined)
+  assert.equal(scalar.complete, false)
+  assert.doesNotMatch(JSON.stringify(scalar), /private|other window/)
+  const before = await f.events()
+  await assert.rejects(f.run(input), { code: 'STALE_SNAPSHOT' })
+  for (const bad of [{ ...input, query: ' ' }, { ...input, role: 'Button' }, { ...input, scope: 'global' },
+    { operation: 'batch', appId, steps: [input] }])
+    await assert.rejects(f.run(bad as ComputerOperation), { code: 'INVALID_INPUT' })
+  assert.deepEqual(await f.events(), before)
+})
+
+nativeTest('find only grants continuation of a marked match, not an adjacent field or a superseded publication', async t => {
+  const f = await fixture(t, { hooks: textHooks([clippedEditor, { ...clippedEditor, index: 1, identity: 'n2', label: 'another editor' }]) })
+  const { appId } = await f.bind()
+  const input = { operation: 'find', appId, query: clippedEditor.label, scope: 'window' } as const
+  let publish!: () => void
+  const pending = data(await f.host.run({ sessionId: 'chat-1', timeoutMs: 5000, input, afterResultRecorded: ack => { publish = ack } }))
+  const current = data(await f.run(input))
+  publish()
+  assert.match(current.nextRead!, /read_text/)
+  const page = data(await f.run(textInput(current)))
+  assert.equal(page.revision, current.revision)
+  await assert.rejects(f.run(textInput(pending)), { code: 'STALE_SNAPSHOT' })
+  const newer = data(await f.run(input))
+  await assert.rejects(f.run({ ...textInput(newer), ref: newer.snapshotId + ':e1' }), { code: 'STALE_SNAPSHOT' })
+  assert.equal((await f.events()).filter(e => e.method === 'read_text').length, 1)
+})
+
+nativeTest('find handles windowless application menus; malformed native addresses and lost pins never authorize a fallback', async t => {
+  const menu = await fixture(t, { windows: [], hooks: `if(q.method==='observe' && q.scope==='application'){
+    send({revision:++revision,scope:q.scope,processId:123,windows:[],sampledAt:Date.now(),truncated:false,nodes:[
+      {...${JSON.stringify(node)},role:'AXMenuItem',label:'Print'}]});return;
+  }` })
+  const bound = await menu.bind()
+  const search = { operation: 'find', appId: bound.appId, query: 'Print' } as const
+  const item = data(await menu.run(search)) as ScopedReceipt
+  assert.equal(item.scope, 'application')
+  assert.match(item.text, /e0 menuItem "Print"/)
+  assert.equal(item.windowId, undefined)
+  await assert.rejects(menu.run({ ...search, scope: 'window' }), { code: 'WINDOW_CHANGED' })
+
+  const f = await fixture(t, { hooks: `if(q.method==='observe' && revision>0){
+    send({revision:++revision,sampledAt:0,scope:q.scope,processId:123,windows,bounds,windowId:q.windowId,
+      truncated:false,nodes:[{...${JSON.stringify(node)},index:2}]});return;
+  }` })
+  const { appId } = await f.bind()
+  await assert.rejects(f.run({ ...search, appId, windowId: 'w9' } as ComputerOperation), { code: 'INVALID_INPUT' })
+  await assert.rejects(f.run({ ...search, appId, scope: 'window' }), { code: 'DRIVER_LOST' })
+  assert.equal((await f.events()).filter(e => e.method === 'observe').length, 2)
+})
+
+nativeTest('find never grants credential or busy descendants via matches, adjacent indices or a chained rootRef', async t => {
+  const f = await fixture(t, { hooks: `if(q.method==='observe'){
+    const item = ${JSON.stringify(node)};
+    const nodes = q.rootIndex === undefined ? [
+      {...item, role:'AXGroup', label:'API key', actions:[]},
+      {...item, index:1, identity:'n2', depth:1, label:'needle'},
+      {...item, index:2, identity:'n3', label:'Safe'},
+      {...item, index:3, identity:'n4', label:'Busy', hints:{busy:true}},
+      {...item, index:4, identity:'n5', depth:1, label:'needle'}
+    ] : [{...item,label:'needle'}];
+    send({revision:++revision,processId:123,scope:q.scope,windowId:q.windowId,sampledAt:0,windows,bounds,nodes,truncated:false});return;
+  }` })
+  const { appId, snapshotId } = await f.bind()
+  const search = { operation: 'find', appId, query: 'needle', scope: 'window' } as const
+  const nested = data(await f.run({ operation: 'get_state', appId, rootRef: snapshotId + ':e1' }))
+  await assert.rejects(f.run({ ...search, rootRef: nested.snapshotId + ':e0' }), { code: 'UNSUPPORTED' })
+  assert.equal((await f.events()).filter(e => e.method === 'observe').length, 2)
+  const empty = data(await f.run(search))
+  assert.equal(empty.snapshotId, undefined)
+  assert.doesNotMatch(JSON.stringify(empty), /needle/)
+  for (const index of [1, 4]) {
+    const result = data(await f.run({ ...search, query: 'Safe' }))
+    assert.match(result.text, /e2 button "Safe"/)
+    await assert.rejects(f.run({ operation: 'click', appId, ref: result.snapshotId + ':e' + index }), { code: 'STALE_SNAPSHOT' })
+  }
+  assert.equal((await f.events()).some(e => e.method === 'click'), false)
+})
+
+nativeTest('find refuses protected hint and sibling-label roots across targeted get_state re-rooting', async t => {
+  const f = await fixture(t, { hooks: `if(q.method==='observe'){
+    const item = ${JSON.stringify(node)};
+    const nodes = q.rootIndex === undefined ? [
+      {...item, role:'AXGroup', label:'', actions:[]},
+      {...item, index:1, identity:'n2', depth:1, label:'', role:'AXGroup', hints:{kind:'ｔｏｋｅｎ＝hidden'}},
+      {...item, index:2, identity:'n3', depth:2, label:'needle'},
+      {...item, index:3, identity:'n4', depth:1, label:'API Key:', role:'AXStaticText', value:''},
+      {...item, index:4, identity:'n5', depth:1, role:'AXTextField', label:'', value:'needle'}
+    ] : [{...item,label:'needle'}];
+    send({revision:++revision,processId:123,scope:q.scope,windowId:q.windowId,sampledAt:0,windows,bounds,nodes,truncated:false});return;
+  }` })
+  const { appId } = await f.bind()
+  for (const index of [2, 4]) {
+    const state = data(await f.run({ operation: 'get_state', appId }))
+    const detail = data(await f.run({ operation: 'get_state', appId, rootRef: state.snapshotId + ':e' + index }))
+    const calls = await f.events()
+    await assert.rejects(f.run({ operation: 'find', appId, role: 'AXButton', rootRef: detail.snapshotId + ':e0' }), { code: 'UNSUPPORTED' })
+    assert.deepEqual(await f.events(), calls)
+  }
+})

@@ -17,7 +17,7 @@ roleNames.set('AXStaticText', 'text')
 
 // JSON permits literal Unicode line breaks. Keep every untrusted field on
 // one visual row while preserving the exact string for JSON readers.
-function quoted(text: string) {
+export function quoted(text: string) {
   return JSON.stringify(text).replace(/[\u0085\u2028\u2029]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))
 }
 
@@ -25,12 +25,12 @@ function hasMenuScroll(node: ComputerNode) {
   return node.actions.includes('AXShowMenu') && node.actions.includes('AXScrollToVisible')
 }
 
-function displayRole(role: string) {
+export function displayRole(role: string) {
   // Never let a custom role impersonate a short alias or inject another row.
   return roleNames.get(role) ?? (/^AX\w+$/.test(role) ? role : 'role=' + quoted(role))
 }
 
-interface Row {
+export interface Row {
   node: ComputerNode
   parent?: Row
   depth: number
@@ -40,7 +40,7 @@ interface Row {
   line: string
 }
 
-function describe(node: ComputerNode, web: boolean, parent?: Row) {
+function describe(node: ComputerNode, web: boolean, parent?: Row, explicitWindow = false) {
   const role = displayRole(node.role)
   const implicitPress = pressRoles.includes(role)
   const menuScroll = hasMenuScroll(node)
@@ -59,7 +59,7 @@ function describe(node: ComputerNode, web: boolean, parent?: Row) {
   }
   if (node.rowCount) parts.push('[rows: ' + node.rowCount + ', sampled; pass rootRef to inspect more]')
   if (node.virtualRows) parts.push('[virtualized: AX exposes ' + node.virtualRows.exposed + '/' + node.virtualRows.total + ' rows]')
-  if (node.windowId && (!web || node.windowId !== parent?.node.windowId)) parts.push('windowId=' + node.windowId)
+  if (node.windowId && (explicitWindow || !web || node.windowId !== parent?.node.windowId)) parts.push('windowId=' + node.windowId)
   if (node.hostedBy) parts.push('hostedBy=' + node.hostedBy)
   const hints = node.hints
   if (hints) {
@@ -175,7 +175,7 @@ function fold(branch: Branch, parent?: ComputerNode): Branch {
 }
 
 // Only fold the display tree. Native indices remain the action addresses.
-function project(nodes: ComputerNode[], webRoot = false, partial = false): Row[] {
+export function project(nodes: ComputerNode[], webRoot = false, partial = false, explicitWindow = false): Row[] {
   const roots: Branch[] = []
   const stack: Branch[] = []
   for (const node of nodes) {
@@ -196,7 +196,7 @@ function project(nodes: ComputerNode[], webRoot = false, partial = false): Row[]
     const row: Row = { node, parent, depth, web,
       webDomain: node.role === 'AXWebArea' ? node.hints?.url?.split('/', 1)[0] : parent?.webDomain,
       inList: !!parent && (parent.inList || ['AXTable', 'AXList', 'AXOutline', 'AXGrid', 'AXBrowser'].includes(parent.node.role)),
-      line: '\t'.repeat(depth) + 'e' + node.index + ' ' + describe(node, web, parent) }
+      line: '\t'.repeat(depth) + 'e' + node.index + ' ' + describe(node, web, parent, explicitWindow) }
     rows.push(row)
     for (const child of children) append(child, row)
   }
@@ -291,7 +291,7 @@ function limited(rows: Row[], title: (shown: Row[]) => string) {
 
 // Describe the capabilities actually used in this tree. A small native dialog
 // should not pay for a long legend of web or text-editing conventions.
-function legend(rows: Row[]) {
+export function legend(rows: Row[]) {
   const parts: string[] = []
   const roles = new Set(rows.map(row => roleNames.get(row.node.role)))
   if (rows.some(row => row.node.clipped)) parts.push('[field shown/total UTF-16]: read_text unless unavailable.')

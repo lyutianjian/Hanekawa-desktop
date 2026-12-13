@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { ComputerError } from './errors.js'
 import type { ComputerWaitCondition } from '../../runtime/protocol/computerHost.js'
-import type { ComputerObservation, ComputerWindow } from './nativeSchema.js'
+import type { ComputerNode, ComputerObservation, ComputerWindow } from './nativeSchema.js'
 
 export interface ObservationSample {
   observation?: ComputerObservation
@@ -144,11 +144,15 @@ export async function pollObservation(read: () => Promise<ObservationSample>, ch
   }
 }
 
-function isBusy(sample: ObservationSample) {
-  return !!sample.pendingWeb || !!sample.observation?.webShell || sample.observation?.nodes.some(node => node.hints?.busy || (node.enabled && (
+export function busyNode(node: ComputerNode) {
+  return !!node.hints?.busy || (node.enabled && (
     (node.role === 'AXBusyIndicator' && node.value !== '0' && node.value !== 'false') ||
     (node.role === 'AXProgressIndicator' && (node.value === '' || Number(node.value) < 1))
-  )))
+  ))
+}
+
+function isBusy(sample: ObservationSample) {
+  return !!sample.pendingWeb || !!sample.observation?.webShell || sample.observation?.nodes.some(busyNode)
 }
 
 export function stableObservation(): (sample: ObservationSample) => 'settled' | 'unsupported' | undefined {

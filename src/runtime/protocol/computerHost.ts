@@ -10,6 +10,13 @@ export type ComputerWaitCondition =
   | { kind: 'element'; state: 'present' | 'absent'; role?: string; labelIncludes?: string; valueIncludes?: string }
   | ({ kind: 'window'; state: 'present' | 'absent' } & ({ windowId: string; titleIncludes?: never } | { titleIncludes: string; windowId?: never }))
 
+export const maxFindQuery = 200
+export const findRolePattern = /^AX[A-Za-z0-9_]{1,98}$/
+export function validFindQuery(value: string) {
+  return value.length <= maxFindQuery && /[\p{L}\p{N}\p{P}\p{S}]/u.test(value)
+    && !/[\p{Cs}\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value)
+}
+
 export type ComputerSelectionType = 'text' | 'cursor_before' | 'cursor_after'
 export const computerTextFields = ['title', 'description', 'value'] as const
 export const maxTextSource = 1_048_576
@@ -25,6 +32,7 @@ export type ComputerOperation =
   | { operation: 'bind'; app: string; windowId?: string; launchIfNeeded?: boolean }
   | { operation: 'launch'; app: string; windowId?: string; activate?: boolean; waitMs?: number; backgroundDrag?: boolean }
   | { operation: 'get_state'; appId: string; windowId?: string; disableDiffing?: boolean; rootRef?: string; scope?: ComputerObservationScope; includeScreenshot?: boolean }
+  | { operation: 'find'; appId: string; query?: string; role?: string; scope?: ComputerObservationScope; rootRef?: string }
   | { operation: 'wait_for'; appId: string; windowId?: string; condition: ComputerWaitCondition; waitMs: number; scope?: ComputerObservationScope }
   | { operation: 'read_text'; appId: string; ref: string; field: typeof computerTextFields[number]; offset: number; length: number }
   | { operation: 'screenshot'; appId: string; windowId?: string }
@@ -43,7 +51,7 @@ export type ComputerOperation =
   | { operation: 'batch'; appId: string; windowId?: string; snapshotId?: string; steps: ComputerBatchStep[] }
   | { operation: 'release'; appId: string }
 
-export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
+export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'find' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
 
 export type ComputerDelivery = 'ax_semantic' | 'bg_post_to_pid' | 'bg_synthetic_focus' | 'bg_chromium' | 'fg_physical'
 
@@ -98,7 +106,7 @@ export interface ComputerDiagnostics {
   requestId: string; sessionId: string; operation: string; appId?: string; snapshotId?: string
   queueMs: number; hostElapsedMs: number; nativeRequests: number; observations: number
   stages: Record<string, { count: number; elapsedMs: number }>
-  textChars?: number; imageBytes?: number; mode?: 'full' | 'diff'
+  textChars?: number; imageBytes?: number; mode?: 'full' | 'diff' | 'find'
   errorCode?: string; delivery?: ComputerDelivery; verified?: boolean
 }
 /** A capture's geometry belongs to that sample, not the last observation in

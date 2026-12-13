@@ -364,3 +364,30 @@ test('narrow scopes are explicit readonly observations, never screenshots, physi
   for (const scope of ['all', '', 'focus', null, false, 1, {}])
     assert.equal(tool.validateInput?.({ operation: 'get_state', appId, scope }).ok, false)
 })
+
+test('find is a standalone readonly element lookup with bounded, literal input and private summaries', async () => {
+  const { tool, calls, context } = fixture()
+  const find = { operation: 'find', appId }
+  for (const options of [{ query: '下一页' }, { role: 'AXRow' }, { query: 'Café 👋', role: 'AXButton', scope: 'web', rootRef: ref }]) {
+    const input = { ...find, ...options }
+    assert.equal(tool.validateInput?.(input).ok, true)
+    assert.equal(tool.isReadOnlyInput?.(input), true)
+    assert.equal(tool.getToolUseSummary?.(input), '查找界面元素')
+    assert.equal((await tool.execute(input, context)).ok, true)
+    assert.deepEqual(calls.at(-1)?.input, input)
+  }
+  assert.ok(computerApiInputSchema.properties?.query && computerApiInputSchema.properties.role)
+  const valid = { ...find, query: 'x' }
+  for (const input of [
+    find, ...['', '  \n ', '\u200b', '\u200d', '\u0301', '\u0000', '\ud800', 'a\u202eb', 'x'.repeat(201)].map(query => ({ ...find, query })),
+    ...['button', 'AX', 'AX.*', 'AXRow\n', 'AX' + 'x'.repeat(99)].map(role => ({ ...valid, role })),
+    { ...valid, appId: undefined }, { ...valid, windowId: 'w2' }, { ...valid, includeScreenshot: true },
+    { ...valid, scope: 'all' }, { ...valid, rootRef: 'e1' }, { ...valid, ref }, { ...valid, foreground: false },
+    { operation: 'batch', appId, steps: [valid] },
+  ]) {
+    assert.equal(tool.validateInput?.(input).ok, false, JSON.stringify(input))
+    assert.equal((await tool.execute(input, context)).errorCode, 'invalid_input')
+    assert.equal(tool.isReadOnlyInput?.(input), false)
+  }
+  assert.equal(calls.length, 3)
+})

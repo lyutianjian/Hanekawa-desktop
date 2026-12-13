@@ -682,6 +682,19 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 
 `scopeIssue: no_web_area / no_selection / unavailable` 表示当前没有可核实的相应内容，`complete:false`，不能证明某个元素不存在。仅元素条件的 `wait_for` 支持以上范围；纯选区文本不作为元素匹配。树形结果的 `rootRef` 继承范围，语义操作及 `read_text` 会重新核验归属；物理输入及组合截图仍要求默认窗口范围。切换窗口、范围或局部根节点时不沿用旧差分。只能对已发布的行（含差分中保留的行）执行语义操作。省略区间的首个编号仅可用于 `rootRef`，不能据此操作被省略的元素。窗口关闭后，要重新指定 `windowId`，不会自动改读剩余窗口。
 
+想找具体控件时可单独调用 `find`，不需在应用里模拟键入或滚动。例如：
+
+```json
+{"operation":"find","appId":"<appId>","query":"下一页","scope":"web"}
+{"operation":"find","appId":"<appId>","role":"AXCheckBox","query":"通知"}
+{"operation":"find","appId":"<appId>","role":"AXCell","rootRef":"<snapshotId>:e42"}
+```
+
+- 给出 `query` 和／或准确的原始 `role`，两者须命中同一行。关键词是最多 200 个 UTF-16 单元的字面片段，按 Unicode NFC、小写、全角英数字转半角、合并空白匹配，不拆字素、不用正则。只查展示树中可公开的标签、值预览及控件提示，不查网址提示、操作、隐藏后缀或安全字段。疑似地址、凭据及不可续读的截短字段所在行也会跳过。明确标为密码或密钥的容器连同后代一并跳过；同一容器里紧随这类标签的无名输入框也不搜索。不会读取剪贴板或自动调用 `read_text`。
+- 每次重新采样一次，不受之前展示预算的省略影响。默认沿用当前 AX 树的 `scope`，选定窗口不会随焦点切换；需要换窗先用 `get_state`。可传 `rootRef` 缩小范围；在子树读取后须指定新的 `rootRef` 或明确提供 `scope`。窗口根采样最多 1.5 秒，不触发额外的 Chromium 唤醒。截图、没有树或失效的结果不能提供默认范围。
+- `mode: find` 是片段，不是全树或差分基线。关键词优先全等、前缀、其他包含，同档优先可操作控件，再依 AX 顺序；只指定角色时按 AX 顺序。最多展示 12 个命中，受输出预算限制。`find.matched / shown` 分别为本次样本中的匹配数和展示数。应用范围内，已知所属窗口的命中行还会标出窗口编号（也见 `find.owners`）。分组、行和相邻项只作辨认上下文；仅实际展示的命中行有新引用，可用于语义操作、子树读取及标明可读的字段续读，不能用于按键或坐标输入。
+- `find.status` 为 `matched`、`no_match`（仅当前公开展示树中没有匹配）、`incomplete`（未展示命中且有缺口）或 `unavailable`（忙碌、仅有纯文本选区等，无可查询的稳定树）。局部忙碌时保留其他分支的命中，`find.pending: true` 提示结果不完整。即使命中也要查看 `complete`、`truncationReasons` 和 `nextRead`；未提供的虚拟行或长文后半段仍未知。重名时按分组核对，不能直接假设第一个就是目标。
+
 观察行用短名显示常见角色，如 `button`、`link`、`menuItem`、`textField`。传给 `wait_for.role` 时仍用原始 AX 名：`text` 对应 `AXStaticText`，其他短名首字母大写后加 `AX` 前缀，如 `AXMenuItem`。未缩写的角色保留原名。引号内默认是标签；`text ="正文"` 是只有值的静态文本，`value=label` 表示值和标签相同。
 
 在应用提供相应属性时，观察行还会标出 `selected`、`expanded / collapsed`、`checked / unchecked / mixed`、`busy`。缺少标记不代表状态为假。`kind` 补充特殊控件类型，空输入框可显示 `placeholder`；没有标签的控件优先显示简短的 `help`，其次才是可读的 `identifier`。这些提示不替代原生角色、标签、值或引用，不改变 `wait_for` 匹配和动作权限。
