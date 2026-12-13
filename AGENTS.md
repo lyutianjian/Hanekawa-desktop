@@ -122,6 +122,14 @@ desktop/ -> runtime/ + harness/ -> config/providers/
 
 ## Workflow and conventions
 
+### Commit scope
+
+- By default, commit only Hanekawa source code, tests, and the scripts, configuration, dependencies and assets required to build or run the project. Include documentation or repository guidance only when explicitly requested.
+- Keep local reference material out of commits, including the entire `computer-use-reference/` directory, archives, plans, specs, review reports, screenshots, mockups and standalone demos such as `pelican-bike.html`. Computer Use product code and its tests remain in scope.
+- Stage explicit paths or hunks and review `git diff --cached --name-status` before committing, including deletions and renames. Never force-add ignored material. Leave unrelated local files and edits intact.
+
+### Development
+
 Read the owning module, nearest tests, and relevant types before editing. Reuse existing helpers, registries, DTOs, and model functions. Preserve unrelated worktree changes and add focused regression coverage.
 
 Run the narrowest relevant tests first; run `npm run typecheck` and the full suite for shared/cross-layer changes. Reset module caches when tests change environment, project, or session scope.
