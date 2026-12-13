@@ -11,7 +11,7 @@ import { ComputerError, type Delivery } from './errors.js'
 import { ElectronDrag, electronDragViewportSchema } from './electronDrag.js'
 import { textPageSchema, acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
 import { isWebSubtree, renderObservation, type ObservationBaseline } from './observation.js'
-import { checkCondition, pollObservation, stableObservation, type ObservationSample } from './wait.js'
+import { checkCondition, pollObservation, stableObservation, webState, sampleWebReadiness, type WebReadiness, type ObservationSample } from './wait.js'
 
 type ScopedObservation = ComputerObservation & { webRoot?: boolean }
 interface ObservationInput {
@@ -20,6 +20,7 @@ interface ObservationInput {
   disableDiffing?: boolean
   rootRef?: string
   onBind?: { reopenIfEmpty: boolean }
+  operation?: 'get_state'
 }
 
 interface Binding {
@@ -486,13 +487,18 @@ export class DesktopComputerHost implements ComputerHost {
     const data = response.envelope.data as { appId?: string; snapshotId?: string } | undefined
     if (!data?.appId || !data.snapshotId) return
     const binding = this.bindings.get(data.appId)
-    const snapshot = binding?.snapshot
-    if (!binding || !snapshot || snapshot.id !== data.snapshotId || (!snapshot.canSeedDiff && !snapshot.textIndices?.size)) return
+    controls.assertCurrent()
+    if (!binding) throw new ComputerError('DRIVER_LOST', 'AX binding closed before publication. Bind again.')
+    const client = binding.client
+    this.assertObservationOwner(binding, client)
+    const snapshot = binding.snapshot
+    if (!snapshot || snapshot.id !== data.snapshotId || (!snapshot.canSeedDiff && !snapshot.textIndices?.size)) return
 
     const commit = () => {
       // The snapshot object doubles as a generation token. A new read,
       // takeover, close or lock supersedes it, even if the appId is reused.
-      if (controls.signal.aborted || binding.snapshot !== snapshot || this.bindings.get(binding.id) !== binding) return
+      if (controls.signal.aborted || binding.snapshot !== snapshot || this.bindings.get(binding.id) !== binding ||
+          binding.client !== client || client.isBroken || !binding.approved || binding.pausedReason || this.unavailable.size) return
       snapshot.published = true
       if (snapshot.canSeedDiff) binding.previous = { snapshotId: snapshot.id, revision: snapshot.revision, nodes: snapshot.nodes }
     }
@@ -735,7 +741,7 @@ export class DesktopComputerHost implements ComputerHost {
         const start = performance.now()
         const result = await pollObservation(read, sample => checkCondition(input.condition, sample), input.waitMs, signal)
         this.trace?.stage('condition_wait', performance.now() - start)
-        return ok({ ...this.publish(binding, result.sample.observation, controls), wait: result.wait })
+        return ok(this.publishPoll(binding, result, controls))
       }
       if (input.operation === 'screenshot') {
         binding.snapshot = undefined; binding.previous = undefined
@@ -795,7 +801,7 @@ export class DesktopComputerHost implements ComputerHost {
         const start = performance.now()
         const result = await pollObservation(() => this.sampleAfterAction(binding, snapshot.scope, controls), stableObservation(), 1000, signal, 2500)
         this.trace?.stage('stability_wait', performance.now() - start)
-        return ok({ ...this.publish(binding, result.sample.observation, controls), wait: result.wait, action: { performed: true, delivery: 'delivered_unverified', verified: false } })
+        return ok({ ...this.publishPoll(binding, result, controls), action: { performed: true, delivery: 'delivered_unverified', verified: false } })
       } catch (error) {
         // Input has already happened. Never turn failed observation into a
         // retryable action, or lose the action receipt.
@@ -1209,7 +1215,34 @@ export class DesktopComputerHost implements ComputerHost {
       nextOffset: end < page.total ? end : null, done: end === page.total })
   }
   private async observe(binding: Binding, input: ObservationInput, controls: ExecutionControls): Promise<Record<string, unknown>> {
-    return this.publish(binding, await this.readObservation(binding, input, controls), controls, input.disableDiffing || input.rootRef !== undefined, input.rootRef !== undefined)
+    const first = await this.readObservation(binding, input, controls)
+    const subtree = input.rootRef !== undefined
+    const full = input.disableDiffing || subtree
+    // A batch-failure refresh and a subtree read must not start a new
+    // readiness loop. Only normal full-window observations opt in.
+    if (!first?.windowId || subtree || first.truncated || (!input.onBind && input.operation !== 'get_state'))
+      return this.publish(binding, first, controls, full, subtree)
+    const reason = webState(first)
+    if (!reason || reason === 'ready' || reason === 'web_partial') return this.publish(binding, first, controls, full)
+
+    const start = performance.now()
+    const windowId = first.windowId, client = binding.client
+    try {
+      const result = await sampleWebReadiness(first, reason, async (resampleMs, signal) => {
+        controls.assertCurrent()
+        this.assertObservationOwner(binding, client)
+        if (binding.windowId !== windowId) throw new ComputerError('WINDOW_CHANGED', 'Window changed during AX readiness.')
+        // No selectWindow, re-open, input or fallback to another window.
+        // A failed native read consumes the old refs as usual.
+        const next = await this.nativeObservation(binding, 'window', windowId, { resampleMs }, { ...controls, signal })
+        if (!first.bounds || !next.bounds || !sameBounds(first.bounds, next.bounds))
+          throw new ComputerError('WINDOW_CHANGED', 'Window moved or resized during AX readiness.')
+        return next
+      }, controls.remainingMs, controls.signal)
+      controls.assertCurrent()
+      this.assertObservationOwner(binding, client)
+      return this.publish(binding, result.data, controls, full, false, result.readiness)
+    } finally { this.trace?.stage('web_readiness', performance.now() - start) }
   }
   private async sample(binding: Binding, windowId: string | undefined, controls: ExecutionControls, scope?: ComputerObservationScope): Promise<ObservationSample> {
     const observation = await this.readObservation(binding, { windowId, scope }, controls)
@@ -1246,11 +1279,8 @@ export class DesktopComputerHost implements ComputerHost {
     if ((scope === 'window' && previousWindow !== selected) || binding.previousScope !== scope) binding.previous = undefined
     if (scope === 'window' && !selected) return undefined
     if (scope === 'window' && rootIndex !== undefined && selected !== previousWindow) throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different window.')
-    const data = observationSchema.parse(await this.native(binding.client, 'observe', { scope, ...(selected ? { windowId: selected } : {}), ...(rootIndex === undefined ? {} : { rootIndex, revision: old!.revision }) }, controls))
-    this.checkPID(binding, data.processId)
-    if (data.scope !== scope || data.windowId !== selected) throw new ComputerError('WINDOW_CHANGED', 'Observed window changed.')
-    this.checkRevision(binding, data.revision)
-    this.updateWindows(binding, data.windows)
+    const data = await this.nativeObservation(binding, scope, selected,
+      rootIndex === undefined ? {} : { rootIndex, revision: old!.revision }, controls)
     // Application AX also returns a live window list. Retire the selection
     // through the same path as a window switch, without dismissing PiP for
     // the session or treating a hidden surface/failed capture as closure.
@@ -1260,19 +1290,50 @@ export class DesktopComputerHost implements ComputerHost {
     if (rootIndex !== undefined && (old!.webRoot || isWebSubtree(old!.nodes, rootIndex))) return { ...data, webRoot: true }
     return data
   }
-  private publish(binding: Binding, data: ScopedObservation | undefined, controls: ExecutionControls, full = false, subtree = false): Record<string, unknown> {
+  private assertObservationOwner(binding: Binding, client: ComputerClient): void {
+    // A reply can resolve just before another frame in the same chunk
+    // poisons the channel and drops its binding, before await resumes.
+    if (this.bindings.get(binding.id) !== binding || binding.client !== client || client.isBroken ||
+        !binding.approved || binding.pausedReason || this.unavailable.size)
+      throw new ComputerError('DRIVER_LOST', 'AX observation lost its binding. Bind again.')
+  }
+  private async nativeObservation(binding: Binding, scope: ComputerObservationScope, selected: string | undefined,
+    options: { rootIndex?: number; revision?: number; resampleMs?: number }, controls: ExecutionControls): Promise<ComputerObservation> {
+    const client = binding.client
+    const data = observationSchema.parse(await this.native(client, 'observe',
+      { scope, ...(selected ? { windowId: selected } : {}), ...options }, controls))
     controls.assertCurrent()
+    this.assertObservationOwner(binding, client)
+    this.checkPID(binding, data.processId)
+    if (data.scope !== scope || data.windowId !== selected) throw new ComputerError('WINDOW_CHANGED', 'Observed window changed.')
+    this.checkRevision(binding, data.revision)
+    this.updateWindows(binding, data.windows)
+    return data
+  }
+  private publishPoll(binding: Binding, { sample, wait }: Awaited<ReturnType<typeof pollObservation>>, controls: ExecutionControls) {
+    const readiness: WebReadiness | undefined = sample.pendingWeb
+      ? { status: wait.status === 'timed_out' ? 'timed_out' : 'pending', reason: sample.pendingWeb, resamples: 0 }
+      : undefined
+    return { ...this.publish(binding, sample.observation, controls, false, false, readiness), wait }
+  }
+  private publish(binding: Binding, data: ScopedObservation | undefined, controls: ExecutionControls, full = false, subtree = false, readiness?: WebReadiness): Record<string, unknown> {
+    controls.assertCurrent()
+    this.assertObservationOwner(binding, binding.client)
     if (!data) return { ...this.describe(binding), complete: false, text: 'Choose a windowId from windows and call get_state. Use application scope only for app menus or popups.' }
     const id = `s${randomUUID()}`
-    const rendered = renderObservation(id, data.revision, data.nodes, full ? undefined : binding.previous, data.webRoot, data.truncated)
-    const complete = !data.truncated && !rendered.truncated && !rendered.fieldTruncated
+    const web = webState(data)
+    if (!readiness && web && web !== 'ready') readiness = { status: 'pending', reason: web, resamples: 0 }
+    const pending = !!readiness && readiness.status !== 'ready'
+    const rendered = renderObservation(id, data.revision, data.nodes, full ? undefined : binding.previous, data.webRoot, data.truncated, pending)
+    const truncated = data.truncated || rendered.truncated || rendered.fieldTruncated
+    const complete = !pending && !truncated
     binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot,
       canSeedDiff: complete && !subtree, textIndices: rendered.textIndices }
     binding.previousScope = data.scope
     // Rendering is not delivery. Only the final accepted result can commit.
     binding.previous = undefined
     return { ...this.describe(binding), snapshotId: id, scope: data.scope, sampledAt: data.sampledAt, windowId: data.windowId, revision: data.revision, baseRevision: rendered.baseRevision, mode: rendered.mode, ...(data.scope === 'window' ? { boundsInPoints: data.bounds, coordinateSpace: 'window-local-points' } : {}),
-      complete, truncated: !complete,
+      complete, truncated, ...(readiness ? { readiness } : {}),
       truncationReasons: [...(data.truncated ? ['native'] : []), ...(rendered.truncated ? ['output_budget'] : []), ...(rendered.fieldTruncated ? ['field_text'] : [])],
       text: rendered.text }
   }

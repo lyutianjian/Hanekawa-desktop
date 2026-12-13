@@ -206,7 +206,7 @@ extension NodeAttributes {
         var hints: [String: Any] = [:]
         if let raw = observationTarget, let hint = destinationHint(raw) { hints["url"] = hint }
         if flag(kAXSelectedAttribute) == true { hints["selected"] = true }
-        if flag(kAXElementBusyAttribute) == true || flag("AXBusy") == true { hints["busy"] = true }
+        if webLoading || flag(kAXElementBusyAttribute) == true || flag("AXBusy") == true { hints["busy"] = true }
         if controlRoles.contains(role) || ["AXGroup", "AXRow", "AXCell", "AXOutline", "AXTreeItem"].contains(role),
            let expanded = flag(kAXExpandedAttribute) ?? (role == "AXRow" ? flag(kAXDisclosingAttribute) : nil) {
             hints["expanded"] = expanded

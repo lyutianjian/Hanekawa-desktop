@@ -25,6 +25,7 @@ const launchTimeMs = 1700000000000.125
 const node = { index: 0, identity: 'n1', depth: 0, role: 'AXButton', label: '增加 😀', value: '0', actions: ['AXPress'], settable: false, writableAttributes: [], enabled: true, bounds }
 interface ComputerState {
   appId: string; snapshotId: string; revision: number; baseRevision: number | null; mode: 'full' | 'diff'
+  readiness?: { status: string; reason: string; resamples: number }; truncated?: boolean
   text: string; truncationReasons: string[]; action?: unknown; complete: boolean; windowId?: string; wait?: { status: string; elapsedMs: number }
 }
 
@@ -44,7 +45,7 @@ const q=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({pid:process.pid,.
 const send=result=>process.stdout.write(JSON.stringify({id:q.id,result})+'\\n');
 const fail=(code,delivery='not_delivered')=>process.stdout.write(JSON.stringify({id:q.id,error:{code,message:code,delivery}})+'\\n');
 ${options.hooks ?? ''}
-if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/16',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
+if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/17',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
 else if(q.method==='resume_binding'){
   let windowId=q.windowId;
   if(!pinned){
@@ -52,7 +53,7 @@ else if(q.method==='resume_binding'){
     liveWindows=windows.map((window,i)=>({...window,id:'w'+(q.lastWindowId+i+1)}));
     windowId=liveWindows[q.windowNumber-9]?.id;
   }
-  send({protocol:'hanekawa-computer/16',bundleId,processId:processId(),launchTimeMs,windowId:liveWindows.find(w=>w.id===windowId)?.id,windows:liveWindows});
+  send({protocol:'hanekawa-computer/17',bundleId,processId:processId(),launchTimeMs,windowId:liveWindows.find(w=>w.id===windowId)?.id,windows:liveWindows});
 }
 else if(q.method==='list_windows')send(liveWindows);
 else if(q.method==='reopen_windows')send({windows:liveWindows,delivery:'delivered_unverified'});
@@ -61,7 +62,7 @@ else if(q.method==='end_turn'||q.method==='preview_activity')send({ok:true});
 else if(q.method==='set_preview')send({open:q.enabled});
 else if(q.method==='observe'){send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId:processId(),windowId:q.windowId,windows:liveWindows,bounds:q.scope==='application'?undefined:bounds,nodes:[{...${JSON.stringify(node)},value:String(value)}],truncated:false});}
 else if(q.method==='screenshot')send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds,windowNumber:9,width:8,height:6,png});
-else if(q.method==='status')send({protocol:'hanekawa-computer/16',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
+else if(q.method==='status')send({protocol:'hanekawa-computer/17',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
 else if(q.method==='list_apps')send([{bundleId:'example.app',name:'Example',processId:123,isRunning:true}]);
 else {
   value++;
@@ -73,7 +74,7 @@ else {
   const host = new DesktopComputerHost({ executable, platform: 'darwin', laneForSession: options.laneForSession, isTurnRunning: options.isTurnRunning, focusLane: options.focusLane })
   t.after(async () => { await host.dispose(); await rm(root, { recursive: true, force: true }) })
   const run = async (input: ComputerOperation, sessionId = 'chat-1', extra: { turnId?: string; signal?: AbortSignal; timeoutMs?: number; approveApp?: (target: { name: string; bundleId: string; processId?: number }) => Promise<boolean> } = {}) => host.run({ sessionId, input, timeoutMs: 5000, ...extra })
-  const events = async (): Promise<Array<{ id: number; pid: number; method: string; index?: number; revision?: number; windowId?: string; windowNumber?: number; processId?: number; launchTimeMs?: number; bundleId?: string; enabled?: boolean; foreground?: boolean; activate?: boolean; backgroundOnly?: boolean; startWithinMs?: number; x?: number; y?: number }>> => (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  const events = async (): Promise<Array<{ id: number; pid: number; method: string; index?: number; revision?: number; windowId?: string; windowNumber?: number; processId?: number; launchTimeMs?: number; bundleId?: string; enabled?: boolean; foreground?: boolean; activate?: boolean; backgroundOnly?: boolean; startWithinMs?: number; resampleMs?: number; x?: number; y?: number }>> => (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
   const bind = async (app = 'example.app', sessionId = 'chat-1') => (await run({ operation: 'bind', app }, sessionId)).envelope.data as ComputerState
   return { root, executable, host, run, events, bind }
 }
@@ -153,7 +154,7 @@ nativeTest('unlock discards a terminated or replaced process and forgets its app
   for (const [name, fault] of Object.entries(faults)) await t.test(name, async t => {
     const f = await fixture(t, { hooks: `
 if(q.method==='resume_binding'){
-  const identity={protocol:'hanekawa-computer/16',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'};
+  const identity={protocol:'hanekawa-computer/17',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'};
   ${fault};return;
 }` })
     const { monitor } = desktop(t, f.host)
@@ -174,7 +175,7 @@ if(q.method==='resume_binding'){
 
 nativeTest('unlock rejects a replacement helper on the old protocol before resuming observation', async t => {
   const f = await fixture(t, { hooks: `if(q.method==='resume_binding'){
-    send({protocol:'hanekawa-computer/15',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'});return;
+    send({protocol:'hanekawa-computer/16',processId:processId(),bundleId,launchTimeMs,windows,windowId:'w1'});return;
   }` })
   const { monitor } = desktop(t, f.host)
   const first = await f.bind()
@@ -189,7 +190,7 @@ nativeTest('a disappearing selected window leaves the original app connected for
   const f = await fixture(t, { hooks: `
 if(q.method==='resume_binding'){
   liveWindows=[{...windows[0],id:'w2',title:'New window'}];
-  send({protocol:'hanekawa-computer/16',processId:processId(),bundleId,launchTimeMs,windows:liveWindows});return;
+  send({protocol:'hanekawa-computer/17',processId:processId(),bundleId,launchTimeMs,windows:liveWindows});return;
 }` })
   const { monitor } = desktop(t, f.host)
   const first = await f.bind()
@@ -1074,7 +1075,7 @@ nativeTest('web and native semantics survive bind, diff and raw AX targeting wit
 })
 
 nativeTest('old and future protocols, duplicate identities and non-advancing revisions are rejected', async t => {
-  for (const version of ['15', '17']) {
+  for (const version of ['16', '18']) {
     const skew = await fixture(t, { hooks: `if(q.method==='status'){send({protocol:'hanekawa-computer/${version}',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}` })
     await assert.rejects(skew.run({ operation: 'status' }), /Incompatible Computer helper.*npm run build:desktop/)
   }
@@ -1253,7 +1254,7 @@ nativeTest('status reports ready from accessibility state alongside OS permissio
   assert.equal(ready.accessibility, true)
   assert.equal(ready.screenRecording, true)
 
-  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/16',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
+  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/17',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
   const unready = (await unreadyHost.run({ operation: 'status' })).envelope.data as Record<string, unknown>
   assert.equal(unready.ready, false)
   assert.equal(unready.accessibility, false)
@@ -1386,10 +1387,10 @@ nativeTest('approval rechecks live session, process start time and launch path b
     const f = await fixture(t, { hooks: `
 if(q.method==='resolve_launch'){
   const appPath=fs.existsSync(log+'.changed')?'/New.app':'/Old.app';
-  send({protocol:'hanekawa-computer/16',bundleId:'example.app',name:'Example',appPath});return;
+  send({protocol:'hanekawa-computer/17',bundleId:'example.app',name:'Example',appPath});return;
 }
 if(q.method==='bind' && fs.existsSync(log+'.changed')){
-  send({protocol:'hanekawa-computer/16',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
+  send({protocol:'hanekawa-computer/17',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
 }` })
     const prompted = deferred<void>(), approval = deferred<boolean>()
     const input = { operation: launch ? 'launch' : 'bind', app: 'example.app' } as const
@@ -1839,11 +1840,11 @@ nativeTest('real activation during a reply stops the turn without poisoning the 
 })
 
 nativeTest('launch and reopen receipts survive a later failure without replay', async t => {
-  const launch = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/16',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const launch = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/17',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
   const failedList = "if(q.method==='list_windows'){fail('NATIVE_ERROR');return;}"
   const cases = [
     { name: 'confirmed launch', operation: 'launch', hooks: launch +
-      "if(q.method==='launch'){send({protocol:'hanekawa-computer/16',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
+      "if(q.method==='launch'){send({protocol:'hanekawa-computer/17',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
       effects: ['launch'], delivery: 'delivered_unverified' },
     { name: 'confirmed reopen', operation: 'bind', hooks:
       "if(q.method==='list_windows'){send([]);return;}if(q.method==='set_target_window'){fail('NATIVE_ERROR');return;}",
@@ -1881,7 +1882,7 @@ nativeTest('launch and reopen receipts survive a later failure without replay', 
 })
 
 nativeTest('Electron launch distinguishes relay refusal from loss of the PID receipt', async t => {
-  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/16',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/17',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
   for (const [name, action, delivery] of [
     ['explicit refusal', 'process.exit(2)', 'not_delivered'],
     ['unexpected exit', 'process.exit(1)', 'unknown'],
@@ -1899,7 +1900,7 @@ nativeTest('Electron launch distinguishes relay refusal from loss of the PID rec
 })
 
 nativeTest('Electron launch is acknowledged by the relay PID, before its readiness check', async t => {
-  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/16',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
+  const hooks = "if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/17',appPath:'/Applications/Example.app',bundleId,name:'Example'});return;}"
   const input = { operation: 'launch' as const, app: 'Example', backgroundDrag: true }
   // Both helper and relay are the fixture executable. Simulate a launched
   // process whose connection closes during the first readiness probe.
@@ -1916,8 +1917,8 @@ if(process.argv[2]==='--electron-drag-relay'){
 
 nativeTest('launch resolves one target and waits for consent before starting the app', async t => {
   const f = await fixture(t, { hooks: `
-if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/16',appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/16',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/17',appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/17',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'launch' as const, app: 'Example' }
   await assert.rejects(f.run(input, 'chat', { approveApp: async () => false }), { code: 'APP_ACCESS_DENIED' })
   const approved = await f.run(input, 'chat', { approveApp: async target => {
@@ -1931,8 +1932,8 @@ if(q.method==='launch'){send({protocol:'hanekawa-computer/16',bundleId:q.bundleI
 
 nativeTest('bind launches an installed app in the background only after approval, with an explicit opt-out', async t => {
   const f = await fixture(t, { hooks: `
-if(q.method==='bind'){send({protocol:'hanekawa-computer/16',appPath:'/Applications/Example.app',bundleId:'example.app',name:'示例'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/16',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='bind'){send({protocol:'hanekawa-computer/17',appPath:'/Applications/Example.app',bundleId:'example.app',name:'示例'});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/17',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'bind' as const, app: '示例' }
   const approveApp = async () => { assert.fail('opt-out must not prompt to launch') }
   await assert.rejects(f.run({ ...input, launchIfNeeded: false }, 'chat', { approveApp }), { code: 'APP_NOT_RUNNING' })
@@ -2084,10 +2085,10 @@ nativeTest('activation while app consent is open revokes the request, not the or
     const f = await fixture(t, { hooks: announceTakeover + `
 if(q.method==='bind' && q.app==='other'){
   bundleId='other';liveWindows=[];
-  send(${running ? "{protocol:'hanekawa-computer/16',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{protocol:'hanekawa-computer/16',bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
+  send(${running ? "{protocol:'hanekawa-computer/17',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{protocol:'hanekawa-computer/17',bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
   return;
 }
-if(q.method==='launch'){send({protocol:'hanekawa-computer/16',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/17',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
 if(q.method==='reopen_windows'){liveWindows=windows;send({windows,delivery:'delivered_unverified'});return;}` })
     const original = data(await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { turnId: 'one' }))
     const prompted = deferred<void>()
@@ -2114,12 +2115,12 @@ if(q.method==='reopen_windows'){liveWindows=windows;send({windows,delivery:'deli
 
 nativeTest('takeover after launch dispatch retains the receipt and never repeats the command', async t => {
   for (const [name, reply, delivery] of [
-    ['acknowledged', "send({protocol:'hanekawa-computer/16',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows})", 'delivered_unverified'],
+    ['acknowledged', "send({protocol:'hanekawa-computer/17',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows})", 'delivered_unverified'],
     ['post-open failure', "fail('PROCESS_CHANGED','delivered_unverified')", 'delivered_unverified'],
     ['lost reply', 'process.exit(1)', 'unknown'],
   ] as const) await t.test(name, async t => {
     const f = await fixture(t, { hooks: announceTakeover + `
-if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/16',appPath:'/Applications/Other.app',bundleId:'other',name:'Other'});return;}
+if(q.method==='resolve_launch'){send({protocol:'hanekawa-computer/17',appPath:'/Applications/Other.app',bundleId:'other',name:'Other'});return;}
 if(q.method==='launch'){
   bundleId='other';
   while(!fs.existsSync(log+'.finish'))await new Promise(r=>setTimeout(r,5));
@@ -2440,7 +2441,7 @@ nativeTest('attachment failures budget the error, 8 capture receipts, escaped AX
 })
 
 nativeTest('stopped apps reject old, future and missing helper protocol before consent or any launch', async t => {
-  for (const protocol of ['hanekawa-computer/15', 'hanekawa-computer/17', undefined]) {
+  for (const protocol of ['hanekawa-computer/16', 'hanekawa-computer/18', undefined]) {
     const resolved = { protocol, appPath: '/Applications/Example.app', name: 'Example', bundleId: 'example.app' }
     const f = await fixture(t, { hooks: "if(q.method==='resolve_launch'||q.method==='bind'){send(" + JSON.stringify(resolved) + ");return;}" })
     for (const operation of ['bind', 'launch'] as const) {
@@ -2565,5 +2566,226 @@ nativeTest('malformed or mismatched helper text pages cannot become model output
     const state = await f.bind()
     await assert.rejects(f.run({ ...textInput(state), length: 4 }), { code: 'DRIVER_LOST' })
     await assert.rejects(f.run(textInput(state)), { code: 'SESSION_CLOSED' })
+  }
+})
+
+// Synthetic AX snapshots on the real stdio host. A live Electron process
+// may auto-enable AX, so model that warm path separately from a successful
+// explicit AXManualAccessibility request. These are not live GUI timings.
+function webHook(stages: string[], change = '') {
+  return `if(q.method==='observe'){
+    const stage=${JSON.stringify(stages)}[revision]??'ready';
+    const root={...${JSON.stringify(node)},role:'AXWindow',actions:[],label:'',value:''};
+    const web={...root,role:'AXWebArea',identity:'n2',index:1,depth:1};
+    const webShell=['ax_wake','web_shell'].includes(stage)?stage:undefined;
+    const nodes=[root];
+    if(!webShell && stage!=='missing') {
+      if(stage==='native')nodes.push({...web,role:'AXProgressIndicator',value:'0.1',hints:{busy:true}});
+      else {
+        if(stage==='busy')web.hints={busy:true};
+        nodes.push(web);
+        if(stage==='ready')nodes.push({...${JSON.stringify(node)},label:'Visible',index:2,identity:'n3',depth:2});
+      }
+    }
+    const result={revision:++revision,sampledAt:Date.now(),scope:q.scope,processId:123,windowId:q.windowId,
+      windows:liveWindows,bounds:q.scope==='application'?undefined:bounds,nodes,truncated:stage==='partial',webShell};
+    ${change}
+    send(result);return;
+  }`
+}
+
+nativeTest('web readiness: warm Electron, empty live web, native progress and ordinary empty shells never wait', async t => {
+  for (const stage of ['ready', 'empty', 'native', 'missing']) {
+    const f = await fixture(t, { hooks: webHook([stage]) })
+    const result = await f.run({ operation: 'bind', app: 'example.app' })
+    assert.equal(result.diagnostics?.observations, 1, stage)
+    assert.equal(result.diagnostics?.stages.web_readiness, undefined)
+    assert.equal(data(result).readiness, undefined)
+    assert.equal(data(result).complete, true)
+  }
+})
+
+nativeTest('web readiness: explicit cold Electron wake and browser shell sample only the approved window, publish once and stop at the first ready tree', async t => {
+  for (const reason of ['ax_wake', 'web_shell']) {
+    const f = await fixture(t, { windows: [{ ...windows[0], current: true }, { ...windows[0], id: 'w2' }],
+      hooks: webHook([reason, 'missing', 'ready'], "liveWindows=windows.map(w=>({...w,current:w.id==='w2'?true:undefined}));") })
+    let prompts = 0
+    const response = await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { approveApp: async () => { prompts++; return true } })
+    const first = data(response)
+    assert.equal(prompts, 1)
+    assert.equal(first.windowId, 'w1')
+    assert.deepEqual(first.readiness, { status: 'ready', reason, resamples: 2 })
+    assert.equal(first.revision, 3)
+    assert.match(first.text, /Visible/)
+    assert.equal(first.complete, true)
+    const events = await f.events()
+    assert.deepEqual(events.map(e => e.method), ['bind', 'bind', 'list_windows', 'set_target_window', 'observe', 'observe', 'observe'])
+    const reads = events.slice(-3)
+    assert.ok(reads.every(e => e.pid === reads[0]!.pid && e.windowId === 'w1'))
+    assert.ok(reads.slice(1).every(e => e.resampleMs! >= 300 && e.resampleMs! <= 1500))
+    assert.ok(reads[1]!.resampleMs! > reads[2]!.resampleMs!)
+    const next = data(await f.run({ operation: 'get_state', appId: first.appId }))
+    assert.equal(next.baseRevision, first.revision)
+  }
+})
+
+nativeTest('web readiness: get_state times out with last evidence, no false deletions, stale references or speculative baseline', async t => {
+  const f = await fixture(t, { hooks: webHook(['ready', 'busy', 'busy', 'busy', 'ready', 'busy', 'ready']) })
+  const first = await f.bind()
+  const read = { operation: 'get_state', appId: first.appId } as const
+  const partial = data(await f.run(read))
+  assert.deepEqual(partial.readiness, { status: 'timed_out', reason: 'web_busy', resamples: 2 })
+  assert.equal(partial.complete, false)
+  assert.equal(partial.truncated, false)
+  assert.equal(partial.revision, 4)
+  assert.equal(partial.mode, 'full')
+  assert.match(partial.text, /Partial AX tree/)
+  assert.match(partial.text, /busy/)
+  assert.doesNotMatch(partial.text, /Visible/)
+  await assert.rejects(f.run({ operation: 'click', appId: first.appId, ref: first.snapshotId + ':e2' }), { code: 'STALE_SNAPSHOT' })
+  const next = data(await f.run(read))
+  assert.equal(next.mode, 'full')
+  const ready = data(await f.run(read))
+  assert.deepEqual(ready.readiness, { status: 'ready', reason: 'web_busy', resamples: 1 })
+  assert.equal(ready.baseRevision, next.revision)
+  await f.run({ operation: 'batch', appId: first.appId, steps: [
+    { operation: 'click', appId: first.appId, ref: ready.snapshotId + ':e2' }, read,
+  ] })
+  assert.deepEqual((await f.events()).filter(e => e.method === 'click').map(e => e.revision), [ready.revision])
+})
+
+nativeTest('web readiness: low remaining budget, subtree, screenshots, wait_for and truncated reads do not nest resampling', async t => {
+  const f = await fixture(t, { hooks: combinedHook("observation.nodes[0].role='AXWebArea';observation.nodes[0].hints={busy:true};") +
+    webHook(['ready', ...Array(10).fill('busy')]) })
+  const { appId } = await f.bind()
+  const read = { operation: 'get_state', appId } as const
+  const low = data(await f.run(read, 'chat-1', { timeoutMs: 700 }))
+  assert.deepEqual(low.readiness, { status: 'timed_out', reason: 'web_busy', resamples: 0 })
+  assert.equal(data(await f.run({ ...read, rootRef: low.snapshotId + ':e0' })).readiness?.status, 'pending')
+  assert.equal(data(await f.run({ ...read, includeScreenshot: true })).readiness?.status, 'pending')
+  const waited = data(await f.run({ operation: 'wait_for', appId, waitMs: 100,
+    condition: { kind: 'element', state: 'absent', labelIncludes: 'Visible' } }))
+  assert.equal(waited.wait?.status, 'timed_out')
+  assert.equal(waited.complete, false)
+  assert.equal(data(await f.run({ ...read, scope: 'application' })).readiness, undefined)
+  assert.ok(!(await f.events()).some(e => e.resampleMs))
+  const g = await fixture(t, { hooks: webHook(['busy', 'partial']) })
+  const partial = await g.bind()
+  assert.equal(partial.readiness?.status, 'pending')
+  assert.equal(partial.truncated, true)
+  assert.equal(partial.complete, false)
+  assert.equal(partial.revision, 2)
+})
+
+nativeTest('web readiness: changed window, process or revision during a follow-up read cannot publish an earlier sample', async t => {
+  for (const [change, code] of [
+    ["result.windows=[{...windows[0],id:'w2'}];result.windowId='w2';", 'WINDOW_CHANGED'],
+    ['result.bounds.x++;', 'WINDOW_CHANGED'],
+    ['result.processId=456;', 'PROCESS_CHANGED'],
+    ['result.revision--;', 'DRIVER_LOST'],
+    ["result.webShell='ax_wake';", 'DRIVER_LOST'],
+  ] as const) {
+    const f = await fixture(t, { hooks: webHook(['ready', 'busy'], 'if(q.resampleMs){' + change + '}') })
+    const { appId, snapshotId } = await f.bind()
+    await assert.rejects(f.run({ operation: 'get_state', appId }), { code })
+    await assert.rejects(f.run({ operation: 'click', appId, ref: snapshotId + ':e2' }),
+      { code: code === 'WINDOW_CHANGED' ? 'STALE_SNAPSHOT' : 'SESSION_CLOSED' })
+    assert.ok(!(await f.events()).some(e => e.method === 'click'))
+  }
+})
+
+nativeTest('web readiness: closing a lane while resampling cancels IPC, removes consent and cannot retry late', async t => {
+  const f = await fixture(t, { hooks: webHook(['ready', 'busy'], 'if(q.resampleMs)return;') })
+  const { appId } = data(await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { approveApp: async () => true }))
+  assert.ok(f.host.hasApprovedBinding('chat-1', appId))
+  const pending = assert.rejects(f.run({ operation: 'get_state', appId }), { code: 'SESSION_CLOSED' })
+  const deadline = Date.now() + 3000
+  while (!(await f.events()).some(e => e.resampleMs)) {
+    assert.ok(Date.now() < deadline)
+    await sleep(5)
+  }
+  f.host.closeLane('chat-1')
+  await pending
+  assert.ok(!f.host.hasApprovedBinding('chat-1', appId))
+  await assert.rejects(f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { approveApp: async () => false }),
+    { code: 'APP_ACCESS_DENIED' })
+  assert.equal((await f.events()).filter(e => e.resampleMs).length, 1)
+})
+
+nativeTest('web readiness: a hung resample has a local IPC watchdog and never republishes the obsolete snapshot', async t => {
+  const f = await fixture(t, { hooks: webHook(['ready', 'busy'], 'if(q.resampleMs)return;') })
+  const { appId } = await f.bind()
+  await assert.rejects(f.run({ operation: 'get_state', appId }), { code: 'ETIMEDOUT', message: /readiness IPC/ })
+  assert.deepEqual(f.host.listActiveBindings(), [])
+  assert.equal((await f.events()).filter(e => e.resampleMs).length, 1)
+})
+
+nativeTest('web readiness: wait_for does not mistake a missing WebArea between documents for a deletion', async t => {
+  const f = await fixture(t, { hooks: webHook(['ready', 'busy', 'missing', 'ready']) })
+  const { appId, revision } = await f.bind()
+  const state = data(await f.run({ operation: 'wait_for', appId, waitMs: 600,
+    condition: { kind: 'element', state: 'absent', labelIncludes: 'Visible' } }))
+  assert.equal(state.wait?.status, 'timed_out')
+  assert.ok(state.revision >= 4)
+  assert.equal(state.baseRevision, revision)
+  assert.doesNotMatch(state.text, /- .*Visible/)
+  assert.ok(!(await f.events()).some(e => e.resampleMs))
+})
+
+nativeTest('web readiness: a document gap at timeout is partial, cannot seed a diff, and ends with that wait', async t => {
+  const f = await fixture(t, { hooks: webHook(['ready', 'web_shell', ...Array(12).fill('missing')]) })
+  const { appId } = await f.bind()
+  const state = data(await f.run({ operation: 'wait_for', appId, waitMs: 400,
+    condition: { kind: 'element', state: 'absent', labelIncludes: 'Visible' } }))
+  assert.equal(state.wait?.status, 'timed_out')
+  assert.ok(state.revision >= 3)
+  assert.deepEqual(state.readiness, { reason: 'web_shell', status: 'timed_out', resamples: 0 })
+  assert.equal(state.complete, false)
+  assert.equal(state.mode, 'full')
+  assert.doesNotMatch(state.text, /- .*Visible/)
+  const next = data(await f.run({ operation: 'get_state', appId }))
+  assert.equal(next.mode, 'full')
+  assert.equal(next.readiness, undefined)
+  assert.ok(!(await f.events()).some(e => e.resampleMs))
+})
+
+nativeTest('web readiness: action settling skips a long inter-document gap without replaying input', async t => {
+  const f = await fixture(t, { hooks: webHook(['ready', 'busy', ...Array(5).fill('missing'), 'ready']) })
+  const { appId, snapshotId } = await f.bind()
+  const state = data(await f.run({ operation: 'click', appId, ref: snapshotId + ':e2' }))
+  assert.equal(state.wait?.status, 'settled')
+  assert.ok(state.revision >= 8)
+  assert.equal(state.complete, true)
+  const events = await f.events()
+  assert.equal(events.filter(e => e.method === 'click').length, 1)
+  assert.ok(!events.some(e => e.resampleMs))
+})
+
+nativeTest('web readiness: a busy child frame does not delay bind, yet timeouts and matches stay partial', async t => {
+  const f = await fixture(t, { hooks: webHook([], "nodes.push({...web,identity:'n4',index:3,depth:2,hints:{busy:true}});") })
+  const first = await f.bind()
+  assert.equal(first.revision, 1)
+  assert.equal(first.complete, false)
+  assert.deepEqual(first.readiness, { reason: 'web_partial', status: 'pending', resamples: 0 })
+  assert.match(first.text, /Visible/)
+  for (const state of ['absent', 'present'] as const) {
+    const result = data(await f.run({ operation: 'wait_for', appId: first.appId, waitMs: 250,
+      condition: { kind: 'element', state, labelIncludes: state === 'absent' ? 'missing' : 'Visible' } }))
+    assert.equal(result.wait?.status, state === 'absent' ? 'timed_out' : 'matched')
+    assert.equal(result.complete, false)
+    assert.equal(result.readiness?.reason, 'web_partial')
+  }
+  assert.ok(!(await f.events()).some(e => e.resampleMs))
+})
+
+nativeTest('web readiness: a valid final reply followed by a malformed frame cannot publish a dead binding', async t => {
+  for (const stage of ['first', 'resample']) {
+    const f = await fixture(t, { hooks: webHook(stage === 'first' ? ['ready'] : ['busy', 'ready'], `
+      if(${stage === 'first' ? 'true' : 'q.resampleMs'}) {
+        process.stdout.write(JSON.stringify({id:q.id,result})+'\\n{invalid\\n');return;
+      }`) })
+    await assert.rejects(f.bind(), { code: 'DRIVER_LOST' })
+    assert.deepEqual(f.host.listActiveBindings(), [])
+    assert.equal((await f.events()).filter(e => e.method === 'observe').length, stage === 'first' ? 1 : 2)
   }
 })

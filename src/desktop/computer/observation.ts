@@ -307,16 +307,16 @@ function legend(rows: Row[]) {
 }
 
 export function renderObservation(snapshotId: string, revision: number, nodes: ComputerNode[], previous?: ObservationBaseline,
-  webRoot = false, nativeTruncated = false) {
-  const rows = project(nodes, webRoot, nativeTruncated)
+  webRoot = false, nativeTruncated = false, webPending = false) {
+  const rows = project(nodes, webRoot, nativeTruncated || webPending)
   const header = `snapshotId=${snapshotId}; revision=${revision}; ref=<snapshotId>:e<index>; `
   const fieldTruncated = nodes.some(node => node.clipped)
-  if (previous && !nativeTruncated && !fieldTruncated) {
+  if (previous && !nativeTruncated && !webPending && !fieldTruncated) {
     const { shown, lines } = changes(rows, previous)
     const text = [header + legend(shown) + `Diff: baseRevision=${previous.revision}. Use the new prefix for surviving indices.`, ...lines].join('\n')
     if (text.length <= budget) return { text, truncated: false, fieldTruncated, mode: 'diff' as const, baseRevision: previous.revision }
   }
-  const fullTitle = (shown: Row[]) => header + legend(shown) + (fieldTruncated ? 'AX tree with clipped text.' : 'Full AX tree.')
+  const fullTitle = (shown: Row[]) => header + legend(shown) + (webPending ? 'Partial AX tree.' : fieldTruncated ? 'AX tree with clipped text.' : 'Full AX tree.')
   const title = fullTitle(rows)
   const truncated = rows.reduce((sum, row) => sum + row.line.length + 1, title.length) > budget
   const { text, shown } = truncated ? limited(rows, fullTitle) : { text: [title, ...rows.map(row => row.line)].join('\n'), shown: rows }

@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/16"
+let protocolVersion = "hanekawa-computer/17"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -121,7 +121,7 @@ func requireAX() throws {
     var readableText: [Int: (fields: Set<String>, ancestors: [String])] = [:]
     var staticFingerprints: [[String]] = []
     var panelSheets: [AXUIElement?] = []
-    var manualAXRequested = false
+    var webWake = WebAccessibilityWake()
     var directKeyboardEligible = false
     var fingerprints: [[String]] = []
     var elementWindows: [AXUIElement?] = []
@@ -1049,6 +1049,7 @@ struct Main {
         precondition(boundedText("e\u{301}x", limit: 1).isEmpty)
         let observationSamples = testObservationSemantics()
         testElementIdentities()
+        testWebAccessibility()
         AppResolver.selfTest()
         testProcessIdentity()
         testApplicationBinding()

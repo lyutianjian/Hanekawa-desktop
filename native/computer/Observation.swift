@@ -63,6 +63,7 @@ private let coreNames = roleNames + [kAXIdentifierAttribute, "AXDOMIdentifier",
     kAXSelectedAttribute, kAXExpandedAttribute, kAXDisclosingAttribute, "AXChecked", kAXElementBusyAttribute, "AXBusy"]
 private let attributeIndex = Dictionary(uniqueKeysWithValues: coreNames.enumerated().map { ($1, $0) })
 private let coreAttributes = coreNames as CFArray
+private let webAttributes = (coreNames + ["AXLoaded"]) as CFArray
 
 struct NodeAttributes {
     private let values: [CFTypeRef]
@@ -81,9 +82,15 @@ struct NodeAttributes {
         } else {
             // Recheck role/subrole in the same sample as the content in case
             // the provider replaced this element during the preflight.
-            let sample = try read(coreAttributes)
+            let sample = try read((pair[0] as? String) == "AXWebArea" ? webAttributes : coreAttributes)
             values = rolePrivacy(sample) != .ordinary ? Array(sample.prefix(2)) + Array(repeating: NSNull(), count: coreNames.count - 2) : sample
         }
+    }
+    // Only WebAreas request this attribute. Unknown/unsupported is NOT false.
+    var webLoading: Bool {
+        guard !secure, values.count > coreNames.count, text(kAXRoleAttribute) == "AXWebArea",
+              let loaded = values.last as? NSNumber else { return false }
+        return loaded.doubleValue == 0
     }
     // Ancestry checks need privacy metadata, never ancestor values,
     // titles or children. Check roles first, then again in the same sample.
@@ -172,7 +179,7 @@ struct NodeAttributes {
         // AXValue can be CFBoolean, which intentionally has no text() output
         // but contributes to the checked state of native switches.
         let states = [kAXValueAttribute, kAXSelectedAttribute, kAXExpandedAttribute, kAXDisclosingAttribute, "AXChecked", kAXElementBusyAttribute, "AXBusy"]
-        return staticFingerprint + [text(kAXValueAttribute)] + states.map { (self[$0] as? NSNumber)?.stringValue ?? "" }
+        return staticFingerprint + [text(kAXValueAttribute), webLoading ? "loading" : ""] + states.map { (self[$0] as? NSNumber)?.stringValue ?? "" }
     }
     var bounds: CGRect? {
         var point = CGPoint.zero, size = CGSize.zero
@@ -199,47 +206,111 @@ func isAttached(_ element: AXUIElement, to ancestor: AXUIElement) -> Bool {
     return false
 }
 
-private func probeWindow(_ window: AXUIElement, pid: pid_t, limit: Int, depthLimit: Int) -> (web: Bool, count: Int) {
-    var stack = [(window, 0)], count = 0, web = false
-    var visited = 0
-    while visited < limit, let (element, depth) = stack.popLast() {
-        visited += 1
-        var owner: pid_t = 0
-        guard AXUIElementGetPid(element, &owner) == .success, owner == pid, !secure(element) else { continue }
-        count += 1
-        if stringAttribute(element, kAXRoleAttribute) == "AXWebArea" { web = true }
-        if depth < depthLimit, let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
-            stack += children.prefix(limit).map { ($0, depth + 1) }
-        }
+// Request Chromium accessibility once per approved helper, never because
+// a WebArea happens to have few (or no) children. Other windows cannot
+// inherit a pending wake; seeing real web content retires the hint.
+struct WebAccessibilityWake {
+    private(set) var attempted = false
+    private var pendingWindow: (id: String, until: TimeInterval)?
+    private var warm = false
+
+    mutating func markWarm() {
+        warm = true
+        pendingWindow = nil
     }
-    return (web, count)
+
+    mutating func pending(window: String, smallShell: Bool, now: TimeInterval,
+                          supported: () -> Bool, request: () -> Bool) -> Bool {
+        guard !warm, smallShell else { return false }
+        if !attempted && supported() {
+            attempted = true
+            if request() { pendingWindow = (window, now + 1.5) }
+        }
+        return pendingWindow.map { $0.id == window && now < $0.until } ?? false
+    }
 }
 
-func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
+private func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
     var names: CFArray?
     return AXUIElementCopyAttributeNames(app, &names) == .success &&
-        (names as? [String])?.contains("AXManualAccessibility") == true
+        (names as? [String])?.contains("AXManualAccessibility") == true &&
+        (attribute(app, "AXManualAccessibility") as? Bool) != true
+}
+
+// A native progress bar alone says nothing about web content. Never send
+// the document address, window title or bundle-based guesses as evidence.
+private struct WebEvidence {
+    private(set) var hasWebArea = false
+    private var hasWebView = false
+    private var loading = false
+
+    mutating func include(_ node: NodeAttributes, role: String, busy: Bool) {
+        if role == "AXWebArea" { hasWebArea = true }
+        if hasWebArea || node.secure { return }
+        if role == "AXWebView" || node.text(kAXSubroleAttribute) == "AXWebView" { hasWebView = true }
+        if role == "AXWindow" && busy { loading = true }
+        guard role == "AXBusyIndicator" || role == "AXProgressIndicator",
+              (node[kAXEnabledAttribute] as? Bool) != false,
+              let value = node[kAXValueAttribute] as? NSNumber else { return }
+        let active = role == "AXBusyIndicator" ? value.doubleValue == 1 : (0..<1).contains(value.doubleValue)
+        if active { loading = true }
+    }
+
+    func shell(document: () -> CFTypeRef?) -> Bool {
+        guard !hasWebArea else { return false }
+        if hasWebView { return true }
+        guard loading, let value = document(),
+              let address = (value as? String) ?? (value as? NSURL)?.absoluteString else { return false }
+        let prefix = String(decoding: address.utf8.prefix(8), as: UTF8.self).lowercased()
+        return prefix.hasPrefix("http://") || prefix == "https://"
+    }
+}
+
+func testWebAccessibility() {
+    var state = WebAccessibilityWake(), requests = 0
+    func sample(_ window: String, supported: Bool = true, web: Bool = false, shell: Bool = true, now: TimeInterval = 0) -> Bool {
+        if web { state.markWarm() }
+        return state.pending(window: window, smallShell: shell, now: now, supported: { supported },
+                      request: { requests += 1; return true })
+    }
+    // Synthetic native, auto-enabled/warm Electron and explicit cold wake.
+    precondition(!sample("native", supported: false) && !sample("w1", web: true))
+    precondition(!sample("w2-dialog") && requests == 0)
+    state = WebAccessibilityWake()
+    precondition(!sample("large", shell: false) && sample("cold") && sample("cold"))
+    precondition(!sample("dialog") && !sample("cold", now: 2) && !sample("cold", web: true) && !sample("cold") && requests == 1)
+    func window(_ value: Double) -> WebEvidence {
+        var evidence = WebEvidence()
+        let progress = NodeAttributes(fixture: [kAXRoleAttribute: "AXProgressIndicator" as CFString, kAXValueAttribute: NSNumber(value: value)])
+        evidence.include(progress, role: "AXProgressIndicator", busy: false)
+        return evidence
+    }
+    precondition(window(0.3).shell { "https://example.org" as CFString })
+    precondition(!window(0.3).shell { "file:///tmp" as CFString })
+    precondition(!window(1).shell { preconditionFailure("Read a document without a loading indicator.") })
+    for flag: CFTypeRef in [NSNumber(value: false), NSNumber(value: true), NSNull(), "false" as CFString] {
+        let web = NodeAttributes(read: { names in
+            (names as! [String]).map { name -> CFTypeRef in
+                if name == kAXRoleAttribute { return "AXWebArea" as CFString }
+                return name == "AXLoaded" ? flag : NSNull()
+            }
+        })
+        let loading = (flag as? NSNumber)?.doubleValue == 0
+        precondition(web.webLoading == loading && ((web.observationContent.hints["busy"] as? Bool) == true) == loading)
+        var evidence = window(0.3)
+        evidence.include(web, role: "AXWebArea", busy: loading)
+        precondition(!evidence.shell { preconditionFailure("A live WebArea is not a shell.") })
+    }
 }
 
 @MainActor extension AppSession {
-    func ensureAccessibilityAwakeIfNeeded(appRoot: AXUIElement, window: AXUIElement, pid: pid_t) async throws {
-        guard !manualAXRequested, supportsChromiumAccessibility(appRoot) else { return }
-        let shell = probeWindow(window, pid: pid, limit: 32, depthLimit: 4)
-        guard !shell.web, shell.count <= 24 else { return }
-        manualAXRequested = true
-        guard AXUIElementSetAttributeValue(appRoot, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success else { return }
-        let end = ProcessInfo.processInfo.systemUptime + 2.5
-        var previous = 0, stable = 0
-        while ProcessInfo.processInfo.systemUptime < end {
-            try await Task.sleep(nanoseconds: 50_000_000)
-            let result = probeWindow(window, pid: pid, limit: 256, depthLimit: 36)
-            stable = result.web && result.count == previous ? stable + 1 : 0
-            if stable >= 2 { return }
-            previous = result.count
-        }
-    }
-
     func observe(_ input: [String: Any]) async throws -> [String: Any] {
+        let resample = integer(input["resampleMs"])
+        if input["resampleMs"] != nil {
+            guard let resample, (1...1500).contains(resample), input["rootIndex"] == nil,
+                  input["scope"] as? String == "window" else { throw failure("INVALID_INPUT", "Invalid AX resample budget.") }
+        }
+        let resampleDeadline = resample.map { ProcessInfo.processInfo.systemUptime + Double($0) / 1000 }
         let priorSheets = panelSheets
         let priorElements = elements; let priorFingerprints = fingerprints
         let priorWindow = observedWindow; let priorScope = observedScope
@@ -260,7 +331,6 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
             let window = try self.window(id)
             guard let frame = rect(window) else { throw failure("WINDOW_CHANGED", "Window bounds unavailable.") }
             selected = window; bounds = frame; root = window
-            try await ensureAccessibilityAwakeIfNeeded(appRoot: appRoot, window: window, pid: pid)
         } else {
             guard id == nil else { throw failure("INVALID_INPUT", "Application scope does not select a window.") }
             _ = try listWindows()
@@ -284,13 +354,13 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
         var succeeded = false
         identities.begin(window: selected ?? appRoot, subtree: rootIndex != nil)
         defer { identities.finish(complete: succeeded && !truncated && rootIndex == nil) }
-        let start = ProcessInfo.processInfo.systemUptime
+        let deadline = resampleDeadline ?? (ProcessInfo.processInfo.systemUptime + 3)
         var seen: [CFHashCode: [AXUIElement]] = [:]
         var foreignOwners: [pid_t: Bool] = [:]
-        var hasWebArea = false
+        var web = WebEvidence()
         var textParents: [AXUIElement: TextAncestors] = [:]
         func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, sheet: AXUIElement?) {
-            guard depth <= 36, elements.count < 1500, ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
+            guard depth <= 36, elements.count < 1500, ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; return }
             let hash = CFHash(element)
             guard !(seen[hash] ?? []).contains(where: { CFEqual($0, element) }) else { return }
             seen[hash, default: []].append(element)
@@ -305,12 +375,11 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
             AXUIElementSetMessagingTimeout(element, 0.25)
             // Unknown privacy suppresses the entire branch, not just a
             // field. A partial sample must never establish absence.
-            guard let attrs = try? NodeAttributes(element, deadline: start + 3), !attrs.privacyUnknown,
-                  ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
+            guard let attrs = try? NodeAttributes(element, deadline: deadline), !attrs.privacyUnknown,
+                  ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; return }
             let rawOwner = attrs[kAXWindowAttribute]
             let owner = CFGetTypeID(rawOwner) == AXUIElementGetTypeID() ? unsafeBitCast(rawOwner, to: AXUIElement.self) : nil
             let role = boundedText(attrs.text(kAXRoleAttribute), limit: 50)
-            if role == "AXWebArea" { hasWebArea = true }
             let attachedSheet = !hosted && role == "AXSheet" && selected != nil ? element : sheet
             if let selected, let owner, attachedSheet == nil, !CFEqual(selected, owner) { return }
             let password = attrs.secure
@@ -318,18 +387,21 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
             // extras), not just the branch we happened to walk. Avoid extra
             // AX traffic for short fields and share parents within this read.
             let ancestors = !hosted && !password && attrs.hasLongText
-                ? try? textAncestors(element, root: selected ?? appRoot, pid: pid, cache: &textParents, deadline: start + 3)
+                ? try? textAncestors(element, root: selected ?? appRoot, pid: pid, cache: &textParents, deadline: deadline)
                 : nil
             let content = attrs.projectContent(ancestors: ancestors)
+            if !hosted && (attachedSheet == nil || role == "AXWebArea") {
+                web.include(attrs, role: role, busy: content.hints["busy"] as? Bool == true)
+            }
             var writable: [String] = []
             if !password && !["AXStaticText", "AXGroup"].contains(role) {
                 for name in [kAXValueAttribute, kAXFocusedAttribute, kAXSelectedTextRangeAttribute] {
-                    guard ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
+                    guard ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; return }
                     var settable: DarwinBoolean = false
                     if AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success, settable.boolValue { writable.append(name) }
                 }
             }
-            guard ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; return }
             let actions = password ? [] : actionNames(element)
             let index = elements.count
             elements.append(element)
@@ -388,7 +460,7 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
                     var visible = (attribute(element, "AXVisibleRows") as? [AXUIElement]) ?? []
                     if visible.isEmpty, let viewport = attrs.bounds {
                         for row in rows {
-                            if visible.count == 60 || ProcessInfo.processInfo.systemUptime - start >= 3 { break }
+                            if visible.count == 60 || ProcessInfo.processInfo.systemUptime >= deadline { break }
                             if let frame = rect(row), viewport.intersects(frame) { visible.append(row) }
                         }
                     }
@@ -400,15 +472,29 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
                 }
             }
             for child in children {
-                if elements.count >= 1500 || ProcessInfo.processInfo.systemUptime - start >= 3 { truncated = true; break }
+                if elements.count >= 1500 || ProcessInfo.processInfo.systemUptime >= deadline { truncated = true; break }
                 walk(child, depth + 1, identity, sheet: attachedSheet)
             }
         }
         walk(root, 0, nil, sheet: rootIndex.flatMap { priorSheets[$0] })
+        var webShell: String?
+        if web.hasWebArea { webWake.markWarm() }
+        if let selected, let id, rootIndex == nil, !truncated, nodes.first?["role"] as? String == "AXWindow",
+           nodes.first?["secure"] == nil {
+            AXUIElementSetMessagingTimeout(appRoot, 0.25)
+            let waking = webWake.pending(window: id, smallShell: nodes.count <= 24,
+                now: ProcessInfo.processInfo.systemUptime,
+                supported: { resample == nil && supportsChromiumAccessibility(appRoot) },
+                request: { AXUIElementSetAttributeValue(appRoot, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success })
+            if waking { webShell = "ax_wake" }
+            else if web.shell(document: { attribute(selected, kAXDocumentAttribute) }) {
+                webShell = "web_shell"
+            }
+        }
         // Tier 1 direct postToPid (without synthetic focus) stays limited to
         // complete non-Web native windows; Web/Electron and complex targets use
         // turn-scoped synthetic focus in ComputerBridge.
-        directKeyboardEligible = selected != nil && rootIndex == nil && !truncated && !hasWebArea && !manualAXRequested
+        directKeyboardEligible = selected != nil && rootIndex == nil && !truncated && !web.hasWebArea && webShell == nil && !webWake.attempted
         let liveWindows = try listWindows()
         if let selected, let initial = bounds, let id {
             guard let live = windows.first(where: { $0.0 == id })?.1, CFEqual(selected, live),
@@ -422,6 +508,7 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
         succeeded = true
         var result: [String: Any] = ["revision": revision, "processId": pid, "scope": scope,
             "sampledAt": Date().timeIntervalSince1970 * 1000, "windows": liveWindows, "nodes": nodes, "truncated": truncated]
+        if let webShell { result["webShell"] = webShell }
         if let id, let bounds { result["windowId"] = id; result["bounds"] = jsonRect(bounds) }
         return result
     }

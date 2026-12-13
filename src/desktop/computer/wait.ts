@@ -1,12 +1,78 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import { ComputerError } from './errors.js'
 import type { ComputerWaitCondition } from '../../runtime/protocol/computerHost.js'
 import type { ComputerObservation, ComputerWindow } from './nativeSchema.js'
 
 export interface ObservationSample {
   observation?: ComputerObservation
   windows: ComputerWindow[]
+  /** Poll-local evidence only; never part of the native wire or another wait. */
+  pendingWeb?: WebReadiness['reason']
 }
 export type WaitStatus = 'settled' | 'matched' | 'timed_out' | 'unsupported'
+
+// Loading is a document-root signal, not the size of the page, an
+// animated descendant or a list of known browser bundle identifiers.
+export function webState(data: ComputerObservation) {
+  if (data.scope !== 'window') return
+  if (data.webShell) return data.webShell
+  let parentDepth: number | undefined, ready = false, busy = false
+  for (const node of data.nodes) {
+    if (parentDepth !== undefined && node.depth <= parentDepth) parentDepth = undefined
+    if (node.role !== 'AXWebArea' || node.secure || node.hostedBy ||
+        (node.windowId && node.windowId !== data.windowId)) continue
+    if (node.hints?.busy) busy = true
+    if (parentDepth !== undefined) continue
+    parentDepth = node.depth
+    if (!node.hints?.busy) ready = true
+  }
+  // A busy iframe must not delay access to its ready parent. It can
+  // still hide matches, so this snapshot cannot establish absence.
+  if (ready) return busy ? 'web_partial' : 'ready'
+  if (busy) return 'web_busy'
+}
+
+export interface WebReadiness {
+  status: 'ready' | 'timed_out' | 'pending'
+  reason: Exclude<ReturnType<typeof webState>, 'ready' | undefined>
+  resamples: number
+}
+
+// One optional budget for sleep AND AX traversal. Leave time for IPC,
+// validation and publishing. If the helper itself hangs, kill that IPC
+// instead of publishing an earlier, now invalid native revision.
+export async function sampleWebReadiness(first: ComputerObservation, reason: WebReadiness['reason'],
+  read: (budgetMs: number, signal: AbortSignal) => Promise<ComputerObservation>, remainingMs: () => number, signal: AbortSignal) {
+  const end = performance.now() + 1500
+  const budget = () => Math.min(Math.floor(end - performance.now()), remainingMs() - 750)
+  const readiness: WebReadiness = { status: 'timed_out', reason, resamples: 0 }
+  let data = first
+  for (const pause of [80, 200]) {
+    signal.throwIfAborted()
+    if (budget() < pause + 300) break
+    await delay(pause, undefined, { signal })
+    signal.throwIfAborted()
+    const resampleMs = budget()
+    if (resampleMs < 300) break
+    const watchdog = new AbortController()
+    const timer = setTimeout(() => watchdog.abort(new ComputerError('ETIMEDOUT',
+      'AX readiness IPC timed out. Bind again; the earlier snapshot has expired.')), resampleMs + 500)
+    try {
+      const active = AbortSignal.any([signal, watchdog.signal])
+      data = await read(resampleMs, active)
+      active.throwIfAborted()
+    } finally { clearTimeout(timer) }
+    readiness.resamples++
+    if (data.truncated) { readiness.status = 'pending'; break }
+    const state = webState(data)
+    if (state === 'ready') { readiness.status = 'ready'; break }
+    // If a WebArea disappears during navigation, do not treat the gap
+    // between documents as evidence that loading completed.
+    if (state) readiness.reason = state
+    if (state === 'web_partial') { readiness.status = 'pending'; break }
+  }
+  return { data, readiness }
+}
 
 export function checkCondition(condition: ComputerWaitCondition, sample: ObservationSample): 'matched' | 'unsupported' | undefined {
   let present: boolean
@@ -33,6 +99,10 @@ export function checkCondition(condition: ComputerWaitCondition, sample: Observa
       return false
     })
     if (condition.state === 'absent' && uncertain) return 'unsupported'
+    // A pending shell cannot prove absence. Let the existing wait own
+    // polling; do not start a second readiness loop inside it.
+    if (condition.state === 'absent' && (sample.pendingWeb || sample.observation.webShell ||
+        sample.observation.nodes.some(node => node.role === 'AXWebArea' && node.hints?.busy))) return
   }
   return present === (condition.state === 'present') ? 'matched' : undefined
 }
@@ -44,9 +114,19 @@ export async function pollObservation(read: () => Promise<ObservationSample>, ch
   let end = start + waitMs
   signal.throwIfAborted()
   if (busyBudgetMs !== undefined) await delay(40, undefined, { signal })
-  let sample = await read()
+  let pending: { processId: number; windowId: string; reason: WebReadiness['reason'] } | undefined
   while (true) {
+    let sample = await read()
     signal.throwIfAborted()
+    // Both explicit waits and post-input settling must survive the gap
+    // between documents. Never carry evidence over a window/owner change.
+    const data = sample.observation
+    if (data?.scope === 'window' && data.windowId) {
+      const state = webState(data)
+      if (state === 'ready' || pending?.windowId !== data.windowId || pending.processId !== data.processId) pending = undefined
+      if (state && state !== 'ready') pending = { processId: data.processId, windowId: data.windowId, reason: state }
+      if (pending) sample = { ...sample, pendingWeb: pending.reason }
+    } else pending = undefined
     if (busyBudgetMs && isBusy(sample)) end = start + busyBudgetMs
     const status = check(sample)
     const elapsedMs = Math.round(performance.now() - start)
@@ -56,12 +136,11 @@ export async function pollObservation(read: () => Promise<ObservationSample>, ch
     await delay(Math.min(busyBudgetMs === undefined ? 100 : 80, remaining), undefined, { signal })
     signal.throwIfAborted()
     if (performance.now() >= end) return { sample, wait: { status: 'timed_out', elapsedMs: Math.round(performance.now() - start) } }
-    sample = await read()
   }
 }
 
 function isBusy(sample: ObservationSample) {
-  return sample.observation?.nodes.some(node => node.hints?.busy || (node.enabled && (
+  return !!sample.pendingWeb || !!sample.observation?.webShell || sample.observation?.nodes.some(node => node.hints?.busy || (node.enabled && (
     (node.role === 'AXBusyIndicator' && node.value !== '0' && node.value !== 'false') ||
     (node.role === 'AXProgressIndicator' && (node.value === '' || Number(node.value) < 1))
   )))
