@@ -75,7 +75,7 @@ else {
   const host = new DesktopComputerHost({ executable, platform: 'darwin', laneForSession: options.laneForSession, isTurnRunning: options.isTurnRunning, focusLane: options.focusLane })
   t.after(async () => { await host.dispose(); await rm(root, { recursive: true, force: true }) })
   const run = async (input: ComputerOperation, sessionId = 'chat-1', extra: { turnId?: string; signal?: AbortSignal; timeoutMs?: number; approveApp?: (target: { name: string; bundleId: string; processId?: number }) => Promise<boolean> } = {}) => host.run({ sessionId, input, timeoutMs: 5000, ...extra })
-  const events = async (): Promise<Array<{ id: number; pid: number; method: string; index?: number; revision?: number; windowId?: string; windowNumber?: number; processId?: number; launchTimeMs?: number; bundleId?: string; enabled?: boolean; foreground?: boolean; activate?: boolean; backgroundOnly?: boolean; startWithinMs?: number; resampleMs?: number; x?: number; y?: number }>> => (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  const events = async (): Promise<Array<{ id: number; pid: number; method: string; index?: number; revision?: number; windowId?: string; windowNumber?: number; processId?: number; launchTimeMs?: number; bundleId?: string; enabled?: boolean; foreground?: boolean; activate?: boolean; backgroundOnly?: boolean; startWithinMs?: number; resampleMs?: number; scope?: string; adaptive?: boolean; x?: number; y?: number }>> => (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
   const bind = async (app = 'example.app', sessionId = 'chat-1') => (await run({ operation: 'bind', app }, sessionId)).envelope.data as ComputerState
   return { root, executable, host, run, events, bind }
 }
@@ -4624,4 +4624,42 @@ nativeTest('window capture image publication cannot survive a no-snapshot ABA on
     assert.equal((result.errorDetails as { code: string }).code, success ? 'STALE_SNAPSHOT' : 'OUTPUT_BUDGET')
     assert.doesNotMatch(JSON.stringify(result), /imageIndex|attachedSizeInPixels|boundsInPoints|shot-1|no_selection|snapshotId|attachmentError/)
   }
+})
+
+nativeTest('adaptive AX wait: a delayed verified edit on w2 must supersede early quiet without replay, wake, or budget growth', async t => {
+  const f = await localFixture(t, 'editor', `
+    if(count && post<=4)nodes[3].selectedTextRange={start:0,length:5};
+  `)
+  const { appId } = await f.bind()
+  const scoped = data(await f.run({ operation: 'get_state', appId, windowId: 'w2' }))
+  const start = (await f.events()).length
+  const response = await f.run({ operation: 'select_text', appId, ref: scoped.snapshotId + ':e3', selection: { start: 6, length: 5 } })
+  const result = data(response)
+  assert.equal(result.windowId, 'w2')
+  assert.equal(result.wait?.status, 'settled')
+  assert.equal(result.baseRevision, scoped.revision)
+  assert.deepEqual(result.action, { performed: true, delivery: 'delivered_unverified', verified: true,
+    effect: { status: 'matched', field: 'selection' } })
+  assert.match(result.text, /selectedTextRange={"start":6,"length":5}/)
+  const events = (await f.events()).slice(start)
+  assert.equal(events.filter(e => e.method === 'select_text').length, 1)
+  assert.ok(events.filter(e => e.method === 'observe').length >= 5)
+  assert.ok(events.filter(e => e.method === 'observe').every(e => e.windowId === 'w2' && e.scope === 'window' && !e.adaptive && !e.resampleMs))
+  assert.ok(!events.some(e => e.method === 'set_target_window' || e.method === 'reopen_windows'))
+  assert.equal(data(await f.run({ operation: 'get_state', appId })).baseRevision, result.revision)
+})
+
+nativeTest('adaptive AX wait: a failed delayed confirmation is not replaced by a previously quiet frame', async t => {
+  const f = await localFixture(t, 'table', `
+    if(count){
+      if(post===4){fail('DRIVER_LOST');return}
+      nodes[3].hints={checked:false};
+      nodes[3].value='0';
+    }
+  `)
+  const { appId, snapshotId } = await f.bind()
+  await assert.rejects(f.run({ operation: 'click', appId, ref: snapshotId + ':e3' }),
+    { code: 'DRIVER_LOST', delivery: 'delivered_unverified' })
+  await assert.rejects(f.run({ operation: 'get_state', appId }), { code: 'SESSION_CLOSED' })
+  assert.equal((await f.events()).filter(e => e.method === 'click').length, 1)
 })

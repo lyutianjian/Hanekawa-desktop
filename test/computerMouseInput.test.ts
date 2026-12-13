@@ -70,7 +70,7 @@ macTest('native helper verifies mouse dispatch and projects synthetic AX values 
   assert.match(state.text, /e20 AXDocument .*\[value 0\/\d+ unavailable\]/)
   const hidden = { windows: [], observation: { ...observation, nodes: [document] } }
   assert.equal(checkCondition({ kind: 'element', state: 'absent', valueIncludes: '正文' }, hidden), 'unsupported')
-  assert.equal(stableObservation()(hidden), 'unsupported')
+  assert.equal(stableObservation(hidden, 500), 'unsupported')
   const previous = { snapshotId: 's11111111-1111-4111-8111-111111111111', revision: 1, nodes: [] }
   const current = renderObservation('s22222222-2222-4222-8222-222222222222', 2, hidden.observation.nodes, previous)
   assert.equal(current.mode, 'full')

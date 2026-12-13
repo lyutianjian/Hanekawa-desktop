@@ -821,7 +821,10 @@ export class DesktopComputerHost implements ComputerHost {
           return { windows: binding.app!.windows }
         } : () => this.sample(binding, { windowId: input.windowId, scope: input.scope }, controls)
         const start = performance.now()
-        const result = await pollObservation(read, sample => checkCondition(input.condition, sample), input.waitMs, signal)
+        const result = await pollObservation(() => {
+          assertObservationTime(controls)
+          return read()
+        }, sample => checkCondition(input.condition, sample), input.waitMs, signal)
         this.trace?.stage('condition_wait', performance.now() - start)
         return ok(this.publishPoll(binding, result, controls))
       }
@@ -878,15 +881,25 @@ export class DesktopComputerHost implements ComputerHost {
           : delivery === 'ax_semantic'
         const probe = !batchStep && route && snapshot.localSource && snapshot.localSource.windowId === binding.windowId &&
           typeof params.index === 'number' ? trackLocalAction(snapshot.localSource, params.index, input) : undefined
-        const settle = stableObservation()
-        const result = await pollObservation(() => this.sampleAfterAction(binding, snapshot.scope, controls, probe?.windows),
-          sample => { probe?.sample(sample); return settle(sample) }, 1000, signal, 2500)
+        let evidence: LocalEvidence | undefined
+        const result = await pollObservation(() => {
+          assertObservationTime(controls)
+          return this.sampleAfterAction(binding, snapshot.scope, controls, probe?.windows)
+        }, (sample, quietMs) => {
+          probe?.sample(sample)
+          const status = stableObservation(sample, quietMs)
+          if (status !== 'settled') return status
+          const data = sample.observation
+          const observed = data && binding.windowId === data.windowId ? probe?.finish(data) : undefined
+          // A verified control can update after an initially quiet frame.
+          // Give an actual mismatch a bounded grace period, never retry
+          // input or wait speculatively for an unknown business outcome.
+          if (quietMs < 500 && (observed?.effect.status === 'unchanged' || observed?.effect.status === 'different')) return
+          evidence = observed
+          return status
+        }, 1000, signal, 2500)
         this.trace?.stage('stability_wait', performance.now() - start)
-        // Keep the delivery receipt immutable. The separate comparison is
-        // about one fresh AX field, not causality or business completion.
-        const data = result.sample.observation
-        const evidence = result.wait.status === 'settled' && data && !result.sample.pendingWeb &&
-          binding.windowId === data.windowId ? probe?.finish(data) : undefined
+        if (result.wait.status !== 'settled') evidence = undefined
         const published: Record<string, unknown> = this.publishPoll(binding, result, controls,
           snapshot.projection || snapshot.page ? evidence : undefined)
         const effect: ComputerActionEffect = evidence && (published.mode === 'local' || published.complete === true)
