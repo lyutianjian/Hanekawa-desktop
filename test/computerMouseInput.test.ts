@@ -21,9 +21,14 @@ macTest('native helper verifies mouse dispatch and projects synthetic AX values 
   // initialization. No events are posted, windows opened or targets activated.
   const { stdout } = await run(join(scratch, 'desktop/computer/native/hanekawa-computer'), ['--self-test'], { timeout: 15_000 })
   const { observationSamples, ...checks } = JSON.parse(stdout)
-  assert.deepEqual(checks, { passed: true, protocol: 'hanekawa-computer/23',
+  assert.deepEqual(checks, { passed: true, protocol: 'hanekawa-computer/24',
     scope: 'protocol helpers only; no GUI access', mouseInputChecks: 8 })
-  const nodes = nodeSchema.array().length(21).parse(observationSamples)
+  const nodes = nodeSchema.array().length(23).parse(observationSamples)
+  assert.deepEqual(nodes.filter(n => n.exactState).map(n => [n.index, n.role, n.value]), [
+    [3, 'AXTextField', ''], [21, 'AXSwitch', ''],
+  ])
+  assert.equal(nodes[22]?.hints?.checked, true)
+  assert.equal(nodes[22]?.exactState, undefined)
   assert.equal(nodes[4]?.secure, true)
   assert.equal(nodes[5]?.secure, undefined)
   assert.equal(nodes[5]?.role, 'AXStaticText')
@@ -56,7 +61,7 @@ macTest('native helper verifies mouse dispatch and projects synthetic AX values 
   assert.match(view(button, { ...caption!, depth: 2 }), /e17 text/)
   assert.match(view({ ...button, label: clippedText!.label }, { ...clippedText!, depth: 2 }), /e18 text/)
   assert.match(view({ ...clippedButton!, depth: 1, actions: ['AXPress'] }, { ...text, value: clippedButton!.label }), /e17 text/)
-  assert.doesNotMatch(state.text, /preserve|private/)
+  assert.doesNotMatch(state.text, /preserve|private|exactState/)
   const observation = { nodes, revision: 1, processId: 1, scope: 'application' as const, sampledAt: 1, windows: [], truncated: false }
   const document = nodes[20]!
   assert.equal(document.value, '')

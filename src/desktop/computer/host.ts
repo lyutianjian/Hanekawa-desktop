@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod/v3'
-import { pageCursorPattern, findRolePattern, validFindQuery, computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerAppTarget, type ComputerHost, type ComputerRequest, type ComputerResponse, type ComputerOperation, type ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
+import { pageCursorPattern, findRolePattern, validFindQuery, computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerActionEffect, type ComputerAppTarget, type ComputerHost, type ComputerRequest, type ComputerResponse, type ComputerOperation, type ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
 import { ComputerClient } from './client.js'
 import { ComputerTrace } from './diagnostics.js'
 import type { WireComputerBinding, WireComputerPreview } from '../shellProtocol.js'
@@ -10,7 +10,7 @@ import { ComputerOwnership } from './ownership.js'
 import { ComputerError, type Delivery } from './errors.js'
 import { ElectronDrag, electronDragViewportSchema } from './electronDrag.js'
 import { expandedCapture, validCaptureBudget, pageLeaseSchema, textPageSchema, acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
-import { trackLocalAction } from './localObservation.js'
+import { trackLocalAction, type LocalEvidence } from './localObservation.js'
 import { findElements } from './find.js'
 import { restrictedProjectionRoot } from './publicRows.js'
 import { captureFrame, captureImage, combinedCaptureSchema, visualContext } from './windowCapture.js'
@@ -448,9 +448,11 @@ export class DesktopComputerHost implements ComputerHost {
           if ((response.envelope.error as ComputerError | undefined)?.code === 'USER_TAKEOVER') {
             if (turn.revision === revision && !signal.aborted) this.takeOver(request.sessionId)
           } else if (response.envelope.ok) controls.assertCurrent()
-          if ((response.image || response.stepImages?.length) && 'appId' in input) {
-            // Importing an attachment is asynchronous and outlives the native
-            // queue. Revocation during that interval must suppress the image.
+          const action = response.envelope.ok && input.operation !== 'batch' &&
+            (response.envelope.data as { action?: unknown } | undefined)?.action
+          if ((action || response.image || response.stepImages?.length) && 'appId' in input) {
+            // Even without an image the tool crosses an async boundary
+            // outside the native queue. Recheck before reporting AX proof.
             const binding = this.bindings.get(input.appId)
             // A failed batch or a scalar selection can end with no
             // snapshot. Optional snapshot identity has an ABA hole here.
@@ -522,7 +524,11 @@ export class DesktopComputerHost implements ComputerHost {
           // definitive native receipt. Prefer either to the cancellation alone.
           try {
             const response = await pending
-            return { ...response, diagnostics: trace.finish(response) }
+            // A user can reclaim the desktop after readback but during
+            // end_turn cleanup. The pending single receipt is no longer
+            // publishable. Keep only its delivery acknowledgement.
+            if (request.input.operation === 'batch' || !response.envelope.ok)
+              return { ...response, diagnostics: trace.finish(response) }
           } catch (nativeError) {
             if (nativeError instanceof ComputerError && nativeError.code === 'USER_TAKEOVER') failure = nativeError
           }
@@ -865,13 +871,27 @@ export class DesktopComputerHost implements ComputerHost {
       }
       try {
         const start = performance.now()
-        const local = !batchStep && delivery === 'ax_semantic' && snapshot.localSource && typeof params.index === 'number'
-          ? trackLocalAction(snapshot.localSource, params.index, input) : undefined
+        // A retained batch baseline is not a before-sample for its last
+        // step. Never infer the result of an earlier action from a later one.
+        const route = input.operation === 'type_text'
+          ? delivery === 'fg_physical' || delivery === 'bg_synthetic_focus' || delivery === 'bg_post_to_pid'
+          : delivery === 'ax_semantic'
+        const probe = !batchStep && route && snapshot.localSource && snapshot.localSource.windowId === binding.windowId &&
+          typeof params.index === 'number' ? trackLocalAction(snapshot.localSource, params.index, input) : undefined
         const settle = stableObservation()
-        const result = await pollObservation(() => this.sampleAfterAction(binding, snapshot.scope, controls, local?.windows),
-          sample => { local?.sample(sample); return settle(sample) }, 1000, signal, 2500)
+        const result = await pollObservation(() => this.sampleAfterAction(binding, snapshot.scope, controls, probe?.windows),
+          sample => { probe?.sample(sample); return settle(sample) }, 1000, signal, 2500)
         this.trace?.stage('stability_wait', performance.now() - start)
-        return ok({ ...this.publishPoll(binding, result, controls, local), action: { performed: true, delivery: 'delivered_unverified', verified: false } })
+        // Keep the delivery receipt immutable. The separate comparison is
+        // about one fresh AX field, not causality or business completion.
+        const data = result.sample.observation
+        const evidence = result.wait.status === 'settled' && data && !result.sample.pendingWeb &&
+          binding.windowId === data.windowId ? probe?.finish(data) : undefined
+        const published: Record<string, unknown> = this.publishPoll(binding, result, controls,
+          snapshot.projection || snapshot.page ? evidence : undefined)
+        const effect: ComputerActionEffect = evidence && (published.mode === 'local' || published.complete === true)
+          ? evidence.effect : { status: 'unobservable' }
+        return ok({ ...published, action: { performed: true, delivery: 'delivered_unverified', verified: effect.status === 'matched', effect } })
       } catch (error) {
         // Input has already happened. Never turn failed observation into a
         // retryable action, or lose the action receipt.
@@ -1565,11 +1585,11 @@ export class DesktopComputerHost implements ComputerHost {
     return data
   }
   private publishPoll(binding: Binding, { sample, wait }: Awaited<ReturnType<typeof pollObservation>>, controls: ExecutionControls,
-    local?: ReturnType<typeof trackLocalAction>) {
+    local?: LocalEvidence) {
     const data = sample.observation
     if (local && wait.status === 'settled' && data && !sample.pendingWeb && binding.windowId === data.windowId) {
       const id = `s${randomUUID()}`
-      const result = local.render(data, id)
+      const result = local.render(id)
       if (result) {
         assertObservationTime(controls)
         this.assertObservationOwner(binding, binding.client)
@@ -1638,9 +1658,9 @@ export class DesktopComputerHost implements ComputerHost {
     assertObservationTime(controls)
     binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot, page,
       canSeedDiff: complete && !subtree, textIndices: rendered.textIndices,
-      // Prefer an ordinary compact diff whenever the whole tree was
-      // published. Only output omissions can qualify, never missing AX.
-      localSource: page && !subtree && !pending && !data.truncated && !rendered.fieldTruncated && data.localGuard ? data : undefined,
+      // Keep the same guarded native sample for a possible control check.
+      // Full trees retain ordinary diff rendering, not a narrower grant.
+      localSource: (complete || page) && !subtree && !pending && !data.truncated && !rendered.fieldTruncated && data.localGuard ? data : undefined,
       subtree, restrictedProjection: data.restrictedProjection, rows: { visible: rendered.visibleIndices, omittedRoots: rendered.omittedRoots } }
     binding.previousScope = data.scope
     // Rendering is not delivery. Only the final accepted result can commit.

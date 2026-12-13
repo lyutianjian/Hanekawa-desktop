@@ -56,6 +56,11 @@ export type ComputerOperation =
 
 export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'read_content' | 'find' | 'read_page' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
 
+/** A post-action AX comparison, not a delivery acknowledgement or proof of business success. */
+export type ComputerActionEffect =
+  | { status: 'unobservable' }
+  | { status: 'matched' | 'already_matched' | 'unchanged' | 'different'; field: 'value' | 'selection' | 'checked' }
+
 export type ComputerDelivery = 'ax_semantic' | 'bg_post_to_pid' | 'bg_synthetic_focus' | 'bg_chromium' | 'fg_physical'
 
 export const computerWindowInputOperations: ReadonlySet<string> = new Set(['click_at', 'drag', 'move', 'press_key', 'type_text', 'paste', 'scroll'])
@@ -124,7 +129,7 @@ export interface ComputerScreenshot {
   }
 }
 export interface ComputerResponse {
-  /** In-process only. Recheck the lease before and after attachment I/O. */
+  /** In-process only. Recheck before publishing standalone action evidence and around attachment I/O. */
   captureCurrent?: () => boolean
   diagnostics?: ComputerDiagnostics
   envelope: { ok: boolean; [key: string]: unknown }

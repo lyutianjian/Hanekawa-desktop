@@ -771,6 +771,7 @@ func testObservationLimits() {
                 "actions": actions ?? [], "settable": writable.contains(kAXValueAttribute), "writableAttributes": writable,
                 "enabled": (attrs[kAXEnabledAttribute] as? Bool) ?? true]
             if password { node["secure"] = true }
+            if localGuard, attrs.exactControlState(content) { node["exactState"] = true }
             if !content.clipped.isEmpty {
                 node["clipped"] = content.clipped
                 if let ancestors, !content.sources.isEmpty {

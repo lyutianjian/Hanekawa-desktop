@@ -48,7 +48,8 @@ export function createComputerTool(host: ComputerHost): Tool {
       const approveApp = appApproverFor(context)
       let response: ComputerResponse
       let acknowledge: (() => void) | undefined
-      const afterResultRecorded: ComputerRequest['afterResultRecorded'] = needsImage
+      const standaloneAction = 'appId' in input && input.operation !== 'batch' && input.operation !== 'release' && !isComputerRead(input)
+      const afterResultRecorded: ComputerRequest['afterResultRecorded'] = needsImage || standaloneAction
         ? commit => { acknowledge = commit }
         : context.afterResultRecorded
       try {
@@ -69,8 +70,14 @@ export function createComputerTool(host: ComputerHost): Tool {
       const attachments = await attachScreenshots(response, context)
       if (captureRevoked(response, context)) return interruptedCapture(response, context)
       const result = renderResponse(response, parsed.data, attachments)
+      // A late abort, takeover or superseding call may revoke even an AX-only
+      // receipt. Retain dispatch, never the snapshot, state or verification.
+      if (result.ok && standaloneAction &&
+          (context.abortSignal?.aborted || response.captureCurrent?.() === false))
+        return failed(context.abortSignal?.aborted ? 'ABORTED' : 'STALE_SNAPSHOT',
+          'Action readback interrupted. No state or references published.', 'delivered_unverified')
       // A successful AX read can still fail delivery. Direct callers have no
-      // record hook, so defer their baseline until attachments are ready too.
+      // record hook, so defer publication until all readback checks pass.
       if (acknowledge && result.ok && result.content.length <= RESULT_BUDGET && !context.abortSignal?.aborted) {
         if (context.afterResultRecorded) context.afterResultRecorded(acknowledge)
         else acknowledge()

@@ -134,6 +134,29 @@ extension NodeAttributes {
         return (key + [fingerprint], ordinary)
     }
 
+    // Display strings alone cannot distinguish empty text from a missing,
+    // redacted or numeric AXValue. Use only the attributes already read.
+    // No raw value, hidden state or digest is added to the receipt.
+    func exactControlState(_ content: ObservationContent) -> Bool {
+        guard !secure, content.clipped.isEmpty, flag(kAXEnabledAttribute) == true else { return false }
+        let role = text(kAXRoleAttribute)
+        let value = self[kAXValueAttribute]
+        if inputRoles.contains(role) {
+            guard absentAXAttribute(self[kAXURLAttribute]), let raw = value as? NSString,
+                  raw.length == content.value.utf16.count else { return false }
+            return content.value.utf16.enumerated().allSatisfy { raw.character(at: $0.offset) == $0.element }
+        }
+        guard ["AXSwitch", "AXCheckBox", "AXRadioButton"].contains(role),
+              let checked = content.hints["checked"] as? Bool,
+              content.value.isEmpty || content.value == (checked ? "1" : "0") else { return false }
+        // Reject conflicts (including CFBoolean AXValue, invisible in
+        // the ordinary value string), mixed states and malformed flags.
+        for name in ["AXChecked", kAXValueAttribute] where !absentAXAttribute(self[name]) {
+            if flag(name) != checked { return false }
+        }
+        return absentAXAttribute(self[kAXSelectedAttribute]) || flag(kAXSelectedAttribute) == checked
+    }
+
     private func flag(_ name: String) -> Bool? {
         guard let value = self[name] as? NSNumber else { return nil }
         switch value.doubleValue {
@@ -355,6 +378,25 @@ func testObservationSemantics() -> [[String: Any]] {
         precondition(!sample(role, [:]).observationKey.allowsLocal)
         precondition(!sample(role, ["AXURL": "file:///tmp/private"]).observationKey.allowsLocal)
     }
+    func exact(_ role: String, _ fields: [String: Any]) -> Bool {
+        let node = sample(role, fields.merging(["AXEnabled": true]) { existing, _ in existing })
+        return node.exactControlState(node.observationContent)
+    }
+    precondition(exact("AXTextField", ["AXValue": ""]))
+    precondition(exact("AXTextArea", ["AXValue": "A😀e\u{301}"]))
+    precondition(!exact("AXTextField", [:]))
+    precondition(!exact("AXTextField", ["AXValue": 23]))
+    precondition(!exact("AXTextField", ["AXValue": "abc", "AXEnabled": false]))
+    precondition(!exact("AXTextField", ["AXValue": raw, "AXURL": raw]))
+    precondition(!exact("AXTextField", ["AXValue": String(repeating: "a", count: 481)]))
+    precondition(!exact("AXSecureTextField", ["AXValue": ""]))
+    precondition(exact("AXSwitch", ["AXValue": true]))
+    precondition(exact("AXRadioButton", ["AXValue": 0, "AXSelected": false]))
+    precondition(exact("AXRadioButton", ["AXValue": 1, "AXSelected": true]))
+    precondition(!exact("AXRadioButton", ["AXValue": 1, "AXSelected": false]))
+    precondition(!exact("AXCheckBox", ["AXChecked": 1, "AXValue": false]))
+    precondition(!exact("AXCheckBox", ["AXChecked": 2]))
+    precondition(!exact("AXButton", ["AXChecked": 1]))
     precondition(sample("AXTextField", [:]).observationKey.allowsLocal)
     precondition(!sample("AXGroup", ["AXModal": true]).observationKey.allowsLocal)
     precondition(!sample("AXWindow", ["AXSubrole": "AXSystemDialog"]).observationKey.allowsLocal)
@@ -450,16 +492,19 @@ func testObservationSemantics() -> [[String: Any]] {
         sample("AXStaticText", ["AXTitle": prefix + "😀" + oversized]), sample("AXButton", ["AXTitle": prefix + "👋"]),
     ]
     let examples = [link, sample("AXLink", ["AXTitle": "PR:123", "AXValue": "/r/swift"]),
-                    sample("AXWebArea", ["AXTitle": "Title:播报", "AXBusy": true]), sample("AXTextField", field),
+                    sample("AXWebArea", ["AXTitle": "Title:播报", "AXBusy": true]), sample("AXTextField", field.merging(["AXEnabled": true, "AXValue": ""]) { v, _ in v }),
                     sample("AXSecureTextField", ["AXTitle": "secret", "AXValue": "private"]),
                     sample("AXStaticText", ["AXTitle": "[secure field]", "AXValue": "[redacted]"]),
                     sample("AXTextField", ["AXSubrole": "AXSecureTextField", "AXValue": "private"])] + echoes + boundaries
     let document = sample("AXDocument", ["AXURL": raw, "AXValue": "正文 " + raw + String(repeating: "文", count: 600)])
-    return (examples + [document]).enumerated().map { index, attrs in
+    let toggles = [sample("AXSwitch", ["AXEnabled": true, "AXValue": true]),
+                   sample("AXCheckBox", ["AXEnabled": true, "AXChecked": true, "AXValue": false])]
+    return (examples + [document] + toggles).enumerated().map { index, attrs in
         let projection = attrs.observationContent
         var node: [String: Any] = ["index": index, "identity": "n\(index + 1)", "depth": 0, "role": attrs.text(kAXRoleAttribute),
             "label": projection.label, "value": projection.value, "actions": [], "settable": false, "enabled": true, "writableAttributes": []]
         if attrs.secure { node["secure"] = true }
+        if attrs.exactControlState(projection) { node["exactState"] = true }
         if !projection.clipped.isEmpty { node["clipped"] = projection.clipped }
         if attrs.preserveAXBoundary(actionsKnown: true) { node["preserve"] = true }
         if !projection.hints.isEmpty { node["hints"] = projection.hints }

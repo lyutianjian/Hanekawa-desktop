@@ -8,6 +8,7 @@ export interface ComputerResult {
   readonly app?: string
   readonly window?: string
   readonly delivery?: string
+  readonly effect?: string
   readonly axText?: string
   readonly error?: string
   readonly wait?: string
@@ -37,6 +38,10 @@ const DELIVERY_LABELS: Readonly<Record<string, string>> = {
   not_delivered: '未投递',
   unknown: '投递状态未知',
 }
+const EFFECT_LABELS = {
+  matched: '已变为预期状态', already_matched: '此前已符合预期', unchanged: '未观察到变化',
+  different: '变化与预期不同', unobservable: '无法核实控件变化',
+}
 const WAIT_LABELS: Readonly<Record<string, string>> = {
   settled: '界面已稳定', matched: '条件已满足', timed_out: '等待超时', unsupported: '此条件无法判断',
 }
@@ -65,6 +70,9 @@ export function computerResultOf(content: string, failed: boolean, errorDetails?
   const batch = computerObject(data?.batch ?? envelope?.batch) ?? (Array.isArray(details?.steps) ? details : undefined)
   const diagnostics = computerObject(envelope?.diagnostics ?? details?.diagnostics)
   const action = computerObject(data?.action)
+  const effect = !failed && !batch && envelope?.ok === true ? computerObject(action?.effect) : undefined
+  const field = displayValue({ value: '内容', selection: '选区', checked: '勾选状态' }, effect?.field)
+  const status = displayValue(EFFECT_LABELS, effect?.status)
   const disposition = computerObject(failure?.disposition ?? details?.disposition)
   const window = Array.isArray(data?.windows) && data.windowId !== undefined
     ? data.windows.map(computerObject).find(candidate => candidate?.id === data.windowId)
@@ -82,6 +90,8 @@ export function computerResultOf(content: string, failed: boolean, errorDetails?
     app: computerText(data?.app),
     window: computerText(data?.windowTitle) ?? computerText(window?.title),
     delivery: displayValue(DELIVERY_LABELS, diagnostics?.delivery ?? action?.delivery ?? disposition?.delivery ?? batch?.delivery),
+    effect: status && field && action?.verified === (effect?.status === 'matched') ? field + ' · ' + status
+      : effect?.status === 'unobservable' ? status : undefined,
     axText: typeof data?.axTextLines === 'number'
       ? lines.slice(receiptIndex + 1, receiptIndex + 1 + data.axTextLines).join('\n')
       : computerText(data?.text),
@@ -103,6 +113,7 @@ export function computerParams(step: ComputerStep, result?: ComputerResult): Com
   add('窗口', result?.window ?? computerText(step.input.windowId))
   add('范围', displayValue({ window: '窗口', application: '整个应用', web: '网页内容', focused: '焦点控件', selection: '选中内容' }, step.input.scope))
   add('投递方式', result?.delivery ?? (step.input.foreground === true ? '请求前台输入' : undefined))
+  add('控件读回', result?.effect)
   add('等待结果', step.operation === 'wait_for' ? result?.wait : undefined)
   const condition = computerObject(step.input.condition)
   if (condition) {

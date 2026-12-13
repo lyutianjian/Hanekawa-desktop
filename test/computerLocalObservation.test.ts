@@ -17,7 +17,7 @@ function sample(value: string) {
     truncated: false, nodes: [
       { ...node, index: 0, identity: 'n1', depth: 0, role: 'AXWindow', label: 'Details' },
       { ...node, index: 1, identity: 'n2', depth: 1, role: 'AXGroup', label: 'Address' },
-      { ...node, index: 2, identity: 'n3', depth: 2, role: 'AXTextField', label: 'City', settable: true, writableAttributes: ['AXValue'], value },
+      { ...node, index: 2, identity: 'n3', depth: 2, role: 'AXTextField', exactState: true, label: 'City', settable: true, writableAttributes: ['AXValue'], value },
       { ...node, index: 3, identity: 'n4', depth: 1, role: 'AXStaticText', label: 'Preview' },
     ],
   })
@@ -26,6 +26,7 @@ function sample(value: string) {
 test('local AX: guards cover unlabelled ownership, duplicate controls, document and privacy boundaries', () => {
   const cases: Record<string, (o: ComputerObservation) => void> = {
     marker: o => { delete o.localGuard },
+    missingState: o => { delete o.nodes[2]!.exactState },
     modal: o => { o.nodes[1]!.role = 'AXSheet' },
     document: o => { o.nodes[1]!.role = 'AXDocument' },
     duplicates: o => { o.nodes[3] = { ...o.nodes[2]!, index: 3, identity: 'n4', label: ' Ｃｉｔｙ ' } },
@@ -62,6 +63,8 @@ test('local AX: structural or broad changes in even one poll irrevocably veto th
     size: o => { o.bounds!.width++ },
     action: o => { o.nodes[2]!.actions.push('AXConfirm') },
     renamed: o => { o.nodes[2]!.label = 'Address' },
+    lostProof: o => { delete o.nodes[2]!.exactState },
+    replay: o => { o.revision = 1 },
     replaced: o => { o.nodes[2]!.identity = 'n20' },
     relaid: o => { o.nodes[2]!.depth = 1 },
     ancestor: o => { o.nodes[1]!.identity = 'n10' },
@@ -71,13 +74,14 @@ test('local AX: structural or broad changes in even one poll irrevocably veto th
     busy: o => { o.nodes[2]!.hints = { busy: true } },
   }
   const last = sample('Paris')
+  last.revision = 3
   for (const [name, vary] of Object.entries(cases)) {
     const probe = trackLocalAction(sample(''), 2, input)!
     const transient = sample('Paris')
     vary(transient)
     probe.sample({ observation: transient, windows: transient.windows })
     probe.sample({ observation: last, windows: last.windows })
-    assert.equal(probe.render(last, 's2'), undefined, name)
+    assert.equal(probe.finish(last), undefined, name)
   }
 })
 
@@ -85,9 +89,34 @@ test('local AX: no evidence without distinct visible state, a safe result and th
   for (const value of ['Paris', 'London', 'token=private', 'https://example.org/private']) {
     const probe = trackLocalAction(sample(''), 2, { ...input, value })!
     const observed = sample('Paris' === value ? 'London' : value)
-    assert.equal(probe.render(observed, 's2'), undefined)
+    assert.equal(probe.finish(observed)?.render('s2'), undefined)
     probe.sample({ observation: observed, windows: observed.windows })
-    assert.equal(probe.render(observed, 's2') !== undefined, value === 'London')
-    assert.equal(probe.render(sample(value), 's2'), undefined)
+    assert.equal(probe.finish(observed)?.render('s2') !== undefined, value === 'London')
+    assert.equal(probe.finish(sample(value)), undefined)
+  }
+})
+
+test('AX effect: empty, canonically equivalent, masked and uncertain editor values are distinct', () => {
+  for (const [before, requested, actual, status] of [
+    ['Paris', '', '', 'matched'],
+    ['A', 'é', 'e\u0301', 'different'],
+    ['A', 'secret=hidden', 'secret=hidden', undefined],
+    ['A', 'https://site.example/private', 'https://site.example/private', undefined],
+  ] as const) {
+    const source = sample(before)
+    const probe = trackLocalAction(source, 2, { ...input, value: requested })!
+    const result = sample(actual)
+    result.revision = source.revision + 1
+    probe.sample({ observation: result, windows: result.windows })
+    assert.equal(probe.finish(result)?.effect.status, status)
+    assert.equal(probe.finish(result)?.render('s3'), undefined)
+  }
+  for (const change of [
+    { role: 'AXStaticText' }, { enabled: false }, { exactState: false }, { role: 'AXRadioButton', hints: { checked: 'mixed' } },
+    { hints: { checked: true } }, { hints: { checked: 'mixed' } }, { role: 'AXCheckBox', value: '0', hints: { checked: true } },
+  ]) {
+    const data = sample('')
+    Object.assign(data.nodes[2]!, change)
+    assert.equal(observationSchema.safeParse(data).success, false)
   }
 })

@@ -87,3 +87,20 @@ test('Computer batches keep partial progress, image indexes and recovery advice'
   assert.deepEqual(computerRuns(computer, computerResultOf(error, true, batch)).map(run => run.status), runs.map(run => run.status))
   assert.ok(computerRuns(computer).every(run => run.status === 'pending'))
 })
+
+test('Computer distinguishes observed field transitions from dispatch and never renders an arbitrary receipt field', () => {
+  const parse = (verified: boolean, field: string, status: string, failed = false) => computerResultOf(JSON.stringify({
+    ok: true, data: { action: { delivery: 'delivered_unverified', verified, effect: { status, field } } },
+    diagnostics: { delivery: 'ax_semantic' },
+  }), failed)
+  const step = computerStepOf({ operation: 'click', appId, ref }).computer
+  assert.deepEqual(computerParams(step, parse(true, 'checked', 'matched')), [
+    { label: '投递方式', value: '后台辅助功能操作' }, { label: '控件读回', value: '勾选状态 · 已变为预期状态' },
+  ])
+  assert.equal(parse(false, 'value', 'unchanged').effect, '内容 · 未观察到变化')
+  assert.equal(parse(false, 'value', 'already_matched').effect, '内容 · 此前已符合预期')
+  assert.equal(parse(false, '', 'unobservable').effect, '无法核实控件变化')
+  assert.equal(parse(false, 'value', 'matched').effect, undefined)
+  assert.equal(parse(true, 'untrusted', 'matched').effect, undefined)
+  assert.equal(parse(true, 'value', 'matched', true).effect, undefined)
+})

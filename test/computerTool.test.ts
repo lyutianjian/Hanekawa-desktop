@@ -21,7 +21,9 @@ test('Computer passes structured input and caller identity; summaries omit typed
   const input = { operation: 'set_value', appId, ref, value: '$(touch /tmp/no); `echo nope`' }
   const result = await tool.execute(input, context)
   assert.equal(result.ok, true)
-  assert.deepEqual(calls, [{ sessionId: 'chat-1', input, timeoutMs: 30_000, signal: context.abortSignal }])
+  assert.equal(typeof calls[0]?.afterResultRecorded, 'function')
+  assert.deepEqual(calls, [{ sessionId: 'chat-1', input, timeoutMs: 30_000, signal: context.abortSignal,
+    afterResultRecorded: calls[0]?.afterResultRecorded }])
   assert.equal(tool.getToolUseSummary?.(input), '填入内容')
   assert.match(result.content, /"complete":false/)
   assert.equal(computerApiInputSchema.type, 'object')
@@ -427,4 +429,30 @@ test('read_content is standalone readonly; no screenshots, query, window switch 
     { ...read, snapshotId }, { operation: 'batch', appId, steps: [read] }])
     assert.equal((await tool.execute(input, context)).errorCode, 'invalid_input')
   assert.equal(calls.length, 3)
+})
+
+test('AX effect: a late abort or revoked lease drops a successful single readback without publishing or replaying it', async () => {
+  for (const cause of ['abort', 'lease']) {
+    const controller = new AbortController()
+    let current = true, calls = 0, acknowledged = false
+    const { context } = fixture()
+    context.abortSignal = controller.signal
+    context.afterResultRecorded = () => assert.fail('no live receipt')
+    const tool = createComputerTool({ async run(request) {
+      calls++
+      request.afterResultRecorded?.(() => { acknowledged = true })
+      queueMicrotask(() => { if (cause === 'abort') controller.abort(); else current = false })
+      return { captureCurrent: () => current, envelope: { ok: true, data: {
+        snapshotId, text: 'private readback', action: { performed: true, delivery: 'delivered_unverified',
+          verified: true, effect: { status: 'matched', field: 'value' } },
+      } } }
+    } })
+    const result = await tool.execute({ operation: 'set_value', appId, ref, value: 'hello' }, context)
+    assert.equal(calls, 1)
+    assert.equal(acknowledged, false)
+    assert.equal(result.ok, false)
+    assert.deepEqual(result.errorDetails, { code: cause === 'abort' ? 'ABORTED' : 'STALE_SNAPSHOT',
+      disposition: { delivery: 'delivered_unverified', retry: 'unsafe' } })
+    assert.doesNotMatch(JSON.stringify(result), /matched|private readback|snapshotId|hello/)
+  }
 })

@@ -18,6 +18,9 @@ export class ComputerTrace {
     this.data.hostElapsedMs = Math.round(performance.now() - this.started)
     if (response) {
       const result = response.envelope.data as Record<string, unknown> | undefined
+      // Never mark a cancelled, revoked or failed receipt verified.
+      if (response.envelope.ok && !result?.batch && (result?.action as { verified?: boolean } | undefined)?.verified === true)
+        this.data.verified = true
       if (typeof result?.appId === 'string') this.data.appId = result.appId
       if (typeof result?.snapshotId === 'string') this.data.snapshotId = result.snapshotId
       if (typeof result?.text === 'string') this.data.textChars = result.text.length

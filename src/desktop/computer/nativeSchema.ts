@@ -4,7 +4,7 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/23', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/24', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
@@ -110,8 +110,17 @@ export const nodeSchema = z.object({
   windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), enabled: z.boolean(), bounds: boundsSchema.optional(),
   clipped: clippedSchema.optional(), rowCount: z.number().int().min(81).safe().optional(),
   virtualRows: z.object({ exposed: z.number().int().min(1).max(80), total: z.number().int().positive().safe() }).strict().optional(),
+  exactState: z.literal(true).optional(),
   secure: z.literal(true).optional(), preserve: z.literal(true).optional(), hints: hintsSchema.optional(),
 }).strict().refine(node => {
+  if (node.exactState) {
+    if (node.secure || node.clipped || node.hostedBy || !node.enabled) return false
+    if (['AXCheckBox', 'AXSwitch', 'AXRadioButton'].includes(node.role)) {
+      const checked = node.hints?.checked
+      if (typeof checked !== 'boolean' || (node.hints?.selected && !checked) ||
+          (node.value && node.value !== (checked ? '1' : '0'))) return false
+    } else if (node.hints?.checked !== undefined || !['AXTextField', 'AXTextArea', 'AXSearchField', 'AXComboBox'].includes(node.role)) return false
+  }
   if (node.virtualRows && (node.rowCount || node.secure || node.hostedBy || node.hints?.busy ||
       !['AXTable', 'AXList', 'AXGrid'].includes(node.role) || node.virtualRows.exposed >= node.virtualRows.total)) return false
   if (node.role === 'AXSecureTextField' || node.secure)
