@@ -47,7 +47,7 @@ export class FileWorkspace {
   private pathsSignature = ''
 
   constructor(readonly binding: FileWorkspaceBinding, private readonly report: (error: unknown) => void) {
-    const header = el('div', 'file-explorer-header', el('span', 'file-explorer-title', '文件'), this.tabBar, this.saveSlot)
+    const header = el('div', 'file-explorer-header', this.tabBar, this.saveSlot)
     const browser = el('div', 'file-tree-column')
     const body = el('div', 'file-workspace-body')
     const left = el('div', 'file-document-column', this.content, this.findHost)

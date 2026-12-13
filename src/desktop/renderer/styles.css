@@ -1271,8 +1271,7 @@ body:has(> #browser-panel.files:not([hidden])) { background-size: calc(var(--fil
 .file-workspace { --file-tree-width: 190px; container-type: inline-size; }
 /* The same 36px head as 改动 and 线程, so the ✕ and 放大 laid over its right
    end share one centre line with every other panel's. */
-.file-explorer-header { display: flex; align-items: center; gap: var(--space-2); height: 36px; padding: 0 76px 0 var(--space-3); border-bottom: 1px solid var(--border-subtle); }
-.file-explorer-title { flex: none; font-size: var(--type-ui); font-weight: 600; }
+.file-explorer-header { display: flex; align-items: center; gap: var(--space-2); height: 36px; padding: 0 76px 0 var(--space-1); border-bottom: 1px solid var(--border-subtle); }
 .file-button { border: 0; background: transparent; color: var(--text-secondary); padding: 4px 7px; border-radius: var(--radius-sm); font: inherit; font-size: var(--type-meta); cursor: pointer; white-space: nowrap; }
 .file-button:hover { background: var(--surface-hover); color: var(--text-primary); }
 .file-workspace-body { display: flex; min-height: 0; flex: 1; }
