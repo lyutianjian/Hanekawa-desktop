@@ -100,6 +100,9 @@ nativeTest('lock cancels active and queued calls, then restores original binding
   const { monitor } = desktop(t, f.host)
   const first = await f.bind()
   const other = await f.bind('other', 'chat-2')
+  // Replay a notification from the original generation after unlock. Its
+  // appId survives the transition, but it no longer owns the binding.
+  const oldDisconnect = f.host['bindings'].get(first.appId)!.client['onDisconnect']
   const [actionPid, idlePid] = (await f.events()).filter(event => event.method === 'bind').map(event => event.pid)
   const running = assert.rejects(f.run({ operation: 'click', appId: first.appId, ref: `${first.snapshotId}:e0` }), { code: 'DESKTOP_LOCKED_PAUSED', delivery: 'unknown' })
   await waitForEvent(f, 'click')
@@ -115,6 +118,8 @@ nativeTest('lock cancels active and queued calls, then restores original binding
   monitor.emit('unlock-screen')
   await assert.rejects(f.run({ operation: 'click', appId: first.appId, ref: `${first.snapshotId}:e0` }), { code: 'STALE_SNAPSHOT' })
   assert.throws(() => process.kill(actionPid!, 0), { code: 'ESRCH' })
+  assert.ok(oldDisconnect)
+  oldDisconnect()
   const fresh = data(await f.run({ operation: 'get_state', appId: first.appId }))
   const idle = data(await f.run({ operation: 'get_state', appId: other.appId }, 'chat-2'))
   assert.equal(fresh.appId, first.appId)
@@ -354,10 +359,14 @@ nativeTest('helper failure during input drops the binding, rejects queued old ca
     const first = await f.bind()
     const pid = (await f.events())[0]!.pid
     const action = { operation: 'click' as const, appId: first.appId, ref: `${first.snapshotId}:e0` }
+    let removals = 0
+    const unsubscribe = f.host.onStateChange(() => { if (!f.host.listActiveBindings().length) removals++ })
     await Promise.all([
       assert.rejects(f.run(action), { code: 'DRIVER_LOST', delivery: 'unknown' }),
       assert.rejects(f.run(action), { code: 'SESSION_CLOSED', delivery: 'not_delivered' }),
     ])
+    unsubscribe()
+    assert.equal(removals, 1, 'disconnect and RPC failure share one teardown')
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
     assert.equal((await f.events()).filter(e => e.method === 'click').length, 1)
     const fresh = await f.bind('example.app', 'chat-2')
@@ -372,13 +381,75 @@ nativeTest('helper startup failure settles without delivery and host disposal do
   } finally { await host.dispose() }
 })
 
-nativeTest('an idle helper crash cannot leave an app lease blocking another chat', async t => {
-  const f = await fixture(t)
+const idleInputExit = `
+if(q.method==='observe' && bundleId==='example.app'){
+  const timer=setInterval(()=>{if(fs.existsSync(log+'.exit'))process.exit(0)},5);
+  timer.unref();
+}`
+
+nativeTest('idle input EOF retires the preview and display hold without another desktop call', async t => {
+  const f = await fixture(t, { isTurnRunning: () => true, prelude: 'let streamId;', hooks: idleInputExit + `
+if(q.method==='set_preview'){
+  if(q.enabled){
+    streamId=q.streamId;
+    process.once('SIGTERM',()=>{
+      fs.appendFileSync(log,JSON.stringify({method:'capture_stopped',pid:process.pid})+'\\n');
+      process.exit(0);
+    });
+  }
+  // The second frame races the stop acknowledgement on the old stream.
+  process.stdout.write(JSON.stringify({event:'preview_frame',streamId,width:8,height:6,jpeg:q.enabled?'AAAA':'BBBB'})+'\\n');
+}` })
+  const calls: Array<string | number> = []
+  const power = new PowerSaveController({
+    start(type) { calls.push(type); return 7 },
+    stop(id) { calls.push(id) },
+  }, () => {})
+  t.after(() => power.dispose())
+  power.watch(f.host, f.host.displayActivity)
+  const frames: string[] = []
+  f.host.onPreview(event => { if (event.type === 'computer-preview-frame') frames.push(event.jpeg) })
+  let approvals = 0
+  const bind = () => f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', {
+    turnId: 'one', approveApp: async () => { approvals++; return true },
+  })
+  const { appId } = data(await bind())
+  f.host.setPreviewSurface('chat-1')
+  f.host.setPreviewVisible(true)
+  await f.host.setPreviewByUser(appId, true)
+  assert.equal(f.host.hasApprovedBinding('chat-1', appId), true)
+  assert.deepEqual(calls, ['prevent-display-sleep'])
+  assert.deepEqual(frames, ['AAAA'])
+  const states: string[][] = []
+  const unsubscribe = f.host.onStateChange(() => states.push(f.host.listActiveBindings().map(b => b.appId)))
+  await writeFile(join(f.root, 'events.exit'), '')
+  const capture = await waitForEvent(f, 'capture_stopped')
+  unsubscribe()
+  assert.deepEqual(states, [[]])
+  assert.equal(f.host.hasApprovedBinding('chat-1', appId), false)
+  assert.deepEqual(calls, ['prevent-display-sleep', 7])
+  assert.deepEqual(frames, ['AAAA'], 'the final stale frame was discarded')
+  assert.deepEqual((await f.events()).filter(e => e.pid === capture.pid && e.method === 'set_preview').map(e => e.enabled), [true, false])
+  await rm(join(f.root, 'events.exit'))
+  assert.notEqual(data(await bind()).appId, appId)
+  assert.equal(approvals, 1, 'transport loss does not revoke per-session app consent')
+})
+
+nativeTest('idle input loss releases only its own lease and leaves the other app usable', { timeout: 8000 }, async t => {
+  const f = await fixture(t, { hooks: idleInputExit })
   const first = await f.bind()
   const pid = (await f.events())[0]!.pid
-  process.kill(pid, 'SIGKILL')
-  // A separate successful round trip lets the old transport receive EOF/close.
-  await f.run({ operation: 'status' })
+  const other = await f.bind('other')
+  const removed = deferred<void>()
+  const unsubscribe = f.host.onStateChange(() => {
+    if (!f.host.listActiveBindings().some(b => b.appId === first.appId)) removed.resolve()
+  })
+  await writeFile(join(f.root, 'events.exit'), '')
+  await removed.promise
+  unsubscribe()
+  assert.deepEqual(f.host.listActiveBindings().map(b => b.appId), [other.appId])
+  await rm(join(f.root, 'events.exit'))
+  assert.equal(data(await f.run({ operation: 'get_state', appId: other.appId })).appId, other.appId)
   const next = await f.bind('example.app', 'chat-2')
   assert.notEqual(next.appId, first.appId)
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
@@ -671,6 +742,14 @@ nativeTest('native transport rejects bad IDs, malformed envelopes, EOF and inval
     try { await assert.rejects(client.request('status', {}, AbortSignal.timeout(2000))) }
     finally { await client.close() }
   }
+})
+nativeTest('intentional transport close is idempotent and never reports a disconnect', async t => {
+  const f = await fixture(t)
+  let disconnects = 0
+  const client = new ComputerClient(f.executable, undefined, undefined, () => { disconnects++ })
+  try { await client.request('status', {}, AbortSignal.timeout(2000)) }
+  finally { await Promise.all([client.close(), client.close()]) }
+  assert.equal(disconnects, 0)
 })
 nativeTest('transport decodes a multibyte code point split across pipe reads', async t => {
   const f = await fixture(t, { hooks: `const bytes=Buffer.from(JSON.stringify({id:q.id,result:{text:'汉😀'}})+'\\n');

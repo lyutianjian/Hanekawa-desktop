@@ -26,6 +26,7 @@ interface Binding {
   previewError?: string
   background?: boolean
   electronDrag?: ElectronDrag
+  closing?: Promise<void>
   needsTurnCleanup?: boolean
   inFlight: number
   previousScope?: ComputerObservationScope
@@ -593,6 +594,9 @@ export class DesktopComputerHost implements ComputerHost {
       await this.setTargetWindow(binding, windowId, { signal })
       signal.throwIfAborted()
       if (!this.bindings.has(binding.id)) return
+      // While paused the lock transition owns disconnects, including EOF
+      // immediately after the final acknowledgement.
+      if (binding.client.isBroken) return this.drop(binding)
       binding.pausedReason = undefined
       this.changed()
     } catch (error) {
@@ -638,17 +642,23 @@ export class DesktopComputerHost implements ComputerHost {
     this.closing.set(client, closed)
     return closed
   }
-  private async drop(binding: Binding): Promise<void> {
+  private drop(binding: Binding): Promise<void> {
+    // Disconnect, RPC rejection and explicit release can all observe the same
+    // failure. Invalidate once and let every caller await the same exit barrier.
+    if (binding.closing) return binding.closing
     binding.snapshot = undefined
-    this.bindings.delete(binding.id)
     const client = this.close(binding.client)
     const drag = binding.electronDrag?.close()
     if (drag) {
       this.closingDrags.add(drag)
       void drag.finally(() => this.closingDrags.delete(drag))
     }
-    this.changed()
-    await Promise.all([client, drag])
+    binding.closing = drag ? Promise.all([client, drag]).then(() => {}) : client
+    if (this.bindings.get(binding.id) === binding) {
+      this.bindings.delete(binding.id)
+      this.changed()
+    }
+    return binding.closing
   }
   private async native(client: ComputerClient, method: string, params: Record<string, unknown>, call: NativeCall): Promise<unknown> {
     call.assertCurrent?.()
@@ -906,9 +916,14 @@ export class DesktopComputerHost implements ComputerHost {
     }
   }
   private bindingClient(lane: string, id: string): ComputerClient {
-    const client = this.client(lane, event => {
+    // Unlock can replace the input helper while retaining the same appId.
+    const currentBinding = (): Binding | undefined => {
       const binding = this.bindings.get(id)
-      if (!binding?.approved || binding.client !== client || binding.pausedReason) return
+      return binding?.approved && binding.client === client && !binding.pausedReason ? binding : undefined
+    }
+    const client = this.client(lane, event => {
+      const binding = currentBinding()
+      if (!binding) return
       switch (event.event) {
         case 'preview_cursor': {
           const target = this.previewTarget
@@ -923,6 +938,11 @@ export class DesktopComputerHost implements ComputerHost {
         // in-flight RPC settle so a normal user activation keeps the binding.
         case 'synthetic_focus_takeover': this.takeOver(binding.sessionId, false); break
       }
+    }, () => {
+      // Idle EOF has no pending request to reject. Retire the stream and
+      // notify display-activity subscribers without waiting for the next call.
+      const binding = currentBinding()
+      if (binding) void this.drop(binding)
     })
     return client
   }
