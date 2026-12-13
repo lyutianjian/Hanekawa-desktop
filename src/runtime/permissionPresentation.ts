@@ -46,7 +46,7 @@ interface PermissionStrings {
   readonly blocks: { command: string; path: string; input: string }
   readonly sentenceTerminator: string
   readonly terminators: RegExp
-  readonly risk: Record<RiskLevel, string>
+  readonly risk: Record<RiskLevel | NonNullable<PermissionRequestDto['riskTier']>, string>
   readonly source: Record<DecisionSource, string>
   readonly reasons: {
     askRule: (rule?: string) => string
@@ -76,7 +76,10 @@ const STRINGS = {
     blocks: { command: 'Command', path: 'Path', input: 'Input' },
     sentenceTerminator: '.',
     terminators: /[.!?]$/,
-    risk: { safe: 'safe', confirm: 'confirm', dangerous: 'dangerous' },
+    risk: {
+      safe: 'safe', confirm: 'confirm', dangerous: 'dangerous',
+      readonly: 'read-only', normal: 'normal', risky: 'risky', critical: 'critical',
+    },
     source: {
       'ask rule': 'ask rule',
       'deny rule': 'deny rule',
@@ -120,7 +123,10 @@ const STRINGS = {
     blocks: { command: '命令', path: '路径', input: '输入' },
     sentenceTerminator: '。',
     terminators: /[。！？.!?]$/,
-    risk: { safe: '安全', confirm: '需确认', dangerous: '危险' },
+    risk: {
+      safe: '安全', confirm: '需确认', dangerous: '危险',
+      readonly: '只读', normal: '普通', risky: '有风险', critical: '高危',
+    },
     source: {
       'ask rule': '询问规则',
       'deny rule': '拒绝规则',
@@ -216,7 +222,7 @@ export function permissionOptionsForRequest(
   locale: Locale = DEFAULT_LOCALE,
 ): readonly PermissionOption[] {
   const base = permissionOptions(locale)
-  if (destructiveWarningsForRequest(request).length > 0) return base
+  if (requiresExplicitApproval(request)) return base
   // `canAlwaysAllow` is redundant with `alwaysAllowRule` for a DTO the gate
   // built (permissions.ts sets both from one ternary), but a hand-built DTO
   // must not be able to offer an affordance that does nothing.
@@ -243,18 +249,25 @@ export function defaultPermissionIndex(
   request: PermissionRequestDto,
   options: readonly PermissionOption[] = permissionOptionsForRequest(request),
 ): number {
-  if (destructiveWarningsForRequest(request).length === 0) return 0
+  if (!requiresExplicitApproval(request)) return 0
   const denyIndex = options.findIndex((option) => option.action === 'deny')
   return denyIndex === -1 ? 0 : denyIndex
 }
 
-export function permissionToneForRequest(
-  request: PermissionRequestDto,
-  warnings: DestructiveCommandWarning[] = destructiveWarningsForRequest(request),
-): PermissionTone {
-  if (warnings.length > 0 || request.riskTier === 'critical') return 'danger'
-  if (request.riskTier === 'risky') return 'caution'
-  return request.riskLevel === 'dangerous' ? 'caution' : 'normal'
+function requiresExplicitApproval(request: PermissionRequestDto): boolean {
+  return request.riskTier === 'critical' || request.destructiveWarnings.length > 0
+}
+
+function displayedRisk(request: PermissionRequestDto): RiskLevel | NonNullable<PermissionRequestDto['riskTier']> {
+  if (request.riskTier === 'critical') return 'critical'
+  if (request.destructiveWarnings.length) return 'dangerous'
+  return request.riskTier ?? request.riskLevel
+}
+
+export function permissionToneForRequest(request: PermissionRequestDto): PermissionTone {
+  if (requiresExplicitApproval(request)) return 'danger'
+  const risk = displayedRisk(request)
+  return risk === 'risky' || risk === 'dangerous' ? 'caution' : 'normal'
 }
 
 export function formatPermissionSource(
@@ -291,21 +304,44 @@ export function formatPermissionTitle(
  * only says "you are asked because you are asked", and the reason line below
  * the subtitle already says why.
  */
+function permissionSubtitleParts(request: PermissionRequestDto, activeIndex: number, total: number, locale: Locale, compact: boolean) {
+  const strings = STRINGS[locale]
+  const agent = request.agent
+  const pathLabel = getFilePath(request.input)
+  return {
+    agent: agent && strings.agent(agent.type, compact ? truncateMiddle(agent.description, 48) : agent.description),
+    path: pathLabel && !isFileTool(request.toolName) ? pathLabel : undefined,
+    risk: strings.risk[displayedRisk(request)],
+    source: request.source !== 'mode' ? strings.source[request.source] : undefined,
+    position: total > 1 ? strings.pending(activeIndex + 1, total) : undefined,
+  }
+}
+
+/** The terminal has one compact subtitle; cards can lay out the same facts independently. */
 export function formatPermissionSubtitle(
   request: PermissionRequestDto,
   activeIndex: number,
   total: number,
   locale: Locale = DEFAULT_LOCALE,
 ): string {
-  const strings = STRINGS[locale]
-  const parts: string[] = []
-  if (request.agent) parts.push(strings.agent(request.agent.type, truncateMiddle(request.agent.description, 48)))
-  const pathLabel = getFilePath(request.input)
-  if (pathLabel && !isFileTool(request.toolName)) parts.push(pathLabel)
-  parts.push(strings.risk[request.riskLevel])
-  if (request.source !== 'mode') parts.push(strings.source[request.source])
-  if (total > 1) parts.push(strings.pending(activeIndex + 1, total))
-  return parts.join(strings.subtitleJoiner)
+  const { agent, path, risk, source, position } = permissionSubtitleParts(request, activeIndex, total, locale, true)
+  return [agent, path, risk, source, position].filter(Boolean).join(STRINGS[locale].subtitleJoiner)
+}
+
+export interface PermissionMetadata {
+  readonly source: string
+  readonly risk: string
+  readonly position: string | undefined
+}
+
+export function formatPermissionMetadata(
+  request: PermissionRequestDto,
+  activeIndex: number,
+  total: number,
+  locale: Locale = DEFAULT_LOCALE,
+): PermissionMetadata {
+  const { agent, path, risk, source, position } = permissionSubtitleParts(request, activeIndex, total, locale, false)
+  return { source: [agent, path, source].filter(Boolean).join(STRINGS[locale].subtitleJoiner), risk, position }
 }
 
 export function formatPermissionReason(

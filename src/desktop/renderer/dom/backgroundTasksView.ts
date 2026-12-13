@@ -55,6 +55,9 @@ export function createBackgroundTasksView(containers: Readonly<Record<TaskGroup,
   const outputs = new Map<string, string>()
   const outputNodes = new Map<string, HTMLElement>()
   const failures = new Map<string, string>()
+  // Object identity is the generation: closing/reopening, changing sessions
+  // (even A → B → A), or finishing retires both late successes and late errors.
+  const reads = new Map<string, { running: boolean; pending: boolean }>()
   let clocks: Array<{ node: HTMLElement; startedAt: number }> = []
   let timer: ReturnType<typeof setInterval> | undefined
 
@@ -62,36 +65,46 @@ export function createBackgroundTasksView(containers: Readonly<Record<TaskGroup,
     return withoutClearedTasks(groups, cleared.get(owner))
   }
 
-  function load(id: string): void {
-    const owner = sessionId
-    void handlers.loadOutput(id).then((text) => {
-      if (owner !== sessionId || outputs.get(id) === text) return
-      outputs.set(id, text)
-      const pre = outputNodes.get(id)
-      if (pre) {
-        const following = atBottom(pre)
-        pre.textContent = text.length > 0 ? text : EMPTY_OUTPUT
-        if (following) pre.scrollTop = pre.scrollHeight
+  async function load(id: string): Promise<void> {
+    const read = reads.get(id)
+    if (!read || read.pending) return
+    read.pending = true
+    try {
+      const text = await handlers.loadOutput(id)
+      if (read !== reads.get(id)) return
+      if (outputs.get(id) !== text) {
+        outputs.set(id, text)
+        const pre = outputNodes.get(id)
+        if (pre) {
+          const following = atBottom(pre)
+          pre.textContent = text || EMPTY_OUTPUT
+          if (following) pre.scrollTop = pre.scrollHeight
+        }
       }
-    }).then(() => {
-      if (owner === sessionId && failures.delete(id)) paint()
-    }, (error: unknown) => {
-      if (owner !== sessionId) return
+      if (failures.delete(id)) paint()
+    } catch (error) {
+      if (read !== reads.get(id)) return
       const message = error instanceof Error ? error.message : String(error)
       if (failures.get(id) === message) return
       failures.set(id, message)
       paint()
-    })
+    } finally {
+      read.pending = false
+    }
   }
 
   function visibleRows(): readonly BackgroundTaskRow[] {
     return model === undefined ? [] : [...model.open].flatMap((group) => model!.groups[group])
   }
 
-  function tick(): void {
+  function updateTimes(): void {
     const now = Date.now()
     for (const clock of clocks) clock.node.textContent = formatElapsed(now - clock.startedAt)
-    for (const row of visibleRows()) if (row.kind === 'shell' && row.running && expanded.has(row.id)) load(row.id)
+  }
+
+  function tick(): void {
+    updateTimes()
+    for (const [id, read] of reads) if (read.running) void load(id)
   }
 
   function rowNode(row: BackgroundTaskRow): HTMLElement {
@@ -102,10 +115,7 @@ export function createBackgroundTasksView(containers: Readonly<Record<TaskGroup,
       if (row.kind === 'agent') handlers.onSelectAgent(row.id)
       else {
         if (expanded.has(row.id)) expanded.delete(row.id)
-        else {
-          expanded.add(row.id)
-          load(row.id)
-        }
+        else expanded.add(row.id)
         paint()
       }
     })
@@ -186,9 +196,17 @@ export function createBackgroundTasksView(containers: Readonly<Record<TaskGroup,
     if (focusKey !== undefined) {
       focusByKey(containers.running, focusKey) || focusByKey(containers.finished, focusKey)
     }
-    tick()
-    if (clocks.length === 0 && !visibleRows().some((row) => row.kind === 'shell' && row.running && expanded.has(row.id))) stopClock()
-    else timer ??= setInterval(tick, POLL_MS)
+    // One owner of initial and final reads. A slow poll must neither delay
+    // the terminal read nor overwrite it; unrelated paints never start reads.
+    for (const id of reads.keys()) if (!outputNodes.has(id)) reads.delete(id)
+    for (const row of visibleRows()) {
+      if (row.kind !== 'shell' || !expanded.has(row.id) || reads.get(row.id)?.running === row.running) continue
+      reads.set(row.id, { running: row.running, pending: false })
+      void load(row.id)
+    }
+    updateTimes()
+    if ([...reads.values()].some((read) => read.running)) timer ??= setInterval(tick, POLL_MS)
+    else stopClock()
   }
 
   const view: BackgroundTasksView = {
@@ -200,23 +218,25 @@ export function createBackgroundTasksView(containers: Readonly<Record<TaskGroup,
       clearButton.setAttribute('aria-disabled', String(next === undefined || next.groups.finished.length === 0))
       if (next === undefined) {
         stopClock()
+        reads.clear()
         drawn = undefined
         return
       }
       if (sessionId !== next.sessionId) {
         sessionId = next.sessionId
         expanded.clear()
+        reads.clear()
         outputs.clear()
         outputNodes.clear()
         failures.clear()
       }
-      const rows = [...next.groups.running, ...next.groups.finished]
-      for (const id of expanded) if (!rows.some((row) => row.kind === 'shell' && row.id === id)) expanded.delete(id)
-      for (const id of failures.keys()) if (!rows.some((row) => row.kind === 'shell' && row.id === id)) failures.delete(id)
       const signature = JSON.stringify([next.sessionId, next.groups, [...next.open]])
       if (signature === drawn) return
       drawn = signature
-      for (const row of visibleRows()) if (row.kind === 'shell' && !row.running && expanded.has(row.id)) load(row.id)
+      const ids = new Set([...next.groups.running, ...next.groups.finished].filter((row) => row.kind === 'shell').map((row) => row.id))
+      for (const id of expanded) if (!ids.has(id)) expanded.delete(id)
+      for (const id of failures.keys()) if (!ids.has(id)) failures.delete(id)
+      for (const id of outputs.keys()) if (!ids.has(id)) outputs.delete(id)
       paint()
     },
   }

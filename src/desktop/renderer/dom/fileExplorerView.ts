@@ -1,3 +1,4 @@
+import { approveFileClose } from '../model/fileEditor.js'
 import type { FileWorkspace, FileWorkspaceBinding } from './fileWorkspaceView.js'
 
 export class FileExplorerPanel {
@@ -38,9 +39,14 @@ export class FileExplorerPanel {
   retain(sessionIds: ReadonlySet<string>): void { for (const id of this.workspaces.keys()) if (!sessionIds.has(id)) this.release(id) }
   refresh(): void { void this.active?.refresh() }
   hasPending(sessionId: string): boolean { return this.workspaces.get(sessionId)?.hasPending() ?? false }
-  async guard(sessionId?: string): Promise<boolean> {
-    for (const [id, workspace] of this.workspaces) if ((!sessionId || sessionId === id) && !await workspace.guard()) return false
-    return true
+  async guard(action: string, includes: (sessionId: string) => boolean = () => true): Promise<boolean> {
+    const targets = () => [...this.workspaces].flatMap(([id, workspace]) => includes(id) ? workspace.closeTargets() : [])
+    try {
+      return await approveFileClose(targets, action, (message) => window.confirm(message))
+    } catch (error) {
+      this.report(error)
+      return false
+    }
   }
   release(sessionId: string): void { const workspace = this.workspaces.get(sessionId); if (workspace === this.active) this.active = undefined; workspace?.dispose(); this.workspaces.delete(sessionId) }
   dispose(): void { this.disposed = true; for (const workspace of this.workspaces.values()) workspace.dispose(); this.workspaces.clear() }

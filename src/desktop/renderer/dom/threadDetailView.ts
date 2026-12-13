@@ -147,7 +147,6 @@ export function createThreadDetailView(container: HTMLElement, handlers: ThreadD
           manual.set(id, !expanded)
           paint()
         },
-        onOpenPlan: () => {},
         onOpenPath: handlers.onOpenPath,
         onViewImage: () => {},
         imageThumbUrl: () => undefined,
@@ -156,7 +155,6 @@ export function createThreadDetailView(container: HTMLElement, handlers: ThreadD
           if (!ok) handlers.onError?.('复制失败：无法写入剪贴板。')
           return ok
         }),
-        onOpenSubagent: () => {},
       }),
     }
     replace(container, head, body)

@@ -126,12 +126,18 @@ test('the view carries the input block, reason, streak note and diff preview', (
   assert.ok(view.preview?.kind === 'diff' && view.preview.rows.length === 1)
 })
 
-test('the subtitle is the only place the pending counter appears', () => {
+test('permission metadata retains the full source separately from risk and position', () => {
   const single = permissionViewModel({ request: dto(), selectedIndex: 0 })
-  assert.equal(single.subtitle.includes('待处理'), false)
-
-  const third = permissionViewModel({ request: dto(), selectedIndex: 0, activeIndex: 2, total: 4 })
-  assert.match(third.subtitle, /第 3\/4 条待处理/)
+  assert.equal(single.metadata.position, undefined)
+  assert.equal(single.metadata.risk, '需确认')
+  assert.equal(single.metadata.source, '')
+  const description = '为用户分析项目里的异常行为'.repeat(10)
+  const request = dto({ riskLevel: 'dangerous', source: 'ask rule', agent: { id: 'e', type: 'explore', description } })
+  const third = permissionViewModel({ request, selectedIndex: 0, activeIndex: 2, total: 4 })
+  assert.equal(third.metadata.position, '第 3/4 条待处理')
+  assert.equal(third.metadata.risk, '危险')
+  assert.ok(third.metadata.source.includes(description))
+  assert.match(third.metadata.source, /询问规则/)
 })
 
 test('the options are the buttons, and denying is never the loud one', () => {
@@ -304,4 +310,13 @@ test('a click outside the offered options answers nothing', () => {
   const view = permissionViewModel({ request: dto(), selectedIndex: 0 })
   assert.deepEqual(permissionIndexToIntent(view.options.length, view.options), { kind: 'none' })
   assert.deepEqual(permissionIndexToIntent(-1, view.options), { kind: 'none' })
+})
+
+test('critical file reads override safe tool metadata and Enter declines without shell warnings', () => {
+  const request = dto({ toolName: 'Read', input: { file_path: 'example.key' }, riskLevel: 'safe', riskTier: 'critical' })
+  const view = permissionViewModel({ request, selectedIndex: initialPermissionIndex(request) })
+  assert.equal(view.metadata.risk, '高危')
+  assert.equal(view.tone, 'danger')
+  assert.deepEqual(permissionKeyToIntent({ key: 'Enter' }, view), { kind: 'answer', action: 'deny' })
+  assert.deepEqual(permissionIndexToIntent(0, view.options), { kind: 'answer', action: 'allow' })
 })

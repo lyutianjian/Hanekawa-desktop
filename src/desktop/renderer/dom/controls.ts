@@ -19,7 +19,7 @@ export function button(
   className: string,
   label: string,
   title: string,
-  onClick: () => void,
+  onClick: (event: MouseEvent) => void,
   options: { enabled?: boolean; icon?: IconName; trailingIcon?: IconName } = {},
 ): HTMLButtonElement {
   const node = el('button', className)
@@ -41,7 +41,27 @@ export function button(
   node.addEventListener('click', (event) => {
     // Rows are clickable too; a button inside one must not also activate it.
     event.stopPropagation()
-    onClick()
+    onClick(event)
+  })
+  return node
+}
+
+/** A destructive answer must be a fresh activation, not the rest of a held
+ * key, an IME commit or the second click of a double-click. Keep the browser's
+ * native Enter/Space and assistive-technology click paths for a real answer. */
+export function confirmationButton(
+  className: string,
+  label: string,
+  title: string,
+  onConfirm: () => void,
+): HTMLButtonElement {
+  const node = button(className, label, title, (event) => {
+    if (event.detail > 1) return
+    onConfirm()
+  })
+  node.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    if (event.repeat || event.isComposing || event.keyCode === 229) event.preventDefault()
   })
   return node
 }
@@ -239,7 +259,7 @@ function menuField(options: MenuFieldOptions, owner?: HTMLElement): HTMLElement 
       const returning = current.open && !next.open && menu.contains(document.activeElement)
       current = next
       if (label.textContent !== next.summary) label.textContent = next.summary
-      trigger.title = next.ariaLabel
+      trigger.title = next.summary ? `${next.ariaLabel}：${next.summary}` : next.ariaLabel
       trigger.setAttribute('aria-label', next.ariaLabel)
       trigger.setAttribute('aria-expanded', String(next.open))
       trigger.disabled = next.enabled === false

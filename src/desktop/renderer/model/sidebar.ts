@@ -976,7 +976,8 @@ export function sidebarChordToIntent(chord: SidebarChord, state: SidebarState, p
 }
 
 /**
- * The keys that only apply while focus is inside the sidebar.
+ * Escape is scoped to the sidebar. Only the listbox itself, not its child
+ * buttons or the surrounding navigation, sends cursor keys here.
  *
  * Kept out of the global handler on purpose: arrows and Enter belong to the
  * composer and to whatever dropdown is open, and claiming them globally to move
@@ -1002,18 +1003,15 @@ export function sidebarKeyToIntent(chord: SidebarChord, state: SidebarState): Si
   const row = view.rows[view.selectedIndex]
   if (!row) return { kind: 'none' }
 
-  if (chord.key === 'Enter') {
-    // A row already asking for confirmation answers *yes* — the confirm is the
-    // thing under the cursor, not the session behind it.
-    if (row.confirmingDelete) {
-      return { kind: 'confirm-delete', projectRoot: row.projectRoot, sessionId: row.sessionId }
-    }
+  // The row's open button is disabled while asking. The cursor may neither
+  // open the session behind the question nor answer it on the user's behalf.
+  if (row.confirmingDelete) return { kind: 'none' }
+  if (chord.key === 'Enter' || chord.key === ' ') {
     // Through `activateRow` so Enter and a click cannot drift apart about what
     // "open or switch" means.
     return activateRow(row)
   }
   if (chord.key === 'Delete' || chord.key === 'Backspace') {
-    if (row.confirmingDelete) return { kind: 'none' }
     return { kind: 'request-delete', sessionId: row.sessionId }
   }
 
@@ -1162,4 +1160,13 @@ export function sidebarRenderSignature(view: SidebarView): string {
 function activeProjectRootOf(state: SidebarState): string | undefined {
   if (state.activeLane === undefined) return undefined
   return state.lanes.find((lane) => lane.lane === state.activeLane)?.projectRoot
+}
+
+/** Deleting the coordinator also closes its non-stale thread sessions. */
+export function sessionDeletionTargets(sessionId: string, table?: WireCoordinationThreads): ReadonlySet<string> {
+  const ids = new Set([sessionId])
+  if (table?.coordinatorSessionId === sessionId) {
+    for (const thread of table.threads) if (thread.status !== 'stale') ids.add(thread.sessionId)
+  }
+  return ids
 }

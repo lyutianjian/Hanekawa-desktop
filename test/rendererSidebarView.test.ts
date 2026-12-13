@@ -7,6 +7,8 @@ import { button } from '../src/desktop/renderer/dom/controls.js'
 import {
   SIDEBAR_COLLAPSE_FALLBACK_MS,
   sidebarHint,
+  sidebarKeyToIntent,
+  moveSelection,
   sidebarView,
   createSidebarState,
   type SidebarIntent,
@@ -752,7 +754,7 @@ test('deleting a session hands the keyboard to the row beside it', (t) => {
   )
 })
 
-test('Enter on a confirmation or menu button is the button’s, not the cursor row’s', (t) => {
+test('Enter on any button is the button’s, not the cursor row’s', (t) => {
   // The container's key map reads Enter as "activate the cursor row"; on a
   // focused 取消 that would confirm the very delete being cancelled.
   const { render, root, stub, container, keys } = mount(t)
@@ -763,7 +765,88 @@ test('Enter on a confirmation or menu button is the button’s, not the cursor r
   assert.deepEqual(keys, [])
 
   stub.dispatch(container, 'keydown', { key: 'Enter', target: find(rowTitled(root(), '正在显示'), 'session-open')!.node })
-  assert.deepEqual(keys, ['Enter'], 'a row keeps its Enter')
+  assert.deepEqual(keys, [], 'the session’s own button knows which row to open')
+  stub.dispatch(container, 'keydown', { key: 'Enter', target: region(root(), 'sidebar-list').node })
+  assert.deepEqual(keys, ['Enter'], 'the list itself still owns cursor activation')
+})
+
+test('list keys, tabbing to another control and native activation agree on their actual target', (t) => {
+  const stub = installDomStub()
+  t.after(() => stub.uninstall())
+  const host = stub.createContainer('sidebar')
+  let state = createSidebarState(tieredState())
+  const actions: SidebarIntent[] = []
+  const run = (intent: SidebarIntent) => {
+    actions.push(intent)
+    if (intent.kind === 'move') state = { ...state, selectedIndex: moveSelection(sidebarView(state), intent.direction) }
+    if (intent.kind === 'request-delete') state = { ...state, pendingDelete: intent.sessionId }
+    if (intent.kind === 'cancel-delete') state = { ...state, pendingDelete: undefined }
+    dom.render(sidebarView(state))
+  }
+  const dom = createSidebarView(host, run, (chord) => {
+    const intent = sidebarKeyToIntent(chord, state)
+    if (intent.kind === 'none') return false
+    run(intent)
+    return true
+  }, 'darwin')
+  dom.render(sidebarView(state))
+  const root = () => stub.inspect(host)
+  const control = (name: string) => find(root(), name)!.node
+  const key = (key: string) => stub.dispatch(host, 'keydown', { target: stub.activeElement(), key })
+  // Simulate the browser's default activation after an unconsumed key.
+  const activate = (keyName: string) => {
+    assert.equal(key(keyName).defaultPrevented, false)
+    stub.click(stub.activeElement())
+  }
+  for (const name of ['sidebar-settings', 'sidebar-nav-item', 'sidebar-help', 'project-heading', 'session-delete']) {
+    stub.focus(control(name))
+    for (const k of ['ArrowDown', 'ArrowDown', 'ArrowUp', 'Delete', 'Backspace', 'Enter', ' ']) {
+      assert.equal(key(k).defaultPrevented, false)
+    }
+    assert.equal(actions.length, 0, name)
+  }
+  stub.focus(control('sidebar-list'))
+  key('ArrowDown')
+  key('ArrowDown')
+  assert.equal(key('Enter').propagationStopped, true)
+  assert.deepEqual(actions.at(-1), { kind: 'switch', lane: 'l2' })
+  stub.focus(find(rowTitled(root(), '只是历史'), 'session-open')!.node)
+  activate(' ')
+  assert.deepEqual(actions.at(-1), { kind: 'open', projectRoot: '/w/app', sessionId: 'history' })
+  stub.focus(control('sidebar-list'))
+  assert.equal(key('Backspace').defaultPrevented, true)
+  const cancel = control('session-confirm-no')
+  assert.equal(stub.activeElement(), cancel)
+  stub.dispatch(host, 'focusout', { target: cancel, relatedTarget: control('sidebar-settings') })
+  stub.focus(control('sidebar-settings'))
+  activate('Enter')
+  assert.deepEqual(actions.at(-1), { kind: 'open-settings' })
+  key('Backspace')
+  assert.equal(state.pendingDelete, 'background')
+  assert.equal(key('Escape').propagationStopped, true)
+  assert.equal(state.pendingDelete, undefined)
+  assert.equal(stub.activeElement(), control('sidebar-settings'), 'an outside Escape must not steal focus')
+  assert.equal(actions.some((action) => action.kind === 'confirm-delete'), false)
+  stub.focus(control('sidebar-list'))
+  key('Delete')
+  stub.focus(control('sidebar-list'))
+  assert.equal(key('Enter').propagationStopped, true, 'an unanswered question must not submit the composer')
+  assert.equal(state.pendingDelete, 'background')
+  key('Escape')
+  stub.focus(control('sidebar-list'))
+  key('Delete')
+  activate('Enter')
+  assert.equal(actions.at(-1)?.kind, 'cancel-delete')
+  stub.focus(control('sidebar-list'))
+  key('Delete')
+  const yes = control('session-confirm-yes')
+  stub.focus(yes)
+  assert.equal(stub.dispatch(yes, 'keydown', { key: 'Enter', repeat: true }).defaultPrevented, true)
+  stub.dispatch(yes, 'click', { detail: 2 })
+  activate('Enter')
+  assert.deepEqual(actions.filter((action) => action.kind === 'confirm-delete'), [
+    { kind: 'confirm-delete', projectRoot: '/w/app', sessionId: 'background' },
+  ])
 })
 
 test('opening the project menu focuses its item, and closing it returns to the heading', (t) => {

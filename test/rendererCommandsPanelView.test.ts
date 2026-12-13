@@ -300,3 +300,54 @@ test('a session switch clears command disclosures and ignores an old output read
   await settle()
   assert.equal(find(f.rows('finished')[0], 'command-output')?.text, 'new output')
 })
+
+for (const late of ['success', 'failure'] as const) {
+  test(`one poll in flight; terminal output and copy ignore a late ${late}`, async (t) => {
+    t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] })
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const copied: string[] = []
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true, value: { clipboard: { writeText: async (text: string) => { copied.push(text) } } },
+    })
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, 'navigator', previous)
+      else Reflect.deleteProperty(globalThis, 'navigator')
+    })
+    const pending: Array<{ resolve(value: string): void; reject(error: Error): void }> = []
+    const f = fixture(t, { loadOutput: () => new Promise<string>((resolve, reject) => pending.push({ resolve, reject })) })
+    f.render([live])
+    f.stub.click(find(f.rows('running')[0], 'bt-head')!.node)
+    assert.equal(pending.length, 1)
+    t.mock.timers.tick(3000)
+    assert.equal(pending.length, 1)
+    const finished = { ...done, id: live.id }
+    f.render([finished])
+    assert.equal(pending.length, 2, 'do not wait for an obsolete running read')
+    pending[1]!.resolve('FINAL')
+    await settle()
+    if (late === 'success') pending[0]!.resolve('OLD')
+    else pending[0]!.reject(new Error('obsolete'))
+    await settle()
+    f.render([finished, agent])
+    assert.equal(pending.length, 2, 'unrelated paints do not request another final read')
+    const row = f.rows('finished')[0]
+    assert.equal(find(row, 'command-output')?.text, 'FINAL')
+    assert.equal(find(row, 'load-error'), undefined)
+    f.stub.click(find(row, 'step-output-copy')!.node)
+    await settle()
+    assert.deepEqual(copied, ['FINAL'])
+  })
+}
+
+test('a disclosure reopened in the same session invalidates its earlier output read', async (t) => {
+  const pending: Array<(value: string) => void> = []
+  const f = fixture(t, { loadOutput: () => new Promise<string>((resolve) => pending.push(resolve)) })
+  f.render([done])
+  for (let i = 0; i < 3; i++) f.stub.click(find(f.rows('finished')[0], 'bt-head')!.node)
+  assert.equal(pending.length, 2)
+  pending[1]!('reopened')
+  await settle()
+  pending[0]!('closed')
+  await settle()
+  assert.equal(find(f.rows('finished')[0], 'command-output')?.text, 'reopened')
+})

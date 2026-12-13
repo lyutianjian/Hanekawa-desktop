@@ -34,7 +34,7 @@ import { createPresence, finishPresenceWithin, type Presence } from './presence.
 import { motionDelay, motionPolicy } from './motion.js'
 import { graphemes, revealDurationMs } from '../model/titleReveal.js'
 import { pinGraphemes, revealText } from './titleReveal.js'
-import { button, nameButton, textField } from './controls.js'
+import { button, confirmationButton, nameButton, textField } from './controls.js'
 import { dismissable } from './dismiss.js'
 import { focusByKey, followPointer, heldFocusKey, rovingFocus } from './focus.js'
 import { icon } from './icons.js'
@@ -127,7 +127,7 @@ export function createSidebarView(
   // Escape clears the query; on an empty box it leaves the field. The field owns
   // the key either way, so a turn is never interrupted from here.
   search.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape') return
+    if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
     event.preventDefault()
     event.stopPropagation()
     if (search.value === '') {
@@ -240,21 +240,28 @@ export function createSidebarView(
   })
 
   container.addEventListener('keydown', (event) => {
-    // The search box lives inside the sidebar, so its keystrokes bubble to this
-    // handler — and Backspace/arrows/Enter there mean "edit the query", not
-    // "delete a row" or "move the cursor". Let the input own its own keys.
-    if (event.target === search) return
-    // A focused confirmation or menu item answers Enter itself. Read as the
-    // cursor row's Enter, a focused 取消 would confirm the delete it is cancelling.
-    if (event.key === 'Enter' && event.target instanceof Element
-      && event.target.closest('.session-actions, .project-actions, .project-menu, .session-reference-menu') !== null) return
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.target === search) return
+    // aria-activedescendant belongs to the listbox, never to a focused button
+    // (even a session button *inside* the list). Let native activation answer
+    // for that button. Escape alone may unwind a layer from elsewhere in the rail.
+    if (event.key !== 'Escape' && event.target !== list) return
+    if (event.key === 'Escape' && helpOpen) {
+      event.preventDefault()
+      event.stopPropagation()
+      onIntent({ kind: 'toggle-help' })
+      return
+    }
+    if (event.repeat && (event.key === 'Backspace' || event.key === 'Delete')) return
     const consumed = onKey({
       key: event.key,
       shiftKey: event.shiftKey,
       ctrlKey: event.ctrlKey,
       metaKey: event.metaKey,
     })
-    if (!consumed) return
+    // Even when no row is actionable, the list owns unmodified activation.
+    // Passing it to the document could submit a draft in another control.
+    const activation = (event.key === 'Enter' || event.key === ' ') && !event.ctrlKey && !event.metaKey
+    if (!consumed && !activation) return
     event.preventDefault()
     // The global handler lives on `document`, so this is what keeps a consumed
     // Enter from also submitting the composer.
@@ -465,12 +472,6 @@ export function createSidebarView(
     isOpen: () => asking.help,
     close: () => onIntent({ kind: 'toggle-help' }),
   })
-  container.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' || !helpOpen) return
-    event.stopPropagation()
-    onIntent({ kind: 'toggle-help' })
-  })
-
   container.addEventListener('focusout', (event) => {
     const next = event.relatedTarget
     // `null` means focus went nowhere, which is exactly what this view's own
@@ -651,7 +652,7 @@ export function createSidebarView(
       // The question is carried by the two buttons and the row's own surface, not
       // by a sentence: at 268px a "删除此会话？" label and a title cannot both fit,
       // and the title is the half only the user can supply.
-      const yes = button('session-confirm-yes', '删除', `确认删除${deleteTarget}`, () =>
+      const yes = confirmationButton('session-confirm-yes', '删除', `确认删除${deleteTarget}`, () =>
         onIntent({ kind: 'confirm-delete', projectRoot: row.projectRoot, sessionId: row.sessionId }),
       )
       yes.dataset.focusKey = `y:${row.sessionId}`
@@ -842,7 +843,7 @@ export function createSidebarView(
         // is the half only the user can supply. The button's title carries what is
         // irreversible about it — the rows under the heading are about to be gone
         // from disk, not just off the sidebar.
-        const yes = button('session-confirm-yes', '删除', '删除此项目的全部会话记录并从侧边栏移除', () =>
+        const yes = confirmationButton('session-confirm-yes', '删除', '删除此项目的全部会话记录并从侧边栏移除', () =>
           onIntent({ kind: 'confirm-remove-project', projectRoot: group.projectRoot }),
         )
         yes.dataset.focusKey = `ry:${group.projectRoot}`

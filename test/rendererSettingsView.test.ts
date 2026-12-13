@@ -7,6 +7,7 @@ import { createSettingsView } from '../src/desktop/renderer/dom/settingsView.js'
 import {
   applySettingsIntent,
   createSettingsState,
+  settingsKeyToIntent,
   settingsView,
   type SettingsIntent,
   type SettingsState,
@@ -712,8 +713,11 @@ test('an open dropdown has no clipping ancestor inside the screen', (t) => {
 // --- focus loss --------------------------------------------------------------
 
 test('focus leaving the screen closes the menu; the view’s own repaint does not', (t) => {
-  const { stub, container, intents } = mount(t)
+  const { stub, container, intents, apply } = mount(t)
   const outside = stub.createContainer('elsewhere')
+  stub.dispatch(container, 'focusout', { relatedTarget: outside })
+  assert.deepEqual(intents, [], 'with no menu a focus change must not cause a repaint')
+  apply({ kind: 'toggle-menu', menu: 'row:routing:main' })
 
   // `relatedTarget === null` is what this view's own `replace()` looks like, and
   // it happens on every single render.
@@ -1059,6 +1063,117 @@ test('a delete confirmation is drawn under the row it is about', (t) => {
   )
 })
 
+// Feed both routes (scoped keys and native button clicks) through the real
+// reducer. The DOM stub has neither bubbling nor browser default activation.
+function mountRemoval(t: { after(fn: () => void): void }, initial: SettingsState) {
+  const stub = installDomStub()
+  t.after(() => stub.uninstall())
+  const host = stub.createContainer('settings')
+  let state = initial
+  const run = (intent: SettingsIntent) => {
+    state = applySettingsIntent(state, intent).state
+    dom.render(settingsView(state))
+  }
+  const dom = createSettingsView(host, run, (chord) => {
+    const intent = settingsKeyToIntent(chord, state)
+    if (intent.kind === 'none') return false
+    run(intent)
+    return true
+  })
+  dom.render(settingsView(state))
+  const view = () => stub.inspect(host)
+  const prompt = () => findOne(view(), 'settings-confirm')
+  const activation = (node: unknown, key = 'Enter') => {
+    stub.focus(node)
+    assert.equal(stub.dispatch(host, 'keydown', { target: node, key }).defaultPrevented, false)
+    stub.click(node)
+  }
+  return { stub, host, run, state: () => state, view, prompt, activation }
+}
+
+test('a provider question never turns navigation, search or 取消 into deletion', (t) => {
+  const { stub, host, state, view, prompt, activation, run } = mountRemoval(t, stateOf())
+  const trash = () => findOne(view(), 'danger').node
+  activation(trash())
+  const cancel = stub.activeElement()
+  const question = prompt()
+  assert.equal(cancel, findAll(question, 'settings-btn').find((item) => item.text === '取消')!.node)
+  assert.equal(question.attributes.get('role'), 'group')
+  const text = findOne(question, 'settings-confirm-text')
+  assert.ok(text.attributes.get('id'))
+  assert.equal(question.attributes.get('aria-describedby'), text.attributes.get('id'))
+  assert.match(text.text, /main.*big/)
+  const search = findOne(view(), 'settings-search').node
+  stub.focus(search)
+  stub.dispatch(host, 'keydown', { target: search, key: 'Enter' })
+  run({ kind: 'search', query: '' })
+  assert.equal(stub.activeElement(), search, 'a repaint must not recapture focus')
+  assert.equal(prompt().node, question.node)
+  activation(cancel)
+  assert.equal(state().confirmingRemove, undefined)
+  assert.equal(stub.activeElement(), trash())
+  activation(trash())
+  const nav = findAll(view(), 'settings-nav-item').find((node) => node.text === '通用')!
+  activation(nav.node)
+  assert.equal(state().category, 'general')
+  assert.equal(stub.activeElement(), nav.node)
+  assert.equal(state().pending.length, 0)
+})
+
+test('a stale answer cannot remove another provider; a fresh answer moves to the next row', (t) => {
+  const snapshot = snapshotOf()
+  const { stub, state, view, prompt, activation, run } = mountRemoval(t, stateOf({
+    snapshot: { ...snapshot, endpoints: [...snapshot.endpoints, { name: 'second', provider: 'anthropic' }] },
+  }))
+  const ask = (name: string) => run({ kind: 'request-remove', target: { kind: 'endpoint', name } })
+  ask('second')
+  const stale = findOne(prompt(), 'danger').node
+  ask('main')
+  stub.click(stale)
+  const yes = findOne(prompt(), 'danger').node
+  stub.focus(yes)
+  for (const guard of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+    assert.equal(stub.dispatch(yes, 'keydown', { key: 'Enter', ...guard }).defaultPrevented, true)
+  }
+  stub.dispatch(yes, 'click', { detail: 2 })
+  assert.equal(state().pending.length, 0)
+  activation(yes, ' ')
+  stub.click(yes)
+  assert.deepEqual(state().pending.map(({ change }) => change), [{ scope: 'provider', kind: 'remove-endpoint', name: 'main' }])
+  assert.equal((stub.activeElement() as HTMLElement).getAttribute('aria-label'), '编辑 second')
+  ask('second')
+  activation(findOne(prompt(), 'danger').node)
+  assert.equal(stub.activeElement(), findAll(view(), 'settings-btn').find((item) => item.text === '添加服务商')!.node)
+})
+
+for (const kind of ['mcp-server', 'skill'] as const) {
+  test(`${kind}: Escape cancels, only a fresh explicit answer removes`, (t) => {
+    const snapshot: WireSettingsSnapshot = {
+      ...skillSnapshot(),
+      mcpServers: [{ name: 'test-mcp', transport: 'stdio', target: 'example', trusted: false, trustEditable: true, status: 'connected', isLocal: true }],
+    }
+    const { stub, host, run, view, state, prompt, activation } = mountRemoval(t, stateOf({
+      snapshot, category: 'extensions', extensionsTab: kind === 'skill' ? 'skills' : 'mcp',
+    }))
+    if (kind === 'skill') run({ kind: 'open-skill-detail', name: 'release' })
+    const trigger = () => findOne(view(), 'danger').node
+    activation(trigger())
+    const target = stub.activeElement()
+    assert.equal(stub.inspect(target).text, '取消')
+    stub.dispatch(host, 'keydown', { target, key: 'Escape', isComposing: true })
+    assert.equal(state().confirmingRemove?.kind, kind)
+    assert.equal(stub.dispatch(host, 'keydown', { target, key: 'Escape' }).propagationStopped, true)
+    assert.equal(state().confirmingRemove, undefined)
+    assert.equal(state().pending.length, 0)
+    assert.equal(stub.activeElement(), trigger())
+    activation(trigger())
+    activation(findOne(prompt(), 'danger').node)
+    assert.deepEqual(state().pending.map(({ change }) => change), [{
+      scope: 'extensions', kind: `remove-${kind}`, name: kind === 'skill' ? 'release' : 'test-mcp',
+    }])
+  })
+}
+
 test('an mcp-server form renders in the MCP card with custom cards, doc link and inputs', (t) => {
   const { view, apply } = mount(t)
   apply({ kind: 'select-category', category: 'extensions' })
@@ -1305,4 +1420,90 @@ test('personal macOS permission rows expose status, system settings and upgrade 
   assert.ok(button)
   stub.click(button.node)
   assert.deepEqual(intents.pop(), { kind: 'computer-permission', target: 'accessibility', prompt: true })
+})
+
+for (const action of ['编辑', '删除', '添加服务商'] as const) {
+  test(`provider ${action} survives closing a real menu and a repaint before pointerup`, (t) => {
+    const { stub, host, run, view, state } = mountRemoval(t, stateOf())
+    const target = () => {
+      const card = cardTitled(view(), '服务商')
+      return findAll(card, 'settings-btn').find((item) => action === '删除'
+        ? item.attributes.has('data-remove-trigger') : item.text === action)!.node
+    }
+    run({ kind: 'toggle-menu', menu: 'row:routing:main' })
+    assert.ok(state().openMenu)
+    const start = target()
+    const press = stub.dispatchDocument('pointerdown', { target: start })
+    assert.equal(press.propagationStopped, false, 'the document listener must not swallow a stable action')
+    assert.equal(stub.dispatchDocument('mousedown', { target: start }).defaultPrevented, false)
+    assert.equal(state().openMenu, undefined)
+    assert.equal(target() === start, true, 'closing the pill must not retire the pressed control')
+    stub.dispatch(host, 'focusout', { relatedTarget: start })
+    stub.focus(start)
+    run({ kind: 'search', query: '' })
+    assert.equal(target() === start, true)
+    assert.equal(stub.activeElement() === start, true)
+    assert.equal(state().confirmingRemove, undefined, 'pressing alone must not activate')
+    assert.equal(findAll(view(), 'settings-dialog-body').length, 0)
+    stub.dispatchDocument('pointerup', { target: start })
+    assert.equal(stub.dispatchDocument('mouseup', { target: start }).defaultPrevented, false)
+    assert.equal(stub.dispatchDocument('click', { target: start }).defaultPrevented, false)
+    stub.click(start)
+    if (action === '删除') {
+      const prompt = findOne(view(), 'settings-confirm')
+      assert.deepEqual(findOne(prompt, 'settings-confirm-actions').children.map((item) => item.text), ['取消', '删除'])
+      const cancel = stub.activeElement()
+      stub.dispatchDocument('pointerdown', { target: cancel })
+      run({ kind: 'search', query: '' })
+      assert.equal(stub.activeElement() === cancel, true)
+      stub.click(cancel)
+      assert.equal(state().confirmingRemove, undefined)
+      assert.equal(stub.activeElement() === start, true)
+    } else assert.equal(findAll(view(), 'settings-dialog-body').length, 1)
+  })
+}
+
+test('model aliases are drafts, not duplicated IDs; expansion retains the inputs and copies the current ID', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const copied: string[] = []
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: {
+    writeText: async (text: string) => { copied.push(text) },
+  } } })
+  t.after(() => {
+    if (old) Object.defineProperty(globalThis, 'navigator', old)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+  })
+  const prefix = 'long-common-prefix-'.repeat(5)
+  const models = ['A', 'B'].map((suffix) => ({ key: prefix + suffix, model: prefix + suffix, endpoint: 'main', resolves: true }))
+  const { view, apply, stub } = mount(t, stateOf({ snapshot: { ...snapshotOf(), models } }))
+  apply({ kind: 'edit-endpoint', name: 'main' })
+  const rows = () => findAll(dialogOf(view()), 'settings-model-item')
+  const first = () => rows()[0]!
+  const toggle = () => findOne(first(), 'settings-model-expand')
+  const fields = (row: StubView) => findAll(findOne(row, 'settings-model-line'), 'settings-input')
+  const id = fields(first())[0]!
+  const alias = fields(first())[1]!.node as HTMLInputElement
+  assert.equal(id.classes.includes('mono'), true)
+  assert.equal(alias.value, '')
+  assert.equal(alias.placeholder, '默认使用模型 ID')
+  assert.equal(fields(rows()[1]!)[1]!.attributes.get('aria-label'), '第 2 行 · 显示名')
+  assert.equal(toggle().attributes.get('aria-expanded'), 'false')
+  stub.focus(alias)
+  alias.value = '对话模型'
+  apply({ kind: 'model-row-field', rowId: 'saved-0', field: 'displayName', value: alias.value })
+  apply({ kind: 'toggle-model-row', rowId: 'saved-0' })
+  assert.equal(stub.activeElement(), alias)
+  assert.equal(toggle().attributes.get('aria-expanded'), 'true')
+  assert.equal(findOne(first(), 'settings-model-full-id').text, prefix + 'A')
+  const copy = findOne(first(), 'settings-model-copy').node
+  apply({ kind: 'model-row-field', rowId: 'saved-0', field: 'model', value: prefix + 'C' })
+  assert.equal(findOne(first(), 'settings-model-copy').node, copy)
+  stub.click(copy)
+  await Promise.resolve()
+  assert.deepEqual(copied, [prefix + 'C'])
+  apply({ kind: 'toggle-model-row', rowId: 'saved-0' })
+  assert.equal(fields(first())[1]!.node, alias)
+  assert.equal(alias.value, '对话模型')
+  assert.equal(toggle().attributes.get('aria-expanded'), 'false')
 })

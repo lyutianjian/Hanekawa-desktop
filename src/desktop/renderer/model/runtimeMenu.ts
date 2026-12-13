@@ -1,6 +1,5 @@
 import { composerChipView } from './composer.js'
 import { effortPickerView, modelPickerView, type SurfaceRow } from './surfaces.js'
-import type { ModelPickerOption } from '../../../runtime/modelPicker.js'
 import type { WireModelsResult, WireRuntimeSnapshot } from '../../../runtime/protocol/wire.js'
 
 /**
@@ -39,34 +38,6 @@ export interface RuntimeMenuView {
   readonly enabled: boolean
 }
 
-/**
- * The model rows, down to their names.
- *
- * `modelPickerView` builds a row for a full-width card, so its label carries the
- * model key and its detail the model id, the provider and 「默认」 — three columns
- * of context that read as noise in a flyout half that width, where the point is
- * "which model", not "what is it made of". The row is otherwise untouched: its
- * `current`, its `action` and its `disabledReason` (a key that cannot be loaded
- * still has to say so) are the picker's, so the two cannot disagree about what
- * is selectable.
- *
- * Matched by id rather than by position: `SurfaceRow.id` *is* the model key.
- */
-function modelRows(rows: readonly SurfaceRow[], options: readonly ModelPickerOption[]): SurfaceRow[] {
-  return rows.map((row) => {
-    const option = options.find((candidate) => candidate.key === row.id)
-    return {
-      ...row,
-      label: option?.label ?? row.label,
-      // The picker's three-column detail is noise at flyout width, but the
-      // image marker is kept: it is the one attribute worth the width when the
-      // chip is open because the current model just refused an image. Two
-      // characters, not four — 「支持图像」 wrapped the row onto a second line.
-      detail: option?.supportsImageInput ? '视觉' : '',
-    }
-  })
-}
-
 export function runtimeMenuView(input: {
   runtime: WireRuntimeSnapshot | undefined
   /**
@@ -77,7 +48,7 @@ export function runtimeMenuView(input: {
   models: WireModelsResult | undefined
 }): RuntimeMenuView {
   const chip = composerChipView(input.runtime)
-  const models = input.models ? modelPickerView(input.models) : undefined
+  const models = input.models ? modelPickerView(input.models, 'compact') : undefined
   const runtime = input.runtime?.status === 'ready' ? input.runtime : undefined
   const effort = effortPickerView({
     current: input.runtime?.effort ?? '',
@@ -92,7 +63,7 @@ export function runtimeMenuView(input: {
         label: '模型',
         value: chip.model,
         title: models?.title ?? '选择模型',
-        rows: models ? modelRows(models.rows, input.models?.pickerOptions ?? []) : [],
+        rows: models?.rows ?? [],
       },
       {
         key: 'effort',

@@ -62,6 +62,12 @@ import { createTextSwap } from './textSwap.js'
  * a picker panel.
  */
 
+/** The pane may resolve this request once; cancelled/late answers are inert. */
+export interface RuntimeMenuRequest {
+  readonly current: boolean
+  respond(view?: RuntimeMenuView): void
+}
+
 export interface ComposerView {
   placeCaretAtPoint?(x: number, y: number): void
   insertText(text: string, trailingSpace?: boolean): void
@@ -96,15 +102,6 @@ export interface ComposerView {
    * rather than the previous pane's model.
    */
   renderRuntime(runtime: WireRuntimeSnapshot | undefined, gauge?: ContextGaugeView, coordinator?: boolean): void
-  /**
-   * Opens the chip's popover with the rows the pane just built.
-   *
-   * The pane answers `onOpenRuntimeMenu` asynchronously (the model list is a
-   * round trip), so this can arrive after the user has clicked again or after
-   * the pane went to the background. It is honoured only while an open is still
-   * outstanding, which is what stops a menu appearing over the *next* pane.
-   */
-  showRuntimeMenu(view: RuntimeMenuView): void
   /**
    * Recomputes the send button's three visual states. Called on every keystroke,
    * because emptiness is one of the inputs.
@@ -163,8 +160,7 @@ export function createComposerView(els: {
 }, actions: {
   onOpenSessionReference?: (ref: string) => void
   onResolveSessionReference?: (ref: string) => Promise<{ title: string; projectName: string } | undefined>
-  /** Asks the pane for the menu's rows; answered by `showRuntimeMenu`. */
-  onOpenRuntimeMenu: () => void
+  onOpenRuntimeMenu: (request: RuntimeMenuRequest) => void
   /** A row chosen in a flyout — the pane's `runSurfaceAction`. */
   onRuntimeAction: (action: SurfaceAction) => void
   /** Applies a permission mode to the *live* gate — see `permissionPillView`. */
@@ -268,8 +264,8 @@ export function createComposerView(els: {
   const defaultPlaceholder = els.input.placeholder
   /** The chip's popover: its rows while open, `undefined` while shut. */
   let runtimeMenu: RuntimeMenuView | undefined
-  /** An open asked for and not yet answered; see `showRuntimeMenu`. */
-  let runtimeMenuPending = false
+  let pendingMenu: RuntimeMenuRequest | undefined
+  let loadingTimer: ReturnType<typeof setTimeout> | undefined
 
   // Icon-only controls; the accessible name comes from `aria-label`, refreshed
   // by `setStreaming` for the one button whose meaning changes.
@@ -519,15 +515,56 @@ export function createComposerView(els: {
     els.submit.title = label
   }
   function toggleRuntimeMenu(): void {
-    if (runtimeMenu) {
+    if (runtimeMenu || pendingMenu) {
       closeRuntimeMenu()
       return
     }
-    // Asked for, not opened: the rows need a round trip, and the answer comes
-    // back through `showRuntimeMenu`.
-    runtimeMenuPending = true
-    actions.onOpenRuntimeMenu()
+    // A response belongs to exactly one opening, even after cancel + reopen.
+    const request: RuntimeMenuRequest = {
+      get current() { return pendingMenu === request },
+      respond(view) {
+        if (!request.current) return
+        clearPendingMenu()
+        if (view?.enabled) showRuntimeMenu(view)
+      },
+    }
+    pendingMenu = request
+    loadingTimer = setTimeout(() => {
+      if (!request.current) return
+      els.chipRuntime.setAttribute('aria-busy', 'true')
+      renderChip()
+    }, 200)
+    actions.onOpenRuntimeMenu(request)
   }
+
+  function clearPendingMenu(): void {
+    if (!pendingMenu) return
+    pendingMenu = undefined
+    clearTimeout(loadingTimer)
+    loadingTimer = undefined
+    els.chipRuntime.removeAttribute('aria-busy')
+    renderChip()
+  }
+
+  function showRuntimeMenu(view: RuntimeMenuView): void {
+    runtimeMenu = view
+
+    if (!runtimeMenuNode) {
+      runtimeMenuNode = el('div', 'chip-menu')
+      runtimeMenuNode.setAttribute('role', 'dialog')
+      runtimeMenuNode.setAttribute('aria-label', '模型与思考强度')
+      els.chipShell.appendChild(runtimeMenuNode)
+      runtimePresence = createPresence(runtimeMenuNode)
+    }
+    renderRuntimePicker(view)
+    runtimePresence!.set(true)
+    fitInCanvas(runtimeMenuNode)
+    els.chipRuntime.setAttribute('aria-expanded', 'true')
+    els.chipRuntime.classList.add('open')
+    renderChip()
+    showPickerPage(false)
+  }
+
   els.chipRuntime.addEventListener('click', toggleRuntimeMenu)
   function togglePermissionMenu(): void {
     permissionMenuOpen = !permissionMenuOpen
@@ -674,7 +711,9 @@ export function createComposerView(els: {
   }
 
   dismissable([els.chipRuntime, '.chip-menu'], {
-    isOpen: () => runtimeMenu !== undefined,
+    isOpen: () => runtimeMenu !== undefined || pendingMenu !== undefined,
+    // A hidden request may be cancelled, but must not consume the next action.
+    swallowOutsidePress: () => runtimeMenu !== undefined,
     close: closeRuntimeMenu,
   })
   els.chipShell.addEventListener('focusout', (event) => {
@@ -684,10 +723,10 @@ export function createComposerView(els: {
     closeRuntimeMenu()
   })
   els.chipShell.addEventListener('keydown', (event) => {
-    if (runtimeMenu && (event.key === 'Escape' || (modelPageOpen && event.key === 'ArrowLeft'))) {
+    if (((runtimeMenu || pendingMenu) && event.key === 'Escape') || (runtimeMenu && modelPageOpen && event.key === 'ArrowLeft')) {
       event.preventDefault()
       event.stopPropagation()
-      if (modelPageOpen) showPickerPage(false)
+      if (runtimeMenu && modelPageOpen) showPickerPage(false)
       else closeRuntimeMenu()
       return
     }
@@ -700,7 +739,7 @@ export function createComposerView(els: {
   })
 
   function closeRuntimeMenu(): void {
-    runtimeMenuPending = false
+    clearPendingMenu()
     if (!runtimeMenu) return
     const returnFocus = runtimeMenuNode?.contains(document.activeElement)
     runtimeMenu = undefined
@@ -730,7 +769,7 @@ export function createComposerView(els: {
   }
 
   function chooseRuntimeRow(row: SurfaceRow): void {
-    if (!row.action || row.current) return
+    if (!row.action || row.disabled || row.current) return
     closeRuntimeMenu()
     actions.onRuntimeAction(row.action)
     els.input.focus()
@@ -751,7 +790,7 @@ export function createComposerView(els: {
       el('span', 'btn-label', model.value),
       icon('chevron-right'),
     )
-    modelLink = button('chip-picker-model', '', '选择模型', () => showPickerPage(true))
+    modelLink = button('chip-picker-model', '', `选择模型：${model.value}`, () => showPickerPage(true))
     replace(modelLink, value, modelRow)
     modelLink.setAttribute('aria-expanded', 'false')
     modelLink.addEventListener('keydown', (event) => {
@@ -815,12 +854,16 @@ export function createComposerView(els: {
     list.setAttribute('role', 'listbox')
     list.setAttribute('aria-label', model.title)
     modelItems = model.rows.map((row) => {
+      const note = row.disabledReason ?? row.detail
+      const description = note ? `${row.label} · ${note}` : row.label
       const item = button(`chip-model-option${row.disabled ? ' disabled' : ''}`, row.label,
-        row.disabledReason ?? row.label, () => chooseRuntimeRow(row), { enabled: row.action !== undefined })
+        description, () => chooseRuntimeRow(row), { enabled: !row.disabled && row.action !== undefined })
+      // nameButton normally suppresses a repeated title. The full model name
+      // is useful on every option, not just those with a capability marker.
+      item.title = description
       item.setAttribute('role', 'option')
       item.setAttribute('aria-selected', String(row.current === true))
-      const note = row.disabledReason ?? row.detail
-      if (note) item.appendChild(el('span', 'chip-model-note', note))
+      if (note) item.appendChild(el('span', row.disabledReason ? 'chip-model-reason' : 'chip-model-note', note))
       if (row.current) item.appendChild(icon('check'))
       return item
     })
@@ -841,7 +884,8 @@ export function createComposerView(els: {
     // chunk and the `replace()` below rebuilds the whole button. `open` is part
     // of the signature because the menu swaps what the pill says.
     const open = runtimeMenu !== undefined
-    const signature = [chip.label, chip.title, chip.enabled ? '1' : '0', open ? '1' : '0'].join(' ')
+    const loading = els.chipRuntime.getAttribute('aria-busy') === 'true'
+    const signature = [chip.label, chip.title, loading, chip.enabled ? '1' : '0', open ? '1' : '0'].join(' ')
     if (signature === chipSignature) return
     chipSignature = signature
 
@@ -852,13 +896,13 @@ export function createComposerView(els: {
     // row is too narrow to hold them.
     replace(
       els.chipRuntime,
-      icon('model', 'icon chip-model-icon'),
-      ...(open
-        ? [el('span', 'chip-prompt-label', chip.label)]
+      icon(loading ? 'spinner' : 'model', 'icon chip-model-icon'),
+      ...(open || loading
+        ? [el('span', 'chip-prompt-label', loading ? '加载中…' : chip.label)]
         : [el('span', 'chip-model-label', chip.model), el('span', 'chip-effort-label', chip.effort)]),
       icon('chevron-down', 'icon chip-chevron'),
     )
-    const title = chip.title
+    const title = loading ? `正在加载模型，点击取消\n${chip.title}` : chip.title
     els.chipRuntime.title = title
     els.chipRuntime.setAttribute('aria-label', title)
     els.chipRuntime.setAttribute('aria-haspopup', 'dialog')
@@ -1082,32 +1126,6 @@ export function createComposerView(els: {
       renderChip()
       renderContextGauge()
       renderPermission()
-    },
-    showRuntimeMenu(view) {
-      // A late answer: the user has clicked again, or the pane went to the
-      // background and `closeMenus` cleared the request.
-      if (!runtimeMenuPending) return
-      runtimeMenuPending = false
-      // The model can refuse to open (no snapshot yet); nothing is drawn, and the
-      // next click asks again rather than reading as "close".
-      if (!view.enabled) return
-      closeRuntimeMenu()
-      runtimeMenu = view
-
-      if (!runtimeMenuNode) {
-        runtimeMenuNode = el('div', 'chip-menu')
-        runtimeMenuNode.setAttribute('role', 'dialog')
-        runtimeMenuNode.setAttribute('aria-label', '模型与思考强度')
-        els.chipShell.appendChild(runtimeMenuNode)
-        runtimePresence = createPresence(runtimeMenuNode)
-      }
-      renderRuntimePicker(view)
-      runtimePresence!.set(true)
-      fitInCanvas(runtimeMenuNode)
-      els.chipRuntime.setAttribute('aria-expanded', 'true')
-      els.chipRuntime.classList.add('open')
-      renderChip()
-      showPickerPage(false)
     },
     refreshSubmit: applySubmitState,
     renderAttachments,

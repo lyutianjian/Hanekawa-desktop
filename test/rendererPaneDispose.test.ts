@@ -272,7 +272,6 @@ function stubViews(): {
     focus: () => calls.composer.push('focus'),
     setStreaming: () => {},
     renderRuntime: () => {},
-    showRuntimeMenu: () => {},
     refreshSubmit: () => {},
     closeMenus: () => calls.composer.push('close-menus'),
     renderAttachments: () => calls.composer.push('render-attachments'),

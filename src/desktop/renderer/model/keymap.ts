@@ -14,8 +14,6 @@
  * shape rather than `KeyboardEvent`.
  */
 
-import { overlayVisible } from './overlayVisibility.js'
-
 export interface KeyChord {
   readonly key: string
   readonly shiftKey?: boolean
@@ -69,7 +67,6 @@ export interface ShellState {
  *
  * `screen` and `viewer` say one more thing: a blocking request's card behind
  * them is not on screen, and the keys it answers belong to the layer in front.
- * See {@link overlayVisible}.
  */
 export interface WindowLayers {
   /** The fullscreen image viewer, drawn over every other layer. */
@@ -161,27 +158,14 @@ export function completionAcceptMode(state: ShellState): 'accept' | 'submit' {
 }
 
 export function resolveKey(chord: KeyChord, state: ShellState, layers: WindowLayers = NO_LAYERS): KeyAction {
-  // 0. The viewer is the topmost layer on screen, a blocking request's card
-  //    included, so Escape closes it before anything beneath it hears the key.
-  if (chord.key === 'Escape' && layers.viewer) return 'close-viewer'
-
-  // 1. A blocking request first, always — but only while its card is really on
-  //    screen. See the note above for why it must outrank the turn. A card under
-  //    the settings screen, the projects page or the viewer used to answer
-  //    `y`/`a`/Escape anyway: a request nobody could see was allowed, or denied,
-  //    by a key aimed at the layer in front.
-  if (state.hasOverlay) {
-    // `paneActive` is true by construction: `app.ts` routes only the active
-    // pane's state here, and a background pane's card is never painted.
-    if (overlayVisible({ paneActive: true, screen: layers.screen, viewer: layers.viewer })) return 'overlay'
-    // It keeps waiting — `PermissionGate.approve` has no timeout — so every key
-    // that is not the covering layer's own exit is swallowed. Falling through
-    // would hand `y` to the composer and Escape to the turn.
+  // A covering layer owns every key. Leave native controls alone and never
+  // submit a hidden draft or answer a request behind the layer.
+  if (layers.viewer) return chord.key === 'Escape' ? 'close-viewer' : 'none'
+  if (layers.screen) {
     if (chord.key !== 'Escape') return 'none'
-    if (layers.popover) return 'close-popover'
-    if (layers.screen) return 'close-screen'
-    return 'none'
+    return layers.popover ? 'close-popover' : 'close-screen'
   }
+  if (state.hasOverlay) return 'overlay'
 
   // 2. The rewind panel, which is modal but not blocking. It sits here rather
   //    than first because a permission prompt is holding the agent loop and this
@@ -190,13 +174,7 @@ export function resolveKey(chord: KeyChord, state: ShellState, layers: WindowLay
   //    through to the composer while a confirm screen is up.
   if (state.hasRewind) return 'rewind'
 
-  // 2b. Escape unwinds the window's layers top-down before it can mean anything
-  //     below: a popover floats above a screen, a screen replaces the composer
-  //     and so everything the composer owns (3–6).
-  if (chord.key === 'Escape') {
-    if (layers.popover) return 'close-popover'
-    if (layers.screen) return 'close-screen'
-  }
+  if (chord.key === 'Escape' && layers.popover) return 'close-popover'
 
   // 3. The completion dropdown, which owns Tab/arrows/Enter while it is open.
   if (state.completions !== 'none') {

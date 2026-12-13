@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { installDomStub, type DomStub, type StubView } from './helpers/domStub.js'
+import { createProjectsPageView } from '../src/desktop/renderer/dom/projectsPageView.js'
 import { createThreadPanelView } from '../src/desktop/renderer/dom/threadPanelView.js'
 import { threadPanelView, type ThreadGroup, type ThreadPanelIntent, type ThreadPanelView } from '../src/desktop/renderer/model/threadPanel.js'
 import type { WireCoordinationThreads, WireThreadInfo, WireThreadStatus } from '../src/desktop/shellProtocol.js'
@@ -220,7 +221,7 @@ test('closeMenu takes the menu down without an intent, and a press then closes n
   assert.deepEqual(r.intents, [])
 })
 
-test('an unchanged view keeps the same nodes; a changed one rebuilds', (t) => {
+test('unchanged and retitled threads retain the same panel, control and focus', (t) => {
   const r = mount(t)
   r.render(view([thread('running'), thread('idle')]))
   const before = r.panel()!.node
@@ -231,9 +232,10 @@ test('an unchanged view keeps the same nodes; a changed one rebuilds', (t) => {
   assert.equal(r.stub.activeElement(), main)
 
   r.render(view([thread('running', { title: '新标题' }), thread('idle')]))
-  assert.notEqual(r.panel()!.node, before)
+  assert.equal(r.panel()!.node === before, true)
+  assert.equal(r.one('thread-row-main').node === main, true)
   assert.equal(r.one('thread-row-title').text, '新标题')
-  assert.equal(r.stub.activeElement(), r.one('thread-row-main').node, 'focus follows the rebuilt row')
+  assert.equal(r.stub.activeElement(), r.one('thread-row-main').node, 'focus stays on the original control')
 })
 
 test('an error notice is drawn in the error tone; a plain one is not', (t) => {
@@ -243,4 +245,56 @@ test('an error notice is drawn in the error tone; a plain one is not', (t) => {
   r.render(view([thread('idle')], { notice: '停止线程失败：boom', noticeTone: 'error' }))
   assert.equal(r.one('thread-panel-notice').text, '停止线程失败：boom')
   assert.equal(r.one('thread-panel-notice').classes.includes('error'), true)
+})
+
+test('a thread progress push keeps the pressed target and menu trigger through reorder, not removal', (t) => {
+  const r = mount(t)
+  const a = thread('running')
+  const b = thread('running', { threadId: 'b', sessionId: 'b', title: 'B' })
+  r.render(view([a, b]))
+  const start = r.one('thread-row-main').node
+  const more = r.one('thread-row-more').node
+  r.stub.dispatch(start, 'pointerdown')
+  r.render(view([{ ...a, statusLine: '更新' }, b]))
+  assert.equal(r.one('thread-row-main').node === start, true)
+  r.stub.dispatch(start, 'pointerup')
+  r.stub.click(start)
+  assert.deepEqual(r.intents, [{ kind: 'view', threadId: a.threadId }])
+  const next = view([a, b], { menu: a.threadId })
+  r.render({ ...next, groups: next.groups.map((group) => ({ ...group, rows: [...group.rows].reverse() })) })
+  assert.equal(r.one('thread-row-main', 1).node === start, true)
+  assert.equal(r.one('thread-row-more', 1).node === more, true)
+  r.stub.click(more)
+  assert.deepEqual(r.intents.at(-1), { kind: 'menu', threadId: undefined })
+  r.render(view([b]))
+  assert.equal(r.root.contains(start as Node), false)
+  assert.equal(r.root.contains(more as Node), false)
+})
+
+test('project progress preserves a card, its pressed label and keyboard focus; identity follows the root', (t) => {
+  const stub = installDomStub()
+  t.after(() => stub.uninstall())
+  const root = stub.createContainer('projects')
+  const opened: string[] = []
+  const page = createProjectsPageView(root, { onOpen: (id) => opened.push(id), onNew() {} })
+  const a = { projectRoot: '/a', path: '/a', name: 'A', counts: '空闲', lastActivity: '昨天' }
+  const b = { ...a, projectRoot: '/b', path: '/b', name: 'B' }
+  const cards = () => root.querySelectorAll('.project-card')
+  page.render([a, b], undefined, true)
+  const start = cards()[0]!
+  const name = start.querySelector('.project-card-name')!
+  stub.focus(start)
+  stub.dispatch(name, 'pointerdown')
+  page.render([{ ...a, counts: '2 运行中' }, b], undefined, false)
+  assert.equal(cards()[0] === start && start.contains(name), true)
+  assert.equal(stub.activeElement() === start, true)
+  assert.match(start.textContent!, /2 运行中/)
+  stub.dispatch(name, 'pointerup')
+  stub.click(start)
+  assert.deepEqual(opened, ['/a'])
+  page.render([b, a], undefined, true)
+  assert.equal(cards()[1] === start, true)
+  page.render([b], undefined, true)
+  assert.equal(root.contains(start), false)
+  assert.deepEqual(opened, ['/a'])
 })

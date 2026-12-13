@@ -3,7 +3,7 @@
  * each, grouped under foldable bands. A row opens the thread's page; its
  * actions live in a menu behind the trailing ⋯, shown on hover.
  *
- * The list is rebuilt only when its model output changed: it repaints on every
+ * The list reconciles keyed groups and rows: it can repaint on every
  * coordination push, and a button rebuilt under the pointer would swallow the
  * click that is on its way. The row menu is one persistent node beside the list,
  * anchored to the open row by the stylesheet, so a push that redraws the list
@@ -12,11 +12,11 @@
 
 import type { ThreadPanelGroup, ThreadPanelIntent, ThreadPanelMenu, ThreadPanelRow, ThreadPanelView } from '../model/threadPanel.js'
 import type { ThreadTone } from '../model/coordinationStatus.js'
-import { button } from './controls.js'
+import { button, nameButton } from './controls.js'
 import { dismissable } from './dismiss.js'
 import { focusByKey, followPointer, heldFocusKey, rovingFocus } from './focus.js'
 import { icon, type IconName } from './icons.js'
-import { el, replace } from './dom.js'
+import { el, reconcile, replace } from './dom.js'
 import { createPresence } from './presence.js'
 
 export interface ThreadPanelDom {
@@ -60,38 +60,77 @@ export function createThreadPanelView(root: HTMLElement, onIntent: (intent: Thre
     closeMenu()
   })
 
-  function row(item: ThreadPanelRow, menuThreadId: string | undefined): HTMLElement {
-    const mark = el('span', `thread-row-mark tone-${item.tone}`, icon(TONE_ICON[item.tone]))
-    mark.title = item.statusLabel
-    const main = button('thread-row-main', '', `查看线程 ${item.title}（${item.statusLabel}）`, () => onIntent({ kind: 'view', threadId: item.threadId }))
-    main.appendChild(mark)
-    main.appendChild(el('span', 'thread-row-title', item.title))
-    if (item.statusLine !== undefined) main.appendChild(el('span', 'thread-row-line', item.statusLine))
-    if (item.unread) main.appendChild(el('span', 'thread-row-dot', icon('dot')))
-    main.dataset.focusKey = `v:${item.threadId}`
-    if (item.current) main.setAttribute('aria-current', 'true')
-    const menuHere = item.threadId === menuThreadId
-    const more = button('thread-row-more', '', '线程操作', () => onIntent({ kind: 'menu', threadId: menuHere ? undefined : item.threadId }), { icon: 'more' })
-    more.dataset.focusKey = `m:${item.threadId}`
+  const panel = el('div', 'thread-panel')
+  const groups = new Map<string, ReturnType<typeof createGroup>>()
+  const rows = new Map<string, ReturnType<typeof createRow>>()
+
+  function createRow(threadId: string, sessionId: string) {
+    const mark = el('span', 'thread-row-mark')
+    const title = el('span', 'thread-row-title')
+    const line = el('span', 'thread-row-line')
+    const dot = el('span', 'thread-row-dot', icon('dot'))
+    const time = el('span', 'thread-row-time')
+    const main = button('thread-row-main', '', '查看线程', () => onIntent({ kind: 'view', threadId }))
+    main.dataset.focusKey = `v:${threadId}`
+    const more = button('thread-row-more', '', '线程操作', () => {
+      onIntent({ kind: 'menu', threadId: menuOpen?.threadId === threadId ? undefined : threadId })
+    }, { icon: 'more' })
+    more.dataset.focusKey = `m:${threadId}`
     more.setAttribute('aria-haspopup', 'menu')
+    const node = el('div', 'thread-row', main, time, more)
+    return { node, sessionId, main, mark, title, line, dot, more, time }
+  }
+
+  function row(item: ThreadPanelRow, menuThreadId: string | undefined): HTMLElement {
+    let entry = rows.get(item.threadId)
+    if (entry?.sessionId !== item.sessionId) {
+      entry = createRow(item.threadId, item.sessionId)
+      rows.set(item.threadId, entry)
+    }
+    const { node, main, mark, title, line, dot, more, time } = entry
+    if (!mark.classList.contains(`tone-${item.tone}`)) {
+      mark.className = `thread-row-mark tone-${item.tone}`
+      replace(mark, icon(TONE_ICON[item.tone]))
+    }
+    mark.title = item.statusLabel
+    nameButton(main, '', `查看线程 ${item.title}（${item.statusLabel}）`)
+    title.textContent = item.title
+    line.textContent = item.statusLine ?? ''
+    time.textContent = item.lastActivity
+    reconcile(main, [mark, title, item.statusLine === undefined ? null : line, item.unread && dot])
+    if (item.current) main.setAttribute('aria-current', 'true')
+    else main.removeAttribute('aria-current')
+    const menuHere = item.threadId === menuThreadId
     more.setAttribute('aria-expanded', String(menuHere))
-    const classes = ['thread-row', item.current ? 'current' : '', item.unread ? 'unread' : '', item.pending ? 'pending' : '', menuHere ? 'menu-open' : '']
-    return el('div', classes.filter(Boolean).join(' '), main, el('span', 'thread-row-time', item.lastActivity), more)
+    node.classList.toggle('current', item.current)
+    node.classList.toggle('unread', item.unread)
+    node.classList.toggle('pending', item.pending)
+    node.classList.toggle('menu-open', menuHere)
+    return node
+  }
+
+  function createGroup(group: ThreadPanelGroup['group']) {
+    const head = button('thread-group-head', '', '线程分组', () => onIntent({ kind: 'toggle-group', group }))
+    const label = el('span', 'thread-group-label')
+    const count = el('span', 'thread-group-count')
+    replace(head, label, count, icon('chevron-down'))
+    head.dataset.focusKey = `g:${group}`
+    const node = el('section', `thread-group ${group}`)
+    const body = el('div', 'thread-group-body')
+    return { node, head, label, count, body }
   }
 
   function group(section: ThreadPanelGroup, menuThreadId: string | undefined): HTMLElement {
-    const head = button('thread-group-head', '', `${section.label}（${section.folded ? '展开' : '收起'}）`, () => onIntent({ kind: 'toggle-group', group: section.group }))
-    head.appendChild(el('span', 'thread-group-label', section.label))
-    head.appendChild(el('span', 'thread-group-count', String(section.rows.length)))
-    head.appendChild(icon('chevron-down'))
+    const entry = groups.get(section.group) ?? createGroup(section.group)
+    groups.set(section.group, entry)
+    const { node, head, label, count, body } = entry
+    nameButton(head, '', `${section.label}（${section.folded ? '展开' : '收起'}）`)
     head.setAttribute('aria-expanded', String(!section.folded))
-    head.dataset.focusKey = `g:${section.group}`
-    return el(
-      'section',
-      `thread-group ${section.group}`,
-      head,
-      section.folded ? undefined : el('div', 'thread-group-body', ...section.rows.map((item) => row(item, menuThreadId))),
-    )
+    label.textContent = section.label
+    count.textContent = String(section.rows.length)
+    reconcile(body, section.folded ? [] : section.rows.map((item) => row(item, menuThreadId)))
+    reconcile(node, [head, !section.folded && body])
+    return node
   }
 
   const noticeNode = (view: ThreadPanelView): HTMLElement | undefined =>
@@ -143,9 +182,18 @@ export function createThreadPanelView(root: HTMLElement, onIntent: (intent: Thre
       if (signature !== drawn) {
         drawn = signature
         const held = heldFocusKey(list)
-        if (!view.available) replace(list, noticeNode(view), emptyState())
-        else replace(list, el('div', 'thread-panel', noticeNode(view), ...view.groups.map((section) => group(section, menuThreadId))))
-        if (held !== undefined) focusByKey(list, held)
+        const visible = view.available ? view.groups : []
+        const ids = new Set(visible.flatMap((section) => section.folded ? [] : section.rows.map((item) => item.threadId)))
+        for (const key of rows.keys()) if (!ids.has(key)) rows.delete(key)
+        for (const key of groups.keys()) if (!visible.some((section) => section.group === key)) groups.delete(key)
+        if (!view.available) {
+          reconcile(panel, [])
+          replace(list, noticeNode(view), emptyState())
+        } else {
+          reconcile(panel, [noticeNode(view), ...visible.map((section) => group(section, menuThreadId))])
+          reconcile(list, [panel])
+        }
+        if (held !== undefined && !list.contains(document.activeElement)) focusByKey(list, held)
       }
       // A closing menu hands the keyboard back to the row it hung from.
       const returning = menuOpen !== undefined && view.menu === undefined && menu.contains(document.activeElement)

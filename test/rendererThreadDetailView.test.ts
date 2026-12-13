@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { checkStaticReplay, replayRecords } from './helpers/readOnlyReplay.js'
 import { installDomStub, type StubView } from './helpers/domStub.js'
 import { createThreadPanelView } from '../src/desktop/renderer/dom/threadPanelView.js'
 import { threadPanelView } from '../src/desktop/renderer/model/threadPanel.js'
@@ -257,4 +258,12 @@ test('the kickoff and follow-up stay in order with thread replies in the convers
     assert.ok(messages[index]?.text.includes(text), `message ${index} is in its original place`)
   }
   assert.equal(m.find('assistant').at(-1)?.children.some((item) => item.classes.includes('item-meta')), false, 'the current reply has not settled')
+})
+
+test('a thread replay keeps the plan and agent name without promising a navigation target', async (t) => {
+  const m = mount(t)
+  m.reply.next = { unchanged: false, token: '1', records: replayRecords() }
+  m.view.render(page({ poll: false, tone: 'neutral', canStop: false }))
+  await flush()
+  checkStaticReplay((name) => m.find(name)[0], (node) => m.stub.click(node))
 })

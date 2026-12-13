@@ -3639,3 +3639,24 @@ test('lane teardown releases native computer bindings after disposing its occupa
   h.host.detachLane(second.lane, 'test')
   assert.deepEqual(closed, [first.lane, second.lane])
 })
+
+test('a timed-out quit preflight cannot authorize a later quit attempt', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const h = createHarness()
+  t.after(() => { h.client.dispose(); h.host.dispose() })
+  let late!: (answer: boolean) => void
+  h.client.onPrepareFileQuit(() => new Promise((resolve) => { late = resolve }))
+  const first = h.host.prepareFileQuit()
+  await new Promise((resolve) => setImmediate(resolve))
+  t.mock.timers.tick(30_000)
+  assert.equal(await first, false)
+  let answer!: (value: boolean) => void
+  h.client.onPrepareFileQuit(() => new Promise((resolve) => { answer = resolve }))
+  const second = h.host.prepareFileQuit()
+  await new Promise((resolve) => setImmediate(resolve))
+  late(true)
+  await new Promise((resolve) => setImmediate(resolve))
+  answer(false)
+  assert.equal(await second, false)
+  assert.deepEqual(h.disposed, [])
+})

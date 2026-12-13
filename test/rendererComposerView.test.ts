@@ -5,7 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { installDomStub, type DomStub, type StubView } from './helpers/domStub.js'
-import { createComposerView, type ComposerView } from '../src/desktop/renderer/dom/composerView.js'
+import { createComposerView, type ComposerView, type RuntimeMenuRequest } from '../src/desktop/renderer/dom/composerView.js'
 import { installComposerEditor } from '../src/desktop/renderer/dom/composerEditor.js'
 import { closeTopDismissable } from '../src/desktop/renderer/dom/dismiss.js'
 import { createDockedCard } from '../src/desktop/renderer/dom/dockedCard.js'
@@ -132,7 +132,8 @@ interface Rendered {
   readonly confirmRequests: number[]
   readonly attaches: number[]
   /** Every `onOpenRuntimeMenu`, so "asked once" is assertable. */
-  readonly menuRequests: number[]
+  readonly menuRequests: RuntimeMenuRequest[]
+  answer(view: RuntimeMenuView): void
   /** The `SurfaceAction`s a flyout row handed back. */
   readonly ran: SurfaceAction[]
   readonly pickedImages: number[]
@@ -190,7 +191,7 @@ function render(t: { after(fn: () => void): void }): Rendered {
   const picked: PermissionMode[] = []
   const confirmRequests: number[] = []
   const attaches: number[] = []
-  const menuRequests: number[] = []
+  const menuRequests: RuntimeMenuRequest[] = []
   const ran: SurfaceAction[] = []
   const pickedImages: number[] = []
   const removedDrafts: string[] = []
@@ -214,7 +215,7 @@ function render(t: { after(fn: () => void): void }): Rendered {
       attachStrip: els.attachStrip,
     },
     {
-      onOpenRuntimeMenu: () => menuRequests.push(1),
+      onOpenRuntimeMenu: (request) => menuRequests.push(request),
       onRuntimeAction: (action) => ran.push(action),
       onSelectPermissionMode: (mode) => picked.push(mode),
       onRequestFullAccess: () => confirmRequests.push(1),
@@ -258,6 +259,7 @@ function render(t: { after(fn: () => void): void }): Rendered {
     confirmRequests,
     attaches,
     menuRequests,
+    answer: (view) => menuRequests.at(-1)!.respond(view),
     ran,
     pickedImages,
     removedDrafts,
@@ -523,7 +525,7 @@ test('a press outside the chip shell closes the runtime popover', (t) => {
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(menuView())
+  r.answer(menuView())
 
   r.stub.dispatchDocument('pointerdown', { target: r.pickerControls()[0]!.node })
   assert.equal(r.pickerControls().length, 2)
@@ -565,7 +567,7 @@ test('the chip shows the current values, and names the decision while its menu i
   // Opened, the two values give way to the invitation: the menu under the pill
   // states both of them already, so repeating them on the pill says nothing.
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(menuView())
+  r.answer(menuView())
   assert.deepEqual(
     r.view('chipRuntime').children.map((child) => [child.className, child.text]),
     [
@@ -679,14 +681,15 @@ test('the chip opens the effort card, with a native slider focused on the curren
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.click(r.els.chipRuntime)
-  assert.deepEqual(r.menuRequests, [1])
+  assert.equal(r.menuRequests.length, 1)
   assert.deepEqual(r.pickerControls(), [])
 
-  r.composer.showRuntimeMenu(menuView())
+  r.answer(menuView())
   const [model, slider] = r.pickerControls()
   // The whole block is one button now — the level sits above the model's name
   // inside it, which is the target the reference draws.
   assert.equal(model!.text, `${EFFORT_LABELS.high}sonnet`)
+  assert.equal((model!.node as HTMLButtonElement).title, '选择模型：sonnet')
   assert.equal((slider!.node as HTMLInputElement).value, '2')
   assert.equal(slider!.attributes.get('aria-valuetext'), EFFORT_LABELS.high)
   assert.equal(r.stub.activeElement(), slider!.node)
@@ -700,30 +703,28 @@ test('an answer nobody asked for is dropped', (t) => {
   const r = render(t)
   r.composer.renderRuntime(runtime())
 
-  r.composer.showRuntimeMenu(menuView())
-  assert.deepEqual(r.pickerControls(), [])
-
   r.stub.click(r.els.chipRuntime)
   r.composer.closeMenus()
-  r.composer.showRuntimeMenu(menuView())
+  r.answer(menuView())
   assert.deepEqual(r.pickerControls(), [], 'closing the menus also withdraws the request')
 })
 
 test('a snapshotless menu refuses to open, and the next click asks again', (t) => {
   const r = render(t)
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(inertMenuView())
+  r.answer(inertMenuView())
 
   assert.deepEqual(r.pickerControls(), [])
   r.stub.click(r.els.chipRuntime)
-  assert.deepEqual(r.menuRequests, [1, 1], 'the second click asks, it does not read as "close"')
+  assert.equal(r.menuRequests.length, 2, 'the second click asks, it does not read as "close"')
+  r.composer.closeMenus()
 })
 
 test('the model name opens the model list on click, without a hover submenu', (t) => {
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(menuView())
+  r.answer(menuView())
   const model = r.pickerControls()[0]!
   r.stub.dispatch(model.node, 'mouseenter')
   assert.deepEqual(r.modelOptions(), [])
@@ -740,7 +741,7 @@ test('slider input previews the level; release persists it once through the comm
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(menuView())
+  r.answer(menuView())
   const slider = r.pickerControls()[1]!.node as HTMLInputElement
   const filledTicks = () => Array.from(slider.parentElement!.querySelectorAll('.chip-effort-tick'))
     .map((tick) => tick.classList.contains('filled'))
@@ -772,7 +773,7 @@ test('the slider skips unsupported levels and preserves a custom token budget un
   const snapshot = runtime({ effort: '24000', supportedEfforts: ['low', 'high'] })
   r.composer.renderRuntime(snapshot)
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(menuView(snapshot))
+  r.answer(menuView(snapshot))
   const slider = r.pickerControls()[1]!.node as HTMLInputElement
   assert.equal(slider.max, '1')
   assert.equal(slider.getAttribute('aria-valuetext'), '24000')
@@ -786,7 +787,7 @@ test('returning to the current slider position does not rewrite config', (t) => 
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(menuView())
+  r.answer(menuView())
   const slider = r.pickerControls()[1]!.node as HTMLInputElement
   slider.value = '2'
   r.stub.dispatch(slider, 'input')
@@ -800,7 +801,7 @@ test('a model with only one supported level still offers model switching', (t) =
   const snapshot = runtime({ supportedEfforts: ['high'] })
   r.composer.renderRuntime(snapshot)
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(menuView(snapshot))
+  r.answer(menuView(snapshot))
   const [model, slider] = r.pickerControls()
   assert.equal(slider!.disabled, true)
   assert.equal(r.stub.activeElement(), model!.node)
@@ -810,8 +811,8 @@ test('the keyboard leaves range keys native and roves the model list', (t) => {
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.dispatch(r.els.chipShell, 'keydown', { key: 'ArrowDown', target: r.els.chipRuntime })
-  assert.deepEqual(r.menuRequests, [1])
-  r.composer.showRuntimeMenu(menuView())
+  assert.equal(r.menuRequests.length, 1)
+  r.answer(menuView())
   const [model, slider] = r.pickerControls()
   const native = r.stub.dispatch(r.els.chipShell, 'keydown', { key: 'ArrowDown', target: slider!.node })
   assert.equal(native.defaultPrevented, false)
@@ -827,7 +828,7 @@ test('unavailable models retain their reason and keyboard navigation skips them'
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(runtimeMenuView({
+  r.answer(runtimeMenuView({
     runtime: runtime(),
     models: { models: [], pickerOptions: [
       MODELS.pickerOptions[0]!,
@@ -849,7 +850,7 @@ test('back and Escape return from models without replacing the slider or losing 
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(menuView())
+  r.answer(menuView())
   const [model, slider] = r.pickerControls()
   ;(slider!.node as HTMLInputElement).value = '1'
   r.stub.dispatch(slider!.node, 'input')
@@ -871,7 +872,7 @@ test('focus leaving the chip shell closes the popover; moving inside it does not
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.click(r.els.chipRuntime)
-  r.composer.showRuntimeMenu(menuView())
+  r.answer(menuView())
 
   r.stub.dispatch(r.els.chipShell, 'focusout', { relatedTarget: r.pickerControls()[0]!.node })
   assert.equal(r.pickerControls().length, 2)
@@ -962,7 +963,7 @@ function permissionFixture(
 ): PermissionViewModel {
   return {
     title: 'Bash 命令',
-    subtitle: '需确认 · 权限模式',
+    metadata: { risk: '需确认', source: '权限模式', position: undefined },
     reason: '当前权限模式要求确认。',
     tone: 'normal',
     inputBlock: { kind: 'bash', label: '命令', content: 'rm -rf ./tmp' },
@@ -1159,6 +1160,8 @@ test('the card answers by slot, exactly as the modal did', (t) => {
   // this mark is the answer about to be given rather than decoration.
   assert.equal(allow!.classes.includes('selected'), false)
   assert.ok(deny!.classes.includes('selected'))
+  assert.equal(deny!.attributes.get('aria-keyshortcuts'), 'Enter')
+  assert.equal(allow!.attributes.has('aria-keyshortcuts'), false)
 
   c.stub.click(deny!.node)
   c.stub.click(allow!.node)
@@ -1772,4 +1775,92 @@ test('the plan panel draws the whole plan with its path, and only when it change
 
   view.render(undefined)
   assert.equal(stub.inspect(container).text, '还没有计划')
+})
+
+test('long model variants expose their full name, capability, state and keyboard target', (t) => {
+  const r = render(t)
+  r.composer.renderRuntime(runtime())
+  r.stub.click(r.els.chipRuntime)
+  const prefix = '通用模型配置_very_long_common_prefix_实验版本_2026_'
+  const pickerOptions = ['A', 'B', 'C'].map((key, index) => ({
+    ...MODELS.pickerOptions[0]!, key, label: prefix + key, supportsImageInput: true, isCurrent: index === 0,
+  }))
+  r.answer(runtimeMenuView({ runtime: runtime(), models: { models: [], pickerOptions } }))
+  r.stub.click(r.pickerControls()[0]!.node)
+  const items = r.modelOptions()
+  assert.deepEqual(items.map((item) => item.children[0]!.text), pickerOptions.map((option) => option.label))
+  for (const [index, item] of items.entries()) {
+    const name = pickerOptions[index]!.label
+    assert.equal((item.node as HTMLButtonElement).title, `${name} · 视觉`)
+    assert.equal(item.attributes.get('aria-label'), `${name} · 视觉`)
+    assert.equal(item.attributes.get('aria-selected'), String(index === 0))
+    assert.equal(item.children[1]!.text, '视觉')
+  }
+  r.stub.dispatch(r.els.chipShell, 'keydown', { key: 'End', target: items[0]!.node })
+  assert.equal(r.stub.activeElement() === items[2]!.node, true)
+})
+
+test('risk and queue position are siblings of the title, never inside the long source', (t) => {
+  const c = card(t)
+  const source = '来自助手_' + '中英混排_agent_'.repeat(16)
+  c.view.show(permissionFixture({ metadata: { source, risk: '需确认', position: '第 3/4 条待处理' } }))
+  const head = c.container.querySelector('.request-head')!
+  assert.equal(head.querySelector('.request-risk')?.textContent, '需确认')
+  assert.equal(head.querySelector('.request-position')?.textContent, '第 3/4 条待处理')
+  assert.equal(head.querySelector('.request-source'), null)
+  assert.equal(c.container.querySelector('.request-source')?.textContent, source)
+  const selected = c.buttons()[0]!.node
+  assert.match(c.stub.inspect(selected).attributes.get('aria-describedby') ?? '', /permission-source/)
+  const origin = c.container.querySelector('.request-source')!
+  c.stub.setMetrics(origin, { scrollHeight: 150, clientHeight: 30 })
+  const scrolled = c.stub.dispatch(c.container.querySelector('.dialog-actions'), 'keydown', { key: 'End', target: selected })
+  assert.ok(origin.scrollTop > 0)
+  assert.equal(scrolled.defaultPrevented, true)
+  assert.deepEqual(c.picked, [])
+  c.view.show(permissionFixture())
+  assert.equal(c.container.querySelector('.request-position'), null)
+})
+
+test('waiting for models is cancellable before the popover exists, including unfocusable blank space', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const r = render(t)
+  r.composer.renderRuntime(runtime())
+  const open = () => r.stub.click(r.els.chipRuntime)
+  open()
+  t.mock.timers.tick(190)
+  assert.equal(r.view('chipRuntime').attributes.has('aria-busy'), false)
+  t.mock.timers.tick(10)
+  assert.equal(r.els.chipRuntime.getAttribute('aria-busy'), 'true')
+  assert.match(r.view('chipRuntime').text, /加载中/)
+  open()
+  assert.equal(r.menuRequests.length, 1)
+  assert.equal(r.view('chipRuntime').attributes.has('aria-busy'), false)
+  r.answer(menuView())
+  assert.deepEqual(r.pickerControls(), [])
+
+  open()
+  r.stub.dispatch(r.els.chipShell, 'focusout', { relatedTarget: null })
+  const blank = r.stub.createContainer('blank')
+  r.stub.dispatchDocument('pointerdown', { target: blank })
+  r.answer(menuView())
+  assert.deepEqual(r.pickerControls(), [])
+
+  open()
+  assert.equal(r.stub.dispatch(r.els.chipShell, 'keydown', { key: 'Escape' }).defaultPrevented, true)
+  open()
+  assert.equal(closeTopDismissable(), true)
+  open()
+  r.composer.closeMenus()
+  open()
+  for (const stale of r.menuRequests.slice(0, -1).reverse()) {
+    assert.equal(stale.current, false)
+    stale.respond(menuView())
+  }
+  assert.deepEqual(r.pickerControls(), [])
+  r.answer(menuView())
+  const slider = r.pickerControls()[1]!.node
+  t.mock.timers.tick(300)
+  assert.equal(r.view('chipRuntime').attributes.has('aria-busy'), false)
+  r.menuRequests[0]!.respond(menuView())
+  assert.equal(r.stub.activeElement(), slider)
 })

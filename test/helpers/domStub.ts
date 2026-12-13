@@ -58,6 +58,10 @@ interface StubEvent {
    *  also what a view's own `replace()` produces — handlers must tell them apart. */
   readonly relatedTarget: unknown
   readonly key: string
+  readonly keyCode: number
+  readonly isComposing: boolean
+  readonly repeat: boolean
+  readonly detail: number
   readonly shiftKey: boolean
   /** `transitionend`'s property. The sidebar's fold listens for `flex-basis`. */
   readonly propertyName: string
@@ -93,6 +97,10 @@ export interface StubEventInit {
   readonly target?: unknown
   readonly relatedTarget?: unknown
   readonly key?: string
+  readonly keyCode?: number
+  readonly isComposing?: boolean
+  readonly repeat?: boolean
+  readonly detail?: number
   readonly shiftKey?: boolean
   readonly propertyName?: string
   readonly animationName?: string
@@ -285,15 +293,19 @@ class StubElement {
   }
 
   /** The small selector surface used by lifecycle cleanup and kept controls. */
-  querySelectorAll(selector: string): StubElement[] {
+  private static matcher(selector: string): (node: StubElement) => boolean {
     const parts = selector.split(',').map((part) => part.trim())
     for (const part of parts) {
       if (!/^(?:[.#][\w-]+|\[[\w-]+\]|[a-z][\w-]*)$/i.test(part)) throw new Error(`Unsupported stub selector: ${part}`)
     }
-    const matches = (node: StubElement) => parts.some((part) => part.startsWith('.')
+    return (node) => parts.some((part) => part.startsWith('.')
       ? node.classes.includes(part.slice(1)) : part.startsWith('#')
         ? node.getAttribute('id') === part.slice(1) : part.startsWith('[')
           ? node.attributes.has(part.slice(1, -1)) : node.tagName.toLowerCase() === part.toLowerCase())
+  }
+
+  querySelectorAll(selector: string): StubElement[] {
+    const matches = StubElement.matcher(selector)
     const descendants = this.childNodes.filter((child): child is StubElement => child instanceof StubElement)
     return descendants.flatMap((child) => [...(matches(child) ? [child] : []), ...child.querySelectorAll(selector)])
   }
@@ -421,27 +433,11 @@ class StubElement {
     if (at >= 0) list.splice(at, 1)
   }
 
-  /**
-   * As `Element.closest`, for the class selectors `dom/dismiss.ts` scopes a
-   * popover with. Only `.class` and `#id` lists are understood — that is the
-   * whole of what the renderer passes, and a selector engine here would be the
-   * kind of fake this file's header warns about. An unsupported selector throws
-   * rather than quietly missing, so a view that grows a real one is told.
-   */
+  /** Match exactly the same simple selectors as querySelectorAll. */
   closest(selector: string): StubElement | null {
-    const parts = selector.split(',').map((part) => part.trim()).filter(Boolean)
-    for (const part of parts) {
-      if (!/^[.#][A-Za-z0-9_-]+$/.test(part)) {
-        throw new Error(`domStub.closest understands '.class' and '#id' only, not '${part}'`)
-      }
-    }
+    const matches = StubElement.matcher(selector)
     for (let at: StubElement | undefined = this; at !== undefined; at = at.parent) {
-      for (const part of parts) {
-        const matched = part.startsWith('.')
-          ? at.classes.includes(part.slice(1))
-          : at.getAttribute('id') === part.slice(1)
-        if (matched) return at
-      }
+      if (matches(at)) return at
     }
     return null
   }
@@ -479,6 +475,10 @@ class StubElement {
       target: init.target ?? this,
       relatedTarget: init.relatedTarget ?? null,
       key: init.key ?? '',
+      keyCode: init.keyCode ?? 0,
+      isComposing: init.isComposing ?? false,
+      repeat: init.repeat ?? false,
+      detail: init.detail ?? 0,
       shiftKey: init.shiftKey ?? false,
       propertyName: init.propertyName ?? '',
       animationName: init.animationName ?? '',

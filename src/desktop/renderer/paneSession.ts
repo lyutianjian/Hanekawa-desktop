@@ -41,7 +41,7 @@ import type {
   WireModelsResult,
   WirePaneInfo,
 } from '../../runtime/protocol/wire.js'
-import type { ComposerView } from './dom/composerView.js'
+import type { ComposerView, RuntimeMenuRequest } from './dom/composerView.js'
 import type { StatusView } from './dom/statusView.js'
 import type { SuggestionsView } from './dom/suggestionsView.js'
 import type { PermissionRequestView } from './dom/permissionRequestView.js'
@@ -504,7 +504,7 @@ export interface PaneSession {
    * runs the same `run-command`, so the chip cannot drift from the slash
    * commands and the choice still persists.
    */
-  openRuntimeMenu(): Promise<void>
+  openRuntimeMenu(request: RuntimeMenuRequest): Promise<void>
   runSurfaceAction(action: SurfaceAction): Promise<void>
   refreshPanes(): Promise<void>
 }
@@ -2020,19 +2020,21 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
    * half is answerable from the snapshot alone, and a chip that silently refuses
    * to open reads as the app having hung.
    */
-  async function openRuntimeMenu(): Promise<void> {
+  async function openRuntimeMenu(request: RuntimeMenuRequest): Promise<void> {
     if (client.getRuntimeSnapshot()?.status === 'needs_configuration') {
+      request.respond()
       deps.onOpenProviderSettings?.()
       return
     }
+    const sessionId = client.getSession()?.id
+    const stillCurrent = () => active && request.current && sessionId === client.getSession()?.id
     let models: WireModelsResult | undefined
     try {
       models = await client.listModels()
     } catch (error) {
-      fail(`无法读取模型列表：${describe(error)}`)
+      if (stillCurrent()) fail(`无法读取模型列表：${describe(error)}`)
     }
-    if (!active) return
-    deps.composer.showRuntimeMenu(runtimeMenuView({ runtime: client.getRuntimeSnapshot(), models }))
+    request.respond(stillCurrent() ? runtimeMenuView({ runtime: client.getRuntimeSnapshot(), models }) : undefined)
   }
 
   /**

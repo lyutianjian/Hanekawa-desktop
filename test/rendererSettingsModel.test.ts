@@ -269,7 +269,12 @@ test('escape unwinds form, then confirmation, then the filter, then the screen â
     target: { kind: 'endpoint', name: 'main' },
   }).state
   assert.deepEqual(settingsKeyToIntent({ key: 'Escape' }, confirming), { kind: 'cancel-remove' })
-  assert.deepEqual(settingsKeyToIntent({ key: 'Enter' }, confirming), { kind: 'confirm-remove' })
+  assert.deepEqual(settingsKeyToIntent({ key: 'Enter' }, confirming), { kind: 'none' })
+  assert.deepEqual(settingsKeyToIntent({ key: ' ' }, confirming), { kind: 'none' })
+  const withMenu = applySettingsIntent(confirming, { kind: 'toggle-menu', menu: 'row:routing:main' }).state
+  const dismissed = applySettingsIntent(withMenu, settingsKeyToIntent({ key: 'Escape' }, withMenu)).state
+  assert.equal(dismissed.openMenu, undefined)
+  assert.deepEqual(dismissed.confirmingRemove, confirming.confirmingRemove)
 
   const searching = applySettingsIntent(openState(), { kind: 'search', query: 'MCP' }).state
   assert.deepEqual(settingsKeyToIntent({ key: 'Escape' }, searching), { kind: 'clear-search' })
@@ -284,7 +289,7 @@ test('escape unwinds form, then confirmation, then the filter, then the screen â
   assert.deepEqual(settingsKeyToIntent({ key: 'Escape' }, openState()), { kind: 'close' })
 })
 
-test('enter only confirms when something is actually pending', () => {
+test('Enter is not a screen-wide settings command', () => {
   assert.deepEqual(settingsKeyToIntent({ key: 'Enter' }, openState()), { kind: 'none' })
 })
 
@@ -359,6 +364,7 @@ test('a delete needs the confirmation; confirming emits the removal', () => {
   assert.equal(armed.changes, undefined, 'asking must not delete')
   const confirmed = applySettingsIntent(armed.state, { kind: 'confirm-remove' })
   assert.deepEqual(confirmed.changes, [{ scope: 'provider', kind: 'remove-endpoint', name: 'main' }])
+  assert.equal(applySettingsIntent(confirmed.state, { kind: 'confirm-remove' }).pending, undefined)
 
   const cancelled = applySettingsIntent(armed.state, { kind: 'cancel-remove' })
   assert.equal(cancelled.state.confirmingRemove, undefined)

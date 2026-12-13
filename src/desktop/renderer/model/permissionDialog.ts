@@ -6,13 +6,14 @@ import {
   formatPermissionPreviewTitle,
   formatPermissionReason,
   formatPermissionRequestLabel,
-  formatPermissionSubtitle,
+  formatPermissionMetadata,
   nextPermissionIndex,
   permissionOptionsForRequest,
   permissionToneForRequest,
   resolvePermissionOption,
   type PermissionAction,
   type PermissionInputBlock,
+  type PermissionMetadata,
   type PermissionOption,
   type PermissionTone,
 } from '../../../runtime/permissionPresentation.js'
@@ -31,8 +32,8 @@ import { UI_LOCALE } from './locale.js'
  * option starts focused. Deriving either from the DTO's fields directly would
  * re-implement rules that already exist:
  *
- * - `permissionOptionsForRequest` suppresses always-allow whenever the request
- *   carries destructive warnings, even if `canAlwaysAllow` is true.
+ * - `permissionOptionsForRequest` suppresses always-allow for critical requests and
+ *   requests with destructive warnings, even if `canAlwaysAllow` is true.
  * - `defaultPermissionIndex` focuses **deny** for those same requests.
  *
  * DOM-free on purpose; see `diffRows.ts`.
@@ -40,7 +41,7 @@ import { UI_LOCALE } from './locale.js'
 
 export interface PermissionViewModel {
   readonly title: string
-  readonly subtitle: string
+  readonly metadata: PermissionMetadata
   readonly reason: string
   readonly tone: PermissionTone
   readonly inputBlock: PermissionInputBlock
@@ -75,13 +76,11 @@ export function permissionViewModel(input: {
   const options = permissionOptionsForRequest(request, UI_LOCALE)
   const total = input.total ?? 1
   const activeIndex = input.activeIndex ?? 0
-  const tone = permissionToneForRequest(request, warnings)
+  const tone = permissionToneForRequest(request)
 
   return {
     title: formatPermissionPreviewTitle(request, UI_LOCALE),
-    // Already carries "n/m pending" when total > 1 — a view must not print a
-    // second counter of its own.
-    subtitle: formatPermissionSubtitle(request, activeIndex, total, UI_LOCALE),
+    metadata: formatPermissionMetadata(request, activeIndex, total, UI_LOCALE),
     reason: formatPermissionReason(request, UI_LOCALE),
     tone,
     inputBlock: formatPermissionInputBlock(request, UI_LOCALE),
@@ -210,8 +209,7 @@ function denialStreakNote(denialStreak: number): string | undefined {
  * neither may 始终允许, which writes a rule that outlives this request. Two
  * primaries would say the same thing about both.
  *
- * Approving a request that carries destructive warnings is drawn as danger: an
- * outline and a text colour, never a fill. `permissionOptionsForRequest` drops
+ * Critical requests and destructive warnings share the danger style. `permissionOptionsForRequest` drops
  * 始终允许 from exactly those requests, so only 允许一次 can carry it.
  */
 function actionsFor(

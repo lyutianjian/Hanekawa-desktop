@@ -16,6 +16,7 @@ export class FileEditorBuffer {
   private saving: Promise<boolean> | undefined
   private disposed = false
   private refreshing = 0
+  private edits = 0
 
   constructor(file: TextDocument, private readonly save: (content: string, revision: string) => Promise<WorkspaceSaveResult>, private readonly changed: () => void, private readonly delay = 700) {
     this.content = file.content
@@ -24,7 +25,11 @@ export class FileEditorBuffer {
 
   get dirty(): boolean { return this.content !== this.base.content }
 
+  get editVersion(): number { return this.edits }
+  get needsReview(): boolean { return this.dirty || this.status === 'conflict' }
+
   edit(content: string): void {
+    this.edits++
     this.content = content
     if (this.status !== 'conflict') this.status = this.saving ? 'saving' : this.dirty ? 'dirty' : 'clean'
     this.schedule()
@@ -100,6 +105,7 @@ export class FileEditorBuffer {
   }
 
   accept(file: TextDocument): void {
+    this.edits++
     clearTimeout(this.timer)
     this.base = file
     this.content = file.content
@@ -118,6 +124,44 @@ export class FileEditorBuffer {
   }
 
   dispose(): void { this.disposed = true; this.refreshing++; clearTimeout(this.timer) }
+}
+
+export interface FileCloseTarget {
+  readonly sessionId: string
+  readonly label: string
+  readonly buffer: FileEditorBuffer
+}
+
+/**
+ * Preflight only. The host can time out or decline even after the user says
+ * yes. Never call accept() here: actual workspace disposal, not this request,
+ * is what releases a draft. Flush the same autosave queues as a single close.
+ */
+export async function approveFileClose(
+  targets: () => readonly FileCloseTarget[],
+  action: string,
+  confirmDiscard: (message: string) => boolean,
+): Promise<boolean> {
+  await Promise.all(targets().map(({ buffer }) => buffer.flush()))
+  const pending = () => targets().filter(({ buffer }) => buffer.needsReview)
+  const review = pending().map(({ buffer, label, sessionId }) => ({
+    buffer, label, sessionId, version: buffer.editVersion, base: buffer.base,
+    disk: buffer.disk, status: buffer.status, composing: buffer.composing,
+  }))
+  if (!review.length) return true
+  const lines = review.map(({ label, sessionId, base, status }) =>
+    `• ${label}（会话 ${sessionId}） · ${base.path} · ${FILE_SAVE_LABELS[status]}`)
+  if (!confirmDiscard([`${action}将放弃以下文件的未保存修改：`, ...lines, '', `放弃并${action}？`].join('\n'))) return false
+
+  // A new draft, replacement editor, intervening edit (even edit → undo),
+  // or changed disk conflict is not covered by this answer. Fail closed.
+  const current = pending()
+  return current.length === review.length && review.every((entry, index) => {
+    const now = current[index]!
+    const { buffer } = now
+    return now.sessionId === entry.sessionId && buffer === entry.buffer && buffer.editVersion === entry.version
+      && buffer.base === entry.base && buffer.disk === entry.disk && buffer.status === entry.status && buffer.composing === entry.composing
+  })
 }
 
 export function workspaceRelativeLink(file: string, href: string): string | undefined {

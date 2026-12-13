@@ -46,6 +46,36 @@ export function permissionGlyphFor(kind: PermissionViewModel['inputBlock']['kind
   return 'shield'
 }
 
+/** Tab cycles requests and arrows choose an answer. Page keys read the bounded
+ * source without moving that focus or taking over Enter, Escape or Tab. */
+function permissionHeader(view: PermissionViewModel, bar: HTMLElement): HTMLElement[] {
+  const { risk, source, position } = view.metadata
+  const head = el('div', 'request-head permission-head',
+    icon(permissionGlyphFor(view.inputBlock.kind)),
+    el('span', 'request-title', view.title),
+    el('span', 'request-risk', risk),
+    position && el('span', 'request-position', position),
+  )
+  head.id = 'permission-head'
+  const origin = source ? el('div', 'request-source', source) : undefined
+  for (const action of bar.children) action.setAttribute('aria-describedby', origin ? 'permission-head permission-source' : 'permission-head')
+  if (!origin) return [head]
+  origin.id = 'permission-source'
+  origin.title = source
+  bar.addEventListener('keydown', (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || origin.scrollHeight <= origin.clientHeight) return
+    switch (event.key) {
+      case 'Home': origin.scrollTop = 0; break
+      case 'End': origin.scrollTop = origin.scrollHeight; break
+      case 'PageUp': origin.scrollTop -= origin.clientHeight; break
+      case 'PageDown': origin.scrollTop += origin.clientHeight; break
+      default: return
+    }
+    event.preventDefault()
+  })
+  return [head, origin]
+}
+
 export function createPermissionRequestView(
   dock: DockedCard,
   /** `#composer-request`, the card's own container inside the capsule. */
@@ -79,7 +109,10 @@ export function createPermissionRequestView(
 
     show(view) {
       const bar = actionBar(view.actions, onSelect, view.selectedIndex)
-      target = { bar, index: Math.max(0, view.actions.findIndex((action) => action.slot === view.selectedIndex)) }
+      bar.classList.add('permission-actions')
+      const index = view.actions.findIndex((action) => action.slot === view.selectedIndex)
+      bar.children[index]?.setAttribute('aria-keyshortcuts', 'Enter')
+      target = { bar, index: Math.max(0, index) }
       const focusAction = dock.show(() => {
         // The tone lands on the card rather than on the capsule: the composer's
         // border is a focus affordance, and recolouring it would say "this field
@@ -87,13 +120,7 @@ export function createPermissionRequestView(
         container.classList.add(`tone-${view.tone}`)
         replace(
           container,
-          el(
-            'div',
-            'request-head',
-            icon(permissionGlyphFor(view.inputBlock.kind)),
-            el('span', 'request-title', view.title),
-            el('span', 'request-subtitle', view.subtitle),
-          ),
+          ...permissionHeader(view, bar),
           el('div', 'request-question', view.reason),
           view.denialStreakNote !== undefined && el('div', 'request-streak', view.denialStreakNote),
           ...view.warnings.map((warning) => el('div', 'request-warning', warning.message)),

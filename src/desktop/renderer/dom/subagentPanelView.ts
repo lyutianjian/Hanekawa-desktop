@@ -268,7 +268,6 @@ export function createSubagentPanelView(container: HTMLElement, handlers: Subage
           manual.set(id, !expanded)
           paintTimeline()
         },
-        onOpenPlan: () => {},
         onOpenPath: handlers.onOpenPath,
         onViewImage: () => {},
         imageThumbUrl: () => undefined,
@@ -277,7 +276,6 @@ export function createSubagentPanelView(container: HTMLElement, handlers: Subage
           if (!ok) handlers.onError?.('复制失败：无法写入剪贴板。')
           return ok
         }),
-        onOpenSubagent: () => {},
       }),
     }
     replace(container, pageHead, pageBody)

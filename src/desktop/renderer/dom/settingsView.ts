@@ -1,6 +1,8 @@
 import { el, reconcile, replace, show } from './dom.js'
-import { button, multiSelectField, nameButton, pillSelect, selectField, textField, toggleField, updateToggleField, type ToggleOptions } from './controls.js'
+import { button, confirmationButton, multiSelectField, nameButton, pillSelect, selectField, textField, toggleField, updateToggleField, type ToggleOptions } from './controls.js'
 import { icon, type IconName } from './icons.js'
+import { copyButton } from './copyButton.js'
+import { copyText } from './clipboard.js'
 import { onPressOutside } from './dismiss.js'
 import { trapTab } from './focus.js'
 import { createModalPresence, finishPresenceWithin } from './presence.js'
@@ -105,10 +107,13 @@ export function createSettingsView(
   // Gated on `lastOpenMenu` rather than sent unconditionally: `runSettingsIntent`
   // repaints the whole screen for every intent it is handed, and this listener
   // sees every press in the window, including the ones while settings is shut.
-  onPressOutside(['.settings-menu-shell'], () => {
+  onPressOutside(['.settings-menu-shell'], (event) => {
     if (lastOpenMenu === undefined) return false
+    const control = event.target instanceof Element ? event.target.closest('button, input, select, textarea') : null
     onIntent({ kind: 'close-menu' })
-    return true
+    // Keep the normal dismissal shield for the scrim, other windows and
+    // replaced targets. A retained settings control owns its native click.
+    return !control || !container.contains(control)
   })
 
   // Focus leaving the open dropdown closes it. `relatedTarget === null` is this
@@ -116,6 +121,8 @@ export function createSettingsView(
   // menu's own rows is not a departure. The screen is too wide a scope: Tab from
   // a row lands on a nearby pill or field and the old menu used to stay standing.
   container.addEventListener('focusout', (event) => {
+    // A spurious close repaints the control receiving focus before its click.
+    if (lastOpenMenu === undefined) return
     const next = event.relatedTarget
     if (next === null) return
     const openPill = Array.from(container.querySelectorAll('.settings-pill')).find((pill) => pill.classList.contains('open'))
@@ -190,6 +197,7 @@ export function createSettingsView(
   const kept = new Map<string, HTMLElement>()
   const commits = new Map<string, (value: string) => SettingsIntent>()
   const toggles = new Map<string, ToggleOptions>()
+  const buttonIntents = new Map<string, SettingsIntent>()
   let claimed = new Set<string>()
   // Which pill is open, as of the *previous* paint, so a menu that just opened can
   // be told from one that has been open all along and may hold the user's arrow key.
@@ -204,6 +212,7 @@ export function createSettingsView(
   const markdownSources = new WeakMap<HTMLElement, string>()
   let lastRowIds = new Set<string>()
   let lastConfirmDiscard = false
+  let removal: RemovalPrompt | undefined
   let opener: string | undefined
   // The node to focus once this paint is in the page. A list rather than a
   // variable: it is written from a callback the paint hands down, and narrowing
@@ -289,7 +298,7 @@ export function createSettingsView(
       intentFor?: (value: string) => SettingsIntent
     },
   ): HTMLSelectElement {
-    const id = `${key}:${options.choices.map((choice) => choice.value).join('|')}`
+    const id = `${key}:${JSON.stringify(options.choices)}`
     claimed.add(id)
     const existing = kept.get(id) as HTMLSelectElement | undefined
     if (existing) {
@@ -306,7 +315,7 @@ export function createSettingsView(
     return made
   }
 
-  /** A kept button whose intent never changes; its label and state follow the paint. */
+  /** A retained button must read this paint's intent, not the first closure. */
   function keptButton(
     key: string,
     className: string,
@@ -315,17 +324,35 @@ export function createSettingsView(
     options: { title?: string; enabled?: boolean; icon?: IconName } = {},
   ): HTMLButtonElement {
     claimed.add(key)
+    buttonIntents.set(key, intent)
     let made = kept.get(key) as HTMLButtonElement | undefined
     if (!made) {
-      made = button(className, label, options.title ?? label, () => onIntent(intent), options.icon ? { icon: options.icon } : {})
+      made = button(className, label, options.title ?? label, () => {
+        const current = buttonIntents.get(key)
+        if (current && kept.get(key) === made && !made?.disabled) onIntent(current)
+      }, { icon: options.icon })
       kept.set(key, made)
     }
     made.className = className
     const text = made.querySelector('.btn-label')
     if (text && text.textContent !== label) text.textContent = label
+    else if (!text && label) made.appendChild(el('span', 'btn-label', label))
     nameButton(made, label, options.title ?? label)
     made.disabled = options.enabled === false
     return made
+  }
+
+  // Keep a gesture on the same action. Two imports can coexist; a destructive
+  // action on an index-keyed permission row must not migrate to a new rule.
+  const actionButton: ActionFactory = (scope, spec) => {
+    const intent = spec.intent
+    const target = intent.kind === 'import-skill' || intent.kind === 'remove-permission-rule' || intent.kind === 'request-remove'
+      ? intent : intent.kind
+    const key = 'action:' + JSON.stringify([scope, target, spec.icon])
+    const control = keptButton(key, spec.danger ? 'settings-btn danger' : 'settings-btn', spec.label, intent,
+      { title: spec.title, icon: spec.icon, enabled: !spec.pending })
+    if (intent.kind === 'request-remove') control.setAttribute('data-remove-trigger', '')
+    return control
   }
 
   /** The dialog's three parts around whichever field list the form has. */
@@ -429,7 +456,7 @@ export function createSettingsView(
             el('span'),
           )
         : el('div', 'settings-model-empty', '还没有模型'),
-      ...form.models.map((row) => modelRowNode(row, key)),
+      ...form.models.map((row, index) => modelRowNode(row, key, index + 1)),
     ])
     return [
       connection,
@@ -488,7 +515,7 @@ export function createSettingsView(
   }
 
   /** One model: its table line and, opened, its switches, limits and levels. */
-  function modelRowNode(row: SettingsModelRowView, formKey: string): HTMLElement {
+  function modelRowNode(row: SettingsModelRowView, formKey: string, position: number): HTMLElement {
     const key = `${formKey}:row:${row.rowId}`
     const field = (
       name: ModelRowTextField,
@@ -506,6 +533,8 @@ export function createSettingsView(
         intentOnCommit: (next) => ({ kind: 'model-row-field', rowId: row.rowId, field: name, value: next }),
       })
       input.placeholder = placeholder
+      // Rows retain their controls across deletes, but their position can change.
+      input.setAttribute('aria-label', `第 ${position} 行 · ${ariaLabel}`)
       return input
     }
     const toggle = (name: 'thinking' | 'imageInput', label: string, value: boolean): HTMLElement => {
@@ -528,14 +557,16 @@ export function createSettingsView(
 
     const item = node(key, 'div', row.expanded ? 'settings-model-item open' : 'settings-model-item')
     const line = node(`${key}:line`, 'div', 'settings-model-line')
+    const expand = keptButton(
+      `${key}:expand`,
+      row.expanded ? 'settings-model-expand open' : 'settings-model-expand',
+      '',
+      { kind: 'toggle-model-row', rowId: row.rowId },
+      { title: row.expanded ? `收起 ${row.model || '模型'}` : `展开 ${row.model || '模型'}`, icon: 'chevron-right' },
+    )
+    expand.setAttribute('aria-expanded', String(row.expanded))
     reconcile(line, [
-      keptButton(
-        `${key}:expand`,
-        row.expanded ? 'settings-model-expand open' : 'settings-model-expand',
-        '',
-        { kind: 'toggle-model-row', rowId: row.rowId },
-        { title: row.expanded ? `收起 ${row.model || '模型'}` : `展开 ${row.model || '模型'}`, icon: 'chevron-right' },
-      ),
+      expand,
       field('model', row.model, '模型 ID', '模型 ID', true),
       el('span', 'settings-model-context', row.context),
       field('displayName', row.displayName, '显示名', row.displayPlaceholder),
@@ -609,7 +640,18 @@ export function createSettingsView(
       } else {
         reconcile(prices, [pricesTrigger])
       }
+      let identity: HTMLElement | null = null
+      if (row.model.trim()) {
+        const fullId = node(`${key}:full-id`, 'code', 'settings-model-full-id')
+        if (fullId.textContent !== row.model) fullId.textContent = row.model
+        // The retained copy button must read the current draft, not its first paint.
+        identity = node(`${key}:identity`, 'div', 'settings-model-identity', (box) => {
+          box.appendChild(fullId)
+          box.appendChild(copyButton('settings-model-copy', '复制模型 ID', () => copyText(fullId.textContent ?? '')))
+        })
+      }
       reconcile(detail, [
+        identity,
         toggle('thinking', '支持扩展思考', row.thinking),
         toggle('imageInput', '支持图片输入', row.imageInput),
         numbers,
@@ -670,6 +712,40 @@ export function createSettingsView(
    * nodes: a rebuilt ancestor would take the focused textarea out of the
    * document and drop the caret on every keystroke.
    */
+  function headerNode(view: SettingsViewModel, skillProjectPicker?: HTMLElement): HTMLElement {
+    const header = node('settings-header', 'div', 'settings-header')
+    const parts: Node[] = [el('div', 'settings-title', view.title)]
+    if (view.editor) {
+      const { editor } = view
+      const enabled = editor.dirty && !editor.saving
+      const actions = node('editor-actions', 'div', 'settings-editor-actions')
+      reconcile(actions, [
+        keptButton('editor-cancel', 'settings-btn', '取消', editor.intentOnCancel, { title: '放弃未保存的修改', enabled }),
+        keptButton('editor-save', 'settings-btn primary', '保存', editor.intentOnSave, { title: '保存自定义指令', enabled }),
+      ])
+      parts.push(actions)
+    }
+    // Keep the picker and its ancestors in place even on a project change.
+    const picker = view.permissionProjectPicker
+    if (skillProjectPicker) parts.push(skillProjectPicker)
+    else if (picker || view.projectChoices.length) {
+      const select = keptSelect(picker ? 'permission-project' : 'settings-project', {
+        field: 'project',
+        value: picker?.value ?? view.projectValue,
+        ariaLabel: picker ? '选择权限范围' : '选择项目',
+        choices: picker?.choices ?? view.projectChoices,
+        intentFor: picker
+          ? (projectRoot) => ({ kind: 'select-permission-project', ...(projectRoot ? { projectRoot } : {}) })
+          : (projectRoot) => ({ kind: 'select-project', projectRoot }),
+      })
+      select.className = 'settings-select settings-project'
+      parts.push(select)
+    }
+    if (view.subtitle) parts.push(hinted(el('div', 'settings-subtitle', view.subtitle), view.subtitleHint))
+    reconcile(header, parts)
+    return header
+  }
+
   function editorNode(editor: SettingsEditor): HTMLElement {
     commits.set('editor', editor.intentOnInput)
     const page = node('editor:page', 'div', 'settings-editor-page')
@@ -729,25 +805,20 @@ export function createSettingsView(
     reconcile(info, [
       el('summary', 'settings-skill-info-title', '技能信息'),
       ...card.rows.slice(1).map((row) => rowNode(card.id, row, {
-        openMenu: undefined, justOpened: undefined, focusAfterPaint: () => {}, node, keptInput, keptToggle, onIntent,
+        openMenu: undefined, justOpened: undefined, focusAfterPaint: () => {}, node, keptInput, keptToggle, actionButton, onIntent,
       })),
     ])
     reconcile(content, [markdown, detail.contentNote ? el('div', 'settings-skill-content-note', detail.contentNote) : null, info])
     const footer = node(`${key}:foot`, 'div', 'settings-dialog-foot settings-skill-foot')
     const fileActions = node(`${key}:files`, 'div', 'settings-skill-file-actions')
-    const actionButton = (spec: SettingsButton): HTMLElement => keptButton(
-      `${key}:action:${spec.intent.kind}`, `settings-btn${spec.danger ? ' danger' : ''}`, spec.label, spec.intent,
-      { title: spec.title, icon: spec.icon, enabled: !spec.pending },
-    )
-    reconcile(fileActions, (card.footerButtons ?? []).map(actionButton))
-    reconcile(footer, [...(card.headerButtons ?? []).map(actionButton), fileActions])
-    const confirming = view.confirming?.anchor.cardId === card.id ? view.confirming : undefined
+    reconcile(fileActions, (card.footerButtons ?? []).map((spec) => actionButton([key, 'footer'], spec)))
+    reconcile(footer, [...(card.headerButtons ?? []).map((spec) => actionButton([key, 'header'], spec)), fileActions])
     if (view.error) dialog.setAttribute('aria-describedby', DIALOG_ERROR_ID)
     else dialog.removeAttribute('aria-describedby')
     return [
       head, content,
       view.error ? alerting(el('div', 'settings-error', view.error), DIALOG_ERROR_ID) : null,
-      confirming ? confirmNode(confirming.message, onIntent, confirming.actionLabel) : null,
+      removal?.anchor.cardId === card.id ? removal.group : null,
       footer,
     ]
   }
@@ -757,6 +828,7 @@ export function createSettingsView(
       presence.set(view.open)
       if (!view.open) {
         wasOpen = false
+        removal = undefined
         // A dropdown left open must not keep claiming presses on the screens behind.
         lastOpenMenu = undefined
         // Closed with a form up: the dialog goes with the screen, not on its next opening.
@@ -817,12 +889,23 @@ export function createSettingsView(
         navPainted = { signature: navSignature, items }
       }
 
-      // A confirmation is drawn inside the card that owns it, so the answer to a
-      // click appears where the click was. One whose card the search filtered
-      // away falls back to the column, which beats not drawing it.
-      const confirmHomeless =
-        view.confirming !== undefined && ![...view.cards, ...(view.skillDetail ? [view.skillDetail.card] : [])].some((card) => card.id === view.confirming!.anchor.cardId)
-      const { form, skillDetail } = view
+      // Keep both answers across repaints. A different target or changed
+      // cascade is a new question; the old buttons may no longer answer it.
+      const { form, skillDetail, confirming } = view
+      const previous = removal
+      const owner = view.cards.find((card) => card.id === confirming?.anchor.cardId)
+      const rowIndex = owner?.rows.findIndex((row) => row.id === confirming?.anchor.rowId) ?? -1
+      if (!confirming) removal = undefined
+      else if (!previous || previous.anchor.cardId !== confirming.anchor.cardId
+        || previous.anchor.rowId !== confirming.anchor.rowId || previous.message !== confirming.message) {
+        const prompt = removalPrompt(confirming, rowIndex, (intent) => {
+          if (removal === prompt) onIntent(intent)
+        })
+        removal = prompt
+      }
+      // Search can hide just the row, not only the whole card. The question
+      // must remain visible and cancellable in either case.
+      const inCard = owner && (confirming?.anchor.rowId === undefined || rowIndex !== -1)
       const modalOpen = form !== undefined || skillDetail !== undefined
       const menus: FormMenuContext = {
         justOpened,
@@ -837,7 +920,7 @@ export function createSettingsView(
         ? view.errorRows?.find((id) => view.cards.some((card) => card.rows.some((row) => row.id === id)))
         : undefined
       reconcile(column, [
-        headerNode(view, onIntent, view.skillProjectPicker ? (() => {
+        headerNode(view, view.skillProjectPicker ? (() => {
           const picker = view.skillProjectPicker!
           const scope = pillSelect({
             value: picker.value,
@@ -856,7 +939,7 @@ export function createSettingsView(
           return scope
         })() : undefined),
         view.tabs ? tabsNode(view.tabs) : null,
-        confirmHomeless && view.confirming ? confirmNode(view.confirming.message, onIntent, view.confirming.actionLabel) : null,
+        removal && !inCard && removal.anchor.cardId !== skillDetail?.card.id ? removal.group : null,
         view.searchEmpty ? el('div', 'settings-empty', view.searchEmpty) : null,
         view.editor ? editorNode(view.editor) : null,
         ...view.cards.map((card) =>
@@ -864,14 +947,12 @@ export function createSettingsView(
             openMenu: view.openMenu,
             justOpened,
             focusAfterPaint: menus.focusAfterPaint,
-            confirm:
-              !confirmHomeless && view.confirming?.anchor.cardId === card.id
-                ? view.confirming
-                : undefined,
+            confirm: inCard && card === owner ? removal : undefined,
             ...(errorRow && view.error ? { rowError: { rowId: errorRow, message: view.error } } : {}),
             node,
             keptInput,
             keptToggle,
+            actionButton,
             onIntent,
           }),
         ),
@@ -915,6 +996,13 @@ export function createSettingsView(
         const keep = dialog.querySelector('.settings-dialog-foot')?.querySelector('button')
         if (keep) pendingFocus.unshift(keep)
       }
+      if (removal && removal !== previous) pendingFocus.unshift(removal.cancel)
+      else if (previous && !removal && !form && formKey === lastFormKey) {
+        // A cancelled removal returns to its opener. After an optimistic
+        // deletion the next row (or the card's Add button) takes its place.
+        const back = removalSuccessor(previous, view, kept)
+        if (back) pendingFocus.push(back)
+      }
       lastFormKey = formKey
       lastSkillName = skillDetail?.card.title
       lastRowIds = new Set(form?.kind === 'provider' ? form.models.map((row) => row.rowId) : [])
@@ -942,6 +1030,7 @@ export function createSettingsView(
         kept.delete(key)
         commits.delete(key)
         toggles.delete(key)
+        buttonIntents.delete(key)
         tabIntents.delete(key)
       }
 
@@ -985,6 +1074,8 @@ type InputFactory = (
     intentOnCommit: (value: string) => SettingsIntent
   },
 ) => HTMLInputElement
+
+type ActionFactory = (scope: readonly string[], spec: SettingsButton) => HTMLButtonElement
 
 type ToggleFactory = (key: string, options: ToggleOptions) => HTMLButtonElement
 
@@ -1039,64 +1130,48 @@ function alerting(node: HTMLElement, id?: string): HTMLElement {
   return node
 }
 
-function headerNode(
-  view: SettingsViewModel,
-  onIntent: (intent: SettingsIntent) => void,
-  skillProjectPicker?: HTMLElement,
-): HTMLElement {
-  const header = el('div', 'settings-header', el('div', 'settings-title', view.title))
-  if (view.editor) {
-    const { editor } = view
-    const enabled = editor.dirty && !editor.saving
-    header.appendChild(
-      el(
-        'div',
-        'settings-editor-actions',
-        button('settings-btn', '取消', '放弃未保存的修改', () => onIntent(editor.intentOnCancel), { enabled }),
-        button('settings-btn primary', '保存', '保存自定义指令', () => onIntent(editor.intentOnSave), { enabled }),
-      ),
-    )
-  }
-  // Always on a project-scoped page, even when there is only one project: it is
-  // what says which project the page is editing, and what changes it.
-  if (skillProjectPicker) header.appendChild(skillProjectPicker)
-  else if (view.permissionProjectPicker) {
-    header.appendChild(selectField({
-      className: 'settings-select settings-project',
-      value: view.permissionProjectPicker.value,
-      ariaLabel: '选择权限范围',
-      choices: view.permissionProjectPicker.choices,
-      onChange: (projectRoot) => onIntent({ kind: 'select-permission-project', ...(projectRoot ? { projectRoot } : {}) }),
-    }))
-  } else if (view.projectChoices.length > 0) {
-    header.appendChild(
-      selectField({
-        className: 'settings-select settings-project',
-        value: view.projectValue,
-        ariaLabel: '选择项目',
-        choices: view.projectChoices,
-        onChange: (projectRoot) => onIntent({ kind: 'select-project', projectRoot }),
-      }),
-    )
-  }
-  if (view.subtitle) header.appendChild(hinted(el('div', 'settings-subtitle', view.subtitle), view.subtitleHint))
-  return header
+interface RemovalPrompt {
+  readonly anchor: SettingsAnchor
+  readonly message: string
+  readonly rowIndex: number
+  readonly group: HTMLElement
+  readonly cancel: HTMLButtonElement
 }
 
-function confirmNode(
-  message: string,
+function removalPrompt(
+  { anchor, message, actionLabel = '删除' }: NonNullable<SettingsViewModel['confirming']>,
+  rowIndex: number,
   onIntent: (intent: SettingsIntent) => void,
-  actionLabel = '删除',
-): HTMLElement {
-  return el(
-    'div',
-    'settings-confirm',
-    el('span', 'settings-confirm-text', message),
-    button('settings-btn danger', actionLabel, `${message}（Enter）`, () =>
-      onIntent({ kind: 'confirm-remove' }),
-    ),
-    button('settings-btn', '取消', '取消（Esc）', () => onIntent({ kind: 'cancel-remove' })),
+): RemovalPrompt {
+  const text = el('span', 'settings-confirm-text', message)
+  text.id = `settings-remove-message-${anchor.cardId}`
+  const cancel = button('settings-btn', '取消', '取消（Esc）', () => onIntent({ kind: 'cancel-remove' }))
+  const yes = confirmationButton('settings-btn danger', actionLabel, `确认${actionLabel}`, () =>
+    onIntent({ kind: 'confirm-remove' }),
   )
+  const group = el('div', 'settings-confirm', text, el('div', 'settings-confirm-actions', cancel, yes))
+  group.setAttribute('role', 'group')
+  group.setAttribute('aria-label', `确认${actionLabel}`)
+  group.setAttribute('aria-describedby', text.id)
+  return { anchor, message, rowIndex, group, cancel }
+}
+
+function removalSuccessor(
+  { anchor, rowIndex }: RemovalPrompt,
+  view: SettingsViewModel,
+  kept: ReadonlyMap<string, HTMLElement>,
+): HTMLElement | undefined {
+  if (view.skillDetail?.card.id === anchor.cardId) {
+    return kept.get(`skill-dialog:${view.skillDetail.card.title}:foot`)?.querySelector('[data-remove-trigger]') ?? undefined
+  }
+  const card = view.cards.find((item) => item.id === anchor.cardId)
+  if (!card) return undefined
+  const original = card.rows.find((row) => row.id === anchor.rowId)
+  const row = original ?? card.rows[rowIndex]
+  const controls = row && kept.get(`control:${card.id}:${row.id}`)
+  const target = controls?.querySelector<HTMLButtonElement>(original ? '[data-remove-trigger]' : 'button')
+  if (target && !target.disabled) return target
+  return kept.get(`card:${card.id}`)?.querySelector('.settings-card-footer, .settings-card-actions')?.querySelector('button') ?? undefined
 }
 
 function cardNode(
@@ -1105,24 +1180,27 @@ function cardNode(
     openMenu: string | undefined
     justOpened: string | undefined
     focusAfterPaint: (element: HTMLElement) => void
-    confirm?: { message: string; anchor: SettingsAnchor; actionLabel?: string }
+    confirm?: RemovalPrompt
     rowError?: { rowId: string; message: string }
     node: NodeFactory
     keptInput: InputFactory
     keptToggle: ToggleFactory
+    actionButton: ActionFactory
     onIntent: (intent: SettingsIntent) => void
   },
 ): HTMLElement {
-  const { node, onIntent } = context
+  const { node, actionButton } = context
   // The id is a second class so a card can style its own rows: a skill row's
   // description is one line, and that must not decide how a rule row wraps.
   const section = node(`card:${card.id}`, 'section', `settings-card settings-card--${card.id}`)
   const title = el('div', 'settings-card-title', card.title)
   const children: Array<Node | null> = []
   if (card.headerButtons?.length) {
-    const actions = el('div', 'settings-card-actions')
-    for (const spec of card.headerButtons) actions.appendChild(buttonNode(spec, onIntent))
-    children.push(el('div', 'settings-card-header', title, actions))
+    const head = node(`card-header:${card.id}`, 'div', 'settings-card-header')
+    const actions = node(`card-actions:${card.id}`, 'div', 'settings-card-actions')
+    reconcile(actions, card.headerButtons.map((spec) => actionButton([card.id, 'header'], spec)))
+    reconcile(head, [title, actions])
+    children.push(head)
   } else {
     children.push(title)
   }
@@ -1140,15 +1218,15 @@ function cardNode(
       children.push(alerting(el('div', 'settings-row-error', context.rowError.message)))
     }
     if (context.confirm?.anchor.rowId === row.id) {
-      children.push(confirmNode(context.confirm.message, onIntent, context.confirm.actionLabel))
+      children.push(context.confirm.group)
     }
   }
   if (context.confirm && context.confirm.anchor.rowId === undefined) {
-    children.push(confirmNode(context.confirm.message, onIntent, context.confirm.actionLabel))
+    children.push(context.confirm.group)
   }
   if (card.footerButtons?.length) {
-    const footer = el('div', 'settings-card-footer')
-    for (const spec of card.footerButtons) footer.appendChild(buttonNode(spec, onIntent))
+    const footer = node(`card-footer:${card.id}`, 'div', 'settings-card-footer')
+    reconcile(footer, card.footerButtons.map((spec) => actionButton([card.id, 'footer'], spec)))
     children.push(footer)
   }
   reconcile(section, children)
@@ -1165,6 +1243,7 @@ function rowNode(
     node: NodeFactory
     keptInput: InputFactory
     keptToggle: ToggleFactory
+    actionButton: ActionFactory
     onIntent: (intent: SettingsIntent) => void
   },
 ): HTMLElement {
@@ -1188,9 +1267,12 @@ function rowNode(
     name.title = `查看 ${row.label} 的详情`
   }
   name.textContent = row.label
-  const label = el('div', 'settings-row-label', name)
-  if (row.detail) label.appendChild(hinted(el('div', 'settings-row-desc', row.detail), row.detailHint))
-  if (row.warning) label.appendChild(el('div', 'settings-row-warning', row.warning))
+  const label = context.node(`row-label:${cardId}:${row.id}`, 'div', 'settings-row-label')
+  reconcile(label, [
+    name,
+    row.detail && hinted(el('div', 'settings-row-desc', row.detail), row.detailHint),
+    row.warning && el('div', 'settings-row-warning', row.warning),
+  ])
 
   // Kept, like the row around it, and for a reason the row alone does not cover:
   // a kept `<input>` appended into a *freshly built* control cell is taken out of
@@ -1267,7 +1349,7 @@ function rowNode(
     }
     case 'buttons':
       for (const spec of row.control.buttons) {
-        controls.push(buttonNode(row.pending ? { ...spec, pending: true } : spec, onIntent))
+        controls.push(context.actionButton([cardId, 'row', row.id], row.pending ? { ...spec, pending: true } : spec))
       }
       break
     case 'toggle-and-buttons': {
@@ -1281,7 +1363,7 @@ function rowNode(
         }),
       )
       for (const spec of row.control.buttons) {
-        controls.push(buttonNode(row.pending ? { ...spec, pending: true } : spec, onIntent))
+        controls.push(context.actionButton([cardId, 'row', row.id], row.pending ? { ...spec, pending: true } : spec))
       }
       break
     }
@@ -1326,19 +1408,6 @@ function hinted(element: HTMLElement, hint: string | undefined): HTMLElement {
 
 function assertNeverControl(value: never): never {
   throw new Error(`Unhandled settings control: ${JSON.stringify(value)}`)
-}
-
-function buttonNode(spec: SettingsButton, onIntent: (intent: SettingsIntent) => void): HTMLButtonElement {
-  return button(
-    spec.danger ? 'settings-btn danger' : 'settings-btn',
-    spec.label,
-    spec.title,
-    () => onIntent(spec.intent),
-    {
-      ...(spec.icon ? { icon: spec.icon } : {}),
-      ...(spec.pending ? { enabled: false } : {}),
-    },
-  )
 }
 
 /** What a form's menu fields need from the paint, mirroring `cardNode`'s. */

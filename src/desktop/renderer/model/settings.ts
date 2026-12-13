@@ -2399,7 +2399,7 @@ function modelRowView(row: ModelDraftRow, snapshot: WireSettingsSnapshot): Setti
     rowId: row.rowId,
     model: row.model,
     displayName: row.displayName,
-    displayPlaceholder: row.model.trim() || '同模型 ID',
+    displayPlaceholder: '默认使用模型 ID',
     context: typeof context === 'number' ? formatTokenCount(context) : '—',
     contextWindow: row.contextWindow,
     contextPlaceholder: `默认 ${formatTokenCount(snapshot.contextManagement.contextWindow)}`,
@@ -2937,7 +2937,8 @@ export function settingsKeyToIntent(chord: SettingsChord, state: SettingsState):
     if (state.query !== '') return { kind: 'clear-search' }
     return { kind: 'close' }
   }
-  if (chord.key === 'Enter' && state.confirmingRemove) return { kind: 'confirm-remove' }
+  // The question is inline, not a modal default action. Enter and Space must
+  // activate the focused control, including 取消 and the category navigation.
   return { kind: 'none' }
 }
 

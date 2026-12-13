@@ -137,9 +137,9 @@ export interface TranscriptHandlers {
    * A plan receipt was clicked. `planContent` is the plan it was decided on, when
    * the record kept it; the pane opens the plan tab on it.
    */
-  onOpenPlan(planContent: string | undefined): void
+  onOpenPlan?(planContent: string | undefined): void
   /** An `Agent` row was clicked: its run opens in the side panel, not in place. */
-  onOpenSubagent(id: string): void
+  onOpenSubagent?(id: string): void
   /** The status line's 「N 个后台任务」 button: opens (or closes) the background-task list. */
   onOpenBackgroundTasks?(): void
   /** Bring the pending approval or question card back into keyboard focus. */
@@ -1671,7 +1671,11 @@ function toolRow(painter: Painter, step: ToolLike): HTMLElement {
     const right = agent ? undefined : rowRight(family, stats)
     const headClass = (agent ? 'step-head agent-ran' : toggles ? 'step-head' : 'step-head static') + (active ? ' activity-line' : '')
     const head = painter.node(headKey, headClass, [name, detail, step.text, expanded, selected, thumbUrl], (node) => {
-      if (agent) return active ? [...active, button('agent-description', '查看子代理', name, () => painter.onOpenSubagent(step.id))] : [el('span', 'step-label', ...agentRow(painter, step, status, name, painter.carrierId === undefined))]
+      if (agent) {
+        if (!active) return [el('span', 'step-label', ...agentRow(painter, step, status, name, painter.carrierId === undefined))]
+        const open = painter.onOpenSubagent
+        return open ? [...active, button('agent-description', '查看子代理', name, () => open(step.id))] : active
+      }
       node.title = name
       node.setAttribute('aria-label', name)
       if (toggles) node.setAttribute('aria-expanded', expanded ? 'true' : 'false')
@@ -1733,12 +1737,15 @@ function agentName(step: ToolLike): string {
  * nothing — and a live run turns the same spinner the status line does.
  */
 function agentRow(painter: Painter, step: ToolLike, status: string, name: string, showMark: boolean): Child[] {
+  const open = painter.onOpenSubagent
   const live = status === 'running' || status === 'awaiting-approval'
   const suffix = status === 'failed' ? ' 失败' : status === 'interrupted' ? ' 已中断' : undefined
   return [
     live && showMark ? el('span', 'agent-mark', icon(status === 'running' ? 'spinner' : 'agent')) : undefined,
     el('span', 'agent-verb', live ? '正在运行子 agent ' : '已运行子 agent '),
-    button('agent-description', agentName(step), name, () => painter.onOpenSubagent(step.id)),
+    open
+      ? button('agent-description', agentName(step), name, () => open(step.id))
+      : el('span', 'agent-description', agentName(step)),
     suffix ? el('span', 'step-fail', suffix) : undefined,
   ]
 }
@@ -2087,8 +2094,11 @@ function receiptNode(painter: Painter, receipt: Receipt, classes: string[], key:
   if (receipt.kind === 'plan') {
     const { text, planContent } = receipt
     return painter.node(key, `${classes.join(' ')} plan ${receipt.accepted ? 'accepted' : 'rejected'}`, [text, planContent], () => {
-      const head = button('receipt-head', '', `${text} · 打开计划`, () => painter.onOpenPlan(planContent))
-      append(head, [el('span', 'receipt-text', text), icon('chevron-right')])
+      const open = painter.onOpenPlan
+      const label = el('span', 'receipt-text', text)
+      if (!open) return [el('div', 'receipt-head', label)]
+      const head = button('receipt-head', '', `${text} · 打开计划`, () => open(planContent))
+      append(head, [label, icon('chevron-right')])
       return [head]
     })
   }

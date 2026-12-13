@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { checkStaticReplay, replayRecords } from './helpers/readOnlyReplay.js'
 import { installDomStub, type StubView } from './helpers/domStub.js'
 import { createSubagentPanelView } from '../src/desktop/renderer/dom/subagentPanelView.js'
 import type { SubagentEntry } from '../src/desktop/renderer/model/subagentPanel.js'
@@ -326,4 +327,19 @@ test('a running tool carries the agent mark in its step, then settling removes i
   view.render({ entries: [{ ...running, finished: true, status: 'done', durationMs: 42_000 }], selected: running.id })
   assert.equal(find(stub.inspect(container), 'waiting'), undefined)
   assert.equal(find(stub.inspect(container), 'subagent-time')?.text, '42 秒')
+})
+
+test('a subagent replay does not expose nested plans or agents as false actions', async (t) => {
+  const stub = installDomStub()
+  const container = stub.createContainer('subagents')
+  const view = createSubagentPanelView(container, {
+    onSelect: () => {},
+    loadTranscript: async () => replayRecords(),
+    onOpenPath: () => {},
+  })
+  t.after(() => { view.setVisible(false); stub.uninstall() })
+  view.setVisible(true)
+  view.render({ entries: [entry], selected: entry.id })
+  await flush()
+  checkStaticReplay((name) => find(stub.inspect(container), name), (node) => stub.click(node))
 })

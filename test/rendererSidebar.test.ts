@@ -10,6 +10,7 @@ import {
   sidebarChordToIntent,
   sidebarKeyToIntent,
   sidebarRenderSignature,
+  sessionDeletionTargets,
   sidebarView,
   toggleProject,
   workspaceRootsOf,
@@ -890,6 +891,7 @@ test('Enter opens a closed row and switches to an open one, exactly like a click
 
   const onOpen = sidebarKeyToIntent({ key: 'Enter' }, { ...NAV_STATE, selectedIndex: 1 })
   assert.deepEqual(onOpen, { kind: 'switch', lane: '1' })
+  assert.deepEqual(sidebarKeyToIntent({ key: ' ' }, { ...NAV_STATE, selectedIndex: 1 }), onOpen)
 
   // The click path is the same decision, so the two cannot drift apart.
   const rows = sidebarView(NAV_STATE).rows
@@ -903,7 +905,7 @@ test('Enter with no cursor does nothing', () => {
 
 // --- deletion ---------------------------------------------------------------
 
-test('Delete asks, Enter confirms, Escape cancels', () => {
+test('Delete asks, the list cannot confirm, and Escape cancels', () => {
   const asking = sidebarKeyToIntent({ key: 'Delete' }, { ...NAV_STATE, selectedIndex: 0 })
   assert.deepEqual(asking, { kind: 'request-delete', sessionId: 'a1' })
 
@@ -911,11 +913,7 @@ test('Delete asks, Enter confirms, Escape cancels', () => {
   assert.equal(sidebarView(pending).rows[0]!.confirmingDelete, true)
   assert.equal(sidebarView(pending).rows[1]!.confirmingDelete, false, 'only the asked row')
 
-  assert.deepEqual(sidebarKeyToIntent({ key: 'Enter' }, pending), {
-    kind: 'confirm-delete',
-    projectRoot: '/a',
-    sessionId: 'a1',
-  })
+  for (const key of ['Enter', ' ']) assert.deepEqual(sidebarKeyToIntent({ key }, pending), { kind: 'none' })
   assert.deepEqual(sidebarKeyToIntent({ key: 'Escape' }, pending), { kind: 'cancel-delete' })
 })
 
@@ -935,15 +933,12 @@ test('Escape with nothing pending falls through to the global keymap', () => {
   assert.deepEqual(sidebarKeyToIntent({ key: 'Escape' }, NAV_STATE), { kind: 'none' })
 })
 
-test('an open session can be confirmed for deletion — the lane closes first', () => {
-  // The host closes the lane before touching the store; the model just has to
-  // offer the action on a row that has one.
+test('a pending open session cannot be confirmed or switched to by the list cursor', () => {
   const pending: SidebarState = { ...NAV_STATE, selectedIndex: 1, pendingDelete: 'a2' }
   assert.equal(sidebarView(pending).rows[1]!.lane, '1')
-  assert.deepEqual(sidebarKeyToIntent({ key: 'Enter' }, pending), {
-    kind: 'confirm-delete',
-    projectRoot: '/a',
-    sessionId: 'a2',
+  assert.deepEqual(sidebarKeyToIntent({ key: 'Enter' }, pending), { kind: 'none' })
+  assert.deepEqual(sidebarKeyToIntent({ key: 'Enter' }, { ...pending, selectedIndex: 0 }), {
+    kind: 'open', projectRoot: '/a', sessionId: 'a1',
   })
 })
 
@@ -1316,4 +1311,11 @@ test('a turn that ends out of sight leaves the row unread until it is opened', (
   const badges = new Map(sidebarView(state).rows.map((row) => [row.sessionId, row.badge]))
   assert.equal(badges.get('a1'), 'unread')
   assert.equal(badges.get('a2'), 'failed', 'a failure is the thing to read')
+})
+
+test('only coordinator deletion reviews the non-stale thread drafts with its own', () => {
+  const table = { projectRoot: '/a', coordinatorSessionId: 'coord', threads: [...sampleThreads, threadInfo('gone', 'stale')] }
+  assert.deepEqual([...sessionDeletionTargets('coord', table)], ['coord', 't1', 't2', 't3', 't4'])
+  assert.deepEqual([...sessionDeletionTargets('t1', table)], ['t1'])
+  assert.deepEqual([...sessionDeletionTargets('plain', table)], ['plain'])
 })

@@ -383,6 +383,11 @@ test('the palette is the one that was agreed, value for value', () => {
       '--accent-review': '#0ca30c',
       '--accent-warn': '#c98500',
       '--accent-danger': '#e66767',
+      '--permission-danger': '#ed7878',
+      '--permission-danger-hover': '#f69090',
+      '--permission-danger-active': '#e66767',
+      '--permission-on-danger': '#151515',
+      '--permission-focus': '#bfbfbf',
       '--text-danger': 'var(--accent-danger)',
       '--text-warn': 'var(--accent-warn)',
       '--text-success': 'var(--accent-review)',
@@ -563,6 +568,11 @@ test('the palette is the one that was agreed, value for value', () => {
       '--accent-review': '#006300',
       '--accent-warn': '#a66a00',
       '--accent-danger': '#d03b3b',
+      '--permission-danger': '#bd3434',
+      '--permission-danger-hover': '#a82b2b',
+      '--permission-danger-active': '#922323',
+      '--permission-on-danger': '#ffffff',
+      '--permission-focus': '#515151',
       '--text-danger': 'var(--accent-danger)',
       '--text-warn': 'var(--accent-warn)',
       '--text-success': 'var(--accent-review)',
@@ -867,8 +877,8 @@ test('surfaces and text stay neutral; accents and links do not, in both themes',
   // colour that sits on a brand fill, white on clay in light and the canvas's
   // near-black in dark. It must not fall into the chromatic group just because
   // it is declared beside the brand accents.
-  const NEUTRAL_PREFIXES = ['--surface-', '--text-', '--border-', '--on-brand']
-  const CHROMATIC = ['--accent-', '--link', '--focus-ring']
+  const NEUTRAL_PREFIXES = ['--surface-', '--text-', '--border-', '--on-brand', '--permission-on-danger', '--permission-focus']
+  const CHROMATIC = ['--accent-', '--link', '--focus-ring', '--permission-danger']
 
   for (const { name: themeName, tokens: palette } of THEMES) {
     let neutrals = 0
@@ -960,7 +970,6 @@ test('accents are for icons and state rules, never for fills', () => {
     { selector: '.ask-chip', prop: 'background' },
     // A 6px pending-input indicator, not the jump button's surface (T19).
     { selector: '.jump-request-dot', prop: 'background' },
-    { selector: '#composer-request.tone-danger .dialog-btn.primary', prop: 'background' },
     // The usage card's data marks: heatmap cells and share bars are the chart.
     { selector: '.usage-heat.level-1', prop: 'background' },
     { selector: '.usage-heat.level-2', prop: 'background' },
@@ -2979,5 +2988,43 @@ test('only running tool labels shimmer in an opened group, with readable motion 
     const fallback = blocks.find((block) => block.at === at && block.selector.includes(selector))!
     assert.ok(fallback)
     assert.ok(declares(fallback, '-webkit-text-fill-color', 'currentColor'))
+  }
+})
+
+test('model names and cascade details can wrap without squeezing marks or separating answers', () => {
+  assert.ok(declares(blockFor('.chip-model-option'), 'display', 'grid'))
+  assert.ok(declares(blockFor('.chip-model-option .btn-label'), 'overflow-wrap', 'anywhere'))
+  assert.ok(declares(blockFor('.chip-model-note'), 'white-space', 'nowrap'))
+  assert.ok(declares(blockFor('.settings-confirm'), 'flex-wrap', 'wrap'))
+  assert.ok(declares(blockFor('.settings-confirm-text'), 'min-width', '0'))
+  assert.ok(declares(blockFor('.settings-confirm-text'), 'overflow-wrap', 'anywhere'))
+  assert.ok(declares(blockFor('.settings-confirm-actions'), 'flex', 'none'))
+  assert.ok(declares(blockFor('.settings-row-control .settings-menu-item .btn-label'), 'overflow-wrap', 'anywhere'))
+  assert.ok(declares(blockFor('.settings-row-label'), 'overflow-wrap', 'anywhere'))
+  assert.ok(declares(blockFor('.request-head.permission-head'), 'flex-wrap', 'wrap'))
+  assert.ok(declares(blockFor('.request-source'), 'overflow-wrap', 'anywhere'))
+})
+
+test('permission keycaps and danger text keep AA contrast, with an independent neutral focus indicator', () => {
+  const scope = '#composer-request .permission-actions'
+  const danger = '#composer-request.tone-danger .permission-actions .dialog-btn.primary'
+  const property = (selector: string, prop: string) => blocks.find((block) => block.selector === selector)
+    ?.decls.find((decl) => decl.prop === prop)?.value
+  assert.equal(property(scope + ' .dialog-btn .kbd', 'opacity'), '1')
+  assert.equal(property(scope + ' .dialog-btn .kbd', 'color'), 'inherit')
+  assert.equal(property(scope + ' .dialog-btn:focus-visible', 'outline'), '2px solid var(--permission-focus)')
+  assert.equal(property(scope + ' .dialog-btn.selected::before', 'visibility'), 'visible')
+  assert.equal(property(danger, 'color'), 'var(--permission-on-danger)')
+  for (const { name, tokens: palette } of THEMES) {
+    for (const state of ['', 'hover', 'active']) {
+      const token = '--permission-danger' + (state ? '-' + state : '')
+      const selector = danger + (state ? ':' + state + ':enabled' : '')
+      assert.equal(property(selector, 'background'), 'var(' + token + ')')
+      const ratio = contrast(tokenValue('--permission-on-danger', palette), tokenValue(token, palette))
+      assert.ok(ratio >= 4.5, name + ' ' + token + ': ' + ratio)
+    }
+    for (const bg of ['--surface-canvas', '--surface-card', '--surface-hover', '--surface-active']) {
+      assert.ok(contrast(tokenValue('--permission-focus', palette), tokenValue(bg, palette)) >= 3, name + bg)
+    }
   }
 })

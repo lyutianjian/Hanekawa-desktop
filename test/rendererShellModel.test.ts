@@ -139,11 +139,14 @@ test('Escape unwinds the window top-down: viewer, dialog, rewind, popover, scree
   assert.equal(resolveKey({ key: 'Escape' }, shell({ isStreaming: true }), layers({})), 'interrupt')
 })
 
-test('without a blocking request, only Escape reads the window layers', () => {
-  const open = layers({ viewer: true, popover: true, screen: true })
-  assert.equal(resolveKey({ key: 'Enter' }, shell(), open), 'submit')
-  assert.equal(resolveKey({ key: 'Enter' }, shell({ isStreaming: true }), open), 'enqueue')
-  assert.equal(resolveKey({ key: 'ArrowDown' }, shell({ hasSurface: true, inputEmpty: true }), open), 'move-surface-down')
+test('a covering screen or viewer leaves the hidden composer and rewind untouched', () => {
+  for (const cover of [layers({ screen: true }), layers({ viewer: true })]) {
+    assert.equal(resolveKey({ key: 'Enter' }, shell(), cover), 'none')
+    assert.equal(resolveKey({ key: 'Enter' }, shell({ isStreaming: true }), cover), 'none')
+    assert.equal(resolveKey({ key: 'Enter' }, shell({ hasRewind: true }), cover), 'none')
+    assert.equal(resolveKey({ key: 'Tab' }, shell({ completions: 'command' }), cover), 'none')
+    assert.equal(resolveKey({ key: 'ArrowDown' }, shell({ hasSurface: true, inputEmpty: true }), cover), 'none')
+  }
 })
 
 test('a card the screen or the viewer covers answers nothing and keeps waiting', () => {
@@ -536,4 +539,17 @@ test('a clicked completion accepts or submits exactly where Enter does', () => {
     // Enter would only fill in.
     assert.equal(`${completionAcceptMode(state)}-completion`, typed, JSON.stringify(state))
   }
+})
+
+test('model names and IDs are deduplicated without changing the selected command key', () => {
+  const option = { key: 'route', label: '主力模型', isCurrent: true, isDefault: true, providerName: 'provider', supportsImageInput: true }
+  const row = (modelKey: string, modelId: string) => modelPickerView({
+    models: [], pickerOptions: [{ ...option, modelKey, modelId }],
+  }).rows[0]!
+  assert.equal(row('主力模型', '主力模型').label, '主力模型')
+  assert.equal(row('主力模型', '主力模型').detail, 'provider · 默认 · 视觉')
+  assert.equal(row('route', 'route').label, '主力模型 — route')
+  assert.equal(row('route', 'route').detail, 'provider · 默认 · 视觉')
+  assert.equal(row('route', 'raw').detail, 'raw · provider · 默认 · 视觉')
+  assert.deepEqual(row('route', 'raw').action, { kind: 'run-command', line: '/model route' })
 })

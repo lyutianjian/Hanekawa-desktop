@@ -95,20 +95,25 @@ export function isSupportedSurface(surface: CommandSurface): surface is Supporte
  * from a `ModelConfig` must be built field by field because `resolveModel` folds
  * the endpoint's `apiKey` and `baseUrl` into what it returns.
  */
-export function modelPickerView(result: WireModelsResult): SurfaceView {
+export function modelPickerView(result: WireModelsResult, layout: 'full' | 'compact' = 'full'): SurfaceView {
   return {
     surface: 'model-picker',
     title: '选择模型',
-    rows: result.pickerOptions.map(modelRow),
+    rows: result.pickerOptions.map((option) => modelRow(option, layout)),
     emptyMessage: '尚未配置任何模型。',
   }
 }
 
-function modelRow(option: ModelPickerOption): SurfaceRow {
+function modelRow(option: ModelPickerOption, layout: 'full' | 'compact'): SurfaceRow {
+  // The host normally labels a model with its key, and an unnamed model's
+  // key is its ID. Deduplicate names only, never roles or the routing key.
+  const compact = layout === 'compact'
+  const names = [option.label]
+  if (!compact && option.modelKey && option.modelKey !== option.label) names.push(option.modelKey)
   const detail = [
-    option.modelId,
-    option.providerName,
-    option.isDefault ? '默认' : undefined,
+    !compact && option.modelId && !names.includes(option.modelId) ? option.modelId : undefined,
+    compact ? undefined : option.providerName,
+    !compact && option.isDefault ? '默认' : undefined,
     // Host-resolved (`resolveImageCapability` via `buildModelPickerOptions`):
     // the row answers "can I send images to this one", which is exactly the
     // moment a user opens this picker — right after a model refused an image.
@@ -118,7 +123,7 @@ function modelRow(option: ModelPickerOption): SurfaceRow {
   return {
     // The model key: it is the row's stable id and exactly what `/model` takes.
     id: option.key,
-    label: `${option.label}${option.modelKey ? ` — ${option.modelKey}` : ''}`,
+    label: names.join(' — '),
     detail,
     ...(option.isCurrent ? { current: true } : {}),
     ...(option.disabledReason

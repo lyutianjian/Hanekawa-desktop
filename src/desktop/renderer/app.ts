@@ -64,6 +64,7 @@ import {
   toggleProject,
   sidebarChordToIntent,
   sidebarKeyToIntent,
+  sessionDeletionTargets,
   sidebarView as buildSidebarView,
   type SidebarCollapsePhase,
   type SidebarIntent,
@@ -320,7 +321,11 @@ const composer = createComposerView({
   // The chip's popover is built from the same picker rows `/model` and `/effort`
   // open, and picking from it runs the same slash command — so the choice
   // persists. See `dom/composerView.ts`'s header for why not `setModel`.
-  onOpenRuntimeMenu: () => void activePane()?.openRuntimeMenu(),
+  onOpenRuntimeMenu: (request) => {
+    const pane = activePane()
+    if (pane) void pane.openRuntimeMenu(request)
+    else request.respond()
+  },
   onRuntimeAction: (action) => void activePane()?.runSurfaceAction(action),
   // The pill is the exception: the mode applies to the live gate, so it goes
   // straight to `set-permission-mode` (which also remembers it globally) and
@@ -1099,7 +1104,8 @@ function runSidebarIntent(intent: SidebarIntent): void {
       renderSidebar()
       return
     case 'confirm-delete':
-      void deleteSession(intent.projectRoot, intent.sessionId)
+      if (pendingDelete !== intent.sessionId) return
+      void deleteSession(intent.projectRoot, intent.sessionId, 'sidebar')
       return
     case 'move':
       selectedIndex = moveSelection(buildSidebarView(currentSidebarState()), intent.direction)
@@ -1128,9 +1134,28 @@ function assertNeverIntent(value: never): void {
  * is about to disappear, and leaving it asking while the delete is in flight
  * invites a second Enter.
  */
-async function deleteSession(projectRoot: string, sessionId: string): Promise<void> {
-  if (!await filesPanel.guard(sessionId)) return
-  pendingDelete = undefined
+async function deleteSession(projectRoot: string, sessionId: string, source: 'sidebar' | 'header'): Promise<void> {
+  // Read the current table when a thread workspace can be affected. The
+  // sidebar snapshot may still be waiting for a coalesced coordination push.
+  const hasThreads = shellClient.getLanes().some((lane) => lane.projectRoot === projectRoot && lane.coordinationRole === 'thread')
+  let table: WireCoordinationThreads | undefined
+  if (hasThreads) {
+    try {
+      table = await shellClient.coordinationThreads(projectRoot)
+    } catch (error) {
+      reportError({ action: '检查关联线程' }, error)
+      return
+    }
+  }
+  const targets = sessionDeletionTargets(sessionId, table)
+  const action = targets.size > 1 ? '删除协调会话及其线程' : '删除会话'
+  if (!await filesPanel.guard(action, (id) => targets.has(id))) return
+  // The asynchronous guard can outlive the question. Consume the matching
+  // answer once, on the same paint that moves focus to the neighbouring row.
+  if (source === 'sidebar') {
+    if (pendingDelete !== sessionId) return
+    pendingDelete = undefined
+  }
   // The row goes *now*, not when the host answers. Deleting a session detaches
   // its lane, releases a runtime and re-lists the store, and leaving the row on
   // screen for that round trip reads as "the click did nothing" — which is
@@ -1160,7 +1185,9 @@ async function deleteSession(projectRoot: string, sessionId: string): Promise<vo
  * about to disappear, and one still asking invites a second answer.
  */
 async function removeProject(projectRoot: string): Promise<void> {
-  for (const lane of shellClient.getLanes()) if (lane.projectRoot === projectRoot && !await filesPanel.guard(lane.sessionId)) return
+  if (pendingRemoveProject !== projectRoot) return
+  const inProject = (id: string) => shellClient.getLanes().some((lane) => lane.projectRoot === projectRoot && lane.sessionId === id)
+  if (!await filesPanel.guard('移除项目', inProject) || pendingRemoveProject !== projectRoot) return
   pendingRemoveProject = undefined
   projectMenu = undefined
   // Same rule as `deleteSession`: the group leaves on the click, not on the
@@ -1579,7 +1606,7 @@ function runHeaderMenuItem(id: CanvasHeaderMenuItem['id']): void {
       renderCanvasHeader()
       // The same path the sidebar's confirmation takes, so a delete is one
       // choreography however it was asked for.
-      void deleteSession(lane.projectRoot, lane.sessionId)
+      void deleteSession(lane.projectRoot, lane.sessionId, 'header')
       return
   }
 }
@@ -2446,7 +2473,7 @@ window.addEventListener('pagehide', () => {
 })
 
 window.addEventListener('focus', () => filesPanel.refresh())
-shellClient.onPrepareFileQuit(() => filesPanel.guard())
+shellClient.onPrepareFileQuit(() => filesPanel.guard('退出应用'))
 
 // --- the rail's drag handle ---------------------------------------------------
 

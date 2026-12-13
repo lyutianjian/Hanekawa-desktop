@@ -1,7 +1,7 @@
 import { FileTree } from '@pierre/trees'
 import type { SessionClient } from '../../../runtime/protocol/client.js'
 import type { WorkspaceEntry } from '../../../runtime/protocol/workspaceFiles.js'
-import { workspaceRelativeLink } from '../model/fileEditor.js'
+import { approveFileClose, workspaceRelativeLink, type FileCloseTarget } from '../model/fileEditor.js'
 import { FileEditorView } from './fileEditorView.js'
 import { createFilePreview, imageDataUrl } from './filePreviewView.js'
 import { el, replace } from './dom.js'
@@ -298,14 +298,16 @@ export class FileWorkspace {
 
   async flush(): Promise<boolean> { return (await Promise.all([...this.tabs.values()].map((tab) => tab.editor?.buffer.flush() ?? true))).every(Boolean) }
 
-  async guard(): Promise<boolean> {
-    if (await this.flush()) return true
-    if (!window.confirm('仍有文件未保存或存在外部修改冲突。放弃未保存的修改并继续？')) return false
-    for (const tab of this.tabs.values()) if (tab.editor) tab.editor.buffer.accept(tab.editor.buffer.base)
-    return true
+  closeTargets(): FileCloseTarget[] {
+    const { sessionId, label } = this.binding
+    return [...this.tabs.values()].flatMap(({ editor }) => editor ? [{ sessionId, label, buffer: editor.buffer }] : [])
   }
 
-  hasPending(): boolean { return [...this.tabs.values()].some((tab) => tab.editor && (tab.editor.buffer.dirty || tab.editor.buffer.status === 'conflict')) }
+  guard(): Promise<boolean> {
+    return approveFileClose(() => this.closeTargets(), '继续操作', (message) => window.confirm(message))
+  }
+
+  hasPending(): boolean { return [...this.tabs.values()].some((tab) => tab.editor?.buffer.needsReview) }
   setVisible(visible: boolean): void { this.hidden = !visible; if (!visible) void this.flush(); else void this.refresh(); this.updateWatch() }
   dispose(): void { this.disposed = true; this.off(); this.resize.disconnect(); this.binding.client.setFileGuard(undefined); clearTimeout(this.searchTimer); this.tree.cleanUp(); for (const tab of this.tabs.values()) tab.dispose(); this.tabs.clear(); this.element.remove() }
 }

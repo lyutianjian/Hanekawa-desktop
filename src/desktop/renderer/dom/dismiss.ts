@@ -105,7 +105,7 @@ function swallow(press: Event): void {
  */
 export function onPressOutside(
   keep: readonly DismissAnchor[],
-  handler: () => boolean | void,
+  handler: (event: Event) => boolean | void,
 ): () => void {
   const selector = keep.filter((anchor): anchor is string => typeof anchor === 'string').join(',')
   const nodes = keep.filter((anchor): anchor is HTMLElement => typeof anchor !== 'string')
@@ -122,7 +122,7 @@ export function onPressOutside(
   const listener = (event: Event): void => {
     if (swallowing && event.type === 'pointerdown' && swallowing.press !== event) swallowing.end()
     if (inside(event.target)) return
-    const closed = handler() === true
+    const closed = handler(event) === true
     // Only the two presses that start a gesture can swallow it: `contextmenu` and
     // `click` are the fallbacks for a press something upstream ate, and a
     // keyboard-activated `click` must still reach its button.
@@ -139,6 +139,8 @@ export function onPressOutside(
 export interface Dismissable {
   /** On screen right now — not merely a state flag a hidden view left behind. */
   isOpen(): boolean
+  /** A pending, not yet visible popover should leave the outside action alone. */
+  swallowOutsidePress?(): boolean
   /** Idempotent. */
   close(): void
 }
@@ -155,8 +157,9 @@ export function dismissable(keep: readonly DismissAnchor[], popover: Dismissable
   registry.add(popover)
   const stop = onPressOutside(keep, () => {
     if (!popover.isOpen()) return false
+    const swallow = popover.swallowOutsidePress?.() ?? true
     popover.close()
-    return true
+    return swallow
   })
   return () => {
     stop()
