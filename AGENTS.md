@@ -124,8 +124,8 @@ desktop/ -> runtime/ + harness/ -> config/providers/
 
 ### Commit scope
 
-- By default, commit only Hanekawa source code, tests, and the scripts, configuration, dependencies and assets required to build or run the project. Include documentation or repository guidance only when explicitly requested.
-- Keep local reference material out of commits, including the entire `computer-use-reference/` directory, archives, plans, specs, review reports, screenshots, mockups and standalone demos such as `pelican-bike.html`. Computer Use product code and its tests remain in scope.
+- By default, commit Hanekawa source code, tests, and the scripts, configuration, dependencies and assets required to build or run the project. Include related updates to `README.md` and other user-facing documentation in the same commit as the feature or fix.
+- Unless explicitly requested, exclude standalone technical documents and reference material, including the entire `computer-use-reference/` directory, archives, plans, specs, review reports, screenshots, mockups and standalone demos such as `pelican-bike.html`. Computer Use product code and its tests remain in scope.
 - Stage explicit paths or hunks and review `git diff --cached --name-status` before committing, including deletions and renames. Never force-add ignored material. Leave unrelated local files and edits intact.
 
 ### Development
