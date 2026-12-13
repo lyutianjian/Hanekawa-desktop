@@ -414,6 +414,7 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
       await backgroundTasks.stopAll(undefined, reason)
       await Promise.allSettled(mcpClients.map((client) => client.close()))
       for (const scope of [...scopes]) scope.dispose()
+      await store.drainWrites()
     },
   }
 }

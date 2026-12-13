@@ -6,11 +6,8 @@ import { mkdir } from 'node:fs/promises'
 /**
  * Advisory cross-process lock for the session files.
  *
- * `SessionStore`'s promise-chain mutexes are static fields, so they serialize
- * writers inside one process and do nothing at all between two. That was fine
- * while the CLI was the only writer; a desktop app open on the same project
- * makes it a real interleaving hazard, and `index.json` is the file two
- * processes corrupt first.
+ * Orders transcript writers and project migrations across processes. SQLite
+ * transactions separately serialize changes to the index.
  *
  * Implemented with `O_EXCL` rather than `flock`, which is not portable and is a
  * no-op on some Windows filesystems. The cost is that a crashed holder leaves

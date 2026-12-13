@@ -17,14 +17,7 @@ export async function readJsonFile<T>(filePath: string, fallback: T): Promise<T>
   }
 }
 
-/**
- * Writes via a temp file in the same directory, then renames.
- *
- * `index.json` is rewritten in full on every session mutation, so a plain
- * `writeFile` left a window where a crash — or another process reading
- * mid-write — saw a truncated file. `readJsonFile` treats that as corruption
- * and silently falls back, which for the session index means losing the list.
- */
+/** Publish a complete file so concurrent readers never see a partial JSON document. */
 export async function writeJsonFile(filePath: string, value: unknown): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.tmp.${randomUUID()}`

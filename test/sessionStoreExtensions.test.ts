@@ -315,10 +315,7 @@ test('addCheckpointMapping persists checkpoints to the session index on disk', a
     const session = await store.create()
     await store.addCheckpointMapping(session.id, 'msg-1', 'commit-hash-xyz')
 
-    const indexPath = path.join(getSessionsDir(cwd), 'index.json')
-    const raw = await readFile(indexPath, 'utf8')
-    const parsed = JSON.parse(raw) as { sessions: Array<{ id: string; checkpoints?: { messageId: string; commitHash: string }[] }> }
-    const indexed = parsed.sessions.find((item) => item.id === session.id)
+    const indexed = await new SessionStore(cwd).load(session.id)
 
     assert.ok(indexed?.checkpoints, 'checkpoints array should exist in index meta')
     assert.equal(indexed.checkpoints!.length, 1)
@@ -452,7 +449,7 @@ test('list rebuilds missing index metadata from JSONL', async () => {
 
     const session = await store.create()
     await store.appendRecord(session.id, makeMessageRecord('msg-1', 'rebuilt title'))
-    await rm(path.join(getSessionsDir(cwd), 'index.json'), { force: true })
+    await rm(path.join(getSessionsDir(cwd), 'index.sqlite'), { force: true })
 
     const sessions = await store.list()
     const rebuilt = sessions.find((item) => item.id === session.id)
@@ -488,10 +485,8 @@ test('legacy checkpoint sidecar is migrated into index lookup', async () => {
     assert.equal(mappings.length, 1)
     assert.equal(mappings[0]?.commitHash, 'hash-1')
 
-    const index = JSON.parse(await readFile(path.join(getSessionsDir(cwd), 'index.json'), 'utf8')) as {
-      sessions: Array<{ id: string; checkpoints?: Array<{ commitHash: string }> }>
-    }
-    assert.equal(index.sessions.find((item) => item.id === session.id)?.checkpoints?.[0]?.commitHash, 'hash-1')
+    const indexed = await new SessionStore(cwd).load(session.id)
+    assert.equal(indexed?.checkpoints?.[0]?.commitHash, 'hash-1')
   } finally {
     await cleanup(cwd)
   }

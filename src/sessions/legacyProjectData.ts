@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { copyFile, mkdir, readFile, readdir, rm, rmdir, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { readJsonFile, writeJsonFile } from '../utils/json.js'
+import { writeJsonFile } from '../utils/json.js'
 import { getHanekawaDir, getProjectDataDir } from '../utils/paths.js'
 import { withFileLock } from './fileLock.js'
 
@@ -152,8 +152,8 @@ interface IndexFile {
 
 /** Both sides have an index: keep the target's rows, add the source's missing ones. */
 async function mergeSessionIndex(from: string, to: string): Promise<void> {
-  const legacy = await readJsonFile<IndexFile>(from, {})
-  const current = await readJsonFile<IndexFile>(to, {})
+  const legacy = JSON.parse(await readFile(from, 'utf8')) as IndexFile
+  const current = JSON.parse(await readFile(to, 'utf8')) as IndexFile
   const rows = Array.isArray(current.sessions) ? [...current.sessions] : []
   const known = new Set(rows.map((row) => row?.id))
   for (const row of Array.isArray(legacy.sessions) ? legacy.sessions : []) {

@@ -133,15 +133,15 @@ test('a repair with nothing to fix leaves the file and index untouched', async (
     await store.appendRecord(session.id, userMessage('u-1'))
 
     const jsonlPath = path.join(getSessionsDir(cwd), `${session.id}.jsonl`)
-    const indexPath = path.join(getSessionsDir(cwd), 'index.json')
+    const indexPath = path.join(getSessionsDir(cwd), 'index.sqlite')
     const before = await readFile(jsonlPath, 'utf8')
-    const indexBefore = await readFile(indexPath, 'utf8')
+    const indexBefore = await readFile(indexPath)
 
     const result = await store.repairRecords(session.id)
 
     assert.equal(result.repairedCount, 0)
     assert.equal(await readFile(jsonlPath, 'utf8'), before)
-    assert.equal(await readFile(indexPath, 'utf8'), indexBefore)
+    assert.deepEqual(await readFile(indexPath), indexBefore)
     assert.equal(existsSync(`${jsonlPath}.lock`), false, 'the lock must be released')
   })
 })
@@ -184,6 +184,7 @@ test('a repair migrates a legacy JSON session and keeps the index in step', asyn
     )
     await writeFile(path.join(sessionsDir, 'index.json'), JSON.stringify({ sessions: [meta] }), 'utf8')
 
+    await store.init()
     const result = await store.repairRecords(id)
     assert.equal(result.repairedCount, 2)
 
@@ -192,9 +193,7 @@ test('a repair migrates a legacy JSON session and keeps the index in step', asyn
     assert.ok(records.some((record) => record.type === 'tool_use' && record.id === 'missing-call'))
     assert.equal(existsSync(path.join(sessionsDir, `${id}.json`)), false, 'the legacy file is consumed')
 
-    const index = JSON.parse(await readFile(path.join(sessionsDir, 'index.json'), 'utf8')) as {
-      sessions: Array<{ id: string; messageCount: number }>
-    }
+    const index = { sessions: await new SessionStore(cwd).list() }
     assert.equal(index.sessions.filter((item) => item.id === id).length, 1)
     assert.equal(index.sessions.find((item) => item.id === id)?.messageCount, 0)
   })
@@ -223,8 +222,8 @@ test('a failed repair rewrite releases the lock and leaves the index alone', asy
     await setup.appendRecord(session.id, orphanResult('result-2'))
 
     const jsonlPath = path.join(getSessionsDir(cwd), `${session.id}.jsonl`)
-    const indexPath = path.join(getSessionsDir(cwd), 'index.json')
-    const indexBefore = await readFile(indexPath, 'utf8')
+    const indexPath = path.join(getSessionsDir(cwd), 'index.sqlite')
+    const indexBefore = await readFile(indexPath)
 
     const store = new BrokenRewriteStore(cwd, async (id) => {
       const target = path.join(getSessionsDir(cwd), `${id}.jsonl`)
@@ -235,7 +234,7 @@ test('a failed repair rewrite releases the lock and leaves the index alone', asy
 
     await assert.rejects(store.repairRecords(session.id))
     assert.equal(existsSync(`${jsonlPath}.lock`), false, 'a failing rewrite must still release the lock')
-    assert.equal(await readFile(indexPath, 'utf8'), indexBefore, 'the index is only written after the JSONL rewrite')
+    assert.deepEqual(await readFile(indexPath), indexBefore, 'the index is only written after the JSONL rewrite')
   })
 })
 

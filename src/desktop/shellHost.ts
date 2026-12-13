@@ -1730,7 +1730,7 @@ export class ShellHost<
    * The deletion is what the menu item now promises, and it is the reason the
    * shutdown is awaited rather than fired off: `settleAfterLastLane` starts the
    * close with a bare `void`, and a runtime still draining is a runtime that can
-   * write `index.json` back after the sweep has been through it.
+   * write session data back after the sweep has been through it.
    *
    * The sessions go one at a time through `deleteSessionArtifacts`, the same
    * path a single `delete-session` takes — that function owns *what* a session

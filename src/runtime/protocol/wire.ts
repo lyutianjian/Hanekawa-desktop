@@ -763,7 +763,7 @@ export interface WireFileSuggestionsResult {
   suggestions: FileSuggestion[]
 }
 
-/** `SessionMeta` crosses verbatim: it is already the JSON shape in index.json. */
+/** `SessionMeta` crosses verbatim: it contains only structured-cloneable metadata. */
 export interface WireSessionsResult {
   sessions: SessionMeta[]
 }

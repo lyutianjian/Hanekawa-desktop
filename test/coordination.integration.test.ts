@@ -289,7 +289,8 @@ test('two StartThread calls (one in a worktree) wake the coordinator once per re
   assert.ok(h.opened.filter((o) => o.sessionId !== h.coordinatorId).every((o) => !o.activate), 'thread lanes never activate')
 
   // A done, B still running: A's report wakes the coordinator on its own.
-  await until(async () => h.wakes() === 1)
+  // turn-start precedes persistence of the wake message.
+  await until(() => h.wakes() === 1 && h.coordinator.turns.at(-1)?.ended === true)
   const wakeText = async () => {
     const records = await h.project.store.loadRecords(h.coordinatorId)
     const wake = records.filter((r) => r.type === 'message' && r.role === 'user').at(-1)
@@ -416,7 +417,7 @@ test('AskCoordinator wakes the coordinator at once while another thread is still
   const slow = await h.start('Slow', 'BRIEF-SLOW keep going')
   await h.start('Asker', 'BRIEF-ASK needs a decision')
 
-  await until(() => h.wakes() === 1, 'the question did not wake the coordinator')
+  await until(() => h.wakes() === 1 && h.coordinator.turns.at(-1)?.ended === true, 'the question did not wake the coordinator')
   assert.equal(h.lanes.get(slow.sessionId)!.host.state().streaming, true, 'the slow thread is still running')
   const records = await h.project.store.loadRecords(h.coordinatorId)
   assert.ok(records.some((r) => r.type === 'message' && r.role === 'user' && r.content.includes('Which database should I use?')))

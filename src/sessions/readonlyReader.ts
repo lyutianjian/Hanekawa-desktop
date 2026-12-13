@@ -1,10 +1,11 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, existsSync } from 'node:fs'
 import { access, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { getHanekawaDir, getSessionsDir } from '../utils/paths.js'
 import { parseJsonLinesWithDiagnostics, readJsonFile } from '../utils/json.js'
 import type { SessionRecord } from '../harness/types.js'
+import { SqliteIndex } from './sqliteIndex.js'
 import { parseSessionReference } from '../runtime/sessionReferenceText.js'
 
 export interface ReadonlySessionIndexEntry {
@@ -16,7 +17,14 @@ export interface ReadonlySessionIndexEntry {
   coordination?: { role: 'coordinator' | 'thread' }
 }
 
-export async function readSessionIndex(root: string): Promise<{ sessions?: unknown }> {
+export async function readSessionIndex(root: string, query?: { id: string } | 'newest'): Promise<{ sessions?: unknown }> {
+  const index = new SqliteIndex(getSessionsDir(root))
+  if (existsSync(index.file) || index.migrated) {
+    if (query === 'newest') return { sessions: await index.newest() }
+    if (!query) return { sessions: await index.list() }
+    const entry = await index.get(query.id)
+    return { sessions: entry ? [entry.meta] : [] }
+  }
   const current = join(getSessionsDir(root), 'index.json')
   try {
     await access(current)
@@ -27,12 +35,13 @@ export async function readSessionIndex(root: string): Promise<{ sessions?: unkno
   }
 }
 
-export async function peekSessionIndex(root: string): Promise<ReadonlySessionIndexEntry[]> {
-  const index = await readSessionIndex(root)
+export async function peekSessionIndex(root: string, id?: string): Promise<ReadonlySessionIndexEntry[]> {
+  const index = await readSessionIndex(root, id ? { id } : undefined)
   if (!Array.isArray(index.sessions)) return []
   return index.sessions.flatMap((entry: unknown): ReadonlySessionIndexEntry[] => {
     if (!entry || typeof entry !== 'object') return []
     const row = entry as Record<string, unknown>
+    if (id && row.id !== id) return []
     if (typeof row.id !== 'string' || typeof row.updatedAt !== 'string') return []
     const result: ReadonlySessionIndexEntry = {
       id: row.id, updatedAt: row.updatedAt,

@@ -93,13 +93,13 @@ function searchSignature(input: SessionSearchInput, currentId?: string): string 
 export function createSessionReferenceHost(options: SessionReferenceHostOptions): SessionReferenceHost {
   const redact = options.redact ?? ((text: string) => text)
   const scanBudget = Math.max(4, options.scanBudgetBytes ?? 64 * 1024 * 1024)
-  const allSessions = async (signal?: AbortSignal): Promise<SessionReferenceInfo[]> => {
+  const indexedSessions = async (signal?: AbortSignal, id?: string): Promise<SessionReferenceInfo[]> => {
     signal?.throwIfAborted()
     const roots = [options.cwd, userHome(), ...await options.listProjectRoots?.() ?? []]
     const unique = [...new Map(roots.map((root) => [normalizeCaseForComparison(path.resolve(root)), path.resolve(root)])).values()]
     const indexes = await Promise.all(unique.map(async (root) => {
       signal?.throwIfAborted()
-      return (await peekSessionIndex(root)).flatMap((meta): SessionReferenceInfo[] => {
+      return (await peekSessionIndex(root, id)).flatMap((meta): SessionReferenceInfo[] => {
         const sessionId = parseSessionReference(meta.id)
         if (!sessionId) return []
         const projectIsGlobal = isGlobalWorkspaceRoot(root)
@@ -117,7 +117,7 @@ export function createSessionReferenceHost(options: SessionReferenceHostOptions)
   const resolve = async (ref: string, signal?: AbortSignal): Promise<SessionReferenceInfo> => {
     const id = parseSessionReference(ref)
     if (!id) throw new Error('无效的会话引用：需要完整 UUID 或 hanekawa://session/<UUID>')
-    const result = (await allSessions(signal)).find((row) => row.sessionId === id)
+    const result = (await indexedSessions(signal, id)).find((row) => row.sessionId === id)
     if (!result) throw new Error('在已知项目中找不到此会话，可能已删除或项目未登记')
     return result
   }
@@ -129,7 +129,7 @@ export function createSessionReferenceHost(options: SessionReferenceHostOptions)
     const scope = input.scope ?? 'title'
     if (scope !== 'title' && !input.query.trim()) throw new Error('正文搜索需要非空关键词')
     const limit = Math.max(1, Math.min(20, input.limit ?? 10))
-    const all = await allSessions(signal)
+    const all = await indexedSessions(signal)
     if (input.projectRoot && !all.some((row) => row.projectRoot === input.projectRoot)
       && ![options.cwd, userHome(), ...await options.listProjectRoots?.() ?? []].includes(input.projectRoot)) {
       throw new Error('项目不在已知项目范围内')

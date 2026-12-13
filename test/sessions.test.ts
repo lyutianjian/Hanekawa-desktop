@@ -1,33 +1,29 @@
 import { mkdtemp, rm } from 'node:fs/promises'
+import { DatabaseSync } from 'node:sqlite'
 import fs, { readFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { SessionStore, deriveSessionTitle, type SessionMeta } from '../src/sessions/service.js'
+import { SessionStore, deriveSessionTitle } from '../src/sessions/service.js'
 import { rollbackInterruptedPromptIfSynthetic } from '../src/runtime/interruptRollback.js'
 import type { SessionRecord } from '../src/harness/types.js'
 import { getSessionsDir } from '../src/utils/paths.js'
 import { makeImageAttachmentRef } from './helpers/imageFixtures.js'
 
-test('a session creation whose index write fails leaves no unindexed transcript', async (t) => {
+test('a session creation whose index write fails leaves no unindexed transcript', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'session-create-failed-'))
   const store = new SessionStore(dir)
   await store.init()
   const sessionsDir = getSessionsDir(dir)
-  const rename = fs.promises.rename.bind(fs.promises)
-  const replacement = t.mock.method(fs.promises, 'rename', async (from: fs.PathLike, to: fs.PathLike) => {
-    if (String(to) === path.join(sessionsDir, 'index.json')) throw new Error('index write failed')
-    return rename(from, to)
-  })
-  syncBuiltinESMExports()
+  const db = new DatabaseSync(path.join(sessionsDir, 'index.sqlite'))
+  db.exec("CREATE TRIGGER reject_create BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'index write failed'); END")
+  db.close()
   try {
     await assert.rejects(store.create('failed'), /index write failed/)
     assert.deepEqual((await fs.promises.readdir(sessionsDir)).filter((name) => name.endsWith('.jsonl')), [])
   } finally {
-    replacement.mock.restore()
-    syncBuiltinESMExports()
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -549,7 +545,7 @@ test('SessionStore recovery ignores metrics JSONL files and removes polluted ind
 
     const sessionsDir = getSessionsDir(dir)
     const indexPath = path.join(sessionsDir, 'index.json')
-    const index = JSON.parse(readFileSync(indexPath, 'utf8')) as { sessions: SessionMeta[] }
+    const index = { sessions: await store.list() }
     index.sessions.push({
       ...session,
       id: `${session.id}.metrics`,
@@ -558,6 +554,7 @@ test('SessionStore recovery ignores metrics JSONL files and removes polluted ind
     })
     fs.writeFileSync(indexPath, JSON.stringify(index), 'utf8')
 
+    await rm(path.join(sessionsDir, 'index.sqlite'))
     const listed = await store.list()
     assert.deepEqual(listed.map((item) => item.id), [session.id])
     assert.equal(fs.existsSync(path.join(sessionsDir, `${session.id}.metrics.jsonl`)), true)
@@ -586,12 +583,10 @@ test('SessionStore init removes empty sessions older than ten minutes but preser
     const recent = await firstStore.create()
 
     const sessionsDir = getSessionsDir(dir)
-    const indexPath = path.join(sessionsDir, 'index.json')
-    const index = JSON.parse(readFileSync(indexPath, 'utf8')) as { sessions: SessionMeta[] }
-    const staleMeta = index.sessions.find((item) => item.id === stale.id)
-    assert.ok(staleMeta)
-    staleMeta.updatedAt = '2000-01-01T00:00:00.000Z'
-    fs.writeFileSync(indexPath, JSON.stringify(index), 'utf8')
+    const db = new DatabaseSync(path.join(sessionsDir, 'index.sqlite'))
+    const result = db.prepare('UPDATE sessions SET updatedAt=? WHERE id=?').run('2000-01-01T00:00:00.000Z', stale.id)
+    db.close()
+    assert.equal(result.changes, 1)
     const old = new Date('2000-01-01T00:00:00.000Z')
     fs.utimesSync(path.join(sessionsDir, `${stale.id}.jsonl`), old, old)
     fs.utimesSync(path.join(sessionsDir, `${stale.id}.metrics.jsonl`), old, old)

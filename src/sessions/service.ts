@@ -1,10 +1,10 @@
-import { mkdir, readdir, rm, stat, writeFile, rename } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rm, stat, writeFile, rename } from 'node:fs/promises'
 import { appendFileSync, readFileSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { getSessionsDir } from '../utils/paths.js'
 import { migrateLegacyProjectData, type LegacyDataFinding } from './legacyProjectData.js'
-import { readJsonFile, writeJsonFile, parseJsonLines, parseJsonLinesWithDiagnostics } from '../utils/json.js'
+import { parseJsonLines, parseJsonLinesWithDiagnostics } from '../utils/json.js'
 import type { CoordinationRole, SessionRecord, TokenUsage } from '../harness/types.js'
 import type { EffortLevel } from '../config/effort.js'
 import { metricTokenUsage, inferTurnInputTokens, type SessionMetricInput, type SessionMetric } from '../harness/metrics.js'
@@ -12,6 +12,8 @@ export { inferTurnInputTokens } from '../harness/metrics.js'
 import { EMPTY_TOKEN_USAGE, addTokenUsage, promptTokens } from '../harness/usage.js'
 import { OtlpMetricExporter } from '../harness/otlp.js'
 import { checkSessionInvariants, ensureToolResultPairing } from './invariants.js'
+import { SqliteIndex, type IndexEntry, type TranscriptPosition } from './sqliteIndex.js'
+import { appendLine, positionOf, unchanged, readTail, transcriptBatches } from './transcript.js'
 import { withFileLock } from './fileLock.js'
 import { attachedPathName, splitAttachedPaths } from '../media/attachedPaths.js'
 
@@ -84,13 +86,10 @@ interface SessionState {
   records: SessionRecord[]
 }
 
-interface SessionIndex {
-  sessions: SessionMeta[]
-}
-
 interface DraftSessionState {
   meta: SessionMeta
   records: SessionRecord[]
+  fixedTitle: boolean
   metrics: SessionMetricInput[]
 }
 
@@ -183,40 +182,57 @@ export interface RepairRecordsResult {
 }
 
 export class SessionStore {
-  private static indexLocks = new Map<string, Promise<void>>()
+  private readonly index: SqliteIndex
   private static jsonlLocks = new Map<string, Promise<void>>()
   private readonly cacheSummaries = new Map<string, RunningCacheSummary>()
   private readonly drafts = new Map<string, DraftSessionState>()
   private readonly otlpExporter?: OtlpMetricExporter
-  private sessionsDir: string
+  private readonly sessionsDir: string
   private readonly cwd: string
   private migrationFindings: LegacyDataFinding[] = []
 
   constructor(cwd: string, options: SessionStoreOptions = {}) {
     this.cwd = cwd
     this.sessionsDir = getSessionsDir(cwd)
+    this.index = new SqliteIndex(this.sessionsDir)
     this.otlpExporter = options.otlpEndpoint
       ? new OtlpMetricExporter({ endpoint: options.otlpEndpoint })
       : undefined
   }
 
   async init(): Promise<void> {
-    // Before anything reads the index: a project last opened before runtime
-    // data moved out of `<cwd>/.hanekawa/` still has its sessions there.
-    this.migrationFindings.push(...await migrateLegacyProjectData(this.cwd))
     await mkdir(this.sessionsDir, { recursive: true })
+    await withFileLock(this.index.file + '.lock', async () => {
+      this.migrationFindings.push(...await migrateLegacyProjectData(this.cwd))
+      await this.initializeIndex()
+    }, { requireLock: true, timeoutMs: 60_000 })
     await this.cleanupStaleEmptySessions()
+  }
+
+  async drainWrites(): Promise<void> {
+    const pending = [...SessionStore.jsonlLocks].filter(([file]) => path.dirname(file) === this.sessionsDir)
+    await Promise.all(pending.map(([, done]) => done))
+    await this.index.drain()
+  }
+
+  private async ensureIndex(): Promise<void> {
+    if (!existsSync(this.index.file)) await this.init()
   }
 
   async create(title?: string): Promise<SessionMeta> {
     const meta = this.createMeta(title)
     const { id } = meta
-    await writeFile(this.sessionJsonlPath(id), '', { flag: 'a' })
-    try { await this.upsertIndex(meta) }
-    catch (error) {
-      await rm(this.sessionJsonlPath(id), { force: true })
-      throw error
-    }
+    await this.ensureIndex()
+    await this.withJsonlLock(id, async () => {
+      await writeFile(this.sessionJsonlPath(id), '', { flag: 'wx' })
+      try {
+        const position = await positionOf(this.sessionJsonlPath(id))
+        await this.index.change(id, () => ({ meta, position, fixedTitle: title !== undefined }))
+      } catch (error) {
+        await rm(this.sessionJsonlPath(id), { force: true })
+        throw error
+      }
+    })
     return meta
   }
 
@@ -229,7 +245,7 @@ export class SessionStore {
 
   createDraft(title?: string): SessionMeta {
     const meta = this.createMeta(title)
-    this.drafts.set(meta.id, { meta, records: [], metrics: [] })
+    this.drafts.set(meta.id, { meta, records: [], metrics: [], fixedTitle: title !== undefined })
     return meta
   }
 
@@ -239,24 +255,19 @@ export class SessionStore {
   }
 
   async list(): Promise<SessionMeta[]> {
-    const index = await this.readIndex()
-    return index.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    await this.ensureIndex()
+    return this.index.list()
   }
 
   async resolve(idOrPrefix: string): Promise<SessionMeta | undefined> {
     const draft = this.resolveDraft(idOrPrefix)
     if (draft) return draft.meta
-    const sessions = await this.list()
-    const exact = sessions.find((session) => session.id === idOrPrefix || session.shortId === idOrPrefix)
-    if (exact) return exact
-    const partial = sessions.filter((session) => session.id.startsWith(idOrPrefix) || session.shortId.startsWith(idOrPrefix))
-    if (partial.length === 1) return partial[0]
-    return undefined
+    await this.ensureIndex()
+    return this.index.resolve(idOrPrefix)
   }
 
   async load(sessionIdOrPrefix: string): Promise<SessionMeta | undefined> {
-    const session = await this.resolve(sessionIdOrPrefix)
-    return session
+    return this.resolve(sessionIdOrPrefix)
   }
 
   async loadRecords(sessionIdOrPrefix: string): Promise<SessionRecord[]> {
@@ -295,7 +306,12 @@ export class SessionStore {
     }
 
     const jsonlPath = this.sessionJsonlPath(session.id)
-    if (existsSync(jsonlPath)) {
+    const position = await positionOf(jsonlPath)
+    if (position) {
+      const entry = await this.index.get(session.id)
+      if (entry && !unchanged(entry.position, position)) {
+        await this.withJsonlLock(session.id, () => this.reconcile(session.id))
+      }
       const content = readFileSync(jsonlPath, 'utf-8')
       const parsed = parseJsonLinesWithDiagnostics<SessionRecord>(content)
       diagnostics.push(...parsed.diagnostics.map((d) => ({
@@ -310,48 +326,40 @@ export class SessionStore {
       return { records: parsed.records, diagnostics }
     }
 
-    const state = await readJsonFile<SessionState>(this.sessionPath(session.id), { meta: session, records: [] })
-    if (state.records.length > 0) {
-      const lines = state.records.map(r => JSON.stringify(r)).join('\n') + '\n'
-      appendFileSync(jsonlPath, lines, { mode: 0o600 })
-      await this.upsertIndex({ ...this.deriveMetaFromRecords(session.id, state.records, state.meta), checkpoints: state.meta.checkpoints })
-      await rm(this.sessionPath(session.id), { force: true })
+    if (!existsSync(this.sessionPath(session.id))) return { records: [], diagnostics }
+    const state = await this.withJsonlLock(session.id, () => this.convertLegacy(session.id))
+    if (!state && existsSync(jsonlPath)) return this.loadRecordsWithDiagnostics(session.id)
+    if (!state) return { records: [], diagnostics }
+    if (state.records.length) {
       diagnostics.push({
-        code: 'legacy_session_migrated',
-        severity: 'info',
+        code: 'legacy_session_migrated', severity: 'info', sessionId: session.id,
         message: `Migrated legacy session JSON to JSONL: ${session.id}`,
-        sessionId: session.id,
       })
-      if (state.meta.checkpoints && state.meta.checkpoints.length > 0) {
-        diagnostics.push({
-          code: 'checkpoint_migrated',
-          severity: 'info',
-          message: `Migrated ${state.meta.checkpoints.length} checkpoint mappings from legacy session JSON.`,
-          sessionId: session.id,
-        })
-      }
-      diagnostics.push(...checkSessionInvariants(state.records, state.meta))
-      return { records: state.records, diagnostics }
     }
-
-    if (state.meta.checkpoints && state.meta.checkpoints.length > 0) {
-      await this.upsertIndex({ ...session, checkpoints: state.meta.checkpoints })
+    if (state.meta.checkpoints?.length) {
       diagnostics.push({
-        code: 'checkpoint_migrated',
-        severity: 'info',
+        code: 'checkpoint_migrated', severity: 'info', sessionId: session.id,
         message: `Migrated ${state.meta.checkpoints.length} checkpoint mappings from legacy session JSON.`,
-        sessionId: session.id,
       })
     }
-
-    diagnostics.push(...checkSessionInvariants(state.records, { ...session, checkpoints: state.meta.checkpoints }))
+    diagnostics.push(...checkSessionInvariants(state.records, state.meta))
     return { records: state.records, diagnostics }
+  }
+
+  private async convertLegacy(id: string): Promise<SessionState | undefined> {
+    if (existsSync(this.sessionJsonlPath(id))) return
+    const state = await this.readLegacySession(id)
+    if (!state) return
+    await this.rewrite(id, state.records)
+    await rm(this.sessionPath(id), { force: true })
+    return state
   }
 
   async appendRecord(sessionIdOrPrefix: string, record: SessionRecord): Promise<void> {
     const session = await this.resolve(sessionIdOrPrefix)
     if (!session) throw new Error(`Unknown session: ${sessionIdOrPrefix}`)
 
+    if (this.drafts.has(session.id) && record.type === 'message') await this.ensureIndex()
     await this.withJsonlLock(session.id, async () => {
       const draft = this.drafts.get(session.id)
       if (draft) {
@@ -360,19 +368,15 @@ export class SessionStore {
         if (record.type === 'message') await this.materializeDraft(draft)
         return
       }
-      // Append to JSONL file (atomic append, no full read-modify-write)
-      const jsonlPath = this.sessionJsonlPath(session.id)
-      const line = JSON.stringify(record) + '\n'
-      appendFileSync(jsonlPath, line, { mode: 0o600 })
-
+      const file = this.sessionJsonlPath(session.id)
+      await this.convertLegacy(session.id)
+      await this.reconcile(session.id)
+      appendLine(file, record)
+      const position = await positionOf(file)
       const now = new Date().toISOString()
-      await this.withIndexLock(async () => {
-        const index = await this.readIndexUnlocked()
-        const current = index.sessions.find((item) => item.id === session.id) ?? session
-        const meta = this.deriveMetaAfterAppend(current, record, now)
-        this.replaceIndexSession(index, meta)
-        await writeJsonFile(this.indexPath(), index)
-      })
+      await this.index.change(session.id, current => current && ({
+        ...current, position, meta: this.deriveMetaAfterAppend(current.meta, record, now),
+      }))
     })
   }
 
@@ -393,29 +397,15 @@ export class SessionStore {
     // before taking the lock let an append land in between, after which the
     // rewrite wrote back records that predated it and the new turn was gone.
     return this.withJsonlLock(session.id, async () => {
+      await this.convertLegacy(session.id)
+      await this.reconcile(session.id)
       const loaded = await this.loadRecordsWithDiagnostics(session.id)
       const repaired = ensureToolResultPairing(loaded.records)
       if (repaired.diagnostics.length === 0) {
         return { repairedCount: 0, diagnostics: [] }
       }
 
-      const jsonlPath = this.sessionJsonlPath(session.id)
-      const nextContent = repaired.records.map((record) => JSON.stringify(record)).join('\n') + '\n'
-      await writeFileAtomic(jsonlPath, nextContent)
-
-      const now = new Date().toISOString()
-      await this.withIndexLock(async () => {
-        const index = await this.readIndexUnlocked()
-        const currentMeta = index.sessions.find((item) => item.id === session.id) ?? session
-        const meta: SessionMeta = {
-          ...this.deriveMetaFromRecords(session.id, repaired.records, currentMeta),
-          updatedAt: now,
-          ...(currentMeta.checkpoints ? { checkpoints: currentMeta.checkpoints } : {}),
-          ...(currentMeta.compactFailureCount ? { compactFailureCount: currentMeta.compactFailureCount } : {}),
-        }
-        this.replaceIndexSession(index, meta)
-        await writeJsonFile(this.indexPath(), index)
-      })
+      await this.rewrite(session.id, repaired.records)
 
       return {
         repairedCount: repaired.diagnostics.length,
@@ -442,6 +432,7 @@ export class SessionStore {
 
     // Lock the entire read-modify-write cycle to prevent concurrent overwrites.
     await this.withJsonlLock(session.id, async () => {
+      await this.convertLegacy(session.id)
       const jsonlPath = this.sessionJsonlPath(session.id)
       const content = existsSync(jsonlPath) ? readFileSync(jsonlPath, 'utf-8') : ''
       const records = parseJsonLines<SessionRecord>(content)
@@ -451,22 +442,7 @@ export class SessionStore {
       const current = records[index]
       if (!current) return
       records[index] = update(current)
-      const nextContent = records.map((record) => JSON.stringify(record)).join('\n') + (records.length > 0 ? '\n' : '')
-      await writeFileAtomic(jsonlPath, nextContent)
-
-      const now = new Date().toISOString()
-      await this.withIndexLock(async () => {
-        const indexFile = await this.readIndexUnlocked()
-        const currentMeta = indexFile.sessions.find((item) => item.id === session.id) ?? session
-        const meta: SessionMeta = {
-          ...this.deriveMetaFromRecords(session.id, records, currentMeta),
-          updatedAt: now,
-          ...(currentMeta.checkpoints ? { checkpoints: currentMeta.checkpoints } : {}),
-          ...(currentMeta.compactFailureCount ? { compactFailureCount: currentMeta.compactFailureCount } : {}),
-        }
-        this.replaceIndexSession(indexFile, meta)
-        await writeJsonFile(this.indexPath(), indexFile)
-      })
+      await this.rewrite(session.id, records)
     })
   }
 
@@ -478,39 +454,17 @@ export class SessionStore {
     if (draft) {
       draft.records = [...records]
       const metaBase: Partial<SessionMeta> = { ...draft.meta }
-      delete metaBase.title
+      if (!draft.fixedTitle) delete metaBase.title
       draft.meta = this.deriveMetaFromRecords(session.id, draft.records, metaBase)
       if (draft.records.some((record) => record.type === 'message')) {
+        await this.ensureIndex()
         await this.withJsonlLock(session.id, () => this.materializeDraft(draft))
       }
       return
     }
 
     await this.withJsonlLock(session.id, async () => {
-      const jsonlPath = this.sessionJsonlPath(session.id)
-      const nextContent = records.map((record) => JSON.stringify(record)).join('\n') + (records.length > 0 ? '\n' : '')
-      await writeFileAtomic(jsonlPath, nextContent)
-
-      const retainedMessageIds = new Set(
-        records
-          .filter((record) => record.type === 'message')
-          .map((record) => record.id),
-      )
-      const now = new Date().toISOString()
-      await this.withIndexLock(async () => {
-        const index = await this.readIndexUnlocked()
-        const currentMeta = index.sessions.find((item) => item.id === session.id) ?? session
-        const metaBase: Partial<SessionMeta> = { ...currentMeta }
-        delete metaBase.title
-        const meta: SessionMeta = {
-          ...this.deriveMetaFromRecords(session.id, records, metaBase),
-          updatedAt: now,
-          checkpoints: currentMeta.checkpoints?.filter((mapping) => retainedMessageIds.has(mapping.messageId)),
-          ...(currentMeta.compactFailureCount ? { compactFailureCount: currentMeta.compactFailureCount } : {}),
-        }
-        this.replaceIndexSession(index, meta)
-        await writeJsonFile(this.indexPath(), index)
-      })
+      await this.rewrite(session.id, records)
     })
   }
 
@@ -672,7 +626,8 @@ export class SessionStore {
 
   async setCompactFailureCount(sessionIdOrPrefix: string, count: number): Promise<void> {
     const session = await this.resolve(sessionIdOrPrefix)
-    const sessionId = session?.id ?? sessionIdOrPrefix
+    if (!session) return
+    const sessionId = session.id
     const normalizedCount = Math.max(0, Math.floor(count))
     await this.updateIndexSession(sessionId, (current) => {
       const next: SessionMeta = {
@@ -685,18 +640,18 @@ export class SessionStore {
         delete next.compactFailureCount
       }
       return next
-    }, session ?? this.defaultMeta(sessionId))
+    })
   }
 
   async setCoordination(sessionIdOrPrefix: string, value: SessionCoordination | undefined): Promise<void> {
     const session = await this.resolve(sessionIdOrPrefix)
-    const sessionId = session?.id ?? sessionIdOrPrefix
-    await this.updateIndexSession(sessionId, (current) => {
+    if (!session) return
+    await this.updateIndexSession(session.id, (current) => {
       const next: SessionMeta = { ...current }
       if (value) next.coordination = { ...value }
       else delete next.coordination
       return next
-    }, session ?? this.defaultMeta(sessionId))
+    })
   }
 
   /**
@@ -724,7 +679,6 @@ export class SessionStore {
         else coordination.effortOverride = patch.effortOverride
         return { ...current, coordination }
       },
-      session,
     )
   }
 
@@ -744,55 +698,51 @@ export class SessionStore {
     }
     const session = await this.resolve(sessionIdOrPrefix)
     if (!session) return
-    await rm(this.sessionPath(session.id), { force: true })
-    await rm(this.sessionJsonlPath(session.id), { force: true })
-    await rm(this.sessionMetricsPath(session.id), { force: true })
-    this.cacheSummaries.delete(session.id)
-    await this.withIndexLock(async () => {
-      const index = await this.readIndexUnlocked()
-      index.sessions = index.sessions.filter((item) => item.id !== session.id)
-      await writeJsonFile(this.indexPath(), index)
-    })
+    await this.withJsonlLock(session.id, () => this.deleteLocked(session.id))
+  }
+
+  private async deleteLocked(id: string): Promise<void> {
+    await this.index.beginDelete(id)
+    await rm(this.sessionPath(id), { force: true })
+    await rm(this.sessionJsonlPath(id), { force: true })
+    await rm(this.sessionMetricsPath(id), { force: true })
+    this.cacheSummaries.delete(id)
+    await this.index.finishDelete(id)
   }
 
   async rename(sessionIdOrPrefix: string, title: string): Promise<void> {
     const session = await this.resolve(sessionIdOrPrefix)
     if (!session) return
-    await this.updateIndexSession(session.id, (current) => ({
-      ...current,
-      title,
-      updatedAt: new Date().toISOString(),
+    const updatedAt = new Date().toISOString()
+    const draft = this.drafts.get(session.id)
+    if (draft) {
+      draft.fixedTitle = true
+      draft.meta = { ...draft.meta, title, updatedAt }
+      return
+    }
+    await this.index.change(session.id, current => current && ({
+      ...current, fixedTitle: true, meta: { ...current.meta, title, updatedAt },
     }))
   }
 
-  /** Compare and write under the same lock as manual renames. Never recreate a deleted row. */
+  /** Compare and write in the same transaction as manual renames. */
   async replaceTitle(sessionId: string, expected: string, title: string): Promise<boolean> {
-    return this.withIndexLock(async () => {
-      const index = await this.readIndexUnlocked()
-      const current = index.sessions.find(item => item.id === sessionId)
-      if (!current || current.title !== expected) return false
-      this.replaceIndexSession(index, { ...current, title, updatedAt: new Date().toISOString() })
-      await writeJsonFile(this.indexPath(), index)
-      return true
+    return this.index.change(sessionId, current => {
+      if (!current || current.fixedTitle || current.meta.title !== expected) return
+      return { ...current, meta: { ...current.meta, title, updatedAt: new Date().toISOString() } }
     })
   }
 
   private async updateIndexSession(
     sessionId: string,
     update: (current: SessionMeta) => SessionMeta,
-    fallback?: SessionMeta,
   ): Promise<void> {
     const draft = this.drafts.get(sessionId)
     if (draft) {
       draft.meta = update(draft.meta)
       return
     }
-    await this.withIndexLock(async () => {
-      const index = await this.readIndexUnlocked()
-      const current = index.sessions.find((item) => item.id === sessionId) ?? fallback ?? this.defaultMeta(sessionId)
-      this.replaceIndexSession(index, update(current))
-      await writeJsonFile(this.indexPath(), index)
-    })
+    await this.index.change(sessionId, current => current && ({ ...current, meta: update(current.meta) }))
   }
 
   /**
@@ -850,25 +800,7 @@ export class SessionStore {
         const retainedLines = lines.slice(0, includeTarget ? targetLineIndex + 1 : targetLineIndex)
         const truncatedContent = retainedLines.length > 0 ? `${retainedLines.join('\n')}\n` : ''
 
-        await writeFileAtomic(jsonlPath, truncatedContent)
-
-        // Update message count in the index
-        const retainedRecords = parseJsonLines<SessionRecord>(truncatedContent)
-        const retainedMessageIds = new Set(
-          retainedRecords
-            .filter((record) => record.type === 'message')
-            .map((record) => record.id),
-        )
-        const session = await this.resolve(sessionId)
-        if (session) {
-          const updatedMeta: SessionMeta = {
-            ...this.deriveMetaFromRecords(session.id, retainedRecords, session),
-            updatedAt: new Date().toISOString(),
-            checkpoints: session.checkpoints?.filter((mapping) => retainedMessageIds.has(mapping.messageId)),
-            ...(session.compactFailureCount ? { compactFailureCount: session.compactFailureCount } : {}),
-          }
-          await this.upsertIndex(updatedMeta)
-        }
+        await this.rewrite(sessionId, parseJsonLines<SessionRecord>(truncatedContent), truncatedContent)
       })
 
       return { success: true }
@@ -889,25 +821,14 @@ export class SessionStore {
    * field is still carried through truncation and re-index.
    */
   async getCheckpointMappings(sessionId: string): Promise<CheckpointMapping[]> {
-    try {
-      const draft = this.resolveDraft(sessionId)
-      if (draft) return draft.meta.checkpoints ?? []
-      const index = await this.readIndex()
-      const session = index.sessions.find((item) => item.id === sessionId || item.shortId === sessionId)
-      if (session?.checkpoints && session.checkpoints.length > 0) return session.checkpoints
-
-      const state = await readJsonFile<SessionState>(this.sessionPath(sessionId), {
-        meta: { ...(session ?? this.defaultMeta(sessionId)), checkpoints: [] },
-        records: [],
-      })
-      const checkpoints = state.meta.checkpoints ?? []
-      if (checkpoints.length > 0) {
-        await this.upsertIndex({ ...(session ?? this.defaultMeta(sessionId)), checkpoints })
-      }
-      return checkpoints
-    } catch {
-      return []
+    const session = await this.resolve(sessionId)
+    if (!session) return []
+    if (session.checkpoints) return session.checkpoints
+    const checkpoints = (await this.readLegacySession(session.id))?.meta.checkpoints ?? []
+    if (checkpoints.length) {
+      await this.updateIndexSession(session.id, current => ({ ...current, checkpoints: current.checkpoints ?? checkpoints }))
     }
+    return checkpoints
   }
 
   /**
@@ -919,7 +840,7 @@ export class SessionStore {
    */
   async addCheckpointMapping(sessionId: string, messageId: string, commitHash: string): Promise<void> {
     const session = await this.resolve(sessionId)
-    const base = session ?? this.defaultMeta(sessionId)
+    if (!session) return
 
     const mapping: CheckpointMapping = {
       messageId,
@@ -927,11 +848,11 @@ export class SessionStore {
       createdAt: new Date().toISOString(),
     }
 
-    await this.updateIndexSession(sessionId, (current) => ({
+    await this.updateIndexSession(session.id, (current) => ({
       ...current,
       checkpoints: [...(current.checkpoints ?? []), mapping],
       updatedAt: new Date().toISOString(),
-    }), base)
+    }))
   }
 
   private createMeta(title?: string): SessionMeta {
@@ -962,117 +883,175 @@ export class SessionStore {
     const content = draft.records.map((record) => JSON.stringify(record)).join('\n')
       + (draft.records.length > 0 ? '\n' : '')
     await writeFileAtomic(this.sessionJsonlPath(draft.meta.id), content)
-    await this.upsertIndex(draft.meta)
+    const position = await positionOf(this.sessionJsonlPath(draft.meta.id))
+    await this.index.change(draft.meta.id, () => ({ meta: draft.meta, position, fixedTitle: draft.fixedTitle }))
     const metrics = [...draft.metrics]
     this.drafts.delete(draft.meta.id)
     for (const metric of metrics) await this.appendMetric(draft.meta.id, metric)
   }
 
-  private async cleanupStaleEmptySessions(now = Date.now()): Promise<void> {
-    await this.withIndexLock(async () => {
-      const index = await this.readIndexUnlocked()
-      const retained: SessionMeta[] = []
-      let changed = false
+  private async initializeIndex(): Promise<void> {
+    const status = await this.index.inspect()
+    if (status === 'recover') {
+      this.migrationFindings.push({
+        kind: 'failed',
+        message: '会话索引丢失或损坏，已从备份和记录重建。手动标题、协调角色及模型设置可能缺失或过期。',
+      })
+    }
+    if (status === 'ready') {
+      for (const id of await this.index.pendingDeletes()) {
+        await this.withJsonlLock(id, () => this.deleteLocked(id))
+      }
+    }
 
-      for (const session of index.sessions) {
-        if (session.messageCount > 0) {
-          retained.push(session)
-          continue
-        }
-
-        const paths = [
-          this.sessionPath(session.id),
-          this.sessionJsonlPath(session.id),
-          this.sessionMetricsPath(session.id),
-        ]
-        const mtimes = await Promise.all(paths.map(async (filePath) => {
-          try {
-            return (await stat(filePath)).mtimeMs
-          } catch {
-            return 0
-          }
-        }))
-        const indexedTime = Date.parse(session.updatedAt)
-        const latestActivity = Math.max(Number.isFinite(indexedTime) ? indexedTime : now, ...mtimes)
-        if (now - latestActivity < EMPTY_SESSION_CLEANUP_GRACE_MS) {
-          retained.push(session)
-          continue
-        }
-
-        let records: SessionRecord[] = []
-        const jsonlPath = this.sessionJsonlPath(session.id)
-        if (existsSync(jsonlPath)) {
-          records = parseJsonLines<SessionRecord>(readFileSync(jsonlPath, 'utf-8'))
+    const files = new Set(await readdir(this.sessionsDir))
+    const ids = new Set<string>()
+    for (const file of files) {
+      if (file === 'index.json' || file.endsWith('.metrics.jsonl')) continue
+      if (/\.jsonl?$/.test(file)) ids.add(file.slice(0, file.lastIndexOf('.')))
+    }
+    const known = status === 'ready' ? await this.index.positions() : new Map<string, TranscriptPosition | undefined>()
+    const missing = [...ids].filter(id => !known.has(id))
+    const backup = new Map<string, Partial<SessionMeta>>()
+    if (files.has('index.json') && (status !== 'ready' || missing.length)) {
+      const raw = await readFile(path.join(this.sessionsDir, 'index.json'), 'utf8')
+      for (const meta of this.parseBackup(raw, status === 'recover')) {
+        if (meta.id.endsWith('.metrics')) continue
+        this.validateSessionId(meta.id)
+        // After a rebuild the old index predates appends, retries and rewinds.
+        // Keep only fields that cannot be inferred from the surviving transcript.
+        if (status === 'recover') {
+          const { lastTurnFailed, updatedAt, messageCount, ...saved } = meta
+          backup.set(meta.id, saved)
         } else {
-          records = (await this.readLegacySession(session.id))?.records ?? []
+          backup.set(meta.id, meta)
         }
-        if (records.some((record) => record.type === 'message')) {
-          retained.push(this.deriveMetaFromRecords(session.id, records, session))
-          changed = true
-          continue
-        }
-
-        await Promise.all(paths.map((filePath) => rm(filePath, { force: true })))
-        this.cacheSummaries.delete(session.id)
-        changed = true
+        if (status === 'new') ids.add(meta.id)
       }
+    }
 
-      if (changed) await writeJsonFile(this.indexPath(), { sessions: retained })
+    if (status !== 'ready') {
+      const entries: IndexEntry[] = []
+      const all = [...ids]
+      for (let i = 0; i < all.length; i += 16) {
+        entries.push(...await Promise.all(all.slice(i, i + 16).map(id => this.importEntry(id, files, backup.get(id)))))
+      }
+      await this.index.publish(entries)
+      return
+    }
+
+    // A late legacy move may introduce files. Recheck under the writer's lock:
+    // a session created or deleted since readdir must win over the backup.
+    for (const id of missing) {
+      await this.withJsonlLock(id, async () => {
+        if (await this.index.get(id)) return
+        if (!existsSync(this.sessionJsonlPath(id)) && !existsSync(this.sessionPath(id))) return
+        const entry = await this.importEntry(id, files, backup.get(id))
+        await this.index.change(id, current => current ?? entry)
+      })
+    }
+    for (const [id, previous] of known) {
+      if (!files.has(id + '.jsonl')) continue
+      const position = await positionOf(this.sessionJsonlPath(id))
+      if (position && !unchanged(previous, position)) {
+        await this.withJsonlLock(id, async () => {
+          if (await this.index.get(id)) await this.reconcile(id)
+        })
+      }
+    }
+  }
+
+  private parseBackup(raw: string, recovering: boolean): SessionMeta[] {
+    try {
+      const parsed = JSON.parse(raw) as { sessions?: SessionMeta[] }
+      if (!Array.isArray(parsed?.sessions)) throw new SyntaxError('缺少会话列表')
+      return parsed.sessions
+    } catch (error) {
+      if (!recovering || !(error instanceof SyntaxError)) throw error
+      this.migrationFindings.push({ kind: 'failed', message: '旧索引备份也已损坏，已保留原文件，仅从会话文件恢复。' })
+      return []
+    }
+  }
+
+  private async importEntry(id: string, files: Set<string>, backup?: Partial<SessionMeta>): Promise<IndexEntry> {
+    const file = this.sessionJsonlPath(id)
+    const position = await positionOf(file)
+    const legacy = id !== 'index' && files.has(id + '.json') ? await this.readLegacySession(id) : undefined
+    const existing: Partial<SessionMeta> = { ...legacy?.meta, ...backup, id }
+    let meta = this.deriveMetaFromRecords(id, position ? [] : legacy?.records ?? [], existing)
+    if (position) {
+      for await (const batch of transcriptBatches(file)) {
+        for (const record of batch) {
+          if (!existing.createdAt && record.createdAt) {
+            existing.createdAt = record.createdAt
+            meta.createdAt = record.createdAt
+          }
+          meta = this.deriveMetaAfterAppend(meta, record, record.createdAt ?? meta.updatedAt)
+        }
+      }
+    } else if (!legacy && backup?.messageCount !== undefined) {
+      meta.messageCount = backup.messageCount
+    }
+    if (existing.updatedAt) meta.updatedAt = existing.updatedAt
+    if (existing.lastTurnFailed !== undefined) meta.lastTurnFailed = existing.lastTurnFailed
+    return { meta, fixedTitle: existing.title !== undefined, position }
+  }
+
+  // The previous file identity stays committed until rename and re-index both
+  // succeed. A changed identity replays the rewrite, even at identical length.
+  private async rewrite(id: string, records: SessionRecord[], content?: string): Promise<void> {
+    if (!await this.index.get(id)) throw new Error(`Unknown session: ${id}`)
+    const file = this.sessionJsonlPath(id)
+    await writeFileAtomic(file, content ?? records.map(record => JSON.stringify(record) + '\n').join(''))
+    await this.commitRewrite(id, records, await positionOf(file))
+  }
+
+  private async commitRewrite(id: string, records: SessionRecord[], position?: TranscriptPosition): Promise<void> {
+    const retained = new Set(records.filter(r => r.type === 'message').map(r => r.id))
+    await this.index.change(id, current => {
+      if (!current) return
+      const base = { ...current.meta }
+      if (!current.fixedTitle) delete base.title
+      const meta = this.deriveMetaFromRecords(id, records, base)
+      meta.updatedAt = new Date(position?.modified ?? Date.now()).toISOString()
+      if (base.checkpoints) meta.checkpoints = base.checkpoints.filter(mapping => retained.has(mapping.messageId))
+      return { ...current, meta, position }
     })
   }
 
-  private async readIndex(): Promise<SessionIndex> {
-    return this.withIndexLock(() => this.readIndexUnlocked())
-  }
-
-  private async readIndexUnlocked(): Promise<SessionIndex> {
-    let index: SessionIndex
-    try {
-      index = await readJsonFile<SessionIndex>(this.indexPath(), { sessions: [] })
-    } catch {
-      index = { sessions: [] }
+  private async reconcile(id: string): Promise<void> {
+    const entry = await this.index.get(id)
+    if (!entry) throw new Error(`Unknown session: ${id}`)
+    const file = this.sessionJsonlPath(id)
+    const next = await positionOf(file)
+    if (!next || unchanged(entry.position, next)) return
+    const previous = entry.position
+    if (!previous || previous.identity !== next.identity || previous.bytes >= next.bytes) {
+      await this.commitRewrite(id, await readTail(file, 0), next)
+      return
     }
-
-    const recovered = await this.recoverIndex(index)
-    if (recovered.changed) {
-      await writeJsonFile(this.indexPath(), recovered.index)
-    }
-    return recovered.index
-  }
-
-  private async upsertIndex(meta: SessionMeta): Promise<void> {
-    await this.updateIndexSession(meta.id, () => meta, meta)
-  }
-
-  private replaceIndexSession(index: SessionIndex, meta: SessionMeta): void {
-    index.sessions = index.sessions.filter((item) => item.id !== meta.id)
-    index.sessions.push(meta)
-  }
-
-  private async withIndexLock<T>(operation: () => Promise<T>): Promise<T> {
-    const key = this.indexPath()
-    const previous = SessionStore.indexLocks.get(key) ?? Promise.resolve()
-    const ready = previous.catch(() => {})
-    let release!: () => void
-    const current = new Promise<void>((resolve) => {
-      release = resolve
+    const records = await readTail(file, previous.bytes)
+    await this.index.change(id, current => {
+      if (!current) return
+      let meta = current.meta
+      for (const record of records) meta = this.deriveMetaAfterAppend(meta, record, record.createdAt ?? meta.updatedAt)
+      return { ...current, meta, position: next }
     })
-    const queued = ready.then(() => current)
-    SessionStore.indexLocks.set(key, queued)
+  }
 
-    await ready
-    try {
-      // The in-process chain above orders our own writers cheaply; the file
-      // lock is what keeps a second process out. Nested this way the syscalls
-      // only happen once per critical section, not once per queued caller.
-      // Strict: the index is rewritten whole, so running without the lock
-      // would drop the rows a peer added in between.
-      return await withFileLock(`${key}.lock`, operation, { requireLock: true })
-    } finally {
-      release()
-      if (SessionStore.indexLocks.get(key) === queued) {
-        SessionStore.indexLocks.delete(key)
-      }
+  private async cleanupStaleEmptySessions(now = Date.now()): Promise<void> {
+    const cutoff = now - EMPTY_SESSION_CLEANUP_GRACE_MS
+    for (const session of await this.index.emptyBefore(new Date(cutoff).toISOString())) {
+      const id = session.id
+      await this.withJsonlLock(id, async () => {
+        const current = await this.index.get(id)
+        if (!current || current.meta.messageCount || !(Date.parse(current.meta.updatedAt) < cutoff)) return
+        for (const file of [this.sessionPath(id), this.sessionJsonlPath(id), this.sessionMetricsPath(id)]) {
+          const info = await stat(file, { throwIfNoEntry: false })
+          if (info && info.mtimeMs >= cutoff) return
+        }
+        await this.deleteLocked(id)
+      })
     }
   }
 
@@ -1092,69 +1071,13 @@ export class SessionStore {
       // Every writer of a session file comes through here, the whole-file
       // rewrites included: without the lock each would replace records the
       // other just added. Failing is the only safe answer when it is taken.
-      return await withFileLock(`${key}.lock`, operation, { requireLock: true })
+      return await withFileLock(`${key}.lock`, operation, { requireLock: true, timeoutMs: 40_000 })
     } finally {
       release()
       if (SessionStore.jsonlLocks.get(key) === queued) {
         SessionStore.jsonlLocks.delete(key)
       }
     }
-  }
-
-  private async writeSession(state: SessionState): Promise<void> {
-    await writeJsonFile(this.sessionPath(state.meta.id), state)
-  }
-
-  private async recoverIndex(index: SessionIndex): Promise<{ index: SessionIndex; changed: boolean }> {
-    await mkdir(this.sessionsDir, { recursive: true })
-    const validIndexedSessions = index.sessions.filter((session) => !session.id.endsWith('.metrics'))
-    const sessionsById = new Map(validIndexedSessions.map((session) => [session.id, session]))
-    let changed = validIndexedSessions.length !== index.sessions.length
-
-    let entries: string[] = []
-    try {
-      entries = await readdir(this.sessionsDir)
-    } catch {
-      return { index, changed }
-    }
-
-    for (const entry of entries) {
-      if (!entry.endsWith('.jsonl') || entry.endsWith('.metrics.jsonl')) continue
-      const id = entry.slice(0, -'.jsonl'.length)
-      if (sessionsById.has(id)) continue
-      const filePath = this.sessionJsonlPath(id)
-      let records: SessionRecord[]
-      try {
-        const content = readFileSync(filePath, 'utf-8')
-        records = parseJsonLines<SessionRecord>(content)
-      } catch {
-        continue
-      }
-      const legacy = await this.readLegacySession(id)
-      sessionsById.set(id, this.deriveMetaFromRecords(id, records, legacy?.meta))
-      changed = true
-    }
-
-    for (const entry of entries) {
-      if (!entry.endsWith('.json') || entry === 'index.json') continue
-      const id = entry.slice(0, -'.json'.length)
-      const legacy = await this.readLegacySession(id)
-      if (!legacy) continue
-      const current = sessionsById.get(id)
-      const checkpoints = legacy.meta.checkpoints ?? current?.checkpoints
-      if (!current) {
-        sessionsById.set(id, this.deriveMetaFromRecords(id, legacy.records, legacy.meta))
-        changed = true
-        continue
-      }
-      if (checkpoints && checkpoints.length > 0 && (current.checkpoints?.length ?? 0) === 0) {
-        sessionsById.set(id, { ...current, checkpoints })
-        changed = true
-      }
-    }
-
-    const recoveredIndex = { sessions: [...sessionsById.values()] }
-    return { index: recoveredIndex, changed }
   }
 
   private deriveMetaFromRecords(sessionId: string, records: SessionRecord[], existing?: Partial<SessionMeta>): SessionMeta {
@@ -1170,7 +1093,7 @@ export class SessionStore {
       title: existing?.title ?? (firstUserMessage ? deriveSessionTitle(firstUserMessage) : undefined),
       messageCount: messages.length,
       ...(existing?.checkpoints ? { checkpoints: existing.checkpoints } : {}),
-      ...(existing?.compactFailureCount ? { compactFailureCount: existing.compactFailureCount } : {}),
+      ...(existing?.compactFailureCount !== undefined ? { compactFailureCount: existing.compactFailureCount } : {}),
       ...(failedAfterLastUserMessage(records) ? { lastTurnFailed: true } : {}),
       ...(existing?.coordination ? { coordination: existing.coordination } : {}),
     }
@@ -1191,28 +1114,12 @@ export class SessionStore {
     }
   }
 
-  private defaultMeta(sessionId: string): SessionMeta {
-    const now = new Date().toISOString()
-    return {
-      id: sessionId,
-      shortId: sessionId.slice(0, 12),
-      createdAt: now,
-      updatedAt: now,
-      messageCount: 0,
-    }
-  }
-
   private async readLegacySession(sessionId: string): Promise<SessionState | undefined> {
-    try {
-      const sessionPath = this.sessionPath(sessionId)
-      await stat(sessionPath)
-      return await readJsonFile<SessionState>(sessionPath, {
-        meta: this.defaultMeta(sessionId),
-        records: [],
-      })
-    } catch {
-      return undefined
-    }
+    const file = this.sessionPath(sessionId)
+    if (!existsSync(file)) return
+    const state = JSON.parse(await readFile(file, 'utf8')) as SessionState
+    if (!state.meta || !Array.isArray(state.records)) throw new Error(`无效的旧会话文件 ${file}`)
+    return state
   }
 
   private validateSessionId(id: string): void {
@@ -1316,10 +1223,6 @@ export class SessionStore {
       cache_break_count: summary.cacheBreakCount,
       cause_distribution: { ...summary.causeDistribution },
     }
-  }
-
-  private indexPath(): string {
-    return path.join(this.sessionsDir, 'index.json')
   }
 
   private exportMetric(metric: SessionMetric): void {

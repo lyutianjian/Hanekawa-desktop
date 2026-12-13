@@ -117,7 +117,7 @@ interface IndexEntry {
 
 /** Newest index timestamp; the shared reader has no store lifecycle side effects. */
 export async function peekNewestSessionAt(root: string): Promise<number | undefined> {
-  const index = await readSessionIndex(root)
+  const index = await readSessionIndex(root, 'newest')
   if (!Array.isArray(index.sessions)) return undefined
   let newest: number | undefined
   for (const entry of index.sessions as IndexEntry[]) {
