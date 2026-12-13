@@ -17,6 +17,10 @@ const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).dig
 const relativePath = (value: string): string => value.split(path.sep).join('/')
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT'
 
+// Sessions can edit the same file through different workspace roots. Serialize
+// the revision check and atomic replacement together, keyed by resolved path.
+const pendingSaves = new Map<string, Promise<WorkspaceSaveResult>>()
+
 function inside(root: string, target: string): boolean {
   const relative = path.relative(root, target)
   return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
@@ -122,10 +126,26 @@ export class WorkspaceFiles {
   }
 
   async save(relative: string, content: string, expectedRevision: string): Promise<WorkspaceSaveResult> {
-    let target: string
-    let bytes: Buffer
-    try { target = await this.resolve(relative); bytes = await boundedRead(target, TEXT_LIMIT) }
-    catch (error) { if (missing(error)) return { kind: 'conflict', disk: null }; throw error }
+    try {
+      const target = await this.resolve(relative)
+      const previous = pendingSaves.get(target)
+      const save = () => this.saveResolved(target, relative, content, expectedRevision)
+      // A failed save belongs to its caller. The next editor still checks disk.
+      const pending = previous ? previous.then(save, save) : save()
+      pendingSaves.set(target, pending)
+      try {
+        return await pending
+      } finally {
+        if (pendingSaves.get(target) === pending) pendingSaves.delete(target)
+      }
+    } catch (error) {
+      if (missing(error)) return { kind: 'conflict', disk: null }
+      throw error
+    }
+  }
+
+  private async saveResolved(target: string, relative: string, content: string, expectedRevision: string): Promise<WorkspaceSaveResult> {
+    const bytes = await boundedRead(target, TEXT_LIMIT)
     if (digest(bytes) !== expectedRevision) return { kind: 'conflict', disk: await this.read(relative) }
     if (!editable(bytes)) throw new Error('此文件不是可编辑文本')
     const file = decodeTextBuffer(bytes)

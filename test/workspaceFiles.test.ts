@@ -103,3 +103,23 @@ test('parent-directory watch observes an atomic save and disposal stops notifica
   watcher.dispose()
   await assert.rejects(watcher.read('a'), /已关闭/)
 })
+
+test('sessions sharing a file cannot both save different drafts from the same revision', async (t) => {
+  const { root, service } = await fixture(t)
+  await mkdir(path.join(root, 'nested'))
+  await writeFile(path.join(root, 'nested', 'a'), 'base')
+  const other = new WorkspaceFiles(path.join(root, 'nested'))
+  t.after(() => other.dispose())
+  const base = await other.read('a')
+  assert.ok(base.kind === 'text')
+  const results = await Promise.all([
+    service.save('nested/a', 'first', base.revision),
+    other.save('a', 'second', base.revision),
+  ])
+  const winner = results[0].kind === 'saved' ? 'first' : 'second'
+  assert.deepEqual(results.map((result) => result.kind).sort(), ['conflict', 'saved'])
+  const conflict = results.find((result) => result.kind === 'conflict')
+  assert.ok(conflict?.disk?.kind === 'text')
+  assert.equal(conflict.disk.content, winner)
+  assert.equal(await readFile(path.join(root, 'nested', 'a'), 'utf8'), winner)
+})
