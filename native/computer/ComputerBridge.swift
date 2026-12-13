@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/12"
+let protocolVersion = "hanekawa-computer/13"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -372,9 +372,15 @@ func requireAX() throws {
             else { current.append(("w\(nextWindow)", element)); nextWindow += 1 }
         }
         windows = current
+        let active = current.count > 1
+            ? attribute(root, kAXFocusedWindowAttribute) ?? attribute(root, kAXMainWindowAttribute)
+            : nil
         return current.compactMap { id, element -> [String: Any]? in
             guard let bounds = rect(element) else { return nil }
-            return ["id": id, "title": stringAttribute(element, kAXTitleAttribute), "role": stringAttribute(element, kAXRoleAttribute, limit: 100), "bounds": jsonRect(bounds)]
+            let role = stringAttribute(element, kAXRoleAttribute, limit: 100)
+            var info: [String: Any] = ["id": id, "title": stringAttribute(element, kAXTitleAttribute), "role": role, "bounds": jsonRect(bounds)]
+            if role == kAXWindowRole, let active, CFEqual(active, element) { info["current"] = true }
+            return info
         }
     }
     func window(_ id: String) throws -> AXUIElement {

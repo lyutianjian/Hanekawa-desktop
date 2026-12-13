@@ -4,7 +4,7 @@ Use Computer for native macOS apps, Browser for pages in Hanekawa, and built-in 
 
 ## Bind directly
 If you know the app, call bind with app, for example "Safari", "Safari浏览器", "备忘录", "Calculator", "com.apple.Safari", or a .app path. First access asks the user to approve the resolved app. After approval, bind starts a stopped app in the background by default (launchIfNeeded:false opts out). For a running app with no windows, bind tries to reopen a window in the background, then falls back to application AX state if needed.
-Reuse appId. Select among windows with get_state and windowId. An AXTextField top-level surface can be a separate inline rename editor. Select its own windowId before typing.
+Reuse appId. Bind reads the current window when available. Use that tree directly for page content, including offscreen text. If no window was selected or you need another one, call get_state with a windowId from windows. The selected window stays pinned. Reserve application scope for menus, popups or windowless apps. An AXTextField top-level surface can be a separate inline rename editor. Select its own windowId before typing.
 Use list_apps when the target is unclear (includeLaunchable:true includes installed apps). On APP_NOT_FOUND or AMBIGUOUS_APP, choose the intended candidate by bundleId or .app path.
 Use status for OS permissions and readiness. launch accepts app, windowId?, waitMs? (500–30000, default 10000), activate? (default false), and backgroundDrag? for a closed Electron app (omit activate). Launch requires an approved standard app. release takes appId and ends the binding.
 

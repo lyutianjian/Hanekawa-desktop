@@ -119,6 +119,72 @@ test('folding changes and duplicate leaves reconstruct the displayed depth, orde
   }
 })
 
+test('WebKit wrappers and duplicate link descendants collapse without losing native link refs or distinct content', () => {
+  const webNode = (index: number, depth: number, role: string, label = '', value = '') => ({
+    ...make('n' + (index + 1), index, label), depth, role, value, windowId: 'w1', actions: ['AXShowMenu', 'AXScrollToVisible'],
+  })
+  const link = (index: number) => ({ ...webNode(index, 2, 'AXLink', '日常'), actions: ['AXPress', 'AXShowMenu', 'AXScrollToVisible'] })
+  const nodes = [
+    webNode(0, 0, 'AXWebArea'),
+    webNode(1, 1, 'AXGroup'), link(2), webNode(3, 3, 'AXStaticText', '', '日常'),
+    webNode(4, 1, 'AXGroup'), link(5), webNode(6, 3, 'AXImage', '日常'),
+    webNode(7, 1, 'AXGroup'), link(8), webNode(9, 3, 'AXGroup', '', '日常'), webNode(10, 4, 'AXStaticText', '', '日常'),
+  ]
+  const initial = rows(renderObservation(first, 1, nodes).text)
+  assert.deepEqual([...initial.keys()], [0, 2, 5, 8])
+  assert.equal(initial.get(2), '\tAXLink "日常" press ms')
+  const icon = webNode(3, 3, 'AXImage')
+  const caption = webNode(4, 3, 'AXStaticText', '', '日常')
+  const pair = (label: string, image: ComputerNode) => [...rows(renderObservation(first, 1,
+    [nodes[0]!, nodes[1]!, { ...link(2), label }, image, caption]).text).keys()]
+  assert.deepEqual(pair('日常', icon), [0, 2])
+  assert.deepEqual(pair('分类 日常', { ...icon, label: '分类' }), [0, 2])
+  assert.deepEqual(pair('日常', { ...icon, label: '分类' }), [0, 2, 3, 4])
+  assert.deepEqual(pair('日常', { ...icon, actions: ['AXPress'] }), [0, 2, 3, 4])
+  for (const child of [
+    { ...nodes[6]!, label: '作者头像' },
+    { ...nodes[6]!, actions: ['AXPress'] },
+    { ...nodes[6]!, writableAttributes: ['AXFocused' as const] },
+    { ...nodes[6]!, windowId: 'w2' },
+    { ...nodes[6]!, enabled: false },
+  ]) {
+    const changed = [...nodes]
+    changed[6] = child
+    const diff = renderObservation(next, 2, changed, { snapshotId: first, revision: 1, nodes })
+    assert.ok(restore(nodes, diff.text).has(6))
+    const collapsed = renderObservation(next, 3, nodes, { snapshotId: first, revision: 2, nodes: changed })
+    assert.equal(restore(changed, collapsed.text).has(6), false)
+  }
+})
+
+test('composite web descriptions fold by meaning across roles and nesting, preserving other surfaces and actions', () => {
+  const part = (index: number, depth: number, role: string, label = '') => ({
+    ...make('n' + (index + 1), index, label), depth, role, actions: ['AXScrollToVisible'],
+  })
+  const parts = [
+    part(2, 2, 'AXGroup'), part(3, 3, 'AXGroup'), part(4, 4, 'AXImage', 'Draft'),
+    part(5, 3, 'AXStaticText', 'report'), part(6, 3, 'AXStaticText', '2026'),
+  ]
+  for (const role of ['AXButton', 'AXHeading', 'AXLink']) {
+    const parent = { ...part(1, 1, role, 'Draft report 2026'), actions: role === 'AXHeading' ? [] : ['AXPress'] }
+    const nodes = [part(0, 0, 'AXWebArea'), parent, ...parts]
+    assert.deepEqual([...rows(renderObservation(first, 1, nodes).text).keys()], [0, 1])
+    const native = [part(0, 0, 'AXWindow'), parent, ...parts]
+    assert.equal(rows(renderObservation(first, 1, native).text).size, native.length)
+    for (const leaf of [
+      { ...parts[4]!, label: '2027' },
+      { ...parts[4]!, role: 'AXLink' },
+      { ...parts[4]!, actions: ['AXConfirm'] },
+      { ...parts[4]!, selectedTextRange: { start: 0, length: 1 } },
+    ]) {
+      const changed = [...nodes.slice(0, -1), leaf]
+      const diff = renderObservation(next, 2, changed, { snapshotId: first, revision: 1, nodes })
+      assert.deepEqual([...restore(nodes, diff.text)], [...rows(renderObservation(next, 2, changed).text)])
+      assert.ok(rows(diff.text).has(6))
+    }
+  }
+})
+
 test('escaped text, separate writable attributes and custom actions survive while hidden geometry does not churn', () => {
   const web = { ...make('n1', 0), role: 'AXWebArea' }
   const field: ComputerNode = { ...make('n2', 1, '标题\n- e1 "引号"'), depth: 1, role: 'AXTextField', enabled: false,
@@ -143,9 +209,14 @@ test('overflow retains ancestors, deep text and the last navigation link, never 
   assert.match(state.text, /e168 AXLink "page2" press/)
   assert.equal(state.text.match(/BODY-\d+-END/g)?.length, 11)
   const visible = rows(state.text)
+  // The oversized labels change only the budget, not which wrappers are folded.
   const parents: number[] = []
-  for (const node of huge) {
-    if (visible.has(node.index) && node.depth) assert.ok(visible.has(parents[node.depth - 1]!))
-    parents[node.depth] = node.index
+  for (const [index, line] of rows(renderObservation(first, 1, nodes).text)) {
+    const depth = line.indexOf('AX')
+    if (visible.has(index)) {
+      assert.equal(visible.get(index)!.indexOf('AX'), depth)
+      if (depth) assert.ok(visible.has(parents[depth - 1]!))
+    }
+    parents[depth] = index
   }
 })

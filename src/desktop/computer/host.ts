@@ -10,8 +10,17 @@ import { ComputerOwnership } from './ownership.js'
 import { ComputerError, type Delivery } from './errors.js'
 import { ElectronDrag, electronDragViewportSchema } from './electronDrag.js'
 import { acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
-import { renderObservation, type ObservationBaseline } from './observation.js'
+import { isWebSubtree, renderObservation, type ObservationBaseline } from './observation.js'
 import { checkCondition, pollObservation, stableObservation, type ObservationSample } from './wait.js'
+
+type ScopedObservation = ComputerObservation & { webRoot?: boolean }
+interface ObservationInput {
+  windowId?: string
+  scope?: ComputerObservationScope
+  disableDiffing?: boolean
+  rootRef?: string
+  onBind?: { reopenIfEmpty: boolean }
+}
 
 interface Binding {
   id: string; sessionId: string; lane: string; client: ComputerClient
@@ -19,7 +28,7 @@ interface Binding {
   windowNumber?: number
   lastWindowId?: number
   lastRevision?: number
-  snapshot?: { id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; canSeedDiff?: boolean }
+  snapshot?: { id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; webRoot?: boolean; canSeedDiff?: boolean }
   approved?: boolean
   pausedReason?: 'locked'
   previewWanted?: boolean
@@ -1081,7 +1090,7 @@ export class DesktopComputerHost implements ComputerHost {
   private async observeBinding(binding: Binding, windowId: string | undefined, controls: ExecutionControls, reopenIfEmpty: boolean, initializeShield = false): Promise<ComputerResponse> {
     this.startExecuting(binding)
     try {
-      const state = await this.observe(binding, { windowId, disableDiffing: true, reopenIfEmpty }, controls)
+      const state = await this.observe(binding, { windowId, disableDiffing: true, onBind: { reopenIfEmpty } }, controls)
       if (initializeShield && !binding.windowId) await this.setTargetWindow(binding, undefined, controls)
       if (initializeShield && binding.background) this.showPreviewAutomatically(binding)
       if (!windowId && binding.app!.windows.length === 0) {
@@ -1116,10 +1125,10 @@ export class DesktopComputerHost implements ComputerHost {
     binding.app!.windows = windows
     binding.lastWindowId = Math.max(binding.lastWindowId ?? 0, ...windows.map(window => Number(window.id.slice(1))))
   }
-  private async selectWindow(binding: Binding, explicit: string | undefined, controls: ExecutionControls, reopenIfEmpty = false): Promise<string | undefined> {
+  private async selectWindow(binding: Binding, explicit: string | undefined, controls: ExecutionControls, onBind?: { reopenIfEmpty: boolean }): Promise<string | undefined> {
     const schema = z.array(windowSchema).max(100)
     let windows = schema.parse(await this.native(binding.client, 'list_windows', {}, controls))
-    if (reopenIfEmpty && !explicit && windows.length === 0) {
+    if (onBind?.reopenIfEmpty && !explicit && windows.length === 0) {
       controls.assertCurrent()
       controls.markDispatched()
       const reopened = reopenWindowsSchema.parse(await this.native(binding.client, 'reopen_windows', {}, controls))
@@ -1128,7 +1137,9 @@ export class DesktopComputerHost implements ComputerHost {
     }
     controls.assertCurrent()
     this.updateWindows(binding, windows)
-    const selected = explicit ?? binding.windowId ?? (windows.length === 1 ? windows[0]!.id : undefined)
+    // Resolve focus only when binding. A focus change cannot redirect later input.
+    const initial = windows.length === 1 ? windows[0] : onBind && windows.find(window => window.current)
+    const selected = explicit ?? binding.windowId ?? initial?.id
     const next = windows.find(window => window.id === selected)?.id
     if (next !== binding.windowId) await this.setTargetWindow(binding, next, controls)
     if (!next) binding.previous = undefined
@@ -1162,7 +1173,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (!ref.startsWith(prefix) || !Number.isInteger(index) || !snapshot.nodes.some(n => n.index === index)) throw new ComputerError('STALE_SNAPSHOT', 'Element is not in the latest AX snapshot. Read get_state again.')
     return index
   }
-  private async observe(binding: Binding, input: { windowId?: string; disableDiffing?: boolean; rootRef?: string; scope?: ComputerObservationScope; reopenIfEmpty?: boolean }, controls: ExecutionControls): Promise<Record<string, unknown>> {
+  private async observe(binding: Binding, input: ObservationInput, controls: ExecutionControls): Promise<Record<string, unknown>> {
     return this.publish(binding, await this.readObservation(binding, input, controls), controls, input.disableDiffing || input.rootRef !== undefined, input.rootRef !== undefined)
   }
   private async sample(binding: Binding, windowId: string | undefined, controls: ExecutionControls, scope?: ComputerObservationScope): Promise<ObservationSample> {
@@ -1184,7 +1195,7 @@ export class DesktopComputerHost implements ComputerHost {
       return { windows }
     }
   }
-  private async readObservation(binding: Binding, input: { windowId?: string; rootRef?: string; scope?: ComputerObservationScope; reopenIfEmpty?: boolean }, controls: ExecutionControls): Promise<ComputerObservation | undefined> {
+  private async readObservation(binding: Binding, input: ObservationInput, controls: ExecutionControls): Promise<ScopedObservation | undefined> {
     const old = binding.snapshot
     binding.snapshot = undefined
     let rootIndex: number | undefined
@@ -1196,7 +1207,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (scope === 'application' && input.windowId !== undefined) throw new ComputerError('INVALID_INPUT', 'Application scope does not select a window.')
     if (rootIndex !== undefined && scope !== old!.scope) throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different observation scope.')
     const previousWindow = binding.windowId
-    const selected = scope === 'window' ? await this.selectWindow(binding, input.windowId, controls, input.reopenIfEmpty) : undefined
+    const selected = scope === 'window' ? await this.selectWindow(binding, input.windowId, controls, input.onBind) : undefined
     if ((scope === 'window' && previousWindow !== selected) || binding.previousScope !== scope) binding.previous = undefined
     if (scope === 'window' && !selected) return undefined
     if (scope === 'window' && rootIndex !== undefined && selected !== previousWindow) throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different window.')
@@ -1211,14 +1222,15 @@ export class DesktopComputerHost implements ComputerHost {
     if (scope === 'application' && binding.windowId && !data.windows.some(window => window.id === binding.windowId)) {
       await this.setTargetWindow(binding, undefined, controls)
     }
+    if (rootIndex !== undefined && (old!.webRoot || isWebSubtree(old!.nodes, rootIndex))) return { ...data, webRoot: true }
     return data
   }
-  private publish(binding: Binding, data: ComputerObservation | undefined, controls: ExecutionControls, full = false, subtree = false): Record<string, unknown> {
+  private publish(binding: Binding, data: ScopedObservation | undefined, controls: ExecutionControls, full = false, subtree = false): Record<string, unknown> {
     controls.assertCurrent()
-    if (!data) return { ...this.describe(binding), complete: false, text: 'Select windowId from windows, open a window in the target application, or call get_state with scope:"application".' }
+    if (!data) return { ...this.describe(binding), complete: false, text: 'Choose a windowId from windows and call get_state. Use application scope only for app menus or popups.' }
     const id = `s${randomUUID()}`
-    const rendered = renderObservation(id, data.revision, data.nodes, full || data.truncated ? undefined : binding.previous)
-    binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope,
+    const rendered = renderObservation(id, data.revision, data.nodes, full || data.truncated ? undefined : binding.previous, data.webRoot)
+    binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot,
       canSeedDiff: !data.truncated && !rendered.truncated && !subtree }
     binding.previousScope = data.scope
     // Rendering is not delivery. Only the final accepted result can commit.

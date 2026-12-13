@@ -37,42 +37,87 @@ function describe(node: ComputerNode, web: boolean, parent?: Row) {
   return parts.join(' ')
 }
 
-function passive(node: ComputerNode) {
-  return node.enabled && !node.hostedBy && !node.selectedTextRange && !node.writableAttributes.length && !node.actions.length
+function passiveWebChild(node: ComputerNode, parent: ComputerNode) {
+  // WebKit advertises the context menu and scroll-to-visible even on plain text.
+  return node.enabled && !node.hostedBy && node.windowId === parent.windowId && !node.selectedTextRange
+    && !node.writableAttributes.length && node.actions.every(action => action === 'AXShowMenu' || action === 'AXScrollToVisible')
 }
 
-// Native indices remain the only action addresses. Folding changes display depth only.
-function project(nodes: ComputerNode[]): Row[] {
-  const children = new Map<ComputerNode, number>()
-  const stack: ComputerNode[] = []
+interface Branch {
+  node: ComputerNode
+  children: Branch[]
+  web: boolean
+}
+
+// Only discard a whole description when it adds no control, state or text.
+// Named descendants are compared in reading order after their own duplicates fold.
+function repeatsDescription(parent: ComputerNode, children: Branch[]) {
+  if (!children.length || (!parent.label && !parent.value)) return false
+  const parts: string[] = []
+  function collect({ node, children: nested }: Branch): boolean {
+    if (!passiveWebChild(node, parent)) return false
+    if (node.role !== 'AXStaticText' && node.role !== 'AXImage' && node.role !== 'AXGroup') return false
+    const text = node.value || node.label
+    if (nested.length) return node.role === 'AXGroup' && !text && nested.every(collect)
+    if (node.label && node.label !== text) return false
+    if (text) parts.push(text)
+    return true
+  }
+  if (!children.every(collect)) return false
+  if (!parts.length) return !!parent.label && parent.actions.includes('AXPress')
+  // Native labels may share a truncated prefix at the 100-character limit.
+  const combined = parts.join(' ')
+  return combined.length < 100 && (combined === parent.label || combined === parent.value)
+}
+
+// A rootRef read starts at depth zero. Recover its ancestry from the source
+// snapshot, including nodes that were folded or omitted from the displayed rows.
+export function isWebSubtree(nodes: ComputerNode[], rootIndex: number) {
+  let depth = Infinity
+  for (let i = nodes.findIndex(node => node.index === rootIndex); i >= 0; i--) {
+    const node = nodes[i]!
+    if (node.depth >= depth) continue
+    if (node.role === 'AXWebArea') return true
+    depth = node.depth
+    if (!depth) break
+  }
+  return false
+}
+
+function fold(branch: Branch, parent?: ComputerNode): Branch {
+  const { node, web } = branch
+  branch.children = branch.children.map(child => fold(child, node))
+  if (!web) return branch
+  if (parent && node.role === 'AXGroup' && !node.label && !node.value
+    && branch.children.length === 1 && passiveWebChild(node, parent)) return branch.children[0]!
+  if (repeatsDescription(node, branch.children)) branch.children = []
+  return branch
+}
+
+// Only fold the display tree. Native indices remain the action addresses.
+function project(nodes: ComputerNode[], webRoot = false): Row[] {
+  const roots: Branch[] = []
+  const stack: Branch[] = []
   for (const node of nodes) {
     stack.length = node.depth
     const parent = stack.at(-1)
-    if (parent) children.set(parent, (children.get(parent) ?? 0) + 1)
-    stack.push(node)
+    const web = webRoot || node.role === 'AXWebArea' || !!parent?.web
+    const branch = { node, web, children: [] }
+    const siblings = parent?.children ?? roots
+    siblings.push(branch)
+    stack.push(branch)
   }
 
   const rows: Row[] = []
-  const path: Row[] = []
-  for (const node of nodes) {
-    while (path.length && path.at(-1)!.node.depth >= node.depth) path.pop()
-    const parent = path.at(-1)
-    const web = node.role === 'AXWebArea' || !!parent?.web
-    if (parent && web && passive(node) && node.windowId === parent.node.windowId) {
-      if (node.role === 'AXGroup' && !node.label && !node.value && children.get(node) === 1) continue
-      // Do not drop independent replies or an aggregate sharing only a prefix.
-      const text = node.value || node.label
-      if (node.role === 'AXStaticText' && !children.has(node) && children.get(parent.node) === 1
-        && text && text.length < 100 && (!node.label || node.label === text)
-        && (text === parent.node.label || text === parent.node.value)) continue
-    }
-    const depth = path.length
+  function append({ node, children, web }: Branch, parent?: Row) {
+    const depth = parent ? parent.depth + 1 : 0
     const row: Row = { node, parent, depth, web,
       inList: !!parent && (parent.inList || ['AXTable', 'AXList', 'AXOutline', 'AXGrid', 'AXBrowser'].includes(parent.node.role)),
       line: '\t'.repeat(depth) + 'e' + node.index + ' ' + describe(node, web, parent) }
     rows.push(row)
-    path.push(row)
+    for (const child of children) append(child, row)
   }
+  for (const root of roots) append(fold(root))
   return rows
 }
 
@@ -148,8 +193,8 @@ function limited(rows: Row[], header: string) {
   return lines.join('\n')
 }
 
-export function renderObservation(snapshotId: string, revision: number, nodes: ComputerNode[], previous?: ObservationBaseline) {
-  const rows = project(nodes)
+export function renderObservation(snapshotId: string, revision: number, nodes: ComputerNode[], previous?: ObservationBaseline, webRoot = false) {
+  const rows = project(nodes, webRoot)
   const header = `snapshotId=${snapshotId}; revision=${revision}; ref=<snapshotId>:e<index>; press=AXPress menu=AXShowMenu scroll=AXScrollToVisible ms=menu+scroll focus=writable AXFocused @0=selectedTextRange(0,0). `
   if (previous) {
     const text = [header + `Diff: baseRevision=${previous.revision}. Use the new prefix for surviving indices.`, ...changes(rows, previous)].join('\n')

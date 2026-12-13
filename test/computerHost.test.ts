@@ -44,7 +44,7 @@ const q=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({pid:process.pid,.
 const send=result=>process.stdout.write(JSON.stringify({id:q.id,result})+'\\n');
 const fail=(code,delivery='not_delivered')=>process.stdout.write(JSON.stringify({id:q.id,error:{code,message:code,delivery}})+'\\n');
 ${options.hooks ?? ''}
-if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/12',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
+if(q.method==='bind'){bundleId=q.app;pinned=true;send({protocol:'hanekawa-computer/13',bundleId,name:'Example',processId:processId(),launchTimeMs,windows});}
 else if(q.method==='resume_binding'){
   let windowId=q.windowId;
   if(!pinned){
@@ -61,7 +61,7 @@ else if(q.method==='end_turn'||q.method==='preview_activity')send({ok:true});
 else if(q.method==='set_preview')send({open:q.enabled});
 else if(q.method==='observe'){send({revision:++revision,sampledAt:Date.now(),scope:q.scope??'window',processId:processId(),windowId:q.windowId,windows:liveWindows,bounds:q.scope==='application'?undefined:bounds,nodes:[{...${JSON.stringify(node)},value:String(value)}],truncated:false});}
 else if(q.method==='screenshot')send({revision:++revision,sampledAt:Date.now(),processId:123,windowId:q.windowId,bounds,windowNumber:9,width:8,height:6,png});
-else if(q.method==='status')send({protocol:'hanekawa-computer/12',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
+else if(q.method==='status')send({protocol:'hanekawa-computer/13',accessibility:true,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});
 else if(q.method==='list_apps')send([{bundleId:'example.app',name:'Example',processId:123,isRunning:true}]);
 else {
   value++;
@@ -610,7 +610,19 @@ nativeTest('bindings cannot cross chats; app lease releases without quitting tar
   await f.bind('example.app', 'chat-2')
   assert.ok(!(await f.events()).some(e => e.method.includes('quit')))
 })
-nativeTest('multiple windows require explicit selection and retain it across observations', async t => {
+nativeTest('bind reads the current window and keeps the selection when focus moves', async t => {
+  const f = await fixture(t, {
+    windows: [...windows, { ...windows[0], id: 'w2', title: 'Second', current: true }],
+    hooks: `if(q.method==='list_windows' && revision>0) liveWindows=windows.map((w,i)=>({...w,current:i===0?true:undefined}));`,
+  })
+  const first = await f.bind()
+  assert.equal(first.windowId, 'w2')
+  assert.ok(first.snapshotId)
+  assert.equal(data(await f.run({ operation: 'get_state', appId: first.appId })).windowId, 'w2')
+  assert.equal(data(await f.run({ operation: 'get_state', appId: first.appId, windowId: 'w1' })).windowId, 'w1')
+  assert.deepEqual((await f.events()).filter(e => e.method === 'observe').map(e => e.windowId), ['w2', 'w2', 'w1'])
+})
+nativeTest('multiple windows without a current window require explicit selection and retain it across observations', async t => {
   const f = await fixture(t, { windows: [...windows, { ...windows[0], id: 'w2', title: 'Second' }] })
   const first = await f.bind()
   assert.equal(first.snapshotId, undefined)
@@ -618,6 +630,32 @@ nativeTest('multiple windows require explicit selection and retain it across obs
   assert.match(selected.snapshotId, /^s/)
   assert.equal((await f.run({ operation: 'get_state', appId: first.appId })).envelope.ok, true)
   await assert.rejects(f.run({ operation: 'click', appId: first.appId, ref: `${selected.snapshotId}:e0` }), { code: 'STALE_SNAPSHOT' })
+})
+nativeTest('web context survives nested rootRef reads without leaking to sibling native controls', async t => {
+  const f = await fixture(t, { hooks: `if(q.method==='observe'){
+    const base={...${JSON.stringify(node)},windowId:'w1',label:'',value:'',actions:['AXShowMenu','AXScrollToVisible']};
+    const group={...base,role:'AXGroup'};
+    const link={...base,role:'AXLink',label:'Item',actions:['AXPress'],writableAttributes:['AXFocused']};
+    const tree=q.rootIndex===undefined
+      ? [[0,'AXWindow'],[1,'AXWebArea'],[2,group],[3,group],[4,link],[1,link]]
+      : q.rootIndex===2 ? [[0,group],[1,group],[2,link]] : [[0,group],[1,link]];
+    const nodes=tree.map(([depth,item],index)=>({...base,...(typeof item==='string'?{role:item}:item),depth,index,identity:'n'+(index+1)}));
+    send({revision:++revision,sampledAt:Date.now(),scope:'window',processId:123,windowId:q.windowId,windows,bounds,nodes,truncated:false});return;
+  }` })
+  const first = await f.bind()
+  assert.match(first.text, /e5 AXLink .*bounds=/)
+  const expand = async (state: ComputerState, index: number) => data(await f.run({
+    operation: 'get_state', appId: first.appId, rootRef: `${state.snapshotId}:e${index}`,
+  }))
+  const branch = await expand(first, 2)
+  const nested = await expand(branch, 1)
+  for (const state of [branch, nested]) {
+    assert.match(state.text, /e0 AXGroup windowId=w1 ms/)
+    assert.match(state.text, /AXLink "Item" press focus/)
+    assert.doesNotMatch(state.text, /bounds=|writable=AXFocused/)
+  }
+  const refreshed = data(await f.run({ operation: 'get_state', appId: first.appId }))
+  assert.match((await expand(refreshed, 5)).text, /AXLink .*bounds=/)
 })
 nativeTest('subtree observation validates the current root and forces a full tree', async t => {
   const f = await fixture(t)
@@ -1142,7 +1180,7 @@ nativeTest('status reports ready from accessibility state alongside OS permissio
   assert.equal(ready.accessibility, true)
   assert.equal(ready.screenRecording, true)
 
-  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/12',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
+  const unreadyHost = await fixture(t, { hooks: "if(q.method==='status'){send({protocol:'hanekawa-computer/13',accessibility:false,screenRecording:true,postEvent:true,listenEvent:true,screenshotSupported:true});return;}" })
   const unready = (await unreadyHost.run({ operation: 'status' })).envelope.data as Record<string, unknown>
   assert.equal(unready.ready, false)
   assert.equal(unready.accessibility, false)
@@ -1278,7 +1316,7 @@ if(q.method==='resolve_launch'){
   send({bundleId:'example.app',name:'Example',appPath});return;
 }
 if(q.method==='bind' && fs.existsSync(log+'.changed')){
-  send({protocol:'hanekawa-computer/12',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
+  send({protocol:'hanekawa-computer/13',bundleId,name:'Example',processId:123,launchTimeMs:launchTimeMs+1,windows});return;
 }` })
     const prompted = deferred<void>(), approval = deferred<boolean>()
     const input = { operation: launch ? 'launch' : 'bind', app: 'example.app' } as const
@@ -1732,7 +1770,7 @@ nativeTest('launch and reopen receipts survive a later failure without replay', 
   const failedList = "if(q.method==='list_windows'){fail('NATIVE_ERROR');return;}"
   const cases = [
     { name: 'confirmed launch', operation: 'launch', hooks: launch +
-      "if(q.method==='launch'){send({protocol:'hanekawa-computer/12',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
+      "if(q.method==='launch'){send({protocol:'hanekawa-computer/13',bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}" + failedList,
       effects: ['launch'], delivery: 'delivered_unverified' },
     { name: 'confirmed reopen', operation: 'bind', hooks:
       "if(q.method==='list_windows'){send([]);return;}if(q.method==='set_target_window'){fail('NATIVE_ERROR');return;}",
@@ -1806,7 +1844,7 @@ if(process.argv[2]==='--electron-drag-relay'){
 nativeTest('launch resolves one target and waits for consent before starting the app', async t => {
   const f = await fixture(t, { hooks: `
 if(q.method==='resolve_launch'){send({appPath:'/Applications/Example.app',bundleId:'example.app',name:'Example'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/12',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='launch'){send({protocol:'hanekawa-computer/13',bundleId:q.bundleId,name:'Example',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'launch' as const, app: 'Example' }
   await assert.rejects(f.run(input, 'chat', { approveApp: async () => false }), { code: 'APP_ACCESS_DENIED' })
   const approved = await f.run(input, 'chat', { approveApp: async target => {
@@ -1821,7 +1859,7 @@ if(q.method==='launch'){send({protocol:'hanekawa-computer/12',bundleId:q.bundleI
 nativeTest('bind launches an installed app in the background only after approval, with an explicit opt-out', async t => {
   const f = await fixture(t, { hooks: `
 if(q.method==='bind'){send({appPath:'/Applications/Example.app',bundleId:'example.app',name:'示例'});return;}
-if(q.method==='launch'){send({protocol:'hanekawa-computer/12',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
+if(q.method==='launch'){send({protocol:'hanekawa-computer/13',bundleId:q.bundleId,name:'示例',processId:123,launchTimeMs,windows});return;}` })
   const input = { operation: 'bind' as const, app: '示例' }
   const approveApp = async () => { assert.fail('opt-out must not prompt to launch') }
   await assert.rejects(f.run({ ...input, launchIfNeeded: false }, 'chat', { approveApp }), { code: 'APP_NOT_RUNNING' })
@@ -1973,10 +2011,10 @@ nativeTest('activation while app consent is open revokes the request, not the or
     const f = await fixture(t, { hooks: announceTakeover + `
 if(q.method==='bind' && q.app==='other'){
   bundleId='other';liveWindows=[];
-  send(${running ? "{protocol:'hanekawa-computer/12',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
+  send(${running ? "{protocol:'hanekawa-computer/13',bundleId,name:'Other',processId:456,launchTimeMs,windows:[]}" : "{bundleId,name:'Other',appPath:'/Applications/Other.app'}"});
   return;
 }
-if(q.method==='launch'){send({protocol:'hanekawa-computer/12',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
+if(q.method==='launch'){send({protocol:'hanekawa-computer/13',bundleId,name:'Other',processId:456,launchTimeMs,windows});return;}
 if(q.method==='reopen_windows'){liveWindows=windows;send({windows,delivery:'delivered_unverified'});return;}` })
     const original = data(await f.run({ operation: 'bind', app: 'example.app' }, 'chat-1', { turnId: 'one' }))
     const prompted = deferred<void>()
@@ -2003,7 +2041,7 @@ if(q.method==='reopen_windows'){liveWindows=windows;send({windows,delivery:'deli
 
 nativeTest('takeover after launch dispatch retains the receipt and never repeats the command', async t => {
   for (const [name, reply, delivery] of [
-    ['acknowledged', "send({protocol:'hanekawa-computer/12',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows})", 'delivered_unverified'],
+    ['acknowledged', "send({protocol:'hanekawa-computer/13',bundleId:'other',name:'Other',processId:456,launchTimeMs,windows})", 'delivered_unverified'],
     ['post-open failure', "fail('PROCESS_CHANGED','delivered_unverified')", 'delivered_unverified'],
     ['lost reply', 'process.exit(1)', 'unknown'],
   ] as const) await t.test(name, async t => {

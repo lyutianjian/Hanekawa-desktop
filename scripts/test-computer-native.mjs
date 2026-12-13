@@ -191,7 +191,9 @@ app.whenReady().then(async () => {
 
     // From here every UI mutation goes through the production tool and helper.
     const bound = await call({ operation: 'bind', app: bundleId })
-    assert.equal(bound.snapshotId, undefined, 'Multiple windows require explicit selection')
+    const current = bound.windows.find(window => window.current)
+    assert.equal(bound.windowId, current?.id, 'Bind may auto-select only the current AX window')
+    assert.equal(!!bound.snapshotId, !!current)
     const fixtureWindows = binding => {
       const a = binding.windows.find(w => w.title.endsWith('— A'))
       const b = binding.windows.find(w => w.title.endsWith('— B'))

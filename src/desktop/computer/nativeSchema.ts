@@ -1,11 +1,11 @@
 import { z } from 'zod/v3'
 export const boundsSchema = z.object({ x: z.number().finite(), y: z.number().finite(), width: z.number().finite().positive(), height: z.number().finite().positive() }).strict()
-export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), title: z.string().max(500), role: z.string().max(100), bounds: boundsSchema }).strict()
+export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), title: z.string().max(500), role: z.string().max(100), current: z.literal(true).optional(), bounds: boundsSchema }).strict()
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ appPath: z.string().min(1) }).strict()
-const protocolSchema = z.literal('hanekawa-computer/12', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/13', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
 }).strict()
