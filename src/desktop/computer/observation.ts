@@ -1,3 +1,4 @@
+import { computerTextFields } from '../../runtime/protocol/computerHost.js'
 import type { ComputerNode } from './nativeSchema.js'
 
 export interface ObservationBaseline { snapshotId: string; revision: number; nodes: ComputerNode[] }
@@ -47,8 +48,16 @@ function describe(node: ComputerNode, web: boolean, parent?: Row) {
   if (node.label) parts.push(quoted(node.label))
   if (node.value) {
     const prefix = node.role === 'AXStaticText' && !node.label ? '=' : 'value='
-    parts.push(node.value === node.label ? 'value=label' : prefix + quoted(node.value))
+    parts.push(!node.clipped && node.value === node.label ? 'value=label' : prefix + quoted(node.value))
   }
+  if (node.clipped) for (const field of computerTextFields) {
+    const clip = node.clipped[field]
+    if (clip) {
+      const blocked = !clip.readable || !node.enabled || node.hostedBy
+      parts.push('[' + field + ' ' + clip.shown + '/' + clip.total + (blocked ? ' unavailable]' : ']'))
+    }
+  }
+  if (node.rowCount) parts.push('[rows: ' + node.rowCount + ', subset shown; pass rootRef to inspect more]')
   if (node.windowId && (!web || node.windowId !== parent?.node.windowId)) parts.push('windowId=' + node.windowId)
   if (node.hostedBy) parts.push('hostedBy=' + node.hostedBy)
   const hints = node.hints
@@ -95,7 +104,7 @@ const layoutOwners = new Set([
 const captionOwners = new Set(['AXButton', 'AXLink', 'AXRadioButton', 'AXCheckBox', 'AXPopUpButton'])
 
 function passive({ node, web }: Branch, parent: ComputerNode) {
-  if (!node.enabled || node.preserve || parent.preserve || node.hints || node.hostedBy || parent.hostedBy || node.windowId !== parent.windowId
+  if (!node.enabled || node.clipped || parent.clipped || node.preserve || parent.preserve || node.hints || node.hostedBy || parent.hostedBy || node.windowId !== parent.windowId
     || node.secure || node.settable || node.selectedTextRange || node.writableAttributes.length) return false
   // Only WebKit's generic scroll / menu+scroll affordances are presentation
   // noise. A standalone context menu, or any native action, owns a ref.
@@ -215,10 +224,15 @@ function changes(rows: Row[], previous: ObservationBaseline) {
 }
 
 function priority(row: Row, tail: Set<Row>) {
-  if (!row.web) return row.inList ? 100 + row.depth : row.depth
+  if (!row.web) {
+    if (row.node.clipped && ['AXStaticText', 'AXTextArea', 'AXTextField', 'AXDocument', 'AXParagraph'].includes(row.node.role))
+      return row.inList ? 90 + row.depth : Math.min(row.depth, 5)
+    return row.inList ? 100 + row.depth : row.depth
+  }
   if (row.node.role === 'AXWebArea') return 0
   if (tail.has(row)) return 4
   if (['AXHeading', 'AXTextField', 'AXTextArea'].includes(row.node.role)) return 5
+  if (row.node.clipped && ['AXStaticText', 'AXDocument', 'AXParagraph'].includes(row.node.role)) return 10
   if (row.node.role === 'AXStaticText' && !row.node.value.trim() && !row.node.label.trim()) return 60
   if (row.node.role === 'AXStaticText' || row.node.value) return 40
   return 50
@@ -267,7 +281,7 @@ function limited(rows: Row[], title: (shown: Row[]) => string) {
     }
   }
   lines.push(notice)
-  return lines.join('\n')
+  return { text: lines.join('\n'), shown: [...selected] }
 }
 
 // Describe the capabilities actually used in this tree. A small native dialog
@@ -275,6 +289,7 @@ function limited(rows: Row[], title: (shown: Row[]) => string) {
 function legend(rows: Row[]) {
   const parts: string[] = []
   const roles = new Set(rows.map(row => roleNames.get(row.node.role)))
+  if (rows.some(row => row.node.clipped)) parts.push('[field shown/total UTF-16]: read_text unless unavailable.')
   const implicit = pressRoles.filter(role => roles.has(role))
   if (implicit.length) parts.push('press=AXPress (implicit on ' + implicit.join('/') + ' unless no-press)')
   else if (rows.some(({ node }) => node.actions.includes('AXPress'))) parts.push('press=AXPress')
@@ -295,14 +310,16 @@ export function renderObservation(snapshotId: string, revision: number, nodes: C
   webRoot = false, nativeTruncated = false) {
   const rows = project(nodes, webRoot, nativeTruncated)
   const header = `snapshotId=${snapshotId}; revision=${revision}; ref=<snapshotId>:e<index>; `
-  if (previous && !nativeTruncated) {
+  const fieldTruncated = nodes.some(node => node.clipped)
+  if (previous && !nativeTruncated && !fieldTruncated) {
     const { shown, lines } = changes(rows, previous)
     const text = [header + legend(shown) + `Diff: baseRevision=${previous.revision}. Use the new prefix for surviving indices.`, ...lines].join('\n')
-    if (text.length <= budget) return { text, truncated: false, mode: 'diff' as const, baseRevision: previous.revision }
+    if (text.length <= budget) return { text, truncated: false, fieldTruncated, mode: 'diff' as const, baseRevision: previous.revision }
   }
-  const fullTitle = (shown: Row[]) => header + legend(shown) + 'Full AX tree.'
+  const fullTitle = (shown: Row[]) => header + legend(shown) + (fieldTruncated ? 'AX tree with clipped text.' : 'Full AX tree.')
   const title = fullTitle(rows)
   const truncated = rows.reduce((sum, row) => sum + row.line.length + 1, title.length) > budget
-  const text = truncated ? limited(rows, fullTitle) : [title, ...rows.map(row => row.line)].join('\n')
-  return { text, truncated, mode: 'full' as const, baseRevision: null }
+  const { text, shown } = truncated ? limited(rows, fullTitle) : { text: [title, ...rows.map(row => row.line)].join('\n'), shown: rows }
+  const textIndices = fieldTruncated ? new Set(shown.filter(row => row.node.clipped).map(row => row.node.index)) : undefined
+  return { text, truncated, fieldTruncated, textIndices, mode: 'full' as const, baseRevision: null }
 }

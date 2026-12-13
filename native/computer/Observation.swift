@@ -22,7 +22,7 @@ private func rolePrivacy(_ values: [CFTypeRef]) -> RolePrivacy {
 }
 
 // Transient failures are not evidence that an attribute is absent.
-private func absentAXAttribute(_ value: CFTypeRef) -> Bool {
+func absentAXAttribute(_ value: CFTypeRef) -> Bool {
     if CFGetTypeID(value) == CFNullGetTypeID() { return true }
     var error = AXError.failure
     guard CFGetTypeID(value) == AXValueGetTypeID(),
@@ -56,13 +56,6 @@ func hasSecureAncestor(_ element: AXUIElement) -> Bool {
     return true
 }
 
-func observationLabel(title: String, description: String) -> String {
-    // Compare the source strings before bounding either field. Distinct strings
-    // can share the entire visible prefix.
-    let fields = title.utf8.elementsEqual(description.utf8) ? [title] : [title, description]
-    return fields.filter { !$0.isEmpty }.map { boundedText($0, limit: 100) }.joined(separator: " ")
-}
-
 private let coreNames = roleNames + [kAXIdentifierAttribute, "AXDOMIdentifier",
     kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXEnabledAttribute, kAXWindowAttribute,
     kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXChildrenAttribute,
@@ -92,6 +85,15 @@ struct NodeAttributes {
             values = rolePrivacy(sample) != .ordinary ? Array(sample.prefix(2)) + Array(repeating: NSNull(), count: coreNames.count - 2) : sample
         }
     }
+    // Ancestry checks need privacy metadata, never ancestor values,
+    // titles or children. Check roles first, then again in the same sample.
+    init(textAncestor element: AXUIElement) throws {
+        guard rolePrivacy(try readAttributes(element, roleAttributes)) == .ordinary else { throw failure("WINDOW_CHANGED", "Unverified text ancestor.") }
+        let names = roleNames + [kAXEnabledAttribute, kAXURLAttribute]
+        let sample = try readAttributes(element, names as CFArray)
+        let map = Dictionary(uniqueKeysWithValues: zip(names, sample))
+        values = coreNames.map { map[$0] ?? NSNull() }
+    }
     init(fixture: [String: CFTypeRef]) {
         values = coreNames.map { fixture[$0] ?? NSNull() }
     }
@@ -101,8 +103,19 @@ struct NodeAttributes {
         guard CFGetTypeID(value) == CFStringGetTypeID() || CFGetTypeID(value) == CFNumberGetTypeID() else { return "" }
         return String(describing: value)
     }
+    // A missing enabled attribute is normal for static text. An AX error
+    // or malformed state must not grant a continuation for a disabled node.
+    var textReadEnabled: Bool {
+        let enabled = self[kAXEnabledAttribute]
+        return absentAXAttribute(enabled) || (enabled as? Bool) == true
+    }
     var privacyUnknown: Bool { rolePrivacy(values) == .unknown }
     var secure: Bool { rolePrivacy(values) != .ordinary }
+    var hasLongText: Bool {
+        [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].contains {
+            (self[$0] as? NSString)?.length ?? 0 > ($0 == kAXValueAttribute ? 200 : 100)
+        }
+    }
     // Only a boolean crosses the wire. A sanitized or absent display hint
     // is not proof that a wrapper or caption has no semantic identity.
     func preserveAXBoundary(actionsKnown: Bool) -> Bool {
@@ -149,8 +162,8 @@ struct NodeAttributes {
         fields += [kAXRoleDescriptionAttribute, kAXHelpAttribute, kAXPlaceholderValueAttribute].map { name in
             (self[name] as? String).map { String($0.hashValue) } ?? ""
         }
-        // A link can silently change destination without changing its accessible
-        // name. Compare the full target (even within a batch), never publish it.
+        // A target can also change the disclosure decision for an ordinary
+        // text field. Compare it locally for all roles; never publish it.
         if let targetFingerprint { fields.append(targetFingerprint) }
         return fields
     }
@@ -275,6 +288,7 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
         var seen: [CFHashCode: [AXUIElement]] = [:]
         var foreignOwners: [pid_t: Bool] = [:]
         var hasWebArea = false
+        var textParents: [AXUIElement: TextAncestors] = [:]
         func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, sheet: AXUIElement?) {
             guard depth <= 36, elements.count < 1500, ProcessInfo.processInfo.systemUptime - start < 3 else { truncated = true; return }
             let hash = CFHash(element)
@@ -300,7 +314,13 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
             let attachedSheet = !hosted && role == "AXSheet" && selected != nil ? element : sheet
             if let selected, let owner, attachedSheet == nil, !CFEqual(selected, owner) { return }
             let password = attrs.secure
-            let content = attrs.observationContent
+            // Check the real AX parents (including for rootRef and focused
+            // extras), not just the branch we happened to walk. Avoid extra
+            // AX traffic for short fields and share parents within this read.
+            let ancestors = !hosted && !password && attrs.hasLongText
+                ? try? textAncestors(element, root: selected ?? appRoot, pid: pid, cache: &textParents, deadline: start + 3)
+                : nil
+            let content = attrs.projectContent(ancestors: ancestors)
             var writable: [String] = []
             if !password && !["AXStaticText", "AXGroup"].contains(role) {
                 for name in [kAXValueAttribute, kAXFocusedAttribute, kAXSelectedTextRangeAttribute] {
@@ -327,6 +347,12 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
                 "actions": actions ?? [], "settable": writable.contains(kAXValueAttribute), "writableAttributes": writable,
                 "enabled": (attrs[kAXEnabledAttribute] as? Bool) ?? true]
             if password { node["secure"] = true }
+            if !content.clipped.isEmpty {
+                node["clipped"] = content.clipped
+                if let ancestors, !content.sources.isEmpty {
+                    readableText[index] = (Set(content.sources.keys), ancestors.fingerprints)
+                }
+            }
             if attrs.preserveAXBoundary(actionsKnown: actions != nil) { node["preserve"] = true }
             if !content.hints.isEmpty { node["hints"] = content.hints }
             let value = attrs[kAXSelectedTextRangeAttribute]
@@ -369,7 +395,7 @@ func supportsChromiumAccessibility(_ app: AXUIElement) -> Bool {
                     let subset = Set(rows.prefix(5) + (selectedRows + visible).prefix(60) + rows.suffix(5))
                     let allRows = Set(rows)
                     children = children.filter { !allRows.contains($0) || subset.contains($0) }
-                    nodes[index]["value"] = "[rows: \(rows.count), subset shown; pass rootRef to inspect more]"
+                    nodes[index]["rowCount"] = rows.count
                     truncated = true
                 }
             }

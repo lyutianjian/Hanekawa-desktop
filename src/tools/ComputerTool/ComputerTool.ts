@@ -60,8 +60,11 @@ export function createComputerTool(host: ComputerHost): Tool {
         })
       } catch (error) {
         const e = error as { code?: string; delivery?: string; diagnostics?: ComputerDiagnostics; candidates?: ComputerAppCandidate[] }
+        const message = error instanceof Error ? error.message : String(error)
+        const textRecovery = input.operation === 'read_text' && (e?.code === 'INVALID_INPUT' || e?.code === 'UNSUPPORTED')
+          ? ' Refresh with get_state before another read_text; use only a readable marker and its new ref.' : ''
         return failed(e?.code ?? (context.abortSignal?.aborted ? 'ABORTED' : 'DRIVER_LOST'),
-          error instanceof Error ? error.message : String(error), e?.delivery ?? 'unknown', e?.diagnostics, e?.candidates)
+          message + textRecovery, e?.delivery ?? 'unknown', e?.diagnostics, e?.candidates)
       }
       const result = await renderResponse(response, parsed.data, context)
       // A successful AX read can still fail delivery. Direct callers have no

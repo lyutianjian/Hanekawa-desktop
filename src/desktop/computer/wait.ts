@@ -15,11 +15,24 @@ export function checkCondition(condition: ComputerWaitCondition, sample: Observa
       ? window.id === condition.windowId : window.title.includes(condition.titleIncludes))
   } else {
     if (!sample.observation) return 'unsupported'
-    present = sample.observation.nodes.some(node =>
-      (condition.role === undefined || node.role === condition.role)
-      && (condition.labelIncludes === undefined || node.label.includes(condition.labelIncludes))
-      && (condition.valueIncludes === undefined || node.value.includes(condition.valueIncludes)))
-    if (sample.observation.truncated && condition.state === 'absent') return 'unsupported'
+    let uncertain = sample.observation.truncated
+    present = sample.observation.nodes.some(node => {
+      if (condition.role !== undefined && node.role !== condition.role) return false
+      // Never match across a clipped title and the description appended
+      // after it. Unknown suffixes cannot prove absence, but a definite
+      // mismatch on another field still rules out the whole node.
+      const { title, description, value } = node.clipped ?? {}
+      const label = condition.labelIncludes
+      const labelMatches = label === undefined || (title
+        ? node.label.slice(0, title.shown).includes(label) ||
+          node.label.slice(title.shown ? title.shown + 1 : 0).includes(label)
+        : node.label.includes(label))
+      const valueMatches = condition.valueIncludes === undefined || node.value.includes(condition.valueIncludes)
+      if (labelMatches && valueMatches) return true
+      if ((labelMatches || title || description) && (valueMatches || value)) uncertain = true
+      return false
+    })
+    if (condition.state === 'absent' && uncertain) return 'unsupported'
   }
   return present === (condition.state === 'present') ? 'matched' : undefined
 }
@@ -59,7 +72,7 @@ export function stableObservation(): (sample: ObservationSample) => 'settled' | 
   let unchangedSince = 0
   return sample => {
     const data = sample.observation
-    if (!data || data.truncated) return 'unsupported'
+    if (!data || data.truncated || data.nodes.some(n => n.clipped)) return 'unsupported'
     if (isBusy(sample)) { previous = undefined; return undefined }
     const current = JSON.stringify([data.scope, data.windowId, data.bounds, data.nodes])
     const now = performance.now()

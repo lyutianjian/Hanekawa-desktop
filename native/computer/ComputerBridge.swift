@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/15"
+let protocolVersion = "hanekawa-computer/16"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -118,6 +118,7 @@ func requireAX() throws {
     var revision = 0
     var elements: [AXUIElement] = []
     var retainedForBatch = false
+    var readableText: [Int: (fields: Set<String>, ancestors: [String])] = [:]
     var staticFingerprints: [[String]] = []
     var panelSheets: [AXUIElement?] = []
     var manualAXRequested = false
@@ -162,6 +163,7 @@ func requireAX() throws {
     func invalidate() {
         retainedForBatch = false
         directKeyboardEligible = false
+        readableText.removeAll()
         panelSheets.removeAll()
         staticFingerprints.removeAll()
         elements.removeAll()
@@ -475,6 +477,12 @@ func requireAX() throws {
         showPointer(in: window, bounds: bounds, point: CGPoint(x: frame.midX, y: frame.midY), cue: cue, windowID: cachedID)
     }
     func checkedSnapshot(_ input: [String: Any]) throws -> (AXUIElement?, CGRect?, AXUIElement?) {
+        let result = try validateSnapshot(input, forText: false)
+        return (result.window, result.bounds, result.element)
+    }
+
+    func validateSnapshot(_ input: [String: Any], forText: Bool) throws ->
+        (window: AXUIElement?, bounds: CGRect?, element: AXUIElement?, sample: NodeAttributes?) {
         try requireAX()
         _ = try app()
         guard !targetTakenOver else { throw failure("USER_TAKEOVER", "The user activated the target application.") }
@@ -488,17 +496,24 @@ func requireAX() throws {
             current = live; bounds = liveBounds
         }
         var element: AXUIElement?
+        var sample: NodeAttributes?
         if let index = input["index"] {
             guard let i = integer(index), elements.indices.contains(i) else { throw failure("STALE_SNAPSHOT", "Invalid AX index.") }
             element = elements[i]
+            if forText {
+                guard !retainedForBatch, input["keepSnapshot"] == nil else { throw failure("INVALID_INPUT", "Read text outside a batch.") }
+                try checkTextAttachment(element!, root: current, index: i)
+            }
             guard !hasSecureAncestor(element!) else { throw failure("WINDOW_CHANGED", "Element is secure or missing.") }
             let liveNode = try NodeAttributes(element!)
             guard !liveNode.secure else { throw failure("WINDOW_CHANGED", "Element became secure during validation.") }
             let batch = retainedForBatch || input["keepSnapshot"] as? Bool == true
             if batch {
                 guard staticFingerprints[i] == liveNode.staticFingerprint else { throw failure("WINDOW_CHANGED", "AX element identity changed during batch.") }
-            } else if fingerprints[i] != liveNode.contentFingerprint {
-                throw failure("STALE_SNAPSHOT", "AX element content changed since observation. Read fresh state.")
+            } else {
+                let live = liveNode.contentFingerprint
+                let matches = forText ? sameTextSample(fingerprints[i], live) : fingerprints[i] == live
+                guard matches else { throw failure("STALE_SNAPSHOT", "AX element content changed since observation. Read fresh state.") }
             }
             let owner = ownerWindow(element!)
             if let sheet = panelSheets[i] {
@@ -512,8 +527,12 @@ func requireAX() throws {
             guard !hasSecureAncestor(element!), AXUIElementGetPid(element!, &pid) == .success, (pid == (try app()).processIdentifier || (panelSheets[i] != nil && panelService(pid))),
                   !stringAttribute(element!, kAXRoleAttribute).isEmpty else { throw failure("WINDOW_CHANGED", "Element is secure, missing or no longer owned by this app.") }
             guard (attribute(element!, kAXEnabledAttribute) as? Bool) != false else { throw failure("UNSUPPORTED", "Element is disabled.") }
+            if forText {
+                try checkTextAttachment(element!, root: current, index: i)
+                sample = liveNode
+            }
         }
-        return (current, bounds, element)
+        return (current, bounds, element, sample)
     }
     func electronDragViewport(_ input: [String: Any]) throws -> [String: Any] {
         let (window, bounds, _) = try checkedSnapshot(input)
@@ -1028,9 +1047,6 @@ struct Main {
         precondition(boundedText(String(repeating: family, count: 200), limit: 200) == String(repeating: family, count: 18))
         precondition(boundedText("a😀b", limit: 3) == "a😀")
         precondition(boundedText("e\u{301}x", limit: 1).isEmpty)
-        precondition(observationLabel(title: "page2", description: "page2") == "page2")
-        let prefix = String(repeating: "a", count: 100)
-        precondition(observationLabel(title: prefix + "1", description: prefix + "2") == prefix + " " + prefix)
         let observationSamples = testObservationSemantics()
         testElementIdentities()
         AppResolver.selfTest()
@@ -1042,6 +1058,7 @@ struct Main {
             try testHoldLedger()
             try await testPasteboardGuard()
             testTextSelection()
+            try testReadText()
             try await testKeyboardInput()
             testPointerInputHelpers()
             mouseInputChecks = try await testMouseInput()
@@ -1123,6 +1140,7 @@ struct Main {
             case "set_preview": result = try await session.setPreview(input)
             case "preview_activity": result = try session.updatePreviewActivity(input)
             case "observe": result = try await session.observe(input)
+            case "read_text": result = try session.readText(input)
             case "observe_with_screenshot": result = try await session.observeWithScreenshot(input)
             case "electron_drag_viewport": result = try session.electronDragViewport(input)
             case "electron_drag_begin":

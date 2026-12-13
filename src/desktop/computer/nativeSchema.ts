@@ -4,7 +4,7 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/15', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/16', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
@@ -48,23 +48,74 @@ const hintsSchema = z.object({
   checked: z.union([z.boolean(), z.literal('mixed')]).optional(),
 }).strict().refine(hints => Object.keys(hints).length > 0)
 
+const wellFormed = (text: string) => !/\p{Cs}/u.test(text)
+const bodyRoles = new Set(['AXStaticText', 'AXTextArea', 'AXTextField', 'AXDocument', 'AXParagraph'])
+const textLength = z.number().int().safe().positive()
+const clippedField = (ordinary: number, limit: number) => z.object({
+  shown: z.number().int().min(0).max(limit), total: textLength, readable: z.boolean(),
+}).strict().refine(({ shown, total, readable }) => shown < total && total > ordinary && (!readable || total <= 1_048_576))
+const clippedSchema = z.object({
+  title: clippedField(100, 240).optional(), description: clippedField(100, 240).optional(), value: clippedField(200, 480).optional(),
+}).strict().refine(c => !!(c.title || c.description || c.value))
+export const textPageSchema = z.object({
+  revision: z.number().int().positive(), processId: z.number().int().positive(), index: z.number().int().min(0).max(1499),
+  field: z.enum(['title', 'description', 'value']), offset: z.number().int().nonnegative(), total: textLength.max(1_048_576),
+  text: z.string().min(1).max(4096).refine(wellFormed),
+}).strict().refine(page => page.offset + page.text.length <= page.total)
+
+// Native labels join non-empty title and description with one ASCII
+// space. The clipped lengths also locate the preview for page validation.
+function validPreview(role: string, label: string, value: string, clipped?: z.infer<typeof clippedSchema>) {
+  const body = bodyRoles.has(role)
+  const { title, description, value: clip } = clipped ?? {}
+  const valueLimit = body && clip?.readable !== false ? 480 : 200
+  if (value.length > valueLimit || (clip && (clip.shown !== value.length || clip.total <= valueLimit))) return false
+  const limit = body ? 240 : 100
+  for (const marker of [title, description]) {
+    if (!marker) continue
+    const cap = marker.readable ? limit : 100
+    if (marker.shown > cap || marker.total <= cap) return false
+  }
+  if (title && description) {
+    const separator = !!title.shown && !!description.shown
+    return label.length === title.shown + description.shown + Number(separator) &&
+      (!separator || label[title.shown] === ' ')
+  }
+  const shown = (title ?? description)?.shown
+  if (shown !== undefined) {
+    if (!shown) return label.length <= limit
+    if (label.length === shown) return true
+    const remaining = label.length - shown - 1
+    return remaining > 0 && remaining <= limit && label[title ? shown : remaining] === ' '
+  }
+  if (label.length <= limit) return true
+  const separator = label.indexOf(' ', Math.max(1, label.length - limit - 1))
+  return separator > 0 && separator <= limit && separator < label.length - 1
+}
+
 export const nodeSchema = z.object({
   index: z.number().int().min(0).max(1499), hostedBy: z.literal('open_save_panel').optional(),
   identity: z.string().regex(/^n[1-9][0-9]*$/), depth: z.number().int().min(0).max(36),
-  role: z.string().max(100), label: z.string().max(500), value: z.string().max(500),
+  role: z.string().max(100), label: z.string().max(481).refine(wellFormed), value: z.string().max(480).refine(wellFormed),
   actions: z.array(z.string().max(100)).max(32), settable: z.boolean(),
   writableAttributes: z.array(z.enum(['AXValue', 'AXFocused', 'AXSelectedTextRange'])).max(3),
   selectedTextRange: z.object({ start: z.number().int().nonnegative(), length: z.number().int().nonnegative() }).strict().optional(),
   windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), enabled: z.boolean(), bounds: boundsSchema.optional(),
+  clipped: clippedSchema.optional(), rowCount: z.number().int().min(81).safe().optional(),
   secure: z.literal(true).optional(), preserve: z.literal(true).optional(), hints: hintsSchema.optional(),
 }).strict().refine(node => {
   if (node.role === 'AXSecureTextField' || node.secure)
     return node.label === '[secure field]' && node.value === '[redacted]' && !node.actions.length &&
-      !node.settable && !node.writableAttributes.length && !node.selectedTextRange && !node.preserve && !node.hints
+      !node.settable && !node.writableAttributes.length && !node.selectedTextRange && !node.preserve && !node.hints && !node.clipped && !node.rowCount
+  if (node.rowCount && !['AXTable', 'AXList', 'AXGrid', 'AXOutline', 'AXBrowser'].includes(node.role)) return false
+  if (!validPreview(node.role, node.label, node.value, node.clipped)) return false
   return !node.hints?.url || ['AXLink', 'AXWebArea', 'AXDocument'].includes(node.role)
-}, 'Invalid secure AX field or destination hint')
+}, 'Invalid secure AX field, clipped text or destination hint')
 export type ComputerNode = z.infer<typeof nodeSchema>
 export const observationSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), scope: z.enum(['window', 'application']), sampledAt: z.number().finite().nonnegative(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), windows: z.array(windowSchema).max(100), bounds: boundsSchema.optional(), nodes: z.array(nodeSchema).max(1500), truncated: z.boolean() }).strict().superRefine((o, ctx) => {
+  // rowCount is emitted only when the native walk samples a subset.
+  if (!o.truncated && o.nodes.some(n => n.rowCount !== undefined))
+    ctx.addIssue({ code: 'custom', message: 'A virtual row subset cannot be a complete observation' })
   // All reads (including a rootRef) start at depth zero. Siblings and
   // arbitrary ascents are valid; a descent cannot skip a parent.
   if (o.nodes.some((node, i) => node.depth > (i ? o.nodes[i - 1]!.depth + 1 : 0)))

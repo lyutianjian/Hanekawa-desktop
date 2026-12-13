@@ -6,6 +6,9 @@ export type ComputerWaitCondition =
   | ({ kind: 'window'; state: 'present' | 'absent' } & ({ windowId: string; titleIncludes?: never } | { titleIncludes: string; windowId?: never }))
 
 export type ComputerSelectionType = 'text' | 'cursor_before' | 'cursor_after'
+export const computerTextFields = ['title', 'description', 'value'] as const
+export const maxTextSource = 1_048_576
+export const maxTextPage = 4096
 export type ComputerTextSelection = { start: number; length: number } | { text: string; prefix?: string; suffix?: string; selectionType?: ComputerSelectionType }
 
 type ComputerWindowInput = { appId: string; snapshotId: string; foreground?: boolean; backgroundOnly?: boolean }
@@ -18,6 +21,7 @@ export type ComputerOperation =
   | { operation: 'launch'; app: string; windowId?: string; activate?: boolean; waitMs?: number; backgroundDrag?: boolean }
   | { operation: 'get_state'; appId: string; windowId?: string; disableDiffing?: boolean; rootRef?: string; scope?: ComputerObservationScope; includeScreenshot?: boolean }
   | { operation: 'wait_for'; appId: string; windowId?: string; condition: ComputerWaitCondition; waitMs: number; scope?: ComputerObservationScope }
+  | { operation: 'read_text'; appId: string; ref: string; field: typeof computerTextFields[number]; offset: number; length: number }
   | { operation: 'screenshot'; appId: string; windowId?: string }
   | { operation: 'click'; appId: string; ref: string }
   | { operation: 'focus'; appId: string; ref: string }
@@ -34,7 +38,7 @@ export type ComputerOperation =
   | { operation: 'batch'; appId: string; windowId?: string; snapshotId?: string; steps: ComputerBatchStep[] }
   | { operation: 'release'; appId: string }
 
-export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
+export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
 
 export type ComputerDelivery = 'ax_semantic' | 'bg_post_to_pid' | 'bg_synthetic_focus' | 'bg_chromium' | 'fg_physical'
 

@@ -53,3 +53,19 @@ test('an explicit AX busy web area cannot settle until it clears, even with no l
   assert.equal(result.wait.status, 'timed_out')
   assert.ok(result.wait.elapsedMs >= 300)
 })
+
+test('a clipped text cannot prove its suffix absent or its content stable, but unrelated roles remain decidable', async () => {
+  const { stableObservation } = await import('../src/desktop/computer/wait.js')
+  const clipped = { windows, observation: { ...sample.observation!, nodes: [{ ...button,
+    clipped: { title: { shown: 4, total: 247, readable: true } } }] } }
+  const absent = { kind: 'element', state: 'absent' } as const
+  assert.equal(checkCondition({ ...absent, labelIncludes: 'unseen' }, clipped), 'unsupported')
+  assert.equal(checkCondition({ ...absent, valueIncludes: 'unseen' }, clipped), 'matched')
+  assert.equal(checkCondition({ ...absent, role: 'AXTextArea', labelIncludes: 'unseen' }, clipped), 'matched')
+  assert.equal(checkCondition({ ...absent, state: 'present', labelIncludes: 'Save' }, clipped), 'matched')
+  assert.equal(stableObservation()(clipped), 'unsupported')
+  const merged = { windows, observation: { ...clipped.observation, nodes: [{ ...clipped.observation.nodes[0]!, label: 'Save now' }] } }
+  assert.equal(checkCondition({ ...absent, state: 'present', labelIncludes: 'Save now' }, merged), undefined)
+  assert.equal(checkCondition({ ...absent, state: 'present', labelIncludes: 'now' }, merged), 'matched')
+  assert.equal(checkCondition({ ...absent, labelIncludes: 'unseen', valueIncludes: 'nope' }, merged), 'matched')
+})

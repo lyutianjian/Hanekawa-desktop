@@ -328,3 +328,18 @@ test('escaped AX receipts keep complete plain rows outside the JSON header and s
   assert.ok(result.content.length < tool.maxResultSizeChars!)
   assert.equal(computerResultOf(result.content + '\nImage #1', false).axText, text)
 })
+
+test('read_text is a strict standalone readonly projection, not an AX attribute or input escape hatch', async () => {
+  const { tool, calls, context } = fixture()
+  const input = { operation: 'read_text', appId, ref, field: 'description', offset: 200 }
+  for (const bad of [
+    { field: 'AXURL' }, { field: '__proto__' }, { field: undefined }, { field: 'label' }, { scope: 'application' },
+    { offset: -1 }, { offset: 1.1 }, { offset: 1048576 }, { offset: undefined }, { length: true },
+    { length: 0 }, { length: 4097 }, { ref: 'e2' }, { windowId: 'w1' }, { snapshotId },
+  ]) assert.equal(tool.validateInput?.({ ...input, ...bad }).ok, false)
+  assert.equal(tool.validateInput?.({ operation: 'batch', appId, steps: [{ operation: 'click', ref }, input] }).ok, false)
+  assert.equal(tool.isReadOnlyInput?.(input), true)
+  assert.ok(computerApiInputSchema.properties?.field && computerApiInputSchema.properties.offset && computerApiInputSchema.properties.length)
+  assert.equal((await tool.execute(input, context)).ok, true)
+  assert.deepEqual(calls[0]?.input, { ...input, length: 2048 })
+})

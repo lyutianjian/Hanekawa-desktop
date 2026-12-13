@@ -45,6 +45,7 @@ test('Computer structured reads, semantic actions and physical input follow perm
   const risky = ['ask', 'ask', 'ask', 'allow', 'deny'] as const
   const normal = ['ask', 'ask', 'allow', 'allow', 'deny'] as const
   const cases = [
+    [{ operation: 'read_text', appId, ref, field: 'value', offset: 0 }, ['allow', 'allow', 'allow', 'allow', 'allow']],
     [{ operation: 'get_state', appId }, ['allow', 'allow', 'allow', 'allow', 'allow']],
     [{ operation: 'wait_for', appId, condition: { kind: 'element', state: 'present', labelIncludes: 'Ready' } }, ['allow', 'allow', 'allow', 'allow', 'allow']],
     [{ operation: 'bind', app: 'Finder' }, ['allow', 'allow', 'allow', 'allow', 'deny']],

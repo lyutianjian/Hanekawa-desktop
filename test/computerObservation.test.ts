@@ -506,3 +506,66 @@ test('the wire accepts subtree roots, siblings and ascents but rejects orphan no
   for (const invalid of [[1], [0, 2], [0, 1, 1, 3], [0, 1, 2, 0, 2]]) assert.equal(parse(...invalid).success, false)
   for (const preserve of [false, 1, 'private']) assert.equal(nodeSchema.safeParse({ ...make('n1', 0), preserve }).success, false)
 })
+
+test('clipped captions cannot fold, alias distinct fields or become a complete diff', () => {
+  const clipped = { title: { shown: 4, total: 256, readable: true }, description: { shown: 4, total: 1024, readable: false } }
+  const owner = { ...make('n1', 0, 'Save Save'), clipped }
+  const caption = { ...make('n2', 1, 'Save Save'), depth: 1, role: 'AXStaticText', actions: [], value: 'Save Save',
+    clipped: { value: { shown: 9, total: 491, readable: true } } }
+  const nodes = nodeSchema.array().parse([owner, caption])
+  const state = renderObservation(next, 2, nodes, { snapshotId: first, revision: 1, nodes })
+  assert.equal(state.mode, 'full')
+  assert.equal(state.fieldTruncated, true)
+  assert.equal(state.truncated, false, 'no rows omitted')
+  assert.match(state.text, /read_text/)
+  assert.match(state.text, /e0 button "Save Save" \[title 4\/256\] \[description 4\/1024 unavailable\]/)
+  assert.match(state.text, /e1 text "Save Save" value="Save Save" \[value 9\/491\]/)
+  assert.deepEqual([...state.textIndices!], [0, 1])
+  for (const bad of [{}, { raw: 'other' }, { title: { shown: 10, total: 256, readable: true } },
+    { title: { shown: 4, total: 4, readable: true } }, { description: { shown: 0, total: 1048577, readable: true } },
+    { value: { shown: 1, total: 2, readable: false } }])
+    assert.equal(nodeSchema.safeParse({ ...owner, clipped: bad }).success, false)
+  assert.equal(nodeSchema.safeParse({ ...caption, role: 'AXSecureTextField', label: '[secure field]', value: '[redacted]',
+    clipped: { value: { shown: 10, total: 512, readable: true } } }).success, false)
+})
+
+test('field markers and readable indices follow the actual budgeted rows for web, text editors, documents and lists', () => {
+  for (const role of ['AXWebArea', 'AXDocument', 'AXWindow', 'AXList']) {
+    const root = { ...make('n1', 0, 'Inbox'), role }
+    const children = Array.from({ length: 115 }, (_, i) => ({
+      ...make('n' + (i + 2), i + 1, ''), depth: 1, role: i === 0 ? 'AXTextArea' : 'AXStaticText', actions: [],
+      value: '文'.repeat(480), clipped: { value: { shown: 480, total: 1800, readable: true } },
+    }))
+    const result = renderObservation(first, 1, [root, ...children])
+    assert.ok(result.truncated && result.fieldTruncated && result.text.length <= 28000)
+    assert.match(result.text, /e1 textArea/)
+    assert.match(result.text, /\[value 480\/1800\]/)
+    const shown = new Set([...rows(result.text).keys()].filter(i => i !== 0))
+    assert.deepEqual(result.textIndices, shown)
+    assert.ok(shown.size > 0 && shown.size < children.length)
+  }
+})
+
+test('wire rejects impossible field spans, concatenated prefixes, oversized controls, surrogate halves and unmarked subsets', () => {
+  const base = make('n1', 0, 'one two')
+  const part = { shown: 3, total: 101, readable: true }
+  const both = { title: part, description: part }
+  assert.ok(nodeSchema.safeParse({ ...base, clipped: both }).success)
+  assert.ok(nodeSchema.safeParse({ ...base, label: 'A'.repeat(100) + ' ' + 'B'.repeat(100) }).success)
+  for (const fields of [
+    { label: 'one_two', clipped: both },
+    { label: 'one two+', clipped: both },
+    { label: 'one_two', clipped: { title: part } },
+    { label: 'one_two', clipped: { description: part } },
+    { label: 'A'.repeat(101) }, { value: 'x'.repeat(201) },
+    { value: 'x'.repeat(201), clipped: { value: { shown: 201, total: 400, readable: true } } },
+    { label: 'x\ud800' }, { value: '\udfff' },
+    { role: 'AXTextArea', value: 'x'.repeat(210), clipped: { value: { shown: 210, total: 300, readable: true } } },
+    { role: 'AXTextArea', value: 'x'.repeat(210), clipped: { value: { shown: 210, total: 600, readable: false } } },
+    { label: 'x'.repeat(101), clipped: { title: { shown: 101, total: 300, readable: true } } },
+  ]) assert.equal(nodeSchema.safeParse({ ...base, ...fields }).success, false, JSON.stringify(fields))
+  const subset = { revision: 1, processId: 1, sampledAt: 1, scope: 'application', windows: [],
+    nodes: [{ ...base, role: 'AXList', rowCount: 200 }] }
+  assert.ok(observationSchema.safeParse({ ...subset, truncated: true }).success)
+  assert.equal(observationSchema.safeParse({ ...subset, truncated: false }).success, false)
+})

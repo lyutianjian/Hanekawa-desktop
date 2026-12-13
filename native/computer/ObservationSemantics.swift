@@ -31,8 +31,11 @@ private func destinationHint(_ source: String) -> String? {
 // quoting opaque, very long or malformed fields.
 private let unsafeHint = try! NSRegularExpression(pattern:
     #"[\p{Cc}\p{Zl}\p{Zp}\p{Cs}\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff/\\:@%=?#]|(?i)(?:bearer|password|secret|token|api[-_]?key)|[A-Za-z0-9_-]{32}"#)
+// Match local paths even in quotes, markdown links and punctuation-delimited
+// records. A field may contain credential assignments with optional whitespace
+// or quoted keys; scan the source, not a page starting after the assignment.
 private let mirroredAddress = try! NSRegularExpression(pattern:
-    #"(?i)(?:://|(?:^|\s)(?:(?:mailto|file|javascript|data|tel|blob):|/(?:Users|private|Volumes|home|var|tmp)/|~/|[a-z]:\\|\\\\)\S|[a-z0-9]\.[a-z]{2,63}(?::\d{1,5})?[/#?]\S|[?&#][^\s=]{1,96}=|(?:bearer\s+|(?:token|password|secret|api[_-]?key)=)\S)"#)
+    #"(?i)(?:://|(?:(?:^|[^\p{L}\p{N}_])(?:mailto|file|javascript|data|tel|blob):|/(?:Users|private|Volumes|home|var|tmp|etc|opt|root|Library|System|Applications|usr)/|~/|[a-z]:\\|\\\\)\S|[a-z0-9]\.[a-z]{2,63}(?::\d{1,5})?[/#?]\S|[?&#][^\s=]{1,96}=|(?:bearer\s+|(?:token|password|secret|api[_ -]?key)["']?\s*[:=]\s*)\S)"#)
 // Ordinary strings with no punctuation or whitespace cannot match the URL
 // patterns. The schemeless check above starts at just the last host label;
 // avoid restarting a multi-label DNS expression at every character.
@@ -64,18 +67,53 @@ private let toggleRoles: Set<String> = ["AXCheckBox", "AXRadioButton", "AXSwitch
 
 extension NodeAttributes {
     var observationTarget: String? {
-        guard destinationRoles.contains(text(kAXRoleAttribute)) else { return nil }
+        destinationRoles.contains(text(kAXRoleAttribute)) ? rawTarget : nil
+    }
+
+    private var rawTarget: String? {
         let target = self[kAXURLAttribute]
         if let url = target as? NSURL { return url.relativeString }
         return target as? String
     }
 
-    // Include the base of relative CFURLs in the local stale-ref check, but
-    // never resolve those relative targets into a new display hint.
+    // Only for screening: a relative NSURL may be echoed as a resolved
+    // path. Never use the resolved spelling for the display hint.
+    fileprivate var screeningTargets: [String] {
+        guard let raw = rawTarget else { return [] }
+        guard let absolute = (self[kAXURLAttribute] as? NSURL)?.absoluteString,
+              !raw.utf8.elementsEqual(absolute.utf8) else { return [raw] }
+        return [raw, absolute]
+    }
+
+    // A known absence allows ordinary text. A transient AX failure, invalid
+    // wire type or malformed URL cannot establish that an opaque string is
+    // not a mirrored target. In that case never exceed the original preview.
+    fileprivate var textTargetKnown: Bool {
+        if absentAXAttribute(self[kAXURLAttribute]) { return true }
+        let targets = screeningTargets
+        return !targets.isEmpty && targets.allSatisfy { target in
+            guard !target.isEmpty, target.utf8.count <= 2048,
+                  let parsed = URLComponents(string: target), parsed.string == target else { return false }
+            if let scheme = parsed.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                return parsed.host?.isEmpty == false
+            }
+            return true
+        }
+    }
+
+    // Screening uses the relative spelling, while the base may independently
+    // change the destination. Include both, even on non-link roles. Hash exact
+    // bytes locally; neither raw URLs nor their digests cross the wire.
     var targetFingerprint: String? {
-        guard let target = observationTarget else { return nil }
-        let absolute = (self[kAXURLAttribute] as? NSURL)?.absoluteString ?? target
-        return String(absolute.hashValue)
+        if absentAXAttribute(self[kAXURLAttribute]) { return nil }
+        guard var relative = rawTarget else { return "unknown-target" }
+        var hash = Hasher()
+        hash.combine(relative.utf8.count)
+        relative.withUTF8 { hash.combine(bytes: UnsafeRawBufferPointer($0)) }
+        if var absolute = (self[kAXURLAttribute] as? NSURL)?.absoluteString {
+            absolute.withUTF8 { hash.combine(bytes: UnsafeRawBufferPointer($0)) }
+        }
+        return String(hash.finalize())
     }
 
     private func flag(_ name: String) -> Bool? {
@@ -87,8 +125,8 @@ extension NodeAttributes {
         }
     }
 
-    private func mirrorsTarget(_ text: String) -> Bool {
-        guard let target = observationTarget, !target.isEmpty else { return false }
+    static func mirrors(_ text: String, target: String) -> Bool {
+        guard !target.isEmpty else { return false }
         // A one-character relative destination (e.g. "#") is not evidence
         // against an ordinary label such as "Issue #42".
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -98,30 +136,73 @@ extension NodeAttributes {
         if trimmed.contains("?") || trimmed.contains("#") {
             if trimmed.hasPrefix("/") || (trimmed.utf8.count > 1 && target.hasSuffix(trimmed)) { return true }
         }
+        if target.utf8.count > 1 && target.utf8.count <= 2048 {
+            // Long text can embed a short custom scheme, or just the
+            // path/fragment of an absolute URL after unrelated prose.
+            if target.contains(where: { ":/?#".contains($0) }) && text.contains(target) { return true }
+            if target.contains("://"), let parts = URLComponents(string: target) {
+                let path = parts.percentEncodedPath
+                if path.count > 1 || parts.query != nil || parts.fragment != nil {
+                    let suffix = path + (parts.percentEncodedQuery.map { "?" + $0 } ?? "")
+                        + (parts.percentEncodedFragment.map { "#" + $0 } ?? "")
+                    if suffix.utf8.count > 1 && text.contains(suffix) { return true }
+                }
+            }
+        }
         let prefix = String(decoding: target.utf8.prefix(1024), as: UTF8.self)
         return prefix.utf8.count >= 12 && text.contains(prefix)
     }
 
-    // Some accessibility providers also copy the URL into AXTitle, AXValue
-    // or AXDescription. Never reintroduce it through one of those fields.
-    private func visibleText(_ name: String, destination: Bool) -> String {
-        let raw = text(name)
-        guard destination, !raw.isEmpty else { return raw }
-        // Inspect at most the prefix that could reach the model, plus room
-        // for a scheme crossing the display boundary.
-        let prefix = String(decoding: raw.utf8.prefix(1024), as: UTF8.self)
-        if mirrorsTarget(prefix) { return "" }
-        if needsAddressScan(prefix), mirroredAddress.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)) != nil { return "" }
-        return raw
+    private func mirrorsTarget(_ text: String) -> Bool {
+        screeningTargets.contains { Self.mirrors(text, target: $0) }
     }
 
-    var observationContent: (label: String, value: String, hints: [String: Any]) {
-        guard !secure else { return ("[secure field]", "[redacted]", [:]) }
+    // Inspect the entire field before offering a continuation, never just a
+    // page (a signed URL or credential can straddle any page boundary).
+    private func unsafeAddress(_ raw: String) -> Bool {
+        mirrorsTarget(raw) || (needsAddressScan(raw) &&
+            mirroredAddress.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil)
+    }
+
+    var observationContent: ObservationContent { projectContent(ancestors: TextAncestors()) }
+
+    func projectContent(ancestors: TextAncestors?) -> ObservationContent {
+        guard !secure else { return ObservationContent(label: "[secure field]", value: "[redacted]") }
         let role = text(kAXRoleAttribute)
         let destination = destinationRoles.contains(role)
-        let label = observationLabel(title: visibleText(kAXTitleAttribute, destination: destination),
-                                     description: visibleText(kAXDescriptionAttribute, destination: destination))
-        let value = boundedText(visibleText(kAXValueAttribute, destination: destination), limit: 200)
+        let body = ["AXStaticText", "AXTextArea", "AXTextField", "AXDocument", "AXParagraph"].contains(role)
+        var content = ObservationContent()
+        func project(_ field: String, _ raw: String) -> String {
+            let limit = field == "value" ? 200 : 100
+            let bodyLimit = field == "value" ? 480 : 240
+            guard !raw.isEmpty else { return "" }
+            let total = raw.utf16.count
+            let long = total > limit
+            var readable = false
+            if destination || long {
+                // No additional text from uninspectable sources. Keep at most
+                // the old preview and check across its boundary as before.
+                let prefix = String(decoding: raw.utf8.prefix(1024), as: UTF8.self)
+                if unsafeAddress(prefix) {
+                    if long { content.clip(field, shown: 0, total: total) }
+                    return ""
+                }
+                readable = long && textReadEnabled && textTargetKnown && total <= maxTextSource
+                    && !unsafeAddress(raw) && ancestors?.permits(raw) == true
+            }
+            let preview = boundedText(raw, limit: readable && body ? bodyLimit : limit)
+            let shown = preview.utf16.count
+            if shown < total {
+                content.clip(field, shown: shown, total: total, source: readable ? raw : nil)
+            }
+            return preview
+        }
+        let rawTitle = text(kAXTitleAttribute), rawDescription = text(kAXDescriptionAttribute)
+        // Distinct strings can share the entire visible prefix.
+        let title = project("title", rawTitle)
+        let description = rawTitle.utf8.elementsEqual(rawDescription.utf8) ? "" : project("description", rawDescription)
+        let label = [title, description].filter { !$0.isEmpty }.joined(separator: " ")
+        let value = project("value", text(kAXValueAttribute))
         var hints: [String: Any] = [:]
         if let raw = observationTarget, let hint = destinationHint(raw) { hints["url"] = hint }
         if flag(kAXSelectedAttribute) == true { hints["selected"] = true }
@@ -162,7 +243,34 @@ extension NodeAttributes {
            kind != hints["help"] as? String, kind != hints["placeholder"] as? String {
             hints["kind"] = kind
         }
-        return (label, value, hints)
+        content.label = label
+        content.value = value
+        content.hints = hints
+        return content
+    }
+}
+
+// An ordinary document URL does not block its entire subtree. Screen
+// only for actual echoes, keeping raw targets local to one AX sample.
+struct TextAncestors {
+    private var targets: [String] = []
+    private(set) var fingerprints: [String] = []
+
+    mutating func include(_ node: NodeAttributes) throws {
+        guard !node.secure, node.textReadEnabled, node.textTargetKnown else {
+            throw failure("UNSUPPORTED", "Cannot verify text ancestor state.")
+        }
+        if let hash = node.targetFingerprint {
+            // At most two spellings per parent (40 hops); avoid repeated
+            // full-text scans for a URL repeated on nested AX wrappers.
+            for target in node.screeningTargets where !targets.contains(where: { $0.utf8.elementsEqual(target.utf8) }) {
+                targets.append(target)
+            }
+            fingerprints.append(hash)
+        }
+    }
+    func permits(_ text: String) -> Bool {
+        !targets.contains { NodeAttributes.mirrors(text, target: $0) }
     }
 }
 
@@ -218,6 +326,7 @@ func testObservationSemantics() -> [[String: Any]] {
     let baseB = NSURL(string: sameRelative, relativeTo: URL(string: "https://b.example.org/"))!
     precondition(sample("AXLink", ["AXURL": baseA]).staticFingerprint != sample("AXLink", ["AXURL": baseB]).staticFingerprint)
     precondition(sample("AXLink", ["AXURL": baseA]).observationContent.hints.isEmpty)
+    precondition(sample("AXLink", ["AXURL": baseA]).screeningTargets.count == 2)
     let changed = sample("AXLink", ["AXURL": raw + "x", "AXTitle": "关于本站", "AXDescription": raw, "AXValue": raw])
     precondition(link.staticFingerprint != changed.staticFingerprint && link.structuralKey == changed.structuralKey)
     precondition(sample("AXWebArea", ["AXURL": "https://example.org/reset/secret"]).observationContent.hints["url"] as? String == "example.org/…")
@@ -294,24 +403,27 @@ func testObservationSemantics() -> [[String: Any]] {
     let plain = sample("AXGroup", [:])
     precondition(!plain.preserveAXBoundary(actionsKnown: true) && plain.preserveAXBoundary(actionsKnown: false))
     let prefix = String(repeating: "x", count: 99)
+    let oversized = String(repeating: "\u{301}", count: 150)
     let boundaries = [
         plain, sample("AXGroup", ["AXSubrole": "AXListItem", "AXRoleDescription": "group"]),
         sample("AXGroup", ["AXIdentifier": "privateRow"]), sample("AXGroup", ["AXDOMIdentifier": "privateForm"]),
         sample("AXGroup", ["AXRoleDescription": "privateRegion"]),
         sample("AXImage", ["AXTitle": "Save", "AXIdentifier": "privateIcon"]),
         sample("AXStaticText", ["AXValue": "Save", "AXIdentifier": "privateCell"]),
-        sample("AXStaticText", ["AXTitle": prefix + "😀"]), sample("AXButton", ["AXTitle": prefix + "👋"]),
+        sample("AXStaticText", ["AXTitle": prefix + "😀" + oversized]), sample("AXButton", ["AXTitle": prefix + "👋"]),
     ]
     let examples = [link, sample("AXLink", ["AXTitle": "PR:123", "AXValue": "/r/swift"]),
                     sample("AXWebArea", ["AXTitle": "Title:播报", "AXBusy": true]), sample("AXTextField", field),
                     sample("AXSecureTextField", ["AXTitle": "secret", "AXValue": "private"]),
                     sample("AXStaticText", ["AXTitle": "[secure field]", "AXValue": "[redacted]"]),
                     sample("AXTextField", ["AXSubrole": "AXSecureTextField", "AXValue": "private"])] + echoes + boundaries
-    return examples.enumerated().map { index, attrs in
+    let document = sample("AXDocument", ["AXURL": raw, "AXValue": "正文 " + raw + String(repeating: "文", count: 600)])
+    return (examples + [document]).enumerated().map { index, attrs in
         let projection = attrs.observationContent
         var node: [String: Any] = ["index": index, "identity": "n\(index + 1)", "depth": 0, "role": attrs.text(kAXRoleAttribute),
             "label": projection.label, "value": projection.value, "actions": [], "settable": false, "enabled": true, "writableAttributes": []]
         if attrs.secure { node["secure"] = true }
+        if !projection.clipped.isEmpty { node["clipped"] = projection.clipped }
         if attrs.preserveAXBoundary(actionsKnown: true) { node["preserve"] = true }
         if !projection.hints.isEmpty { node["hints"] = projection.hints }
         return node

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod/v3'
-import { computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerAppTarget, type ComputerHost, type ComputerRequest, type ComputerResponse, type ComputerOperation, type ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
+import { computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerAppTarget, type ComputerHost, type ComputerRequest, type ComputerResponse, type ComputerOperation, type ComputerObservationScope } from '../../runtime/protocol/computerHost.js'
 import { ComputerClient } from './client.js'
 import { ComputerTrace } from './diagnostics.js'
 import type { WireComputerBinding, WireComputerPreview } from '../shellProtocol.js'
@@ -9,7 +9,7 @@ import type { WorkActivity } from '../powerSave.js'
 import { ComputerOwnership } from './ownership.js'
 import { ComputerError, type Delivery } from './errors.js'
 import { ElectronDrag, electronDragViewportSchema } from './electronDrag.js'
-import { acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
+import { textPageSchema, acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
 import { isWebSubtree, renderObservation, type ObservationBaseline } from './observation.js'
 import { checkCondition, pollObservation, stableObservation, type ObservationSample } from './wait.js'
 
@@ -28,7 +28,7 @@ interface Binding {
   windowNumber?: number
   lastWindowId?: number
   lastRevision?: number
-  snapshot?: { id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; webRoot?: boolean; canSeedDiff?: boolean }
+  snapshot?: { id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; webRoot?: boolean; canSeedDiff?: boolean; textIndices?: Set<number>; published?: boolean }
   approved?: boolean
   pausedReason?: 'locked'
   previewWanted?: boolean
@@ -487,13 +487,14 @@ export class DesktopComputerHost implements ComputerHost {
     if (!data?.appId || !data.snapshotId) return
     const binding = this.bindings.get(data.appId)
     const snapshot = binding?.snapshot
-    if (!binding || !snapshot?.canSeedDiff || snapshot.id !== data.snapshotId) return
+    if (!binding || !snapshot || snapshot.id !== data.snapshotId || (!snapshot.canSeedDiff && !snapshot.textIndices?.size)) return
 
     const commit = () => {
       // The snapshot object doubles as a generation token. A new read,
       // takeover, close or lock supersedes it, even if the appId is reused.
       if (controls.signal.aborted || binding.snapshot !== snapshot || this.bindings.get(binding.id) !== binding) return
-      binding.previous = { snapshotId: snapshot.id, revision: snapshot.revision, nodes: snapshot.nodes }
+      snapshot.published = true
+      if (snapshot.canSeedDiff) binding.previous = { snapshotId: snapshot.id, revision: snapshot.revision, nodes: snapshot.nodes }
     }
     if (request.afterResultRecorded) request.afterResultRecorded(commit)
     else commit()
@@ -718,6 +719,7 @@ export class DesktopComputerHost implements ComputerHost {
         await this.drop(binding)
         return ok({ appId: binding.id, app: binding.app?.name, released: true })
       }
+      if (input.operation === 'read_text') return await this.readText(binding, input, controls)
       if (input.operation === 'get_state') {
         if (input.includeScreenshot) return await this.observeWithScreenshot(binding, input, controls)
         return ok(await this.observe(binding, input, controls))
@@ -835,7 +837,7 @@ export class DesktopComputerHost implements ComputerHost {
     controls: ExecutionControls): Promise<ComputerResponse> {
     const { signal } = controls
     if (!input.steps.length || input.steps.length > 8 || input.steps.some(s => s.appId !== binding.id ||
-      ['status', 'list_apps', 'bind', 'release', 'launch', 'batch'].includes(s.operation))) throw new ComputerError('INVALID_INPUT', 'Expected 1–8 steps on the selected binding.')
+      ['status', 'list_apps', 'bind', 'release', 'launch', 'batch', 'read_text'].includes(s.operation))) throw new ComputerError('INVALID_INPUT', 'Expected 1–8 steps on the selected binding.')
     if ((input.windowId && !computerObservationOperations.has(input.steps[0]!.operation) && input.windowId !== binding.windowId) || (input.snapshotId && input.snapshotId !== binding.snapshot?.id))
       throw new ComputerError('STALE_SNAPSHOT', 'Batch window or snapshot expired.')
     const issue = computerBatchSnapshotIssue(input.steps, binding.snapshot?.id)
@@ -1173,6 +1175,39 @@ export class DesktopComputerHost implements ComputerHost {
     if (!ref.startsWith(prefix) || !Number.isInteger(index) || !snapshot.nodes.some(n => n.index === index)) throw new ComputerError('STALE_SNAPSHOT', 'Element is not in the latest AX snapshot. Read get_state again.')
     return index
   }
+  // A continuation projects one field of an already published snapshot.
+  // It cannot observe a new scope, seed a diff, or address an omitted row.
+  private async readText(binding: Binding, input: Extract<ComputerOperation, { operation: 'read_text' }>, controls: ExecutionControls) {
+    const { ref, field, offset, length } = input
+    if (typeof ref !== 'string' || !computerTextFields.includes(field) ||
+        !Number.isInteger(offset) || offset < 0 || offset >= maxTextSource ||
+        !Number.isInteger(length) || length < 1 || length > maxTextPage)
+      throw new ComputerError('INVALID_INPUT', 'Expected a marked field and a bounded UTF-16 range.')
+    const snapshot = binding.snapshot
+    if (!snapshot?.published) throw new ComputerError('STALE_SNAPSHOT', 'Read get_state and use a published clipped field.')
+    const index = this.index(snapshot, ref)
+    const node = snapshot.nodes.find(node => node.index === index)!
+    const clip = node.clipped?.[field]
+    if (ref !== snapshot.id + ':e' + index || !snapshot.textIndices?.has(index) ||
+        !node.enabled || node.secure || node.hostedBy || !clip?.readable)
+      throw new ComputerError('UNSUPPORTED', 'Only enabled fields marked for continuation on published AX rows support read_text.')
+    if (offset >= clip.total) throw new ComputerError('INVALID_INPUT', 'Use an offset before the end of the marked field.')
+    const page = textPageSchema.parse(await this.native(binding.client, 'read_text', {
+      revision: snapshot.revision, index, field, offset, length,
+    }, controls))
+    controls.assertCurrent()
+    this.checkPID(binding, page.processId)
+    const preview = field === 'value' ? node.value : field === 'title'
+      ? node.label.slice(0, clip.shown) : node.label.slice(node.label.length - clip.shown)
+    const overlap = preview.slice(offset, offset + page.text.length)
+    if (!page.text.startsWith(overlap) || binding.snapshot !== snapshot || page.revision !== snapshot.revision || page.index !== index ||
+        page.field !== field || page.offset !== offset || page.total !== clip.total || page.text.length > length)
+      throw new ComputerError('DRIVER_LOST', 'Inconsistent Computer text page. Bind again.')
+    const end = offset + page.text.length
+    return ok({ appId: binding.id, app: binding.app?.name, ref, scope: snapshot.scope, revision: snapshot.revision,
+      field, offset, text: page.text, length: page.text.length, total: page.total, unit: 'utf16',
+      nextOffset: end < page.total ? end : null, done: end === page.total })
+  }
   private async observe(binding: Binding, input: ObservationInput, controls: ExecutionControls): Promise<Record<string, unknown>> {
     return this.publish(binding, await this.readObservation(binding, input, controls), controls, input.disableDiffing || input.rootRef !== undefined, input.rootRef !== undefined)
   }
@@ -1230,14 +1265,15 @@ export class DesktopComputerHost implements ComputerHost {
     if (!data) return { ...this.describe(binding), complete: false, text: 'Choose a windowId from windows and call get_state. Use application scope only for app menus or popups.' }
     const id = `s${randomUUID()}`
     const rendered = renderObservation(id, data.revision, data.nodes, full ? undefined : binding.previous, data.webRoot, data.truncated)
+    const complete = !data.truncated && !rendered.truncated && !rendered.fieldTruncated
     binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot,
-      canSeedDiff: !data.truncated && !rendered.truncated && !subtree }
+      canSeedDiff: complete && !subtree, textIndices: rendered.textIndices }
     binding.previousScope = data.scope
     // Rendering is not delivery. Only the final accepted result can commit.
     binding.previous = undefined
     return { ...this.describe(binding), snapshotId: id, scope: data.scope, sampledAt: data.sampledAt, windowId: data.windowId, revision: data.revision, baseRevision: rendered.baseRevision, mode: rendered.mode, ...(data.scope === 'window' ? { boundsInPoints: data.bounds, coordinateSpace: 'window-local-points' } : {}),
-      complete: !data.truncated && !rendered.truncated, truncated: data.truncated || rendered.truncated,
-      truncationReasons: [...(data.truncated ? ['native'] : []), ...(rendered.truncated ? ['output_budget'] : [])],
+      complete, truncated: !complete,
+      truncationReasons: [...(data.truncated ? ['native'] : []), ...(rendered.truncated ? ['output_budget'] : []), ...(rendered.fieldTruncated ? ['field_text'] : [])],
       text: rendered.text }
   }
 }
