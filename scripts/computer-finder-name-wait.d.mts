@@ -31,10 +31,12 @@ export interface ComputerAppRow {
   role: string
   label: string
   value: string
+  writable: boolean
   line: string
   windowId?: string
 }
 export function computerRows(state: { text?: string }): ComputerAppRow[]
+export function parseComputerDescription(description: string): Omit<ComputerAppRow, 'ref' | 'line'> | undefined
 export interface FinderNameObservationState extends NativeObservation {
   appId: string
   windowId?: string

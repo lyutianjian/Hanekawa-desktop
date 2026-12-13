@@ -213,7 +213,7 @@ app.whenReady().then(async () => {
     })
     // Debug only control metadata; no arbitrary document/sidebar text is persisted.
     if (lastState && current?.scenario !== 'FS-01') report.lastControls = rows(lastState).filter(r => ['AXTextArea', 'AXTextField', 'AXButton'].includes(r.role))
-      .map(r => ({ role: r.role, label: r.label, writable: r.line.includes(' writable'), window: r.line.match(/windowId=w\d+/)?.[0] }))
+      .map(r => ({ role: r.role, label: r.label, writable: r.writable, window: r.windowId && 'windowId=' + r.windowId }))
     exitCode = 1
   } finally {
     let safeToRemove = true

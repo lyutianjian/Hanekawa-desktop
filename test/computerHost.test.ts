@@ -643,19 +643,19 @@ nativeTest('web context survives nested rootRef reads without leaking to sibling
     send({revision:++revision,sampledAt:Date.now(),scope:'window',processId:123,windowId:q.windowId,windows,bounds,nodes,truncated:false});return;
   }` })
   const first = await f.bind()
-  assert.match(first.text, /e5 AXLink .*bounds=/)
+  assert.match(first.text, /e5 link .*bounds=/)
   const expand = async (state: ComputerState, index: number) => data(await f.run({
     operation: 'get_state', appId: first.appId, rootRef: `${state.snapshotId}:e${index}`,
   }))
   const branch = await expand(first, 2)
   const nested = await expand(branch, 1)
   for (const state of [branch, nested]) {
-    assert.match(state.text, /e0 AXGroup windowId=w1 ms/)
-    assert.match(state.text, /AXLink "Item" press focus/)
+    assert.match(state.text, /e0 group\* windowId=w1/)
+    assert.match(state.text, /link "Item" focus/)
     assert.doesNotMatch(state.text, /bounds=|writable=AXFocused/)
   }
   const refreshed = data(await f.run({ operation: 'get_state', appId: first.appId }))
-  assert.match((await expand(refreshed, 5)).text, /AXLink .*bounds=/)
+  assert.match((await expand(refreshed, 5)).text, /link .*bounds=/)
 })
 nativeTest('subtree observation validates the current root and forces a full tree', async t => {
   const f = await fixture(t)
@@ -1044,9 +1044,9 @@ nativeTest('application scope works without a window, preserves semantic actions
   const bound = await f.bind()
   assert.ok(bound.snapshotId)
   assert.match(bound.text, /^No window is open/)
-  assert.match(bound.text, /AXButton/)
+  assert.match(bound.text, /\be0 button\b/)
   const app = data(await f.run({ operation: 'get_state', appId: bound.appId, scope: 'application', disableDiffing: true }))
-  assert.match(app.text, /AXButton/)
+  assert.match(app.text, /\be0 button\b/)
   assert.equal(app.windowId, undefined)
   assert.equal((app as unknown as Record<string, unknown>).boundsInPoints, undefined)
   const clicked = data(await f.run({ operation: 'click', appId: app.appId, ref: `${app.snapshotId}:e0` }))
@@ -1136,7 +1136,7 @@ nativeTest('diagnostics record numeric stages and error codes without applicatio
     assert.equal(e.diagnostics.delivery, undefined)
     assert.equal(e.delivery, 'not_delivered')
     assert.equal(e.diagnostics.appId, first.appId)
-    assert.doesNotMatch(JSON.stringify(e.diagnostics), /DO_NOT_RECORD|增加|AXButton/)
+    assert.doesNotMatch(JSON.stringify(e.diagnostics), /DO_NOT_RECORD|增加|AXButton|e0 button/)
     return true
   })
   const other = await f.run({ operation: 'list_apps' }, 'chat-2')
@@ -1887,7 +1887,7 @@ if(q.method==='reopen_windows'){liveWindows=${JSON.stringify(windows)};send({win
   } }))
   assert.equal(bound.windowId, 'w1')
   assert.equal(bound.mode, 'full')
-  assert.match(bound.text, /AXButton/)
+  assert.match(bound.text, /\be0 button\b/)
   assert.deepEqual((await f.events()).map(e => e.method), ['bind', 'bind', 'bind', 'list_windows', 'reopen_windows', 'set_target_window', 'observe'],
     'the approved target is resolved again before opening any window')
 })
@@ -2091,7 +2091,7 @@ nativeTest('ToolRunner publishes a complete forum and the recorded short index t
   assert.deepEqual(state.truncationReasons, [])
   assert.deepEqual(state.text.match(/BODY-\d+-END/g), Array.from({ length: 11 }, (_, i) => 'BODY-' + i + '-END'))
   const prefix = state.text.match(/^snapshotId=([^;]+)/)![1]
-  const index = state.text.match(/^\t*(e\d+) AXLink "page2" press/m)![1]
+  const index = state.text.match(/^\t*(e\d+) link "page2"/m)![1]
   const ref = prefix + ':' + index
   await run({ operation: 'click', appId, ref })
   assert.match(records[1]!.content, /PAGE-TWO-READY/)
@@ -2137,7 +2137,7 @@ nativeTest('a downstream result budget cut never acknowledges an unseen AX basel
   const recovered = data(await f.run(read, 'chat-1', { turnId: 'one' }))
   assert.equal(recovered.mode, 'full')
   assert.equal(recovered.baseRevision, null)
-  assert.match(recovered.text, /AXButton/)
+  assert.match(recovered.text, /\be0 button\b/)
 })
 
 nativeTest('an unwritten Computer result or an obsolete write acknowledgement cannot seed an AX diff', async t => {
@@ -2294,7 +2294,7 @@ nativeTest('attachment faults keep valid pictures, exact step status, delivered 
     assert.equal(runs[failure.index]!.image, undefined)
     assert.equal(runs[3 - failure.index]!.image?.id, result.images[0]!.id)
     assert.equal(runs[0]!.status, 'done')
-    assert.match(parsed.axText ?? '', /AXButton/)
+    assert.match(parsed.axText ?? '', /\be0 button\b/)
     assert.equal((await f.events()).filter(e => e.method === 'click').length, 1)
     const read = data(await f.run({ operation: 'get_state', appId }, 'chat-1', { turnId: 'one' }))
     assert.equal(read.mode, 'full')
@@ -2312,7 +2312,7 @@ nativeTest('a single combined read only seeds a direct caller’s diff after its
   const failed = await tool.execute(combined, shotContext(f, { index: 1, throws: true }))
   assert.equal(failed.ok, false)
   assert.equal(failed.images, undefined)
-  assert.match(computerResultOf(failed.content, true).axText ?? '', /AXButton/)
+  assert.match(computerResultOf(failed.content, true).axText ?? '', /\be0 button\b/)
   assert.equal(data(await f.run(read)).mode, 'full')
   const success = await tool.execute(combined, shotContext(f))
   assert.equal(success.ok, true)

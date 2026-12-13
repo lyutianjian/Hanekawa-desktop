@@ -32,18 +32,31 @@ export async function waitForFinderName(call, { appId, windowId, name }, evidenc
   return wait('valueIncludes', waitMs)
 }
 
+// Read both old AX names and the model-facing compact rows. Keep a text value
+// distinct from a label: Finder evidence must match the actual field.
+export function parseComputerDescription(description) {
+  const match = description.match(/^(AX\w+|[a-z]\w*|role="(?:[^"\\]|\\.)*")\*?(?= |$)(?: ("(?:[^"\\]|\\.)*"))?(?: (?:value)?=(label|"(?:[^"\\]|\\.)*"))?/)
+  if (!match) return undefined
+  const token = match[1]
+  const role = token.startsWith('role=') ? JSON.parse(token.slice(5))
+    : token.startsWith('AX') ? token
+    : token === 'text' ? 'AXStaticText' : 'AX' + token[0].toUpperCase() + token.slice(1)
+  const label = match[2] ? JSON.parse(match[2]) : ''
+  const value = match[3] === 'label' ? label : match[3] ? JSON.parse(match[3]) : ''
+  const metadata = description.slice(match[0].length).replace(/ action="(?:[^"\\]|\\.)*"/g, '')
+  const writable = / (?:focus|writable=\S+)(?: |$)/.test(metadata)
+  return { role, label, value, writable, windowId: metadata.match(/^ windowId=(w[1-9]\d*)(?: |$)/)?.[1] }
+}
+
 // Shared real-app harness parser: only published rows, with owning-window metadata.
 export function computerRows(state) {
   const snapshotId = state.text?.match(/^snapshotId=(s[a-f0-9-]{36});/)?.[1]
   if (!snapshotId) return []
   return state.text.split('\n').flatMap(line => {
-    const match = line.match(/^[+~]?\s*(e\d+)(?: \(from s[a-f0-9-]{36}:e\d+\))? (AX\w+)(?: ("(?:[^"\\]|\\.)*"))?(?: value=(label|"(?:[^"\\]|\\.)*"))?/)
+    const match = line.match(/^[+~]?\s*(e\d+)(?: \(from s[a-f0-9-]{36}:e\d+\))? (.+)$/s)
     if (!match) return []
-    const metadata = line.slice(match.index + match[0].length)
-    const label = match[3] ? JSON.parse(match[3]) : ''
-    const value = match[4] === 'label' ? label : match[4] ? JSON.parse(match[4]) : ''
-    return [{ ref: snapshotId + ':' + match[1], role: match[2], label, value, line,
-      windowId: metadata.match(/^ windowId=(w[1-9]\d*)(?: |$)/)?.[1] }]
+    const parsed = parseComputerDescription(match[2])
+    return parsed ? [{ ref: snapshotId + ':' + match[1], ...parsed, line }] : []
   })
 }
 

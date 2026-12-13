@@ -292,7 +292,7 @@ app.whenReady().then(async () => {
     assert.deepEqual(expanded.windows.B.items, compactItems)
     const longList = await call({ operation: 'get_state', appId, windowId: a.id, disableDiffing: true })
     assertTruncatedFull(longList)
-    assert.match(longList.text, /e\d+ AXTable\b/, 'Truncation must retain the table subtree entry')
+    assert.ok(computerRows(longList).some(row => row.role === 'AXTable'), 'Truncation must retain the table subtree entry')
     ref(longList, 'Increment', 'AXButton')
     const withoutBaseline = await call({ operation: 'get_state', appId, windowId: a.id })
     assertTruncatedFull(withoutBaseline)
@@ -413,7 +413,7 @@ app.whenReady().then(async () => {
       assert.ok(current.screenshot.revision < current.revision)
       assert.ok(current.screenshot.sampledAt <= current.sampledAt)
       assert.doesNotMatch(JSON.stringify(combined.envelope), /"png"|base64/)
-      const row = current.text.split('\n').find(line => line.includes('AXButton') && line.includes('Increment'))
+      const row = computerRows(current).find(r => r.role === 'AXButton' && r.line.includes('Increment')).line
       const control = JSON.parse(row.match(/bounds=(\{.*\})$/)[1])
       const origin = current.boundsInPoints
       const pixels = current.imageSizeInPixels
@@ -450,7 +450,7 @@ app.whenReady().then(async () => {
     await call({ operation: 'select_text', appId, ref: ref(caret, 'Editable text', 'AXTextArea'), selection: { start: 0, length: 0 } })
     await until(state, s => s.windows.A.selection.length === 0, 'drag begins with an empty selection')
     const dragState = await observe()
-    const editorRow = dragState.text.split('\n').find(line => line.includes('Editable text') && line.includes('AXTextArea'))
+    const editorRow = computerRows(dragState).find(r => r.role === 'AXTextArea' && r.line.includes('Editable text')).line
     const frame = JSON.parse(editorRow.match(/bounds=(\{.*\})$/)[1])
     const fromX = frame.x - dragState.boundsInPoints.x + 6, fromY = frame.y - dragState.boundsInPoints.y + 8
     await call({ operation: 'drag', appId, snapshotId: dragState.snapshotId, fromX, fromY, toX: fromX + 90, toY: fromY })

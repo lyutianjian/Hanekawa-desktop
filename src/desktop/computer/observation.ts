@@ -5,6 +5,29 @@ export interface ObservationBaseline { snapshotId: string; revision: number; nod
 const budget = 28_000
 const notice = 'Output truncated. Use get_state with rootRef for the first omitted element or its parent. A subtree may also exceed the budget.'
 const actionNames = new Map([['AXPress', 'press'], ['AXShowMenu', 'menu'], ['AXScrollToVisible', 'scroll']])
+// Display aliases only. Native action checks and wait_for use the original AX data.
+const pressRoles = ['button', 'link', 'menuBarItem', 'menuItem', 'checkBox', 'radioButton', 'popUpButton']
+const roleNames = new Map([
+  ...pressRoles, 'application', 'window', 'sheet', 'dialog', 'toolbar', 'menuBar', 'menu', 'group',
+  'webArea', 'heading', 'image', 'textField', 'textArea', 'comboBox', 'slider', 'scrollArea', 'scrollBar',
+  'list', 'table', 'outline', 'grid', 'browser', 'column', 'row', 'cell', 'tabGroup', 'splitGroup',
+].map(name => ['AX' + name[0]!.toUpperCase() + name.slice(1), name] as const))
+roleNames.set('AXStaticText', 'text')
+
+// JSON permits literal Unicode line breaks. Keep every untrusted field on
+// one visual row while preserving the exact string for JSON readers.
+function quoted(text: string) {
+  return JSON.stringify(text).replace(/[\u0085\u2028\u2029]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))
+}
+
+function hasMenuScroll(node: ComputerNode) {
+  return node.actions.includes('AXShowMenu') && node.actions.includes('AXScrollToVisible')
+}
+
+function displayRole(role: string) {
+  // Never let a custom role impersonate a short alias or inject another row.
+  return roleNames.get(role) ?? (/^AX\w+$/.test(role) ? role : 'role=' + quoted(role))
+}
 
 interface Row {
   node: ComputerNode
@@ -16,19 +39,25 @@ interface Row {
 }
 
 function describe(node: ComputerNode, web: boolean, parent?: Row) {
-  const parts = [node.role]
-  if (node.label) parts.push(JSON.stringify(node.label))
-  if (node.value) parts.push(node.value === node.label ? 'value=label' : 'value=' + JSON.stringify(node.value))
+  const role = displayRole(node.role)
+  const implicitPress = pressRoles.includes(role)
+  const menuScroll = hasMenuScroll(node)
+  const parts = [menuScroll ? role + '*' : role]
+  if (node.label) parts.push(quoted(node.label))
+  if (node.value) {
+    const prefix = node.role === 'AXStaticText' && !node.label ? '=' : 'value='
+    parts.push(node.value === node.label ? 'value=label' : prefix + quoted(node.value))
+  }
   if (node.windowId && (!web || node.windowId !== parent?.node.windowId)) parts.push('windowId=' + node.windowId)
   if (node.hostedBy) parts.push('hostedBy=' + node.hostedBy)
   if (!node.enabled) parts.push('disabled')
-  const menuScroll = node.actions.includes('AXShowMenu') && node.actions.includes('AXScrollToVisible')
+  if (implicitPress && !node.actions.includes('AXPress')) parts.push('no-press')
   for (const action of node.actions) {
+    if (implicitPress && action === 'AXPress') continue
     if (menuScroll && (action === 'AXShowMenu' || action === 'AXScrollToVisible')) continue
-    parts.push(actionNames.get(action) ?? 'action=' + JSON.stringify(action))
+    parts.push(actionNames.get(action) ?? 'action=' + quoted(action))
   }
-  if (menuScroll) parts.push('ms')
-  if (web && node.writableAttributes.length === 1 && node.writableAttributes[0] === 'AXFocused') parts.push('focus')
+  if (node.writableAttributes.length === 1 && node.writableAttributes[0] === 'AXFocused') parts.push('focus')
   else if (node.writableAttributes.length) parts.push('writable=' + node.writableAttributes.join(','))
   const range = node.selectedTextRange
   if (range) parts.push(range.start === 0 && range.length === 0 ? '@0' : 'selectedTextRange=' + JSON.stringify(range))
@@ -124,6 +153,7 @@ function project(nodes: ComputerNode[], webRoot = false): Row[] {
 function changes(rows: Row[], previous: ObservationBaseline) {
   const before = new Map(project(previous.nodes).map(row => [row.node.identity, row]))
   const lines: string[] = []
+  const shown: Row[] = []
   for (const row of rows) {
     const old = before.get(row.node.identity)
     before.delete(row.node.identity)
@@ -133,9 +163,11 @@ function changes(rows: Row[], previous: ObservationBaseline) {
       lines.push('~ ' + row.line.replace(/^(\s*e\d+)/, '$1' + source))
     } else if (old.line !== row.line || old.parent?.node.identity !== row.parent?.node.identity)
       lines.push('~ ' + row.line)
+    else continue
+    shown.push(row)
   }
   for (const old of before.values()) lines.push('- ' + previous.snapshotId + ':e' + old.node.index)
-  return lines.length ? lines : ['No AX tree changes.']
+  return { shown, lines: lines.length ? lines : ['No AX tree changes.'] }
 }
 
 function priority(row: Row, tail: Set<Row>) {
@@ -150,11 +182,12 @@ function priority(row: Row, tail: Set<Row>) {
 
 // Reserve one marker per contiguous gap. Adding a row may split or close a gap.
 // Charge the entire missing ancestor path before admitting a descendant.
-function limited(rows: Row[], header: string) {
+function limited(rows: Row[], title: (shown: Row[]) => string) {
   const positions = new Map(rows.map((row, index) => [row, index]))
   const selected = new Set<Row>()
   const markerCost = '\n… e1499–e1499 omitted (parent e1499)'.length
-  let remaining = budget - header.length - notice.length - 1 - markerCost
+  // Reserve the full legend; omitting rows can only shorten it.
+  let remaining = budget - title(rows).length - notice.length - 1 - markerCost
   // Keep a small trailing block per web area for navigation and footer controls.
   const tail = new Set<Row>()
   let count = 0
@@ -179,7 +212,7 @@ function limited(rows: Row[], header: string) {
     else for (const item of added) selected.delete(item)
   }
 
-  const lines = [header]
+  const lines = [title([...selected])]
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!
     if (selected.has(row)) lines.push(row.line)
@@ -193,15 +226,38 @@ function limited(rows: Row[], header: string) {
   return lines.join('\n')
 }
 
+// Describe the capabilities actually used in this tree. A small native dialog
+// should not pay for a long legend of web or text-editing conventions.
+function legend(rows: Row[]) {
+  const parts: string[] = []
+  const roles = new Set(rows.map(row => roleNames.get(row.node.role)))
+  const implicit = pressRoles.filter(role => roles.has(role))
+  if (implicit.length) parts.push('press=AXPress (implicit on ' + implicit.join('/') + ' unless no-press)')
+  else if (rows.some(({ node }) => node.actions.includes('AXPress'))) parts.push('press=AXPress')
+  const menu = rows.some(({ node }) => node.actions.includes('AXShowMenu'))
+  const scroll = rows.some(({ node }) => node.actions.includes('AXScrollToVisible'))
+  if (menu || roles.has('menu')) parts.push('role first (menu=AXMenu);')
+  if (menu) parts.push('trailing menu=AXShowMenu')
+  if (scroll) parts.push('scroll=AXScrollToVisible')
+  if (menu && scroll && rows.some(({ node }) => hasMenuScroll(node))) parts.push('*=menu+scroll')
+  if (rows.some(({ node }) => node.writableAttributes.length === 1 && node.writableAttributes[0] === 'AXFocused'))
+    parts.push('focus=writable AXFocused')
+  if (rows.some(({ node }) => node.selectedTextRange?.start === 0 && node.selectedTextRange.length === 0))
+    parts.push('@0=selectedTextRange(0,0)')
+  return parts.length ? parts.join(' ') + '. ' : ''
+}
+
 export function renderObservation(snapshotId: string, revision: number, nodes: ComputerNode[], previous?: ObservationBaseline, webRoot = false) {
   const rows = project(nodes, webRoot)
-  const header = `snapshotId=${snapshotId}; revision=${revision}; ref=<snapshotId>:e<index>; press=AXPress menu=AXShowMenu scroll=AXScrollToVisible ms=menu+scroll focus=writable AXFocused @0=selectedTextRange(0,0). `
+  const header = `snapshotId=${snapshotId}; revision=${revision}; ref=<snapshotId>:e<index>; `
   if (previous) {
-    const text = [header + `Diff: baseRevision=${previous.revision}. Use the new prefix for surviving indices.`, ...changes(rows, previous)].join('\n')
+    const { shown, lines } = changes(rows, previous)
+    const text = [header + legend(shown) + `Diff: baseRevision=${previous.revision}. Use the new prefix for surviving indices.`, ...lines].join('\n')
     if (text.length <= budget) return { text, truncated: false, mode: 'diff' as const, baseRevision: previous.revision }
   }
-  const title = header + 'Full AX tree.'
+  const fullTitle = (shown: Row[]) => header + legend(shown) + 'Full AX tree.'
+  const title = fullTitle(rows)
   const truncated = rows.reduce((sum, row) => sum + row.line.length + 1, title.length) > budget
-  const text = truncated ? limited(rows, title) : [title, ...rows.map(row => row.line)].join('\n')
+  const text = truncated ? limited(rows, fullTitle) : [title, ...rows.map(row => row.line)].join('\n')
   return { text, truncated, mode: 'full' as const, baseRevision: null }
 }

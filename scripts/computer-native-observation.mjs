@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { parseComputerDescription } from './computer-finder-name-wait.mjs'
 
 // Large escaped trees arrive as a JSON header followed by the AX lines.
 // Image captions, if present, are outside that line count.
@@ -35,8 +36,9 @@ function rows(observation) {
   const result = new Map()
   for (const line of observation.text.split('\n').slice(1)) {
     if (line === 'No AX tree changes.' || line.startsWith('- ')) continue
-    const row = line.match(/^([+~] )?(\t*)e(\d+)(?: \(from (s[a-f0-9-]{36}):e(\d+)\))? (AX.*)$/)
+    const row = line.match(/^([+~] )?(\t*)e(\d+)(?: \(from (s[a-f0-9-]{36}):e(\d+)\))? (.+)$/s)
     assert.ok(row, `Unrecognized native AX row: ${line}`)
+    assert.ok(parseComputerDescription(row[6]), 'Missing native AX role')
     assert.equal(Boolean(row[1]), observation.mode === 'diff')
     const index = Number(row[3])
     assert.equal(result.has(index), false, 'Duplicate native AX index')
@@ -86,7 +88,7 @@ export function assertRestoredDiff(before, diff, full) {
 
 export function refFromCompleteDiff(before, diff, label, role) {
   const matches = [...restoreCompleteDiff(before, diff)]
-    .filter(([, row]) => row.includes(label) && (!role || row.includes(role)))
+    .filter(([, row]) => row.includes(label) && (!role || parseComputerDescription(row.trimStart())?.role === role))
   assert.equal(matches.length, 1, `Expected one restored AX ref for ${label}`)
   return `${diff.snapshotId}:e${matches[0][0]}`
 }

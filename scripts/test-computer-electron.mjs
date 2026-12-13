@@ -58,13 +58,13 @@ app.whenReady().then(async () => {
     const appId = target.appId
     const full = () => run({ operation: 'get_state', appId, disableDiffing: true })
     let ready = target
-    if (!ready.text.includes('AXWebArea')) {
+    if (!computerRows(ready).some(row => row.role === 'AXWebArea')) {
       const waited = await run({ operation: 'wait_for', appId, waitMs: 5000,
         condition: { kind: 'element', state: 'present', role: 'AXWebArea' } })
       assert.equal(waited.wait.status, 'matched', 'Chromium AX tree must appear after the cold binding')
       ready = await full()
     }
-    assert.match(ready.text, /AXWebArea/)
+    assert.ok(computerRows(ready).some(row => row.role === 'AXWebArea'))
     assert.match(ready.text, /\[redacted\]/)
     assert.doesNotMatch(ready.text, /fixture-secret-value/)
     const ref = (state, label, role) => {
@@ -75,7 +75,8 @@ app.whenReady().then(async () => {
     await run({ operation: 'click', appId, ref: ref(ready, 'Fixture increment', 'AXButton') })
     const changed = await run({ operation: 'set_value', appId, ref: ref(await full(), 'Fixture title', 'AXTextField'), value: 'Hello 😀 fixture' })
     assert.equal(changed.mode, 'diff')
-    assert.match(changed.text, /^~ .*AXTextField.*Fixture title.*Hello 😀 fixture/m)
+    assert.ok(computerRows(changed).some(row => row.line.startsWith('~ ') && row.role === 'AXTextField'
+      && row.label.includes('Fixture title') && row.value === 'Hello 😀 fixture'))
     await run({ operation: 'select_text', appId, ref: ref(await full(), 'Fixture title', 'AXTextField'), selection: { text: '😀' } })
     const keyboard = await full()
     await assert.rejects(run({ operation: 'press_key', appId, snapshotId: keyboard.snapshotId,

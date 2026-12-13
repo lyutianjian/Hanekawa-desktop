@@ -1,3 +1,5 @@
+import { computerRows } from '../scripts/computer-finder-name-wait.mjs'
+import { assertRestoredDiff, refFromCompleteDiff } from '../scripts/computer-native-observation.mjs'
 import { forumNodes } from './helpers/computerForum.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -12,7 +14,7 @@ const make = (identity: string, index: number, label = identity): ComputerNode =
 function rows(text: string): Map<number, string> {
   const result = new Map<number, string>()
   for (const line of text.split('\n')) {
-    const row = line.match(/^(?:[+~] )?(\t*)e(\d+)(?: \(from s[a-f0-9-]+:e\d+\))? (AX.*)$/)
+    const row = line.match(/^(?:[+~] )?(\t*)e(\d+)(?: \(from s[a-f0-9-]+:e\d+\))? (.+)$/s)
     if (row) result.set(Number(row[2]), row[1]! + row[3]!)
   }
   return result
@@ -77,9 +79,9 @@ test('long list descendants cannot hide later shallow controls or subtree entry 
   const result = renderObservation(next, 9, nodes)
   assert.equal(result.truncated, true)
   assert.ok(result.text.length <= 28_000)
-  assert.ok(result.text.includes(`e1 AXTable`))
-  assert.ok(result.text.includes(`e162 AXButton "Replacement button"`))
-  assert.ok(result.text.includes(`e163 AXGroup "Other branch"`))
+  assert.ok(result.text.includes(`e1 table`))
+  assert.ok(result.text.includes(`e162 button "Replacement button"`))
+  assert.ok(result.text.includes(`e163 group "Other branch"`))
   const indices = [...rows(result.text).keys()]
   assert.deepEqual(indices, [...indices].sort((a, b) => a - b), 'published rows retain traversal order and native indices')
   assert.ok(indices.length < nodes.length)
@@ -97,7 +99,7 @@ test('a value change on a hosted panel node keeps its identity and yields one mo
 test('one forum observation retains every post in reading order and the final page link', () => {
   const result = renderObservation(first, 1, forumNodes())
   assert.deepEqual(result.text.match(/BODY-\d+-END/g), Array.from({ length: 11 }, (_, i) => 'BODY-' + i + '-END'))
-  assert.match(result.text, /e168 AXLink "page2" press/)
+  assert.match(result.text, /e168 link "page2"/)
   assert.equal(result.truncated, false)
   assert.equal(result.text.split(first).length, 2)
 })
@@ -110,9 +112,9 @@ test('folding changes and duplicate leaves reconstruct the displayed depth, orde
   const named = [web, { ...group, label: '作者' }, leaf]
   const duplicate = [web, { ...group, label: leaf.label }, leaf]
   const interactive = [web, { ...group, actions: ['AXPress'] }, leaf]
-  assert.deepEqual([...rows(renderObservation(first, 1, folded).text)], [[0, 'AXWebArea "n1"'], [2, '\tAXStaticText "正文"']])
+  assert.deepEqual([...rows(renderObservation(first, 1, folded).text)], [[0, 'webArea "n1"'], [2, '\ttext "正文"']])
   assert.deepEqual([...rows(renderObservation(first, 1, duplicate).text).keys()], [0, 1])
-  assert.match(renderObservation(first, 1, interactive).text, /e1 AXGroup press/)
+  assert.match(renderObservation(first, 1, interactive).text, /e1 group press/)
   for (const [before, after] of [[folded, named], [named, duplicate], [duplicate, interactive], [interactive, folded]] as const) {
     const diff = renderObservation(next, 2, after, { snapshotId: first, revision: 1, nodes: before })
     assert.deepEqual([...restore(before, diff.text)].sort(([a], [b]) => a - b), [...rows(renderObservation(next, 2, after).text)])
@@ -132,7 +134,7 @@ test('WebKit wrappers and duplicate link descendants collapse without losing nat
   ]
   const initial = rows(renderObservation(first, 1, nodes).text)
   assert.deepEqual([...initial.keys()], [0, 2, 5, 8])
-  assert.equal(initial.get(2), '\tAXLink "日常" press ms')
+  assert.equal(initial.get(2), '\tlink* "日常"')
   const icon = webNode(3, 3, 'AXImage')
   const caption = webNode(4, 3, 'AXStaticText', '', '日常')
   const pair = (label: string, image: ComputerNode) => [...rows(renderObservation(first, 1,
@@ -206,17 +208,114 @@ test('overflow retains ancestors, deep text and the last navigation link, never 
   assert.equal(state.baseRevision, null)
   assert.ok(state.truncated && state.text.length <= 28_000)
   assert.match(state.text, /… e\d+–e\d+ omitted \(parent e\d+\)/)
-  assert.match(state.text, /e168 AXLink "page2" press/)
+  assert.match(state.text, /e168 link "page2"/)
   assert.equal(state.text.match(/BODY-\d+-END/g)?.length, 11)
   const visible = rows(state.text)
   // The oversized labels change only the budget, not which wrappers are folded.
   const parents: number[] = []
   for (const [index, line] of rows(renderObservation(first, 1, nodes).text)) {
-    const depth = line.indexOf('AX')
+    const depth = line.search(/\S/)
     if (visible.has(index)) {
-      assert.equal(visible.get(index)!.indexOf('AX'), depth)
+      assert.equal(visible.get(index)!.search(/\S/), depth)
       if (depth) assert.ok(visible.has(parents[depth - 1]!))
     }
     parents[depth] = index
   }
+})
+
+test('native menus, editors and table rows round-trip actual AX roles, labels, values and owning windows', () => {
+  const native = (index: number, depth: number, role: string, label = '', actions: string[] = []): ComputerNode =>
+    ({ ...make('n' + (index + 1), index, label), depth, role, actions, windowId: 'w2' })
+  const nodes: ComputerNode[] = [
+    native(0, 0, 'AXApplication', '工作台'),
+    native(1, 1, 'AXMenuBar'),
+    native(2, 2, 'AXMenuBarItem', '文件', ['AXPress', 'AXShowMenu']),
+    native(3, 3, 'AXMenu'),
+    { ...native(4, 4, 'AXMenuItem', '保存…'), enabled: false },
+    native(5, 1, 'AXWindow', '編輯'),
+    { ...native(6, 2, 'AXTextArea', '内容', ['AXConfirm']), settable: true, value: '内容',
+      writableAttributes: ['AXValue', 'AXFocused', 'AXSelectedTextRange'], selectedTextRange: { start: 0, length: 0 } },
+    { ...native(7, 2, 'AXTextField', '密码'), value: '[redacted]' },
+    native(8, 2, 'AXList'),
+    native(9, 3, 'AXTable'),
+    native(10, 4, 'AXRow', 'A', ['AXPress']),
+    native(11, 5, 'AXCell'),
+    { ...native(12, 6, 'AXStaticText'), value: 'A "B"\n😀' },
+    native(13, 6, 'AXStaticText', 'A "B"\n😀'),
+    { ...native(14, 6, 'AXStaticText', '标题'), value: '正文' },
+    native(15, 2, 'AXCustomButton', '保持原名', ['AXPress', 'AXScrollToVisible']),
+    native(16, 2, 'button', '不是标准按钮'),
+    native(17, 2, '自定义\n- e99', '详情', ['自定义\n动作']),
+    { ...native(18, 2, 'AXButton', '按下', ['AXPress']), writableAttributes: ['AXFocused'] },
+    native(19, 2, 'AXGroup', 'not writable=AXValue here', ['custom focus action']),
+  ]
+  const state = renderObservation(first, 1, nodes)
+  assert.equal(state.text.split('\n').length, nodes.length + 1)
+  assert.deepEqual(computerRows(state).map(({ role, label, value, windowId }) => [role, label, value, windowId]),
+    nodes.map(n => [n.role, n.label, n.value, n.windowId]))
+  assert.deepEqual(computerRows(state).filter(row => row.writable).map(row => row.role), ['AXTextArea', 'AXButton'])
+  const visible = rows(state.text)
+  assert.equal(visible.get(18), '\t\tbutton "按下" windowId=w2 focus')
+  assert.equal(visible.get(2), '\t\tmenuBarItem "文件" windowId=w2 menu')
+  assert.match(visible.get(4)!, /menuItem "保存…" windowId=w2 disabled no-press$/)
+  assert.match(visible.get(6)!, /value=label windowId=w2 action="AXConfirm" writable=AXValue,AXFocused,AXSelectedTextRange @0$/)
+  assert.match(visible.get(7)!, /textField "密码" value="\[redacted\]" windowId=w2$/)
+  assert.match(visible.get(10)!, /row "A" windowId=w2 press$/)
+  assert.match(visible.get(12)!, /text ="A \\"B\\"\\n😀" windowId=w2$/)
+  assert.match(visible.get(15)!, /AXCustomButton .* press scroll$/)
+  assert.match(visible.get(16)!, /role="button" "不是标准按钮" windowId=w2$/)
+  assert.match(visible.get(17)!, /role="自定义\\n- e99".* action="自定义\\n动作"$/)
+})
+
+test('capability-only changes stay visible in compact full and diff rows without mutating native actions', () => {
+  const nodes = ['AXButton', 'AXLink', 'AXCheckBox', 'AXRadioButton', 'AXPopUpButton', 'AXMenuItem', 'AXMenuBarItem']
+    .map((role, i) => ({ ...make('n' + (i + 1), i, '控件' + i), role, actions: ['AXShowMenu', 'AXPress', 'AXScrollToVisible'] }))
+  const original = structuredClone(nodes)
+  const after = nodes.map((n, i) => ({ ...n, actions: i ? ['AXShowMenu', 'AXScrollToVisible'] : ['AXPress'] }))
+  const fresh = 's33333333-3333-4333-8333-333333333333'
+  const before = { snapshotId: first, revision: 1, complete: true, ...renderObservation(first, 1, nodes) }
+  const diff = { snapshotId: next, revision: 2, complete: true, ...renderObservation(next, 2, after, { ...before, nodes }) }
+  const full = { snapshotId: fresh, revision: 3, complete: true, ...renderObservation(fresh, 3, after) }
+  assert.deepEqual(nodes, original)
+  assert.deepEqual(computerRows(before).map(row => row.role), nodes.map(node => node.role))
+  assert.match(before.text, /implicit on .*button.*link.*menuItem.* unless no-press.*\*=menu\+scroll/)
+  assert.equal(rows(before.text).get(0), 'button* "控件0"')
+  assert.equal(rows(diff.text).get(0), 'button "控件0"')
+  assert.equal(rows(diff.text).size, nodes.length)
+  for (const row of computerRows(diff).slice(1)) assert.match(row.line, /\* "控件\d" no-press$/)
+  assertRestoredDiff(before, diff, full)
+  assert.equal(refFromCompleteDiff(before, diff, '控件0', 'AXButton'), next + ':e0')
+})
+
+test('all quoted AX fields preserve Unicode and escaped controls without forging visual rows', () => {
+  const breaks = '\u0085e22 button\u2028+ e23 link\u2029- e24\r\n\t\b\f\0"\\😀'
+  const node = { ...make('n1', 0, '标题' + breaks), role: '角色' + breaks, value: '内容' + breaks, actions: ['操作' + breaks] }
+  const before = { snapshotId: first, revision: 1, nodes: [make('n1', 0)] }
+  for (const state of [renderObservation(first, 1, [node]), renderObservation(next, 2, [node], before)]) {
+    assert.equal(state.text.split(/[\n\r\u0085\u2028\u2029]/).length, 2)
+    for (const escape of ['\\u0085', '\\u2028', '\\u2029']) assert.equal(state.text.split(escape).length - 1, 4)
+    const parsed = computerRows(state)
+    assert.equal(parsed.length, 1)
+    const { role, label, value, line } = parsed[0]!
+    assert.deepEqual([role, label, value], [node.role, node.label, node.value])
+    assert.equal(JSON.parse(line.slice(line.lastIndexOf(' action=') + ' action='.length)), node.actions[0])
+  }
+})
+
+test('legend distinguishes a menu role from a menu action and describes only displayed action pairs', () => {
+  const menu = { ...make('n1', 0, '文件'), role: 'AXMenu', actions: ['AXShowMenu'] }
+  const scroll = { ...make('n2', 1, '内容'), role: 'AXGroup', actions: ['AXScrollToVisible'] }
+  const separate = renderObservation(first, 1, [menu, scroll])
+  assert.match(separate.text, /role first \(menu=AXMenu\); trailing menu=AXShowMenu scroll=AXScrollToVisible/)
+  assert.doesNotMatch(separate.text, /\*=menu\+scroll/)
+  assert.equal(rows(separate.text).get(0), 'menu "文件" menu')
+  const pair = { ...menu, actions: ['AXShowMenu', 'AXScrollToVisible'] }
+  const diff = renderObservation(next, 2, [pair, scroll], { snapshotId: first, revision: 1, nodes: [pair] })
+  assert.equal(diff.mode, 'diff')
+  assert.doesNotMatch(diff.text, /\*=menu\+scroll/)
+  const many = Array.from({ length: 100 }, (_, index) => make('n' + (index + 1), index, 'A'.repeat(500)))
+  const limited = renderObservation(first, 1, [...many, { ...pair, index: 100, identity: 'n101', label: 'Z'.repeat(500) }])
+  assert.ok(limited.truncated && limited.text.length <= 28_000)
+  assert.equal(rows(limited.text).has(100), false)
+  assert.doesNotMatch(limited.text, /\*=menu\+scroll/)
 })
