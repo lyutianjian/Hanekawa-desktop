@@ -28,6 +28,7 @@ export function computerActionLabel({ operation, input }: ComputerStep, resolved
     case 'bind': return label('连接', app)
     case 'launch': return label('启动', app)
     case 'get_state': return label(input.includeScreenshot === true ? '查看并截取' : '查看', app)
+    case 'read_content': return label('阅读界面内容', app)
     case 'find': return label('查找界面元素', app)
     case 'read_page': return label('续读界面元素', app)
     case 'read_text': return label('续读文本', [app, ref].filter(Boolean).join(' · '))

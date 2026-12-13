@@ -409,3 +409,20 @@ test('read_page accepts only one exact cursor and snapshot, never native options
   ]) assert.equal((await tool.execute(invalid, context)).errorCode, 'invalid_input')
   assert.equal(calls.length, 1)
 })
+
+test('read_content is standalone readonly; no screenshots, query, window switch or mutation options', async () => {
+  const { tool, calls, context } = fixture()
+  const read = { operation: 'read_content', appId }
+  for (const input of [read, { ...read, scope: 'focused' }, { ...read, rootRef: ref }]) {
+    assert.equal(tool.validateInput?.(input).ok, true)
+    assert.equal(tool.isReadOnlyInput?.(input), true)
+    assert.equal(tool.getToolUseSummary?.(input), '阅读界面内容')
+    assert.equal((await tool.execute(input, context)).ok, true)
+    assert.deepEqual(calls.at(-1)?.input, input)
+  }
+  for (const input of [{ ...read, scope: 'all' }, { ...read, rootRef: 'e1' }, { ...read, windowId: 'w2' },
+    { ...read, includeScreenshot: true }, { ...read, query: 'text' }, { ...read, foreground: false }, { ...read, ref },
+    { ...read, snapshotId }, { operation: 'batch', appId, steps: [read] }])
+    assert.equal((await tool.execute(input, context)).errorCode, 'invalid_input')
+  assert.equal(calls.length, 3)
+})

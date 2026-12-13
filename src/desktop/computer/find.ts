@@ -1,19 +1,13 @@
-import { computerTextFields } from '../../runtime/protocol/computerHost.js'
 import type { ComputerNode, ComputerObservation } from './nativeSchema.js'
 import { busyNode } from './wait.js'
-import { displayRole, legend, project, quoted, type Row } from './observation.js'
+import { displayRole, legend, quoted, type Row } from './observation.js'
+import { hintFields, normalize, publicRows, splitLabel } from './publicRows.js'
 
 // Only public AX previews participate. No serialized rows, ids, URL hints,
 // action names, off-page text or joins across distinct fields.
 const maxHits = 12
 const budget = 14_000 // JSON-escaped match blocks, leaving room for the legend and receipt
 const graphemes = new Intl.Segmenter('und', { granularity: 'grapheme' })
-
-function normalize(text: string) {
-  // Fold common full-width input, but don't turn e.g. ² into 2 or strip accents.
-  return text.normalize('NFC').replace(/[Ａ-Ｚａ-ｚ０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-    .trim().replace(/\s+/g, ' ').toLowerCase()
-}
 
 function quality(text: string, term: string, clipped = false) {
   const field = normalize(text)
@@ -28,83 +22,21 @@ function quality(text: string, term: string, clipped = false) {
   return Infinity
 }
 
-function hintFields({ hints }: ComputerNode) {
-  return [hints?.help, hints?.placeholder, hints?.identifier, hints?.kind]
-}
-
 function rank(node: ComputerNode, term: string) {
   if (!term) return 0 // role-only lookup keeps AX order
   const { title, description, value } = node.clipped ?? {}
   let score = quality(node.value, term, !!value)
   // The native combined label may contain a gap between a clipped title
   // and a description. Never manufacture an exact match across that gap.
-  if (title || description) {
-    const split = title ? title.shown : node.label.length - description!.shown
-    score = Math.min(score, quality(node.label.slice(0, split), term, !!title),
-      quality(node.label.slice(split), term, !!description))
+  const split = splitLabel(node)
+  if (split) {
+    score = Math.min(score, quality(split[0], term, !!title), quality(split[1], term, !!description))
   } else score = Math.min(score, quality(node.label, term))
   for (const hint of hintFields(node))
     if (hint) score = Math.min(score, quality(hint, term) + 0.5)
   // Stable sort preserves AX order within each tier; never merge names.
   const interactive = node.actions.includes('AXPress') || node.writableAttributes.length > 0
   return score + (!node.enabled ? 0.2 : interactive ? 0 : 0.1)
-}
-
-// Native AXURL and long fields are already screened. Short, ordinary
-// titles/values (e.g. an address bar) can still echo credentials or paths.
-// Exclude the row from BOTH matching and context, not just final output.
-const privateText = /:\/\/|(?:^|[^\p{L}\p{N}_])(?:mailto|file|javascript|data|tel|blob):|\/(?:Users|private|Volumes|home|var|tmp|etc|opt|root|Library|System|Applications|usr)\/|~\/|[a-z]:\\|\\\\|[a-z0-9]\.[a-z]{2,63}(?::\d{1,5})?[/#?]\S|[?&#][^\s=]{1,96}=|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/iu
-
-// A field name and its value need not share an attribute, or even a
-// node. Block known credential owners before inspecting any descendants.
-// Match whole field names, not instructions like “Change password”.
-const credentialName = /^(?:(?:enter|your|current|old|new|confirm|repeat|retype) )*(?:pass(?:word|code|phrase)|pin(?: code)?|(?:api|private|secret)[ _-]?key|(?:client[ _-]?)?secret|(?:(?:access|api|auth|refresh|session|bearer)[ _-]?)?token|(?:登录|确认|当前|新|旧)?密码|口令|验证码|密钥|令牌)(?:[ _-]?(?:field|input))?\s*[:：*]?$/iu
-const credentialAssignment = /bearer\s+\S|(?:token|password|passcode|secret|api[_ -]?key|密码|密钥|令牌|验证码)["']?\s*[:=：]/iu
-
-// Width folding for screening includes punctuation (e.g. ｔｏｋｅｎ＝),
-// unlike literal query matching. Keep this separate from broad NFKC.
-function screen(text: string) {
-  return text.replace(/[！-～]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-}
-
-function credential(text: string) {
-  const screened = screen(text)
-  return credentialAssignment.test(screened) || credentialName.test(normalize(screened))
-}
-
-// Some providers put a standalone caption directly before an unnamed
-// editor. Never carry that association across owners, roots or other rows.
-function followsCredentialName(node: ComputerNode, previous?: ComputerNode) {
-  if (!previous || !node.depth || node.depth !== previous.depth || node.windowId !== previous.windowId ||
-      node.label.trim() || !['AXTextField', 'AXTextArea', 'AXComboBox', 'AXSearchField'].includes(node.role) ||
-      !['AXStaticText', 'AXLabel'].includes(previous.role)) return false
-  return [previous.label, previous.value].some(text => credentialName.test(normalize(screen(text))))
-}
-
-function protectedBranch(node: ComputerNode, previous?: ComputerNode) {
-  return node.secure || node.role === 'AXSecureTextField' || !!node.hostedBy ||
-    credential(node.label) || credential(node.value) || followsCredentialName(node, previous) ||
-    hintFields(node).some(text => text && (credential(text) || privateText.test(screen(text))))
-}
-
-// A rootRef starts a new preorder at depth zero. Keep a previously
-// observed protection boundary even through intermediate subtree reads.
-export function restrictedFindRoot(nodes: ComputerNode[], index: number) {
-  let depth = Infinity
-  for (let i = nodes.findIndex(n => n.index === index); i >= 0; i--) {
-    const node = nodes[i]!
-    if (node.depth >= depth) continue
-    if (protectedBranch(node, nodes[i - 1]) || busyNode(node)) return true
-    depth = node.depth
-    if (!depth) break
-  }
-  return false
-}
-
-function safePreview(node: ComputerNode) {
-  return !computerTextFields.some(field => node.clipped?.[field]?.readable === false)
-    && ![node.label, node.value, node.role, ...node.actions].some(text => privateText.test(screen(text)))
-    && ![node.role, ...node.actions].some(text => credentialAssignment.test(screen(text)))
 }
 
 function summary({ node }: Row) {
@@ -164,43 +96,20 @@ function context(hit: Row, children: Map<Row, Row[]>, safe: Set<Row>) {
 
 export function findElements(data: ComputerObservation, query?: string, role?: string, webRoot = false) {
   const loading = data.webShell || (data.nodes.length > 0 && data.nodes.every(node => node.depth > 0 || busyNode(node)))
-  const reasons: string[] = [...(data.nativeReasons ?? [])]
   const unavailable = data.scopeIssue ?? (data.selectedText ? 'text_selection'
     : loading ? 'pending' : !data.nodes.length ? 'empty_sample' : undefined)
   if (unavailable) {
     return { result: {
-      find: { status: 'unavailable', reason: unavailable }, complete: false, truncated: data.truncated, truncationReasons: reasons,
+      find: { status: 'unavailable', reason: unavailable }, complete: false, truncated: data.truncated, truncationReasons: [...(data.nativeReasons ?? [])],
       text: 'No stable AX elements to search. Do not infer absence.',
       nextRead: loading ? 'Wait for the expected control and refresh the same scope.' : 'Use get_state in the same scope to inspect current evidence.',
     } }
   }
-  const pending = data.nodes.some(busyNode)
-  const rows = project(data.nodes, webRoot, data.truncated || pending, data.scope === 'application')
-  const children = new Map<Row, Row[]>()
-  const blocked = new Set<Row>()
-  const busy = new Set<Row>()
-  const safe = new Set<Row>()
+  const { children, safe, pending, reasons } = publicRows(data, webRoot)
   const candidates: { row: Row; score: number }[] = []
   const term = query ? normalize(query) : ''
-  for (const row of rows) {
-    const { node, parent } = row
-    if (parent) {
-      if (!children.has(parent)) children.set(parent, [])
-      children.get(parent)!.push(row)
-    }
-    if (busyNode(node) || (parent && busy.has(parent))) {
-      busy.add(row)
-      continue
-    }
-    // The host validates native indices against preorder before search.
-    // Consult the original sibling, never an apparent sibling after folding.
-    if ((parent && blocked.has(parent)) || protectedBranch(node, data.nodes[node.index - 1]) ||
-        (data.windowId && node.windowId && data.windowId !== node.windowId)) {
-      blocked.add(row)
-      continue
-    }
-    if (!safePreview(node)) continue
-    safe.add(row)
+  for (const row of safe) {
+    const { node } = row
     if (role && node.role !== role) continue
     const score = rank(node, term)
     if (Number.isFinite(score)) candidates.push({ row, score })
@@ -218,8 +127,6 @@ export function findElements(data: ComputerObservation, query?: string, role?: s
     lines.push(line)
     shown.push(row)
   }
-  if (safe.size + busy.size !== rows.length && !reasons.includes('unsafe_read')) reasons.push('unsafe_read')
-  if (data.nodes.some(n => n.clipped)) reasons.push('text_limit')
   const omitted = shown.length < candidates.length
   if (omitted) reasons.push('output_budget')
   const complete = !pending && reasons.length === 0

@@ -40,6 +40,14 @@ export interface Row {
   line: string
 }
 
+// A masked path on a named same-host link adds no distinguishing
+// information. A rootRef without its web area still displays the host.
+export function destinationHint(node: ComputerNode, parent?: Row) {
+  const url = node.hints?.url
+  if (node.role === 'AXLink' && node.label && parent?.webDomain && url === parent.webDomain + '/…') return
+  return url
+}
+
 function describe(node: ComputerNode, web: boolean, parent?: Row, explicitWindow = false) {
   const role = displayRole(node.role)
   const implicitPress = pressRoles.includes(role)
@@ -63,10 +71,8 @@ function describe(node: ComputerNode, web: boolean, parent?: Row, explicitWindow
   if (node.hostedBy) parts.push('hostedBy=' + node.hostedBy)
   const hints = node.hints
   if (hints) {
-    // A masked path on a named same-host link adds no distinguishing
-    // information. A rootRef without its web area still displays the host.
-    if (hints.url && !(node.role === 'AXLink' && node.label && parent?.webDomain && hints.url === parent.webDomain + '/…'))
-      parts.push('url=' + quoted(hints.url))
+    const hint = destinationHint(node, parent)
+    if (hint) parts.push('url=' + quoted(hint))
     for (const key of ['kind', 'help', 'placeholder', 'identifier'] as const)
       if (hints[key]) parts.push(key + '=' + quoted(hints[key]))
     if (hints.selected) parts.push('selected')

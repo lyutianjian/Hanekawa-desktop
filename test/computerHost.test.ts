@@ -3651,3 +3651,161 @@ nativeTest('a secure descendant hidden in a later AX page invalidates the source
     assert.ok(!(await f.events()).some(e => e.method === 'verify_page'))
   }
 })
+
+nativeTest('ToolRunner read_content returns a single pinned web sample, no action or continuation grants, no diff base', async t => {
+  const f = await scopeFixture(t, `if(q.scope==='web') result.nodes=[
+    {...web,value:''}, {...item,role:'AXHeading',label:'Notes',value:''},
+    {...item,index:2,identity:'n3',role:'AXParagraph',label:'Reading only',value:''}
+  ];`)
+  const { appId } = await f.bind()
+  const records: ToolResultRecord[] = []
+  const run = computerRunner(f, async record => { records.push(record) })
+  const state = { operation: 'get_state', appId, scope: 'web' } as const
+  const old = data(await f.run(state))
+  const start = (await f.events()).length
+  const input = { operation: 'read_content', appId } as const
+  assert.equal((await run(input)).ok, true)
+  const { data: result, diagnostics } = JSON.parse(records[0]!.content)
+  assert.deepEqual([result.mode, result.scope, result.windowId, result.complete], ['content', 'web', 'w1', true])
+  assert.equal(result.text, '[Web] "Article"\n  # "Notes"\n  "Reading only"')
+  assert.equal(result.baseRevision, null)
+  assert.equal(result.revision, old.revision + 1)
+  assert.doesNotMatch(JSON.stringify(result), /window title|w2|snapshotId|nextCursor|coordinateSpace|:e\d|AXPress|bounds/)
+  assert.deepEqual([diagnostics.mode, diagnostics.observations, diagnostics.imageBytes], ['content', 1, 0])
+  assert.doesNotMatch(JSON.stringify(diagnostics), /Reading only|snapshotId/)
+  await assert.rejects(f.run(input), { code: 'STALE_SNAPSHOT' })
+  await assert.rejects(f.run({ operation: 'click', appId, ref: old.snapshotId + ':e1' }), { code: 'STALE_SNAPSHOT' })
+  await assert.rejects(f.run({ operation: 'press_key', appId, key: 'a', snapshotId: old.snapshotId }), { code: 'STALE_SNAPSHOT' })
+  assert.deepEqual((await f.events()).slice(start).map(e => [e.method, e.windowId]), [['observe', 'w1']])
+  assert.equal(data(await f.run(state)).mode, 'full')
+})
+
+nativeTest('read_content on a native editor never auto-pages, captures, wakes or grants its clipped text', async t => {
+  const f = await fixture(t, { hooks: textHooks([clippedEditor]) })
+  const state = await f.bind()
+  const { appId } = state
+  const before = (await f.events()).length
+  const output = data(await f.run({ operation: 'read_content', appId, scope: 'window' }))
+  assert.match(output.text, /文{480}"…$/)
+  assert.doesNotMatch(output.text, /结尾|writable|read_text/)
+  assert.deepEqual(output.truncationReasons, ['text_limit'])
+  assert.equal(output.complete, false)
+  assert.equal(output.snapshotId, undefined)
+  await assert.rejects(f.run(textInput(state)), { code: 'STALE_SNAPSHOT' })
+  const calls = (await f.events()).slice(before)
+  assert.deepEqual(calls.map(e => [e.method, e.windowId, e.resampleMs]), [['observe', 'w1', 1500]])
+})
+
+nativeTest('read_content respects published subtree ownership, selection and scope without fallback or batch input', async t => {
+  const f = await scopeFixture(t, "if(q.scope==='selection'){result.nodes=[];result.selectedText={text:'Private',start:1,length:7}}")
+  const { appId } = await f.bind()
+  const state = { operation: 'get_state', appId, scope: 'web', windowId: 'w2' } as const
+  const input = { operation: 'read_content', appId } as const
+  const source = data(await f.run(state))
+  const rootRef = source.snapshotId + ':e1'
+  const result = data(await f.run({ ...input, rootRef })) as ScopedReceipt & { subtree: boolean }
+  assert.deepEqual([result.windowId, result.scope, result.subtree], ['w2', 'web', true])
+  assert.doesNotMatch(result.text, /Article/)
+  const call = (await f.events()).at(-1)!
+  assert.deepEqual([call.method, call.windowId, call.revision, Reflect.get(call, 'rootIndex')], ['observe', 'w2', source.revision, 1])
+  const scalar = data(await f.run({ ...input, scope: 'selection' }))
+  assert.equal(scalar.complete, false)
+  assert.doesNotMatch(JSON.stringify(scalar), /Private|other window title/)
+  const next = data(await f.run(state))
+  const calls = await f.events()
+  await assert.rejects(f.run({ ...input, rootRef: next.snapshotId + ':e1', scope: 'application' }), { code: 'STALE_SNAPSHOT' })
+  await assert.rejects(f.run({ ...input, scope: 'window' }, 'another-chat'), { code: 'SESSION_CLOSED' })
+  for (const invalid of [{ ...input, windowId: 'w1' }, { ...input, includeScreenshot: true },
+    { ...input, scope: 'all' }, { ...input, query: 'read' }, { operation: 'batch', appId, steps: [input] }])
+    await assert.rejects(f.run(invalid as ComputerOperation), { code: 'INVALID_INPUT' })
+  assert.deepEqual(await f.events(), calls)
+})
+
+nativeTest('read_content refuses guessed or unrecorded refs and protected roots even through a get_state subtree', async t => {
+  const f = await scopeFixture(t, `if(q.rootIndex===undefined) result.nodes=[
+    web, {...item,role:'AXGroup',label:'API Key'}, {...item,index:2,identity:'n3',depth:2,label:'needle'}
+  ];else result.nodes=[{...row,label:'needle'}]`)
+  const { appId } = await f.bind()
+  const state = { operation: 'get_state', appId, scope: 'web' } as const
+  const input = { operation: 'read_content', appId } as const
+  const pending = data(await f.host.run({ sessionId: 'chat-1', timeoutMs: 5000, input: state, afterResultRecorded: () => {} }))
+  await assert.rejects(f.run({ ...input, rootRef: pending.snapshotId + ':e0' }), { code: 'STALE_SNAPSHOT' })
+  const match = data(await f.run({ operation: 'find', appId, query: 'Article', scope: 'web' }))
+  await assert.rejects(f.run({ ...input, rootRef: match.snapshotId + ':e2' }), { code: 'STALE_SNAPSHOT' })
+  const fresh = data(await f.run(state))
+  const detail = data(await f.run({ ...state, rootRef: fresh.snapshotId + ':e2' }))
+  const calls = await f.events()
+  await assert.rejects(f.run({ ...input, rootRef: detail.snapshotId + ':e0' }), { code: 'UNSUPPORTED' })
+  assert.deepEqual(await f.events(), calls)
+  const output = data(await f.run({ ...input, scope: 'web' }))
+  assert.doesNotMatch(JSON.stringify(output), /needle|API Key/)
+  assert.deepEqual(output.truncationReasons, ['unsafe_read'])
+})
+
+nativeTest('read_content rejects extra subtree roots, a switched owner and a changed process', async t => {
+  const f = await fixture(t, {
+    windows: [{ ...windows[0], current: true }, { ...windows[0], id: 'w2' }],
+    hooks: `if(q.method==='observe' && q.scope==='application'){
+      const item={...${JSON.stringify(node)},windowId:'w1'};
+      const nodes=q.rootIndex===undefined?[item]:revision===2?[item,{...item,index:1,identity:'n2'}]:[{...item,windowId:'w2'}];
+      send({revision:++revision,scope:q.scope,sampledAt:0,processId:revision>5?456:123,windows,nodes,truncated:false});return;
+    }`,
+  })
+  const { appId } = await f.bind()
+  const state = { operation: 'get_state', appId, scope: 'application' } as const
+  const input = { operation: 'read_content', appId, scope: 'application' } as const
+  for (let i = 0; i < 2; i++) {
+    const source = data(await f.run(state))
+    await assert.rejects(f.run({ ...input, rootRef: source.snapshotId + ':e0' }), { code: 'STALE_SNAPSHOT' })
+  }
+  await assert.rejects(f.run(input), { code: 'PROCESS_CHANGED' })
+  assert.equal(f.host.listActiveBindings().length, 0)
+})
+
+nativeTest('read_content and find reject wrapped, adjacent, key/value and clipped credential roots after re-rooting', async t => {
+  const f = await scopeFixture(t, `if(q.rootIndex===undefined){
+    const part='a'.repeat(240);
+    const group={...row,depth:1,actions:[],value:'',label:''};
+    result.nodes=[
+      web, {...group,role:'AXLabel',label:'API Key'}, {...group,role:'AXGroup'},
+      {...group,role:'AXTextArea',depth:2,value:'needle1'}, {...group,role:'AXStaticText',label:'Access token'},
+      {...group,role:'AXStaticText',value:'needle2'}, {...group,role:'AXRow'},
+      {...group,role:'AXCell',depth:2,label:'Password'}, {...group,role:'AXCell',depth:2,value:'needle3'},
+      {...group,role:'AXTextField',label:'API Key '+part,value:'needle4',clipped:{description:{shown:240,total:400,readable:true}}}
+    ].map((node,index)=>({...node,index,identity:'n'+(index+1)}));
+  }else result.nodes=[{...row,label:'needle'}];`)
+  const { appId } = await f.bind()
+  const state = { operation: 'get_state', scope: 'web', appId } as const
+  for (const index of [3, 5, 8, 9]) {
+    for (const op of [{ operation: 'read_content' }, { operation: 'find', query: 'needle' }] as const) {
+      const fresh = data(await f.run(state))
+      const detail = data(await f.run({ ...state, rootRef: fresh.snapshotId + ':e' + index }))
+      const before = await f.events()
+      await assert.rejects(f.run({ ...op, appId, rootRef: detail.snapshotId + ':e0' }), { code: 'UNSUPPORTED' })
+      assert.deepEqual(await f.events(), before)
+    }
+  }
+})
+
+nativeTest('read_content and find cannot re-root an aggregate credential caption or its raw value', async t => {
+  const f = await scopeFixture(t, `if(q.rootIndex===undefined){
+    const text={...row,role:'AXStaticText',depth:2,actions:[],value:'',label:''};
+    result.nodes=[web, {...text,role:'AXLink',depth:1,label:'API Key needle',actions:['AXPress']},
+      {...text,label:'API Key'}, {...text,value:'needle'}, {...text,role:'AXHeading',depth:1,label:'API Key settings'}
+    ].map((node,index)=>({...node,index,identity:'n'+(index+1)}));
+    result.truncated=true;
+    result.nativeReasons=['native_unknown'];
+  }else result.nodes=[{...row,role:'AXHeading',label:'API Key settings'}];`)
+  const { appId } = await f.bind()
+  const state = { operation: 'get_state', scope: 'web', appId } as const
+  for (const op of [{ operation: 'read_content' }, { operation: 'find', query: 'API Key' }] as const) {
+    for (const index of [1, 3]) {
+      const fresh = data(await f.run(state))
+      const before = await f.events()
+      await assert.rejects(f.run({ ...op, appId, rootRef: fresh.snapshotId + ':e' + index }), { code: 'UNSUPPORTED' })
+      assert.deepEqual(await f.events(), before)
+    }
+    const fresh = data(await f.run(state))
+    assert.match(data(await f.run({ ...op, appId, rootRef: fresh.snapshotId + ':e4' })).text, /API Key settings/)
+  }
+})

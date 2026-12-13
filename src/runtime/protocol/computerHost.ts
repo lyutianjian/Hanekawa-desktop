@@ -33,6 +33,7 @@ export type ComputerOperation =
   | { operation: 'bind'; app: string; windowId?: string; launchIfNeeded?: boolean }
   | { operation: 'launch'; app: string; windowId?: string; activate?: boolean; waitMs?: number; backgroundDrag?: boolean }
   | { operation: 'get_state'; appId: string; windowId?: string; disableDiffing?: boolean; rootRef?: string; scope?: ComputerObservationScope; includeScreenshot?: boolean }
+  | { operation: 'read_content'; appId: string; scope?: ComputerObservationScope; rootRef?: string }
   | { operation: 'find'; appId: string; query?: string; role?: string; scope?: ComputerObservationScope; rootRef?: string }
   | { operation: 'wait_for'; appId: string; windowId?: string; condition: ComputerWaitCondition; waitMs: number; scope?: ComputerObservationScope }
   | { operation: 'read_page'; appId: string; snapshotId: string; cursor: string }
@@ -53,7 +54,7 @@ export type ComputerOperation =
   | { operation: 'batch'; appId: string; windowId?: string; snapshotId?: string; steps: ComputerBatchStep[] }
   | { operation: 'release'; appId: string }
 
-export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'find' | 'read_page' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
+export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'read_content' | 'find' | 'read_page' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
 
 export type ComputerDelivery = 'ax_semantic' | 'bg_post_to_pid' | 'bg_synthetic_focus' | 'bg_chromium' | 'fg_physical'
 
@@ -108,7 +109,7 @@ export interface ComputerDiagnostics {
   requestId: string; sessionId: string; operation: string; appId?: string; snapshotId?: string
   queueMs: number; hostElapsedMs: number; nativeRequests: number; observations: number
   stages: Record<string, { count: number; elapsedMs: number }>
-  textChars?: number; imageBytes?: number; mode?: 'full' | 'diff' | 'find' | 'page'
+  textChars?: number; imageBytes?: number; mode?: 'full' | 'diff' | 'find' | 'page' | 'content'
   errorCode?: string; delivery?: ComputerDelivery; verified?: boolean
 }
 /** A capture's geometry belongs to that sample, not the last observation in

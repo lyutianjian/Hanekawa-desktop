@@ -39,6 +39,10 @@ const computerInputUnion = z.discriminatedUnion('operation', [
     backgroundDrag: z.boolean().optional().describe('Launch a closed Electron app with a private background drag connection. Requires app approval.'),
     waitMs: z.number().int().min(500).max(30000).optional(), windowId: windowId.optional(), timeoutMs }).strict(),
   z.object({ operation: z.literal('get_state'), ...common, windowId: windowId.optional(), disableDiffing: z.boolean().optional(), rootRef: ref.optional().describe('Read this subtree from the current AX scope; omit to return to its root.'), scope: scope.optional(), includeScreenshot: z.boolean().optional().describe('Attach a window screenshot together with AX state. Requires window scope, no rootRef, and an image-capable model; samples are not atomic.') }).strict(),
+  z.object({ operation: z.literal('read_content'), ...common,
+    scope: scope.optional().describe('Defaults to the last AX scope. Uses the pinned window; never switches windows.'),
+    rootRef: ref.optional().describe('Read only this published subtree as plain text; inherits its scope.'),
+  }).strict(),
   z.object({ operation: z.literal('find'), ...common,
     query: z.string().min(1).max(maxFindQuery).refine(validFindQuery, 'Use visible literal text.').optional().describe('Literal keyword in one public AX field; case-insensitive, not a regex. Supply query, role, or both.'),
     role: z.string().regex(findRolePattern).optional().describe('Exact AX role such as AXButton, not a display alias.'),
@@ -93,7 +97,7 @@ const singleInput = computerInputUnion.superRefine((input, ctx) => {
 })
 const batch = z.object({ operation: z.literal('batch'), ...common, windowId: windowId.optional(), snapshotId: snapshotId.optional(),
   steps: z.array(z.record(z.unknown())).min(1).max(BATCH_MAX_STEPS) }).strict()
-const reads = new Set(['status', 'list_apps', 'find', 'read_page', 'read_text', 'get_state', 'wait_for', 'screenshot', 'release'])
+const reads = new Set(['status', 'list_apps', 'find', 'read_content', 'read_page', 'read_text', 'get_state', 'wait_for', 'screenshot', 'release'])
 
 export const computerInputSchema = z.discriminatedUnion('operation', [...computerInputUnion.options, batch]).transform((input, ctx) => {
   if (input.operation !== 'batch') {
@@ -120,7 +124,7 @@ export const computerInputSchema = z.discriminatedUnion('operation', [...compute
     }
     const { timeoutMs: _, ...step } = result.data
     switch (step.operation) {
-      case 'find': case 'read_page': case 'read_text':
+      case 'find': case 'read_content': case 'read_page': case 'read_text':
         ctx.addIssue({ code: 'custom', path: [...path, 'operation'], message: 'Use ' + step.operation + ' in a separate call.' }); break
       case 'list_apps': case 'status': case 'bind': case 'launch': case 'release':
         ctx.addIssue({ code: 'custom', path: [...path, 'operation'], message: 'A batch accepts observations and actions on one binding.' }); break

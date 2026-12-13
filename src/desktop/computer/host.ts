@@ -10,18 +10,20 @@ import { ComputerOwnership } from './ownership.js'
 import { ComputerError, type Delivery } from './errors.js'
 import { ElectronDrag, electronDragViewportSchema } from './electronDrag.js'
 import { pageLeaseSchema, textPageSchema, acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
-import { findElements, restrictedFindRoot } from './find.js'
+import { findElements } from './find.js'
+import { restrictedProjectionRoot } from './publicRows.js'
+import { readContent } from './reading.js'
 import { isWebSubtree, renderObservation, renderPage, truncationDetails, type Row, type ObservationBaseline } from './observation.js'
 import { checkCondition, pollObservation, stableObservation, webState, sampleWebReadiness, type WebReadiness, type ObservationSample } from './wait.js'
 
-type ScopedObservation = ComputerObservation & { webRoot?: boolean; restrictedFind?: boolean }
+type ScopedObservation = ComputerObservation & { webRoot?: boolean; restrictedProjection?: boolean }
 interface ObservationInput {
   windowId?: string
   scope?: ComputerObservationScope
   disableDiffing?: boolean
   rootRef?: string
   onBind?: { reopenIfEmpty: boolean }
-  operation?: 'get_state' | 'find'
+  operation?: 'get_state' | 'find' | 'read_content'
 }
 
 interface PageState {
@@ -44,7 +46,7 @@ interface Binding {
   snapshot?: {
     id: string; revision: number; nodes: ComputerNode[]; scope: ComputerObservationScope; webRoot?: boolean
     canSeedDiff?: boolean; textIndices?: Set<number>; published?: boolean
-    find?: true; subtree?: boolean; restrictedFind?: boolean; page?: PageState
+    find?: true; subtree?: boolean; restrictedProjection?: boolean; page?: PageState
     rows?: { visible: ReadonlySet<number>; omittedRoots?: ReadonlySet<number> }
   }
   approved?: boolean
@@ -742,7 +744,8 @@ export class DesktopComputerHost implements ComputerHost {
         await this.drop(binding)
         return ok({ appId: binding.id, app: binding.app?.name, released: true })
       }
-      if (input.operation === 'find') return await this.find(binding, input, controls)
+      if (input.operation === 'find' || input.operation === 'read_content')
+        return await this.projectObservation(binding, input, controls)
       if (input.operation === 'read_page') return await this.readPage(binding, input, controls)
       if (input.operation === 'read_text') return await this.readText(binding, input, controls)
       if (input.operation === 'get_state' || input.operation === 'wait_for') {
@@ -871,7 +874,7 @@ export class DesktopComputerHost implements ComputerHost {
     controls: ExecutionControls): Promise<ComputerResponse> {
     const { signal } = controls
     if (!input.steps.length || input.steps.length > 8 || input.steps.some(s => s.appId !== binding.id ||
-      ['status', 'list_apps', 'bind', 'release', 'launch', 'batch', 'read_page', 'read_text', 'find'].includes(s.operation))) throw new ComputerError('INVALID_INPUT', 'Expected 1–8 steps on the selected binding.')
+      ['status', 'list_apps', 'bind', 'release', 'launch', 'batch', 'read_page', 'read_text', 'find', 'read_content'].includes(s.operation))) throw new ComputerError('INVALID_INPUT', 'Expected 1–8 steps on the selected binding.')
     if ((input.windowId && !computerObservationOperations.has(input.steps[0]!.operation) && input.windowId !== binding.windowId) || (input.snapshotId && input.snapshotId !== binding.snapshot?.id))
       throw new ComputerError('STALE_SNAPSHOT', 'Batch window or snapshot expired.')
     const issue = computerBatchSnapshotIssue(input.steps, binding.snapshot?.id)
@@ -1242,32 +1245,45 @@ export class DesktopComputerHost implements ComputerHost {
   }
   // A fresh, single-scope sample. Never submit the query to the helper,
   // select a different window, wake an app, or turn excerpts into a diff base.
-  private async find(binding: Binding, input: Extract<ComputerOperation, { operation: 'find' }>, controls: ExecutionControls) {
-    const { query, role, rootRef } = input
-    if (Object.keys(input).some(key => !['operation', 'appId', 'scope', 'rootRef', 'query', 'role'].includes(key)) ||
-        (query === undefined && role === undefined) ||
-        (query !== undefined && (typeof query !== 'string' || !validFindQuery(query))) ||
-        (role !== undefined && (typeof role !== 'string' || !findRolePattern.test(role))) ||
+  private async projectObservation(binding: Binding, input: Extract<ComputerOperation, { operation: 'find' | 'read_content' }>, controls: ExecutionControls) {
+    const { operation, rootRef } = input
+    const keys = ['operation', 'appId', 'scope', 'rootRef']
+    if (operation === 'find') {
+      const { query, role } = input
+      if ((query === undefined && role === undefined) ||
+          (query !== undefined && (typeof query !== 'string' || !validFindQuery(query))) ||
+          (role !== undefined && (typeof role !== 'string' || !findRolePattern.test(role))))
+        throw new ComputerError('INVALID_INPUT', 'Supply a visible keyword or exact AX role.')
+      keys.push('query', 'role')
+    }
+    if (Object.keys(input).some(key => !keys.includes(key)) ||
         (input.scope !== undefined && !computerObservationScopes.includes(input.scope)))
-      throw new ComputerError('INVALID_INPUT', 'Supply a visible keyword or exact AX role and a valid scope.')
+      throw new ComputerError('INVALID_INPUT', 'Invalid observation option or AX scope.')
     const old = binding.snapshot
-    if (!input.scope && (!old?.rows || (old.subtree && rootRef === undefined)))
-      throw new ComputerError('STALE_SNAPSHOT', 'Specify a scope or a current subtree rootRef for find.')
+    if (!input.scope && (!old?.rows || (operation === 'read_content' && !old.published) || (old.subtree && rootRef === undefined)))
+      throw new ComputerError('STALE_SNAPSHOT', 'Specify a scope or a current subtree rootRef for ' + operation + '.')
     const scope = input.scope ?? old!.scope
     if (scope !== 'application' && !binding.windowId)
-      throw new ComputerError('WINDOW_CHANGED', 'Select a live window with get_state before find.')
+      throw new ComputerError('WINDOW_CHANGED', 'Select a live window with get_state before ' + operation + '.')
     binding.previous = undefined
-    const data = await this.readObservation(binding, { operation: 'find', scope, rootRef }, controls)
-    if (!data) throw new ComputerError('WINDOW_CHANGED', 'No pinned window to search.')
+    const data = await this.readObservation(binding, { operation, scope, rootRef }, controls)
+    if (!data) throw new ComputerError('WINDOW_CHANGED', 'No pinned window to observe.')
+    controls.assertCurrent()
+    this.assertObservationOwner(binding, binding.client)
     if (data.nodes.some((node, index) => node.index !== index))
-      throw new ComputerError('DRIVER_LOST', 'Invalid AX addresses in find sample. Bind again.')
-    const { result, visible, textIndices } = findElements(data, query, role, data.webRoot)
+      throw new ComputerError('DRIVER_LOST', 'Invalid AX addresses in observation. Bind again.')
     binding.previousScope = scope
+    const header = { appId: binding.id, app: binding.app?.name, scope, windowId: data.windowId,
+      sampledAt: data.sampledAt, revision: data.revision, baseRevision: null }
+    // Unlike find, reading consumes the previous lease without issuing
+    // a new one, even for a complete sample. No refs, cursor or diff base.
+    if (operation === 'read_content') return ok({ ...header, mode: 'content',
+      ...(rootRef === undefined ? {} : { subtree: true }), ...readContent(data, data.webRoot) })
+    const { result, visible, textIndices } = findElements(data, input.query, input.role, data.webRoot)
     const id = `s${randomUUID()}`
     if (visible) binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope, webRoot: data.webRoot,
       find: true, subtree: rootRef !== undefined, rows: { visible }, textIndices }
-    return ok({ appId: binding.id, app: binding.app?.name, scope, windowId: data.windowId,
-      sampledAt: data.sampledAt, revision: data.revision, mode: 'find', baseRevision: null,
+    return ok({ ...header, mode: 'find',
       ...(visible?.size ? { snapshotId: id } : {}), ...result })
   }
   // A cursor selects only the next undisplayed rows of one projection.
@@ -1405,13 +1421,14 @@ export class DesktopComputerHost implements ComputerHost {
     const old = binding.snapshot
     binding.snapshot = undefined
     let rootIndex: number | undefined
-    let restrictedFind = false
+    const projection = input.operation === 'find' || input.operation === 'read_content'
+    let restrictedProjection = false
     if (input.rootRef !== undefined) {
       if (!old) throw new ComputerError('STALE_SNAPSHOT', 'rootRef requires a current AX snapshot.')
-      rootIndex = this.index(old, input.rootRef, true, input.operation === 'find')
-      restrictedFind = !!old.restrictedFind || restrictedFindRoot(old.nodes, rootIndex)
-      if (restrictedFind && input.operation === 'find')
-        throw new ComputerError('UNSUPPORTED', 'Cannot search this protected or busy subtree.')
+      rootIndex = this.index(old, input.rootRef, true, projection)
+      restrictedProjection = !!old.restrictedProjection || restrictedProjectionRoot(old.nodes, rootIndex)
+      if (restrictedProjection && projection)
+        throw new ComputerError('UNSUPPORTED', 'Cannot read this protected or busy subtree.')
     }
     const scope = input.scope ?? (input.rootRef ? old?.scope : undefined) ?? 'window'
     if (scope === 'application' && input.windowId !== undefined) throw new ComputerError('INVALID_INPUT', 'Application scope does not select a window.')
@@ -1424,7 +1441,7 @@ export class DesktopComputerHost implements ComputerHost {
       throw new ComputerError('WINDOW_CHANGED', 'Choose a live windowId for this AX scope.')
     if (windowScoped && rootIndex !== undefined && input.windowId !== undefined && input.windowId !== previousWindow)
       throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different window.')
-    const selected = !windowScoped ? undefined : input.operation === 'find' ? previousWindow
+    const selected = !windowScoped ? undefined : projection ? previousWindow
       : await this.selectWindow(binding, input.windowId, controls, input.onBind)
     if ((windowScoped && previousWindow !== selected) || binding.previousScope !== scope) binding.previous = undefined
     if (windowScoped && !selected) {
@@ -1434,7 +1451,7 @@ export class DesktopComputerHost implements ComputerHost {
     if (windowScoped && rootIndex !== undefined && selected !== previousWindow) throw new ComputerError('STALE_SNAPSHOT', 'Cannot use rootRef with a different window.')
     // The bounded window sample never requests AXManualAccessibility.
     // Subtrees and other scopes already skip that optional Chromium wake.
-    const sample = input.operation === 'find' && scope === 'window' ? { resampleMs: 1500 } : {}
+    const sample = projection && scope === 'window' ? { resampleMs: 1500 } : {}
     const data = await this.nativeObservation(binding, scope, selected,
       rootIndex === undefined ? sample : { rootIndex, revision: old!.revision }, controls)
     // Application AX also returns a live window list. Retire the selection
@@ -1443,7 +1460,15 @@ export class DesktopComputerHost implements ComputerHost {
     if (scope === 'application' && binding.windowId && !data.windows.some(window => window.id === binding.windowId)) {
       await this.setTargetWindow(binding, undefined, controls)
     }
-    if (rootIndex !== undefined) return { ...data, restrictedFind, webRoot: old!.webRoot || isWebSubtree(old!.nodes, rootIndex) }
+    if (input.operation === 'read_content' && rootIndex !== undefined && data.nodes.length) {
+      const target = old!.nodes.find(n => n.index === rootIndex)!
+      // Native re-rooting reassigns identities. Never accept extra roots,
+      // changed window ownership or a different kind of element instead.
+      if (data.nodes.some((node, i) => i && !node.depth) || data.nodes[0]!.role !== target.role ||
+          data.nodes[0]!.windowId !== target.windowId || (target.windowId && data.nodes.some(n => n.windowId && n.windowId !== target.windowId)))
+        throw new ComputerError('STALE_SNAPSHOT', 'Subtree or owner changed during reading.')
+    }
+    if (rootIndex !== undefined) return { ...data, restrictedProjection, webRoot: old!.webRoot || isWebSubtree(old!.nodes, rootIndex) }
     return data
   }
   private assertObservationOwner(binding: Binding, client: ComputerClient): void {
@@ -1517,7 +1542,7 @@ export class DesktopComputerHost implements ComputerHost {
     }
     binding.snapshot = { id, revision: data.revision, nodes: data.nodes, scope: data.scope, webRoot: data.webRoot, page,
       canSeedDiff: complete && !subtree, textIndices: rendered.textIndices,
-      subtree, restrictedFind: data.restrictedFind, rows: { visible: rendered.visibleIndices, omittedRoots: rendered.omittedRoots } }
+      subtree, restrictedProjection: data.restrictedProjection, rows: { visible: rendered.visibleIndices, omittedRoots: rendered.omittedRoots } }
     binding.previousScope = data.scope
     // Rendering is not delivery. Only the final accepted result can commit.
     binding.previous = undefined
