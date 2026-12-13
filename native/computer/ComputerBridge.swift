@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/17"
+let protocolVersion = "hanekawa-computer/18"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -1050,6 +1050,7 @@ struct Main {
         let observationSamples = testObservationSemantics()
         testElementIdentities()
         testWebAccessibility()
+        testObservationLimits()
         AppResolver.selfTest()
         testProcessIdentity()
         testApplicationBinding()

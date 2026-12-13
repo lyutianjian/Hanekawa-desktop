@@ -4,7 +4,7 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/17', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/18', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
@@ -102,8 +102,11 @@ export const nodeSchema = z.object({
   selectedTextRange: z.object({ start: z.number().int().nonnegative(), length: z.number().int().nonnegative() }).strict().optional(),
   windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), enabled: z.boolean(), bounds: boundsSchema.optional(),
   clipped: clippedSchema.optional(), rowCount: z.number().int().min(81).safe().optional(),
+  virtualRows: z.object({ exposed: z.number().int().min(1).max(80), total: z.number().int().positive().safe() }).strict().optional(),
   secure: z.literal(true).optional(), preserve: z.literal(true).optional(), hints: hintsSchema.optional(),
 }).strict().refine(node => {
+  if (node.virtualRows && (node.rowCount || node.secure || node.hostedBy || node.hints?.busy ||
+      !['AXTable', 'AXList', 'AXGrid'].includes(node.role) || node.virtualRows.exposed >= node.virtualRows.total)) return false
   if (node.role === 'AXSecureTextField' || node.secure)
     return node.label === '[secure field]' && node.value === '[redacted]' && !node.actions.length &&
       !node.settable && !node.writableAttributes.length && !node.selectedTextRange && !node.preserve && !node.hints && !node.clipped && !node.rowCount
@@ -112,19 +115,41 @@ export const nodeSchema = z.object({
   return !node.hints?.url || ['AXLink', 'AXWebArea', 'AXDocument'].includes(node.role)
 }, 'Invalid secure AX field, clipped text or destination hint')
 export type ComputerNode = z.infer<typeof nodeSchema>
+const nativeReason = z.enum(['node_limit', 'depth_limit', 'time_limit', 'native_unknown', 'unsafe_read', 'row_limit', 'virtualized'])
 export const observationSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), scope: z.enum(['window', 'application']), sampledAt: z.number().finite().nonnegative(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), windows: z.array(windowSchema).max(100), bounds: boundsSchema.optional(), nodes: z.array(nodeSchema).max(1500), truncated: z.boolean(),
+  nativeReasons: nativeReason.array().min(1).max(nativeReason.options.length).optional(),
   webShell: z.enum(['ax_wake', 'web_shell']).optional(),
 }).strict().superRefine((o, ctx) => {
   if (o.webShell && (o.scope !== 'window' || o.truncated || o.nodes[0]?.role !== 'AXWindow' || o.nodes[0]?.secure ||
       o.nodes.some(n => n.role === 'AXWebArea' && !n.secure && !n.hostedBy)))
     ctx.addIssue({ code: 'custom', message: 'Invalid web shell evidence' })
-  // rowCount is emitted only when the native walk samples a subset.
-  if (!o.truncated && o.nodes.some(n => n.rowCount !== undefined))
-    ctx.addIssue({ code: 'custom', message: 'A virtual row subset cannot be a complete observation' })
-  // All reads (including a rootRef) start at depth zero. Siblings and
-  // arbitrary ascents are valid; a descent cannot skip a parent.
-  if (o.nodes.some((node, i) => node.depth > (i ? o.nodes[i - 1]!.depth + 1 : 0)))
-    ctx.addIssue({ code: 'custom', message: 'Invalid AX preorder depth' })
+  const reasons = new Set(o.nativeReasons)
+  if ((!o.truncated && !o.nodes.length) || o.truncated !== (reasons.size > 0) || reasons.size !== (o.nativeReasons?.length ?? 0) ||
+      (reasons.has('node_limit') && o.nodes.length !== 1500) ||
+      (reasons.has('depth_limit') && !o.nodes.some(n => n.depth === 36)) ||
+      reasons.has('row_limit') !== o.nodes.some(n => n.rowCount !== undefined) ||
+      reasons.has('virtualized') !== o.nodes.some(n => n.virtualRows !== undefined))
+    ctx.addIssue({ code: 'custom', message: 'Inconsistent native truncation evidence' })
+  // Check preorder and corroborate the provider's nonempty subset in
+  // one pass. An omitted, empty or collapsed branch is not evidence.
+  const parents: ComputerNode[] = []
+  const exposed = new Map<ComputerNode, number>()
+  for (const node of o.nodes) {
+    if (!Number.isInteger(node.depth) || node.depth < 0 || node.depth > parents.length) {
+      ctx.addIssue({ code: 'custom', message: 'Invalid AX preorder depth' })
+      break
+    }
+    parents.length = node.depth
+    const parent = parents.at(-1)
+    if (parent?.virtualRows) {
+      if (node.secure || node.hostedBy || (node.role !== 'AXRow' && node.role !== 'AXListItem'))
+        ctx.addIssue({ code: 'custom', message: 'Invalid exposed AX row' })
+      exposed.set(parent, (exposed.get(parent) ?? 0) + 1)
+    }
+    parents.push(node)
+  }
+  if (o.nodes.some(node => node.virtualRows && node.virtualRows.exposed !== exposed.get(node)))
+    ctx.addIssue({ code: 'custom', message: 'Unverified virtual row count' })
   if (new Set(o.nodes.map(n => n.index)).size !== o.nodes.length) ctx.addIssue({ code: 'custom', message: 'Duplicate AX index' })
   if (new Set(o.nodes.map(n => n.identity)).size !== o.nodes.length) ctx.addIssue({ code: 'custom', message: 'Duplicate AX identity' })
   if (o.scope === 'window' && (!o.bounds || !o.windowId || !o.windows.some(w => w.id === o.windowId))) ctx.addIssue({ code: 'custom', message: 'Missing selected window' })

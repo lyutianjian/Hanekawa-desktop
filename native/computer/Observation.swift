@@ -30,6 +30,26 @@ func absentAXAttribute(_ value: CFTypeRef) -> Bool {
     return error == .attributeUnsupported || error == .noValue
 }
 
+// Swift's NSArray -> [AXUIElement] bridge does not check the CF type
+// of each object. Never pass an unchecked entry to AX, including row
+// geometry probes. Keep validation bounded even for enormous providers.
+private func observationElements(_ raw: CFTypeRef?, incomplete: inout Bool) -> [AXUIElement]? {
+    guard let raw, !absentAXAttribute(raw) else { return nil }
+    guard let array = raw as? NSArray else { incomplete = true; return nil }
+    // Allow large lists to retain header, visible and trailing rows for
+    // sampling. Beyond this bound preserve a traversal-sized prefix only.
+    let count = array.count > 16_384 ? 1500 : array.count
+    if count < array.count { incomplete = true }
+    var elements: [AXUIElement] = []
+    elements.reserveCapacity(count)
+    for i in 0..<count {
+        let object = array[i] as AnyObject
+        guard CFGetTypeID(object) == AXUIElementGetTypeID() else { incomplete = true; return nil }
+        elements.append(unsafeBitCast(object, to: AXUIElement.self))
+    }
+    return elements
+}
+
 private func readAttributes(_ element: AXUIElement, _ names: CFArray) throws -> [CFTypeRef] {
     var result: CFArray?
     guard AXUIElementCopyMultipleAttributeValues(element, names, [], &result) == .success,
@@ -64,33 +84,48 @@ private let coreNames = roleNames + [kAXIdentifierAttribute, "AXDOMIdentifier",
 private let attributeIndex = Dictionary(uniqueKeysWithValues: coreNames.enumerated().map { ($1, $0) })
 private let coreAttributes = coreNames as CFArray
 private let webAttributes = (coreNames + ["AXLoaded"]) as CFArray
+// A collapsed outline and a multi-column browser need not expose every
+// row as a direct child. Never infer virtualization from those layouts.
+private let flatLists: Set<String> = ["AXTable", "AXGrid", "AXList"]
+private let listAttributes = (coreNames + [kAXRowCountAttribute, "AXARIARowCount", kAXRowsAttribute, kAXVisibleRowsAttribute]) as CFArray
 
 struct NodeAttributes {
     private let values: [CFTypeRef]
     init(_ element: AXUIElement, deadline: TimeInterval? = nil) throws {
-        try self.init(read: { names in
+        try self.init(inspectRows: deadline != nil, read: { names in
             if let deadline, ProcessInfo.processInfo.systemUptime >= deadline {
                 throw failure("WINDOW_CHANGED", "AX observation budget exhausted.")
             }
             return try readAttributes(element, names)
         })
     }
-    init(read: (CFArray) throws -> [CFTypeRef]) rethrows {
+    init(inspectRows: Bool = false, read: (CFArray) throws -> [CFTypeRef]) rethrows {
         let pair = try read(roleAttributes)
         if rolePrivacy(pair) != .ordinary {
             values = pair + Array(repeating: NSNull(), count: coreNames.count - pair.count)
         } else {
             // Recheck role/subrole in the same sample as the content in case
             // the provider replaced this element during the preflight.
-            let sample = try read((pair[0] as? String) == "AXWebArea" ? webAttributes : coreAttributes)
+            let role = pair[0] as? String ?? ""
+            let names = inspectRows && flatLists.contains(role) ? listAttributes : coreAttributes
+            let sample = try read(role == "AXWebArea" ? webAttributes : names)
             values = rolePrivacy(sample) != .ordinary ? Array(sample.prefix(2)) + Array(repeating: NSNull(), count: coreNames.count - 2) : sample
         }
     }
     // Only WebAreas request this attribute. Unknown/unsupported is NOT false.
     var webLoading: Bool {
-        guard !secure, values.count > coreNames.count, text(kAXRoleAttribute) == "AXWebArea",
+        guard !secure, values.count == coreNames.count + 1, text(kAXRoleAttribute) == "AXWebArea",
               let loaded = values.last as? NSNumber else { return false }
         return loaded.doubleValue == 0
+    }
+    // Use the same sample as AXChildren, before any of our own pruning.
+    // No extra provider round trips on the hot path or during polling.
+    fileprivate func listSample(incomplete: inout Bool) -> ListSample<AXUIElement>? {
+        guard !secure, values.count == CFArrayGetCount(listAttributes), flatLists.contains(text(kAXRoleAttribute)) else { return nil }
+        let i = coreNames.count
+        return ListSample(count: integer(values[i]), ariaCount: integer(values[i + 1]),
+                          rows: observationElements(values[i + 2], incomplete: &incomplete),
+                          visible: observationElements(values[i + 3], incomplete: &incomplete))
     }
     // Ancestry checks need privacy metadata, never ancestor values,
     // titles or children. Check roles first, then again in the same sample.
@@ -115,6 +150,15 @@ struct NodeAttributes {
     var textReadEnabled: Bool {
         let enabled = self[kAXEnabledAttribute]
         return absentAXAttribute(enabled) || (enabled as? Bool) == true
+    }
+    // A transient AX error on a field used by element matching must not
+    // turn an unknown value into proof that the requested text is absent.
+    var failedTextRead: Bool {
+        [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].contains { name in
+            let raw = self[name]
+            return CFGetTypeID(raw) == AXValueGetTypeID()
+                && AXValueGetType(unsafeBitCast(raw, to: AXValue.self)) == .axError && !absentAXAttribute(raw)
+        }
     }
     var privacyUnknown: Bool { rolePrivacy(values) == .unknown }
     var secure: Bool { rolePrivacy(values) != .ordinary }
@@ -303,6 +347,120 @@ func testWebAccessibility() {
     }
 }
 
+private enum ObservationLimit: String, CaseIterable {
+    case node = "node_limit", depth = "depth_limit", time = "time_limit"
+    case unknown = "native_unknown", unsafeRead = "unsafe_read"
+    case rows = "row_limit", virtualized
+
+    // Test only when about to visit another node. Hitting the exact
+    // boundary on the final leaf is not evidence that anything is missing.
+    static func stop(depth: Int, count: Int, expired: Bool) -> Self? {
+        if count >= 1500 { return .node }
+        if expired { return .time }
+        if depth > 36 { return .depth }
+        return nil
+    }
+}
+
+private enum ListCoverage: Equatable { case complete, unknown, virtualized(Int) }
+
+private struct ListSample<T: Hashable> {
+    let count: Int?
+    let ariaCount: Int?
+    let rows: [T]?
+    let visible: [T]?
+
+    // Compare identities against the emitted descendants, not the number of
+    // children: headers can mask a missing row and groups can wrap real rows.
+    // Never iterate more provider rows than the bounded AX traversal saw.
+    func coverage(children: [T], observed: ArraySlice<T>, directRows: Int, busy: Bool) -> ListCoverage {
+        if rows != nil || visible != nil {
+            let seen = Set(observed)
+            for supplied in [rows, visible].compactMap({ $0 }) {
+                guard supplied.count <= seen.count, supplied.allSatisfy(seen.contains),
+                      Set(supplied).count == supplied.count else { return .unknown }
+            }
+        }
+        // Without AXRows, only identifiable row children can corroborate
+        // a declared total. An ambiguous nested layout stays partial.
+        let exposed = rows?.count ?? directRows
+        guard let total = [count, ariaCount].compactMap({ $0 }).max(), total > exposed else { return .complete }
+        // Some web providers report materialized AXRowCount and a larger
+        // logical ARIA total. Require a nonempty, flat, all-visible subset.
+        guard !busy, !children.isEmpty, children.count <= 80, directRows == children.count,
+              total <= 9_007_199_254_740_991, ariaCount == nil || ariaCount == total,
+              count == nil || count == children.count || count == total,
+              let rows, let visible, children == rows, rows == visible else { return .unknown }
+        return .virtualized(total)
+    }
+}
+
+func testObservationLimits() {
+    precondition(ObservationLimit.stop(depth: 36, count: 1499, expired: false) == nil)
+    precondition(ObservationLimit.stop(depth: 37, count: 42, expired: false) == .depth)
+    precondition(ObservationLimit.stop(depth: 1, count: 1500, expired: false) == .node)
+    precondition(ObservationLimit.stop(depth: 0, count: 0, expired: true) == .time)
+    func sample(_ count: Int?, aria: Int? = nil, children: [Int] = [1, 2], rows: [Int]? = [1, 2],
+                visible: [Int]? = [1, 2], observed: [Int]? = nil, directRows: Int = 2, busy: Bool = false) -> ListCoverage {
+        ListSample(count: count, ariaCount: aria, rows: rows, visible: visible)
+            .coverage(children: children, observed: (observed ?? children)[...], directRows: directRows, busy: busy)
+    }
+    precondition(sample(200) == .virtualized(200) && sample(2, aria: 200) == .virtualized(200))
+    precondition(sample(nil) == .complete && sample(2, visible: [1]) == .complete)
+    precondition(sample(200, children: [], rows: [], visible: []) == .unknown)
+    precondition(sample(200, rows: nil) == .unknown && sample(200, visible: [1]) == .unknown)
+    precondition(sample(200, aria: 300) == .unknown && sample(200, busy: true) == .unknown)
+    precondition(sample(200, aria: 1) == .unknown && sample(3, children: [1, 2, 3]) == .unknown)
+    precondition(sample(200, children: [1, 1], rows: [1, 1], visible: [1, 1]) == .unknown)
+    // Header 9 does not stand in for row 3. Missing totals are not proof
+    // of completeness; actual nested rows, on the other hand, count.
+    precondition(sample(3, children: [1, 2, 9], rows: [1, 2, 3]) == .unknown)
+    precondition(sample(nil, children: [1, 2, 9], rows: [1, 2, 3]) == .unknown)
+    precondition(sample(3, children: [1, 2, 9], rows: nil) == .unknown)
+    precondition(sample(nil, children: [], visible: nil, directRows: 0) == .unknown)
+    precondition(sample(nil, rows: nil, visible: [3]) == .unknown)
+    precondition(sample(2, children: [1, 2, 9]) == .complete)
+    precondition(sample(2, children: [9], observed: [9, 1, 2], directRows: 0) == .complete)
+    precondition(sample(2, children: [9], observed: [9, 1], directRows: 0) == .unknown)
+    precondition(sample(5, children: [9], observed: [9, 1, 2], directRows: 0) == .unknown)
+    precondition(sample(2, observed: [1], directRows: 1) == .unknown)
+    for role in ["AXTable", "AXGrid", "AXList", "AXOutline", "AXTextArea", "AXWebArea"] {
+        let attrs = NodeAttributes(inspectRows: true, read: { names in
+            (names as! [String]).map { name -> CFTypeRef in
+                if name == kAXRoleAttribute { return role as CFString }
+                if name == kAXRowCountAttribute { return NSNumber(value: 2) }
+                if name == "AXARIARowCount" { return NSNumber(value: 100) }
+                return NSNull()
+            }
+        })
+        var incomplete = false
+        let list = attrs.listSample(incomplete: &incomplete)
+        if flatLists.contains(role) { precondition(list?.count == 2 && list?.ariaCount == 100) }
+        else { precondition(list == nil) }
+        precondition(!incomplete && !attrs.webLoading)
+    }
+    // Create an inert handle for this helper; never query it or the GUI.
+    let handle = AXUIElementCreateApplication(getpid())
+    var incomplete = false
+    precondition(observationElements([handle] as NSArray, incomplete: &incomplete) == [handle] && !incomplete)
+    for invalid: AnyObject in [NSNull(), NSNumber(value: 1)] {
+        incomplete = false
+        let mixed = NSArray(objects: handle, invalid)
+        precondition(observationElements(mixed, incomplete: &incomplete) == nil && incomplete)
+    }
+    incomplete = false
+    let oversized = Array(repeating: handle, count: 16_385) as NSArray
+    precondition(observationElements(oversized, incomplete: &incomplete)?.count == 1500 && incomplete)
+    for status in [AXError.attributeUnsupported, .noValue, .cannotComplete] {
+        var error = status
+        let sentinel = AXValueCreate(.axError, &error)!
+        for name in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+            let attrs = NodeAttributes(fixture: [kAXRoleAttribute: "AXTextArea" as CFString, name: sentinel])
+            precondition(attrs.failedTextRead == (status == .cannotComplete))
+        }
+    }
+}
+
 @MainActor extension AppSession {
     func observe(_ input: [String: Any]) async throws -> [String: Any] {
         let resample = integer(input["resampleMs"])
@@ -350,22 +508,22 @@ func testWebAccessibility() {
         revision += 1
         observedScope = scope; observedWindow = selected; observedBounds = bounds; observedWindowID = id; observedCGWindowID = nil
         var nodes: [[String: Any]] = []
-        var truncated = false
+        var limits = Set<ObservationLimit>()
         var succeeded = false
         identities.begin(window: selected ?? appRoot, subtree: rootIndex != nil)
-        defer { identities.finish(complete: succeeded && !truncated && rootIndex == nil) }
+        defer { identities.finish(complete: succeeded && limits.isEmpty && rootIndex == nil) }
         let deadline = resampleDeadline ?? (ProcessInfo.processInfo.systemUptime + 3)
         var seen: [CFHashCode: [AXUIElement]] = [:]
         var foreignOwners: [pid_t: Bool] = [:]
         var web = WebEvidence()
         var textParents: [AXUIElement: TextAncestors] = [:]
+        var expired: Bool { ProcessInfo.processInfo.systemUptime >= deadline }
         func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, sheet: AXUIElement?) {
-            guard depth <= 36, elements.count < 1500, ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; return }
             let hash = CFHash(element)
             guard !(seen[hash] ?? []).contains(where: { CFEqual($0, element) }) else { return }
             seen[hash, default: []].append(element)
             var ownerPID: pid_t = 0
-            guard AXUIElementGetPid(element, &ownerPID) == .success else { truncated = true; return }
+            guard AXUIElementGetPid(element, &ownerPID) == .success else { limits.insert(.unknown); return }
             let hosted = ownerPID != pid
             if hosted {
                 guard selected != nil, sheet != nil else { return }
@@ -375,8 +533,12 @@ func testWebAccessibility() {
             AXUIElementSetMessagingTimeout(element, 0.25)
             // Unknown privacy suppresses the entire branch, not just a
             // field. A partial sample must never establish absence.
-            guard let attrs = try? NodeAttributes(element, deadline: deadline), !attrs.privacyUnknown,
-                  ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; return }
+            guard let attrs = try? NodeAttributes(element, deadline: deadline) else {
+                limits.insert(expired ? .time : .unknown)
+                return
+            }
+            guard !attrs.privacyUnknown else { limits.insert(.unsafeRead); return }
+            guard !expired else { limits.insert(.time); return }
             let rawOwner = attrs[kAXWindowAttribute]
             let owner = CFGetTypeID(rawOwner) == AXUIElementGetTypeID() ? unsafeBitCast(rawOwner, to: AXUIElement.self) : nil
             let role = boundedText(attrs.text(kAXRoleAttribute), limit: 50)
@@ -396,12 +558,12 @@ func testWebAccessibility() {
             var writable: [String] = []
             if !password && !["AXStaticText", "AXGroup"].contains(role) {
                 for name in [kAXValueAttribute, kAXFocusedAttribute, kAXSelectedTextRangeAttribute] {
-                    guard ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; return }
+                    guard !expired else { limits.insert(.time); return }
                     var settable: DarwinBoolean = false
                     if AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success, settable.boolValue { writable.append(name) }
                 }
             }
-            guard ProcessInfo.processInfo.systemUptime < deadline else { truncated = true; return }
+            guard !expired else { limits.insert(.time); return }
             let actions = password ? [] : actionNames(element)
             let index = elements.count
             elements.append(element)
@@ -440,10 +602,14 @@ func testWebAccessibility() {
             nodes.append(node)
             // Secure descendants stay opaque, including within hosted sheets.
             guard !password else { return }
-            var children = attrs[kAXChildrenAttribute] as? [AXUIElement] ?? []
+            var incomplete = false
+            var children = observationElements(attrs[kAXChildrenAttribute], incomplete: &incomplete) ?? []
+            let list = attrs.listSample(incomplete: &incomplete)
+            if attrs.failedTextRead || incomplete { limits.insert(.unknown) }
             if CFEqual(element, appRoot) {
                 var extras: [AXUIElement] = []
                 for name in [kAXFocusedUIElementAttribute, kAXFocusedWindowAttribute, "AXExtrasMenuBar", kAXMenuBarAttribute] {
+                    guard !expired else { limits.insert(.time); return }
                     if let extra = attribute(element, name), CFGetTypeID(extra) == AXUIElementGetTypeID() {
                         let child = unsafeBitCast(extra, to: AXUIElement.self)
                         if !hasSecureAncestor(child) { extras.append(child) }
@@ -451,13 +617,21 @@ func testWebAccessibility() {
                 }
                 children = extras + windows.map { $0.1 } + children
             }
-            if rootIndex == nil, children.count > 80, ["AXTable", "AXOutline", "AXList", "AXGrid", "AXBrowser"].contains(role) {
+            if !incomplete, rootIndex == nil, children.count > 80, ["AXTable", "AXOutline", "AXList", "AXGrid", "AXBrowser"].contains(role) {
                 // AXTable also exposes columns/header controls. Limit actual
                 // rows and preserve those siblings in the original AX order.
-                let rows = (attribute(element, kAXRowsAttribute) as? [AXUIElement]) ?? children
-                if rows.count > 80 {
-                    let selectedRows = (attribute(element, "AXSelectedRows") as? [AXUIElement]) ?? []
-                    var visible = (attribute(element, "AXVisibleRows") as? [AXUIElement]) ?? []
+                guard !expired else { limits.insert(.time); return }
+                func readRows(_ name: String) -> [AXUIElement]? {
+                    observationElements(attribute(element, name), incomplete: &incomplete)
+                }
+                let rows = (list == nil ? readRows(kAXRowsAttribute) : list?.rows) ?? children
+                if incomplete { limits.insert(.unknown) }
+                if !incomplete, rows.count > 80 {
+                    guard !expired else { limits.insert(.time); return }
+                    let selectedRows = readRows(kAXSelectedRowsAttribute) ?? []
+                    guard !expired else { limits.insert(.time); return }
+                    var visible = (list == nil ? readRows(kAXVisibleRowsAttribute) : list?.visible) ?? []
+                    if incomplete { limits.insert(.unknown) }
                     if visible.isEmpty, let viewport = attrs.bounds {
                         for row in rows {
                             if visible.count == 60 || ProcessInfo.processInfo.systemUptime >= deadline { break }
@@ -466,17 +640,43 @@ func testWebAccessibility() {
                     }
                     let subset = Set(rows.prefix(5) + (selectedRows + visible).prefix(60) + rows.suffix(5))
                     let allRows = Set(rows)
-                    children = children.filter { !allRows.contains($0) || subset.contains($0) }
-                    nodes[index]["rowCount"] = rows.count
-                    truncated = true
+                    let kept = children.filter { !allRows.contains($0) || subset.contains($0) }
+                    if kept.count < children.count {
+                        children = kept
+                        nodes[index]["rowCount"] = rows.count
+                        limits.insert(.rows)
+                    } else { limits.insert(.unknown) }
                 }
             }
+            var directRows = 0
             for child in children {
-                if elements.count >= 1500 || ProcessInfo.processInfo.systemUptime >= deadline { truncated = true; break }
+                if let reason = ObservationLimit.stop(depth: depth + 1, count: elements.count, expired: expired) {
+                    limits.insert(reason)
+                    break
+                }
+                let start = nodes.count
                 walk(child, depth + 1, identity, sheet: attachedSheet)
+                if list != nil, start < nodes.count, nodes[start]["secure"] == nil, nodes[start]["hostedBy"] == nil,
+                   let role = nodes[start]["role"] as? String, role == "AXRow" || role == "AXListItem" { directRows += 1 }
+            }
+            // Deliberate sampling already has a precise reason; it cannot
+            // supply evidence about what the provider itself omitted.
+            if !incomplete, let list, nodes[index]["rowCount"] == nil {
+                switch list.coverage(children: children, observed: elements[(index + 1)...], directRows: directRows,
+                                     busy: hosted || content.hints["busy"] as? Bool == true) {
+                case .complete: break
+                case .unknown: limits.insert(.unknown)
+                case .virtualized(let total):
+                    nodes[index]["virtualRows"] = ["exposed": directRows, "total": total]
+                    limits.insert(.virtualized)
+                }
             }
         }
-        walk(root, 0, nil, sheet: rootIndex.flatMap { priorSheets[$0] })
+        if expired { limits.insert(.time) }
+        else { walk(root, 0, nil, sheet: rootIndex.flatMap { priorSheets[$0] }) }
+        // A root skipped after an owner change is not an empty AX tree.
+        if nodes.isEmpty && limits.isEmpty { limits.insert(.unknown) }
+        let truncated = !limits.isEmpty
         var webShell: String?
         if web.hasWebArea { webWake.markWarm() }
         if let selected, let id, rootIndex == nil, !truncated, nodes.first?["role"] as? String == "AXWindow",
@@ -508,6 +708,7 @@ func testWebAccessibility() {
         succeeded = true
         var result: [String: Any] = ["revision": revision, "processId": pid, "scope": scope,
             "sampledAt": Date().timeIntervalSince1970 * 1000, "windows": liveWindows, "nodes": nodes, "truncated": truncated]
+        if truncated { result["nativeReasons"] = ObservationLimit.allCases.filter(limits.contains).map(\.rawValue) }
         if let webShell { result["webShell"] = webShell }
         if let id, let bounds { result["windowId"] = id; result["bounds"] = jsonRect(bounds) }
         return result

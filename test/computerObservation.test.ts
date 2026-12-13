@@ -503,7 +503,7 @@ test('the wire accepts subtree roots, siblings and ascents but rejects orphan no
     nodes: depths.map((depth, i) => ({ ...make('n' + (i + 1), i), depth })),
   })
   for (const valid of [[0], [0, 1, 1, 2, 3, 1, 0], [0, 0, 0]]) assert.equal(parse(...valid).success, true)
-  for (const invalid of [[1], [0, 2], [0, 1, 1, 3], [0, 1, 2, 0, 2]]) assert.equal(parse(...invalid).success, false)
+  for (const invalid of [[], [1], [0, 2], [0, 1, 1, 3], [0, 1, 2, 0, 2]]) assert.equal(parse(...invalid).success, false)
   for (const preserve of [false, 1, 'private']) assert.equal(nodeSchema.safeParse({ ...make('n1', 0), preserve }).success, false)
 })
 
@@ -566,6 +566,27 @@ test('wire rejects impossible field spans, concatenated prefixes, oversized cont
   ]) assert.equal(nodeSchema.safeParse({ ...base, ...fields }).success, false, JSON.stringify(fields))
   const subset = { revision: 1, processId: 1, sampledAt: 1, scope: 'application', windows: [],
     nodes: [{ ...base, role: 'AXList', rowCount: 200 }] }
-  assert.ok(observationSchema.safeParse({ ...subset, truncated: true }).success)
+  assert.ok(observationSchema.safeParse({ ...subset, truncated: true, nativeReasons: ['row_limit'] }).success)
   assert.equal(observationSchema.safeParse({ ...subset, truncated: false }).success, false)
+})
+
+test('truncation wire requires distinct native causes and positive row and traversal evidence', () => {
+  const row = { ...make('n2', 1), role: 'AXRow', depth: 1 }
+  const table = { ...make('n1', 0), role: 'AXTable', virtualRows: { exposed: 1, total: 50 } }
+  const result = { revision: 1, processId: 1, sampledAt: 1, scope: 'application', windows: [], truncated: true,
+    nodes: [table, row], nativeReasons: ['virtualized'] }
+  assert.ok(observationSchema.safeParse(result).success)
+  for (const patch of [
+    { truncated: false }, { nativeReasons: undefined }, { nativeReasons: [] }, { nativeReasons: ['virtualized', 'virtualized'] },
+    { nativeReasons: ['native_unknown'] }, { nodes: [table] }, { nodes: [table, { ...row, depth: 0 }] },
+    { nodes: [table, { ...row, depth: -1 }] }, { nodes: [table, { ...row, depth: 0.5 }] },
+    { nodes: [table, { ...row, role: 'AXColumn' }] }, { nodes: [{ ...table, role: 'AXOutline' }, row] },
+    { nodes: [{ ...table, hints: { busy: true } }, row] }, { nodes: [{ ...table, virtualRows: { exposed: 1, total: 1 } }, row] },
+    { nodes: [{ ...table, rowCount: 120 }, row], nativeReasons: ['row_limit', 'virtualized'] },
+    { nodes: [{ ...table, virtualRows: undefined, rowCount: 120 }, row] },
+  ]) assert.equal(observationSchema.safeParse({ ...result, ...patch }).success, false, JSON.stringify(patch))
+  for (const reason of ['output_budget', 'text_limit', 'field_text', 'native', 'node_limit', 'depth_limit', 'row_limit', 'virtualized'])
+    assert.equal(observationSchema.safeParse({ ...result, nodes: [], nativeReasons: [reason] }).success, false, reason)
+  for (const reason of ['native_unknown', 'unsafe_read', 'time_limit'])
+    assert.ok(observationSchema.safeParse({ ...result, nodes: [], nativeReasons: [reason] }).success, reason)
 })

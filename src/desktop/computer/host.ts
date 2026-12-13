@@ -10,7 +10,7 @@ import { ComputerOwnership } from './ownership.js'
 import { ComputerError, type Delivery } from './errors.js'
 import { ElectronDrag, electronDragViewportSchema } from './electronDrag.js'
 import { textPageSchema, acknowledgementSchema, actionSchema, bindTargetSchema, listedAppSchema, launchTargetSchema, helloSchema, observationSchema, previewSchema, reopenWindowsSchema, resumeBindingSchema, screenshotSchema, targetWindowSchema, statusSchema, windowSchema, type ComputerNativeEvent, type ComputerNode, type ComputerObservation, type ComputerWindow } from './nativeSchema.js'
-import { isWebSubtree, renderObservation, type ObservationBaseline } from './observation.js'
+import { isWebSubtree, renderObservation, truncationDetails, type ObservationBaseline } from './observation.js'
 import { checkCondition, pollObservation, stableObservation, webState, sampleWebReadiness, type WebReadiness, type ObservationSample } from './wait.js'
 
 type ScopedObservation = ComputerObservation & { webRoot?: boolean }
@@ -1334,7 +1334,7 @@ export class DesktopComputerHost implements ComputerHost {
     binding.previous = undefined
     return { ...this.describe(binding), snapshotId: id, scope: data.scope, sampledAt: data.sampledAt, windowId: data.windowId, revision: data.revision, baseRevision: rendered.baseRevision, mode: rendered.mode, ...(data.scope === 'window' ? { boundsInPoints: data.bounds, coordinateSpace: 'window-local-points' } : {}),
       complete, truncated, ...(readiness ? { readiness } : {}),
-      truncationReasons: [...(data.truncated ? ['native'] : []), ...(rendered.truncated ? ['output_budget'] : []), ...(rendered.fieldTruncated ? ['field_text'] : [])],
+      ...truncationDetails(data, rendered, pending),
       text: rendered.text }
   }
 }

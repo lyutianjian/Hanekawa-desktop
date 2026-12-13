@@ -1,5 +1,5 @@
 import { computerTextFields } from '../../runtime/protocol/computerHost.js'
-import type { ComputerNode } from './nativeSchema.js'
+import type { ComputerNode, ComputerObservation } from './nativeSchema.js'
 
 export interface ObservationBaseline { snapshotId: string; revision: number; nodes: ComputerNode[] }
 
@@ -57,7 +57,8 @@ function describe(node: ComputerNode, web: boolean, parent?: Row) {
       parts.push('[' + field + ' ' + clip.shown + '/' + clip.total + (blocked ? ' unavailable]' : ']'))
     }
   }
-  if (node.rowCount) parts.push('[rows: ' + node.rowCount + ', subset shown; pass rootRef to inspect more]')
+  if (node.rowCount) parts.push('[rows: ' + node.rowCount + ', sampled; pass rootRef to inspect more]')
+  if (node.virtualRows) parts.push('[virtualized: AX exposes ' + node.virtualRows.exposed + '/' + node.virtualRows.total + ' rows]')
   if (node.windowId && (!web || node.windowId !== parent?.node.windowId)) parts.push('windowId=' + node.windowId)
   if (node.hostedBy) parts.push('hostedBy=' + node.hostedBy)
   const hints = node.hints
@@ -316,10 +317,33 @@ export function renderObservation(snapshotId: string, revision: number, nodes: C
     const text = [header + legend(shown) + `Diff: baseRevision=${previous.revision}. Use the new prefix for surviving indices.`, ...lines].join('\n')
     if (text.length <= budget) return { text, truncated: false, fieldTruncated, mode: 'diff' as const, baseRevision: previous.revision }
   }
-  const fullTitle = (shown: Row[]) => header + legend(shown) + (webPending ? 'Partial AX tree.' : fieldTruncated ? 'AX tree with clipped text.' : 'Full AX tree.')
+  const fullTitle = (shown: Row[], omitted = false) => header + legend(shown) + (webPending || nativeTruncated || omitted ? 'Partial AX tree.' : fieldTruncated ? 'AX tree with clipped text.' : 'Full AX tree.')
   const title = fullTitle(rows)
   const truncated = rows.reduce((sum, row) => sum + row.line.length + 1, title.length) > budget
-  const { text, shown } = truncated ? limited(rows, fullTitle) : { text: [title, ...rows.map(row => row.line)].join('\n'), shown: rows }
+  const { text, shown } = truncated ? limited(rows, shown => fullTitle(shown, true)) : { text: [title, ...rows.map(row => row.line)].join('\n'), shown: rows }
   const textIndices = fieldTruncated ? new Set(shown.filter(row => row.node.clipped).map(row => row.node.index)) : undefined
   return { text, truncated, fieldTruncated, textIndices, mode: 'full' as const, baseRevision: null }
+}
+
+// Keep recovery separate from untrusted row text and from readiness.
+// A reason from the host never turns into native evidence for wait_for.
+export function truncationDetails(data: ComputerObservation, rendered: ReturnType<typeof renderObservation>, pending: boolean) {
+  const raw = data.nativeReasons ?? []
+  const truncationReasons = [...raw, ...(rendered.truncated ? ['output_budget'] : []), ...(rendered.fieldTruncated ? ['text_limit'] : [])]
+  if (!truncationReasons.length) return { truncationReasons }
+  const hints: string[] = []
+  if (pending) hints.push('Wait for the expected control before drawing conclusions.')
+  if (raw.includes('unsafe_read')) hints.push('Leave privacy-unverified branches unread.')
+  if (raw.includes('native_unknown')) hints.push('AX evidence is incomplete; do not infer absence.')
+  if (data.nodes.length === 0) hints.push('Refresh get_state for the target window.')
+  else if (rendered.truncated) hints.push('Use get_state with rootRef for an omitted element or parent, not scrolling.')
+  else if (raw.includes('depth_limit')) hints.push('Continue get_state from a deep parent with rootRef.')
+  else if (raw.some(r => r === 'time_limit' || r === 'node_limit' || r === 'row_limit'))
+    hints.push('Narrow get_state with rootRef on the relevant branch or sampled list.')
+  if (rendered.fieldTruncated && data.nodes.some(node => rendered.textIndices?.has(node.index) && node.enabled &&
+      !node.hostedBy && computerTextFields.some(field => node.clipped?.[field]?.readable)))
+    hints.push('Use read_text on a marked available field.')
+  if (raw.includes('virtualized') && !pending && !rendered.truncated && data.scope === 'window')
+    hints.push('Only scroll the marked list if a needed row is not exposed; recheck state.')
+  return { truncationReasons, ...(hints.length ? { nextRead: hints.join(' ') } : {}) }
 }
