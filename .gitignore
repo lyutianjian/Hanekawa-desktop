@@ -40,5 +40,6 @@ archive/
 todo.md
 prototype/
 
-# Share the Computer Use plan with its versioned reference materials.
-!/computer-use-reference/**/*_PLAN.md
+# Local reference materials and standalone demos.
+/computer-use-reference/
+/pelican-bike.html
