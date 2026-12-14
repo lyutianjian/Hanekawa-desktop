@@ -519,7 +519,6 @@ test('the palette is the one that was agreed, value for value', () => {
       '--font-serif':
         '"Source Serif 4 Variable", Georgia, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", serif',
       '--type-display': '28px',
-      '--type-article': '22px',
       '--type-title': '20px',
       '--type-section': '19px',
       '--type-subheading': '18px',
@@ -536,7 +535,6 @@ test('the palette is the one that was agreed, value for value', () => {
       '--leading-ui': '1.5',
       '--leading-dense': '1.6',
       '--leading-prose': '1.7',
-      '--leading-reading': '1.75',
       '--leading-section': '1.45',
     },
   )
@@ -709,7 +707,6 @@ test('the palette is the one that was agreed, value for value', () => {
       '--font-serif':
         '"Source Serif 4 Variable", Georgia, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", serif',
       '--type-display': '28px',
-      '--type-article': '22px',
       '--type-title': '20px',
       '--type-section': '19px',
       '--type-subheading': '18px',
@@ -726,7 +723,6 @@ test('the palette is the one that was agreed, value for value', () => {
       '--leading-ui': '1.5',
       '--leading-dense': '1.6',
       '--leading-prose': '1.7',
-      '--leading-reading': '1.75',
       '--leading-section': '1.45',
     },
   )
@@ -794,7 +790,6 @@ test('the light block overrides only colours, and adds no token the dark palette
     '--font-mono',
     '--font-serif',
     '--type-display',
-    '--type-article',
     '--type-title',
     '--type-section',
     '--type-subheading',
@@ -811,7 +806,6 @@ test('the light block overrides only colours, and adds no token the dark palette
     '--leading-ui',
     '--leading-dense',
     '--leading-prose',
-    '--leading-reading',
     '--leading-section',
   ]
   for (const name of THEME_INDEPENDENT) {
@@ -1271,7 +1265,7 @@ test('sizes come from the ladder, and the 11px rung carries no Chinese', () => {
   // Whole pixels only: at 100% scaling Windows hints YaHei to the pixel grid,
   // and the old 12.5px rung had no grid to snap to.
   const LADDER = [...tokens].filter(([name]) => name.startsWith('--type-'))
-  assert.equal(LADDER.length, 13)
+  assert.equal(LADDER.length, 12)
   for (const [name, value] of LADDER) assert.match(value, /^\d+px$/, `${name} is not a whole pixel`)
 
   // Every size names a rung. `inherit` lets a button take its row's size;
@@ -1306,19 +1300,19 @@ test('sizes come from the ladder, and the 11px rung carries no Chinese', () => {
   assert.ok(declares(blockFor('.md h4, .md h5, .md h6'), 'font-size', 'inherit'))
 })
 
-test('the reading scale responds to the available column without shrinking tools', () => {
+test('narrow columns adjust headings while keeping reply text at the UI size', () => {
+  const replySizes = declarations.filter((d) => d.selector === '.transcript .item.assistant' && d.prop === 'font-size')
+  assert.deepEqual(replySizes.map((d) => d.value), ['var(--type-ui)'])
   for (const [selector, normal, narrow] of [
-    ['.transcript .item.assistant', 'reading', 'body'],
-    ['.assistant.md h1', 'article', 'title'],
-    ['.assistant.md h2', 'section', 'subheading'],
-    ['.assistant.md h3', 'heading', 'reading'],
-    ['.assistant.md :is(.md-code, .md-inline-code, .md-table)', 'ui', 'dense'],
+    ['.assistant.md h1', 'title', 'section'],
+    ['.assistant.md h2', 'subheading', 'heading'],
+    ['.assistant.md h3', 'reading', 'body'],
   ] as const) {
     assert.ok(declares(blockFor(selector), 'font-size', `var(--type-${normal})`))
     const compact = blocks.find((b) => b.at === '@container (max-width: 600px) {' && b.selector === selector)
     assert.ok(compact && declares(compact, 'font-size', `var(--type-${narrow})`), selector)
   }
-  for (const selector of ['.run-line', '.step-head', '.session-open']) {
+  for (const selector of ['.assistant.md :is(.md-code, .md-inline-code, .md-table)', '.run-line', '.step-head', '.session-open']) {
     assert.ok(declares(blockFor(selector), 'font-size', 'var(--type-dense)'))
   }
   assert.ok(declares(blockFor('.md-table-scroll'), 'overflow-x', 'auto'))

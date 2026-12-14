@@ -415,7 +415,6 @@
   /* Whole pixels keep YaHei crisp at 100% scaling. Micro is for figures,
      Latin and key caps. Reading sizes are separate from the app's controls. */
   --type-display: 28px;
-  --type-article: 22px;
   --type-title: 20px;
   --type-section: 19px;
   --type-subheading: 18px;
@@ -435,7 +434,6 @@
   --leading-ui: 1.5;
   --leading-dense: 1.6;
   --leading-prose: 1.7;
-  --leading-reading: 1.75;
 
   /* --- diff ---
      Content colours, not interface colours, and exempt from the neutrality rule
@@ -3127,8 +3125,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
 .user-bubble:not(.clamped) .user-more { display: block; }
 .transcript .item.assistant {
   color: var(--text-primary);
-  font-size: var(--type-reading);
-  line-height: var(--leading-reading);
+  font-size: var(--type-ui);
   margin-bottom: 18px;
 }
 .transcript .item.assistant:has(+ .run) { margin-bottom: var(--space-3); }
@@ -6762,14 +6759,14 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
   line-height: var(--leading-section);
   text-wrap: balance;
 }
-.assistant.md h1 { font-size: var(--type-article); }
-.assistant.md h2 { font-size: var(--type-section); }
-.assistant.md h3 { font-size: var(--type-heading); }
+.assistant.md h1 { font-size: var(--type-title); }
+.assistant.md h2 { font-size: var(--type-subheading); }
+.assistant.md h3 { font-size: var(--type-reading); }
 .assistant.md :is(p, li) { text-wrap: pretty; }
 .assistant.md :is(ul, ol) { padding-left: 1.42em; }
 .assistant.md li { margin-block: var(--space-1); }
 .assistant.md li.md-task { margin-left: -1.42em; }
-.assistant.md :is(.md-code, .md-inline-code, .md-table) { font-size: var(--type-ui); }
+.assistant.md :is(.md-code, .md-inline-code, .md-table) { font-size: var(--type-dense); }
 .assistant.md > :is(p, ul, ol, blockquote, .md-code, .md-table-scroll):not(:last-child) {
   margin-bottom: var(--space-3);
 }
@@ -6777,21 +6774,17 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
 /* Measure the space left after both side panels, including in a narrow
    thread or subagent view. The main window can stay the same width. */
 @container (max-width: 600px) {
-  .transcript .item.assistant {
-    font-size: var(--type-body);
-    line-height: var(--leading-prose);
-    margin-bottom: 14px;
-  }
+  .transcript .item.assistant { margin-bottom: 14px; }
   .transcript .item.user { max-width: 90%; }
-  .assistant.md h1 { font-size: var(--type-title); }
-  .assistant.md h2 { font-size: var(--type-subheading); }
-  .assistant.md h3 { font-size: var(--type-reading); }
-  .assistant.md :is(.md-code, .md-inline-code, .md-table) { font-size: var(--type-dense); }
+  .assistant.md h1 { font-size: var(--type-section); }
+  .assistant.md h2 { font-size: var(--type-heading); }
+  .assistant.md h3 { font-size: var(--type-body); }
   .assistant.md .md-table :is(th, td) { padding-inline: 7px; }
   .assistant.md > :is(p, ul, ol, blockquote, .md-code, .md-table-scroll):not(:last-child) { margin-bottom: 10px; }
 }
 @container (max-width: 435px) {
   .transcript .item.user { max-width: 96%; }
+  .assistant.md .md-inline-code { padding-inline: 3px; }
   .assistant.md .md-code:not(.bare) pre { padding-inline: 10px; }
   #input[contenteditable="true"][data-compact-placeholder]:empty::before { content: attr(data-compact-placeholder); }
 }
