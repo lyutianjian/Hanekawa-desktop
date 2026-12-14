@@ -105,7 +105,7 @@ private let flatLists: Set<String> = ["AXTable", "AXGrid", "AXList"]
 private let listAttributes = (coreNames + [kAXRowCountAttribute, "AXARIARowCount", kAXRowsAttribute, kAXVisibleRowsAttribute]) as CFArray
 
 struct NodeAttributes {
-    private let values: [CFTypeRef]
+    private var values: [CFTypeRef]
     init(_ element: AXUIElement, deadline: TimeInterval? = nil, probe: ScopeProbe? = nil, from parent: AXUIElement? = nil) throws {
         try self.init(inspectRows: deadline != nil, read: { names in
             if let deadline, ProcessInfo.processInfo.systemUptime >= deadline {
@@ -157,6 +157,33 @@ struct NodeAttributes {
         values = coreNames.map { attributes[$0] ?? NSNull() }
     }
     subscript(_ name: String) -> CFTypeRef { values[attributeIndex[name]!] }
+    // WebKit returns false for disclosure attributes even on plain text.
+    // Only discard undeclared defaults in the display copy. Identity and
+    // action validation must still compare the original AX sample.
+    func presentation(attributeNames: () -> [String]?) -> Self {
+        guard !secure else { return self }
+        var result = self
+        if text(kAXRoleAttribute) == "AXGroup", text(kAXSubroleAttribute) == "AXEmptyGroup" {
+            result.values[attributeIndex[kAXSubroleAttribute]!] = NSNull()
+        }
+        let defaults = [kAXExpandedAttribute, kAXDisclosingAttribute].filter {
+            (self[$0] as? NSNumber)?.doubleValue == 0
+        }
+        if !defaults.isEmpty, let names = attributeNames() {
+            for name in defaults where !names.contains(name) {
+                result.values[attributeIndex[name]!] = NSNull()
+            }
+        }
+        return result
+    }
+    // Web content processes can report the English role even when AppKit
+    // uses the user's localized description. Keep custom descriptions.
+    func isDefaultRoleDescription(_ kind: String) -> Bool {
+        let role = text(kAXRoleAttribute)
+        if kind == NSAccessibility.Role(rawValue: role).description(with: nil) { return true }
+        if role == "AXStaticText" && kind == "text" { return true }
+        return kind.replacingOccurrences(of: " ", with: "").lowercased() == role.dropFirst(2).lowercased()
+    }
     func text(_ name: String) -> String {
         let value = self[name]
         guard CFGetTypeID(value) == CFStringGetTypeID() || CFGetTypeID(value) == CFNumberGetTypeID() else { return "" }
@@ -186,7 +213,7 @@ struct NodeAttributes {
     }
     // Only a boolean crosses the wire. A sanitized or absent display hint
     // is not proof that a wrapper or caption has no semantic identity.
-    func preserveAXBoundary(actionsKnown: Bool) -> Bool {
+    func preserveAXBoundary(actionsKnown: Bool, inWeb: Bool = false) -> Bool {
         guard !secure else { return false }
         let role = text(kAXRoleAttribute)
         let candidate = role == "AXGroup" || role == "AXStaticText" || role == "AXImage"
@@ -209,12 +236,19 @@ struct NodeAttributes {
                      kAXPlaceholderValueAttribute, kAXURLAttribute, kAXSelectedTextRangeAttribute,
                      kAXExpandedAttribute, kAXDisclosingAttribute, "AXChecked"] {
             let raw = self[name]
+            // WebKit reports the image source as AXURL even for a passive
+            // icon. It is not the enclosing link's destination.
+            if inWeb, role == "AXImage" {
+                if name == kAXURLAttribute, raw is NSURL { continue }
+                if name == kAXHelpAttribute, let help = raw as? String,
+                   help == text(kAXDescriptionAttribute) || help == text(kAXTitleAttribute) { continue }
+            }
             if !absentAXAttribute(raw) && (raw as? String) != "" { return true }
         }
         let description = self[kAXRoleDescriptionAttribute]
         if absentAXAttribute(description) { return false }
         guard let kind = description as? String else { return true }
-        return !kind.isEmpty && kind != NSAccessibility.Role(rawValue: role).description(with: nil)
+        return !kind.isEmpty && !isDefaultRoleDescription(kind)
     }
     var structuralKey: [String] {
         if secure { return roleNames.map(text) }
@@ -671,7 +705,7 @@ func testObservationLimits() {
         var localGuard = canGuardLocalAction(scope: scope, subtree: rootIndex != nil)
         var textParents = TextAncestorCache()
         var expired: Bool { ProcessInfo.processInfo.systemUptime >= deadline }
-        func visit(_ element: AXUIElement, _ depth: Int, _ parent: String?, length: Int, sheet: AXUIElement?, from: AXUIElement? = nil) -> Bool {
+        func visit(_ element: AXUIElement, _ depth: Int, _ parent: String?, length: Int, sheet: AXUIElement?, from: AXUIElement? = nil, inWeb: Bool = false) -> Bool {
             guard !seen.contains(element) else { return true }
             if let reason = budget.stop(depth: depth, count: elements.count, length: length,
                                         now: ProcessInfo.processInfo.systemUptime, clean: limits.isEmpty) {
@@ -679,10 +713,10 @@ func testObservationLimits() {
                 return false
             }
             seen.insert(element)
-            walk(element, depth, parent, length: length, sheet: sheet, from: from)
+            walk(element, depth, parent, length: length, sheet: sheet, from: from, inWeb: inWeb)
             return true
         }
-        func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, length: Int, sheet: AXUIElement?, from: AXUIElement?) {
+        func walk(_ element: AXUIElement, _ depth: Int, _ parent: String?, length: Int, sheet: AXUIElement?, from: AXUIElement?, inWeb: Bool) {
             var ownerPID: pid_t = 0
             guard AXUIElementGetPid(element, &ownerPID) == .success else { limits.insert(.unknown); return }
             var path: [AXUIElement]?
@@ -736,7 +770,12 @@ func testObservationLimits() {
             let ancestors = !hosted && !password && attrs.hasLongText
                 ? try? textAncestors(element, root: selected ?? appRoot, window: selected != nil, pid: pid, cache: &textParents, deadline: deadline)
                 : nil
-            let content = attrs.projectContent(ancestors: ancestors)
+            let display = attrs.presentation {
+                var names: CFArray?
+                guard !expired, AXUIElementCopyAttributeNames(element, &names) == .success else { return nil }
+                return names as? [String]
+            }
+            let content = display.projectContent(ancestors: ancestors)
             if !hosted && (attachedSheet == nil || role == "AXWebArea") {
                 web.include(attrs, role: role, busy: content.hints["busy"] as? Bool == true)
             }
@@ -778,7 +817,7 @@ func testObservationLimits() {
                     readableText[index] = (Set(content.sources.keys), ancestors.fingerprints)
                 }
             }
-            if attrs.preserveAXBoundary(actionsKnown: actions != nil) { node["preserve"] = true }
+            if display.preserveAXBoundary(actionsKnown: actions != nil, inWeb: inWeb) { node["preserve"] = true }
             if !content.hints.isEmpty { node["hints"] = content.hints }
             let value = attrs[kAXSelectedTextRangeAttribute]
             if narrow != .selection, !password, CFGetTypeID(value) == AXValueGetTypeID() {
@@ -852,7 +891,8 @@ func testObservationLimits() {
             var directRows = 0
             for child in children {
                 let start = nodes.count
-                if !visit(child, depth + 1, identity, length: extraLengths[child] ?? length + 1, sheet: attachedSheet, from: element) { break }
+                if !visit(child, depth + 1, identity, length: extraLengths[child] ?? length + 1, sheet: attachedSheet, from: element,
+                          inWeb: inWeb || role == "AXWebArea") { break }
                 if list != nil, start < nodes.count, nodes[start]["secure"] == nil, nodes[start]["hostedBy"] == nil,
                    let role = nodes[start]["role"] as? String, role == "AXRow" || role == "AXListItem" { directRows += 1 }
             }

@@ -35,23 +35,24 @@ function fields(node: ComputerNode, indent: string) {
 // Use only the row's own declared role and preview. Never infer authors,
 // heading levels, destinations from nearby text, or columns across rows.
 function line(row: Row, hasChildren: boolean, indent: string) {
-  const { node, parent } = row
+  const { display: node, parent } = row
   const text = fields(node, indent)
   const role = node.role
   const marker = structure.get(role)
   const suffix = text ? ' ' + text : hasChildren ? '' : ' [no text exposed]'
+  if (role === 'AXWebArea' && node.hints?.url) return '[Web]' + suffix + ' (hint: ' + quoted(node.hints.url) + ')'
   if (marker) return '[' + marker + ']' + suffix
   if (role === 'AXHeading') return '#' + suffix
   if (role === 'AXParagraph') return text || '¶' + suffix
   if (role === 'AXListItem' || role === 'AXTreeItem') return '•' + suffix
   if (role === 'AXLink') {
     const hint = destinationHint(node, parent)
-    return '[Link]' + suffix + (hint ? ' (hint: ' + quoted(hint) + ')' : ' (no destination hint)')
+    return '[Link]' + suffix + (hint ? ' (hint: ' + quoted(hint) + ')' : '')
   }
   if (editorRoles.has(role))
     return '[Field]' + (text ? ' ' + text : '') + (!node.value && !node.clipped?.value ? ' [no value exposed]' : '')
   if (role === 'AXStaticText' || role === 'AXLabel') return text
-  if (role === 'AXImage') return '[Image]' + suffix
+  if (role === 'AXImage') return text ? '[Image] ' + text : '[Image]'
   if (role === 'AXGroup' && !text) return hasChildren ? '·' : ''
   return text ? (node.actions.includes('AXPress') ? '[Control] ' : '') + text : ''
 }
@@ -75,10 +76,10 @@ export function readContent(data: ComputerObservation, webRoot = false) {
   const levels = new Map<Row, number>()
   let remaining = budget, hasText = false
   for (const row of rows) {
-    const { node, parent } = row
+    const { display: node, parent } = row
     const owner = data.scope === 'application' ? '[' + (node.windowId ?? '?') + '] ' : ''
     const depth = parent ? levels.get(parent)! : 0
-    const indent = '  '.repeat(depth)
+    const indent = ' '.repeat(depth)
     const exposed = safe.has(row)
     // Leave a single gap for a hidden branch. Never attribute its later
     // siblings to the last visible item or a different window.

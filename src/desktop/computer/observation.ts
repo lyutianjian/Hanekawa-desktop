@@ -4,7 +4,7 @@ import type { ComputerNode, ComputerObservation } from './nativeSchema.js'
 export interface ObservationBaseline { snapshotId: string; revision: number; nodes: ComputerNode[] }
 
 const budget = 28_000
-const notice = 'Output truncated. Use get_state with rootRef for the first omitted element or its parent. A subtree may also exceed the budget.'
+const notice = 'Output truncated. Check gaps with read_page before a fresh get_state with rootRef invalidates the cursor.'
 const actionNames = new Map([['AXPress', 'press'], ['AXShowMenu', 'menu'], ['AXScrollToVisible', 'scroll']])
 // Display aliases only. Native action checks and wait_for use the original AX data.
 const pressRoles = ['button', 'link', 'menuBarItem', 'menuItem', 'checkBox', 'radioButton', 'popUpButton']
@@ -31,11 +31,14 @@ export function displayRole(role: string) {
 }
 
 export interface Row {
+  // Keep the original for permission, privacy and action checks.
   node: ComputerNode
+  display: ComputerNode
   parent?: Row
   depth: number
   web: boolean
-  webDomain?: string
+  webAddress?: string
+  caption?: string
   inList: boolean
   description: string
   line: string
@@ -45,15 +48,32 @@ export interface Row {
 // information. A rootRef without its web area still displays the host.
 export function destinationHint(node: ComputerNode, parent?: Row) {
   const url = node.hints?.url
-  if (node.role === 'AXLink' && node.label && parent?.webDomain && url === parent.webDomain + '/…') return
-  return url
+  const page = parent?.webAddress
+  if (node.role !== 'AXLink' || !page || !url) return url
+  if (url.startsWith(page + '#')) return url.slice(page.length)
+  const host = page.split('/', 1)[0]!
+  if (!url.startsWith(host + '/')) return url
+  const path = url.slice(host.length)
+  return node.label && path === '/…' ? undefined : path
 }
 
-function describe(node: ComputerNode, web: boolean, parent?: Row, explicitWindow = false) {
+function focusOnly(node: ComputerNode) {
+  return node.writableAttributes.length === 1 && node.writableAttributes[0] === 'AXFocused'
+}
+
+function compactPress(node: ComputerNode) {
+  return (node.role === 'AXGroup' || node.role === 'AXImage') && hasMenuScroll(node) && node.actions.includes('AXPress')
+}
+
+type Projection = 'tree' | 'public' | 'application'
+
+function describe(node: ComputerNode, web: boolean, parent: Row | undefined, view: Projection) {
   const role = displayRole(node.role)
   const implicitPress = pressRoles.includes(role)
   const menuScroll = hasMenuScroll(node)
-  const parts = [menuScroll ? role + '*' : role]
+  const focusLink = node.role === 'AXLink' && focusOnly(node)
+  const press = compactPress(node)
+  const parts = [role + (menuScroll ? '*' : '') + (focusLink ? '+' : press ? '!' : '')]
   if (node.label) parts.push(quoted(node.label))
   if (node.value) {
     const prefix = node.role === 'AXStaticText' && !node.label ? '=' : 'value='
@@ -68,12 +88,13 @@ function describe(node: ComputerNode, web: boolean, parent?: Row, explicitWindow
   }
   if (node.rowCount) parts.push('[rows: ' + node.rowCount + ', sampled; pass rootRef to inspect more]')
   if (node.virtualRows) parts.push('[virtualized: AX exposes ' + node.virtualRows.exposed + '/' + node.virtualRows.total + ' rows]')
-  if (node.windowId && (explicitWindow || !web || node.windowId !== parent?.node.windowId)) parts.push('windowId=' + node.windowId)
+  if (node.windowId && (view === 'application' || !web || node.windowId !== parent?.node.windowId)) parts.push('windowId=' + node.windowId)
   if (node.hostedBy) parts.push('hostedBy=' + node.hostedBy)
   const hints = node.hints
   if (hints) {
-    const hint = destinationHint(node, parent)
-    if (hint) parts.push('url=' + quoted(hint))
+    // A search hit may be delivered without its enclosing frame.
+    const hint = destinationHint(node, view === 'tree' ? parent : undefined)
+    if (hint) parts.push(/^[#/]/.test(hint) ? '→' + hint : 'url=' + quoted(hint))
     for (const key of ['kind', 'help', 'placeholder', 'identifier'] as const)
       if (hints[key]) parts.push(key + '=' + quoted(hints[key]))
     if (hints.selected) parts.push('selected')
@@ -84,12 +105,12 @@ function describe(node: ComputerNode, web: boolean, parent?: Row, explicitWindow
   if (!node.enabled) parts.push('disabled')
   if (implicitPress && !node.actions.includes('AXPress')) parts.push('no-press')
   for (const action of node.actions) {
-    if (implicitPress && action === 'AXPress') continue
+    if ((implicitPress || press) && action === 'AXPress') continue
     if (menuScroll && (action === 'AXShowMenu' || action === 'AXScrollToVisible')) continue
     parts.push(actionNames.get(action) ?? 'action=' + quoted(action))
   }
-  if (node.writableAttributes.length === 1 && node.writableAttributes[0] === 'AXFocused') parts.push('focus')
-  else if (node.writableAttributes.length) parts.push('writable=' + node.writableAttributes.join(','))
+  if (!focusLink && node.writableAttributes.length)
+    parts.push(focusOnly(node) ? 'focus' : 'writable=' + node.writableAttributes.join(','))
   const range = node.selectedTextRange
   if (range) parts.push(range.start === 0 && range.length === 0 ? '@0' : 'selectedTextRange=' + JSON.stringify(range))
   if (node.bounds && (node.role === 'AXWindow' || (!web && (node.actions.includes('AXPress') || node.writableAttributes.length))))
@@ -112,7 +133,7 @@ const layoutOwners = new Set([
 const captionOwners = new Set(['AXButton', 'AXLink', 'AXRadioButton', 'AXCheckBox', 'AXPopUpButton'])
 
 function passive({ node, web }: Branch, parent: ComputerNode) {
-  if (!node.enabled || node.clipped || parent.clipped || node.preserve || parent.preserve || node.hints || node.hostedBy || parent.hostedBy || node.windowId !== parent.windowId
+  if (!node.enabled || node.clipped || parent.clipped || node.preserve || node.hints || node.hostedBy || parent.hostedBy || node.windowId !== parent.windowId
     || node.secure || node.settable || node.selectedTextRange || node.writableAttributes.length) return false
   // Only WebKit's generic scroll / menu+scroll affordances are presentation
   // noise. A standalone context menu, or any native action, owns a ref.
@@ -124,7 +145,9 @@ function passive({ node, web }: Branch, parent: ComputerNode) {
 // control must expose AXPress and a real text caption, not just an image or
 // a value that happens to match. Keep named groups and all item boundaries.
 function repeatsDescription({ node: parent, children, web }: Branch) {
-  if (!children.length || (!parent.label && !parent.value)) return false
+  // A preserved owner cannot stand in for a caption. It can still
+  // contain anonymous layout wrappers around separate child controls.
+  if (parent.preserve || !children.length || (!parent.label && !parent.value)) return false
   if (web && parent.role === 'AXGroup') {
     // A group may be a post, form or row, not an aggregate caption.
     if (parent.hints || children.length !== 1 || children[0]!.node.role !== 'AXStaticText') return false
@@ -169,9 +192,40 @@ export function isWebSubtree(nodes: ComputerNode[], rootIndex: number) {
   return false
 }
 
+// WebKit can concatenate a whole item's non-link text into AXValue.
+// Require every word, in order and with multiplicity, from visible leaves.
+// Never subtract matching substrings from a partly distinct description.
+function repeatsText({ node, children, web }: Branch) {
+  if (!web || node.role !== 'AXGroup' || !node.value || node.clipped || node.hostedBy || !node.enabled ||
+      node.hints || node.settable || node.writableAttributes.length || node.selectedTextRange ||
+      node.actions.some(action => action !== 'AXScrollToVisible' && action !== 'AXShowMenu')) return false
+  const text: string[] = []
+  function collect(child: Branch): boolean {
+    const item = child.node
+    if (item.windowId !== node.windowId || item.clipped || item.secure || item.hostedBy) return false
+    if (item.role === 'AXLink') return true
+    if (item.role === 'AXStaticText' && !child.children.length) {
+      const value = item.value || item.label
+      if (value.trim()) text.push(value)
+      return true
+    }
+    return item.role !== 'AXWebArea' && child.children.every(collect)
+  }
+  const words = (value: string) => value.trim().replace(/\s+/g, ' ')
+  return children.every(collect) && text.length > 1 && words(text.join(' ')) === words(node.value)
+}
+
+function decoration(child: Branch, parent: ComputerNode) {
+  const { node } = child
+  if (child.children.length || node.label || node.value || !passive(child, parent)) return false
+  if (node.role === 'AXGroup') return layoutOwners.has(parent.role)
+  return node.role === 'AXImage' && !!parent.label && captionOwners.has(parent.role)
+}
+
 function fold(branch: Branch, parent?: ComputerNode): Branch {
   const { node } = branch
   branch.children = branch.children.map(child => fold(child, node))
+  if (branch.web) branch.children = branch.children.filter(child => !decoration(child, node))
   if (parent && node.role === 'AXGroup' && !node.label && !node.value && layoutOwners.has(parent.role)
     && branch.children.length === 1 && passive(branch, parent)) {
     const child = branch.children[0]!
@@ -181,8 +235,24 @@ function fold(branch: Branch, parent?: ComputerNode): Branch {
   return branch
 }
 
+// An unnamed pressable group can expose its caption as a separate text
+// leaf beside an icon. Keep each press target, and attach only passive text.
+// Find and content still screen and match that leaf at its original index.
+function controlCaption({ node, children, web }: Branch) {
+  if (!web || node.role !== 'AXGroup' || !node.actions.includes('AXPress') || !node.enabled ||
+      node.label || node.value || node.secure || node.hostedBy || children.length !== 2) return
+  const icon = children[0]!, caption = children[1]!
+  if (icon.node.role !== 'AXImage' || icon.node.label || icon.node.value || icon.children.length ||
+      icon.node.windowId !== node.windowId || icon.node.hostedBy || icon.node.secure) return
+  const text = caption.node
+  if (text.role !== 'AXStaticText' || caption.children.length || !passive(caption, node) ||
+      (text.label && text.value && text.label !== text.value)) return
+  const value = text.label || text.value
+  if (value.trim() && value.length < 100) return { source: caption, value }
+}
+
 // Only fold the display tree. Native indices remain the action addresses.
-export function project(nodes: ComputerNode[], webRoot = false, partial = false, explicitWindow = false): Row[] {
+export function project(nodes: ComputerNode[], webRoot = false, partial = false, view: Projection = 'tree'): Row[] {
   const roots: Branch[] = []
   const stack: Branch[] = []
   for (const node of nodes) {
@@ -198,15 +268,19 @@ export function project(nodes: ComputerNode[], webRoot = false, partial = false,
   }
 
   const rows: Row[] = []
-  function append({ node, children, web }: Branch, parent?: Row) {
+  function append(branch: Branch, parent?: Row) {
+    const { node, children, web } = branch
     const depth = parent ? parent.depth + 1 : 0
-    const description = describe(node, web, parent, explicitWindow)
-    const row: Row = { node, parent, depth, web, description,
-      webDomain: node.role === 'AXWebArea' ? node.hints?.url?.split('/', 1)[0] : parent?.webDomain,
+    const display = !partial && repeatsText(branch) ? { ...node, value: '' } : node
+    const attached = !partial && view === 'tree' ? controlCaption(branch) : undefined
+    const caption = attached?.value
+    const description = describe(display, web, parent, view) + (caption ? ' :' + quoted(caption) : '')
+    const row: Row = { node, display, parent, depth, web, description, caption,
+      webAddress: node.role === 'AXWebArea' ? node.hints?.url?.split('#', 1)[0] : parent?.webAddress,
       inList: !!parent && (parent.inList || ['AXTable', 'AXList', 'AXOutline', 'AXGrid', 'AXBrowser'].includes(parent.node.role)),
       line: '\t'.repeat(depth) + 'e' + node.index + ' ' + description }
     rows.push(row)
-    for (const child of children) append(child, row)
+    for (const child of children) if (child !== attached?.source) append(child, row)
   }
   for (const root of roots) append(partial ? root : fold(root))
   return rows
@@ -353,8 +427,10 @@ export function legend(rows: Row[]) {
   if (menu) parts.push('trailing menu=AXShowMenu')
   if (scroll) parts.push('scroll=AXScrollToVisible')
   if (menu && scroll && rows.some(({ node }) => hasMenuScroll(node))) parts.push('*=menu+scroll')
-  if (rows.some(({ node }) => node.writableAttributes.length === 1 && node.writableAttributes[0] === 'AXFocused'))
-    parts.push('focus=writable AXFocused')
+  if (rows.some(({ caption }) => caption)) parts.push(':=child text')
+  if (rows.some(({ node }) => compactPress(node))) parts.push('! means press')
+  if (rows.some(({ node }) => node.role === 'AXLink' && focusOnly(node))) parts.push('+ means focus')
+  if (rows.some(({ node }) => focusOnly(node))) parts.push('focus=writable AXFocused')
   if (rows.some(({ node }) => node.selectedTextRange?.start === 0 && node.selectedTextRange.length === 0))
     parts.push('@0=selectedTextRange(0,0)')
   return parts.length ? parts.join(' ') + '. ' : ''
@@ -428,7 +504,7 @@ export function truncationDetails(data: ComputerObservation, rendered: ReturnTyp
   if (raw.includes('unsafe_read')) hints.push('Leave privacy-unverified branches unread.')
   if (raw.includes('native_unknown')) hints.push('AX evidence is incomplete; do not infer absence.')
   if (data.nodes.length === 0) hints.push('Refresh get_state for the target window.')
-  else if (rendered.truncated) hints.push('Use read_page with nextCursor, or get_state with rootRef for an omitted element or parent, not scrolling.')
+  else if (rendered.truncated) hints.push('Verify coverage with read_page using nextCursor before refreshing. Omitted rows may be unrelated controls. For a new subtree use get_state with rootRef, not scrolling.')
   else if (raw.includes('depth_limit')) hints.push('Continue get_state from a deep parent with rootRef.')
   else if (raw.some(r => r === 'time_limit' || r === 'node_limit' || r === 'payload_limit' || r === 'row_limit'))
     hints.push('Narrow get_state with rootRef on the relevant branch or sampled list.')

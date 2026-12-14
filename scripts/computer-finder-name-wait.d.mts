@@ -32,6 +32,7 @@ export interface ComputerAppRow {
   label: string
   value: string
   writable: boolean
+  focusable: boolean
   line: string
   windowId?: string
 }

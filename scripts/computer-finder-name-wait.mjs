@@ -35,7 +35,7 @@ export async function waitForFinderName(call, { appId, windowId, name }, evidenc
 // Read both old AX names and the model-facing compact rows. Keep a text value
 // distinct from a label: Finder evidence must match the actual field.
 export function parseComputerDescription(description) {
-  const match = description.match(/^(AX\w+|[a-z]\w*|role="(?:[^"\\]|\\.)*")\*?(?= |$)(?: ("(?:[^"\\]|\\.)*"))?(?: (?:value)?=(label|"(?:[^"\\]|\\.)*"))?/)
+  const match = description.match(/^(AX\w+|[a-z]\w*|role="(?:[^"\\]|\\.)*")\*?[+!]?(?= |$)(?: ("(?:[^"\\]|\\.)*"))?(?: (?:value)?=(label|"(?:[^"\\]|\\.)*"))?/)
   if (!match) return undefined
   const token = match[1]
   const role = token.startsWith('role=') ? JSON.parse(token.slice(5))
@@ -43,9 +43,12 @@ export function parseComputerDescription(description) {
     : token === 'text' ? 'AXStaticText' : 'AX' + token[0].toUpperCase() + token.slice(1)
   const label = match[2] ? JSON.parse(match[2]) : ''
   const value = match[3] === 'label' ? label : match[3] ? JSON.parse(match[3]) : ''
-  const metadata = description.slice(match[0].length).replace(/ (?:action|url|kind|help|placeholder|identifier)="(?:[^"\\]|\\.)*"/g, '')
-  const writable = / (?:focus|writable=\S+)(?: |$)/.test(metadata)
-  return { role, label, value, writable, windowId: metadata.match(/^ windowId=(w[1-9]\d*)(?: |$)/)?.[1] }
+  const metadata = description.slice(match[0].length).replace(/ (?:(?:action|url|kind|help|placeholder|identifier)=|:)"(?:[^"\\]|\\.)*"/g, '')
+  const linkFocus = /^link\*?\+/.test(description)
+  const writable = linkFocus || / (?:focus|writable=\S+)(?: |$)/.test(metadata)
+  const focusable = linkFocus || metadata.split(' ').some(field => field === 'focus' ||
+    (field.startsWith('writable=') && field.slice(9).split(',').includes('AXFocused')))
+  return { role, label, value, writable, focusable, windowId: metadata.match(/^ windowId=(w[1-9]\d*)(?: |$)/)?.[1] }
 }
 
 // Shared real-app harness parser: only published rows, with owning-window metadata.

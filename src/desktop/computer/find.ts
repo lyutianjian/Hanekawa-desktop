@@ -39,7 +39,7 @@ function rank(node: ComputerNode, term: string) {
   return score + (!node.enabled ? 0.2 : interactive ? 0 : 0.1)
 }
 
-function summary({ node }: Row) {
+function summary({ display: node }: Row) {
   const hint = node.label || node.value || node.hints?.help || node.hints?.placeholder || node.hints?.kind || node.hints?.identifier
   const role = displayRole(node.role)
   if (!hint) return role
@@ -111,7 +111,7 @@ export function findElements(data: ComputerObservation, query?: string, role?: s
   for (const row of safe) {
     const { node } = row
     if (role && node.role !== role) continue
-    const score = rank(node, term)
+    const score = rank(row.display, term)
     if (Number.isFinite(score)) candidates.push({ row, score })
   }
 

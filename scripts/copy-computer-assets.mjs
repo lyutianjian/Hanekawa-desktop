@@ -36,6 +36,10 @@ export function copyComputerAssets(destRoot, run = execFileSync) {
       join(root, 'native/computer/TakeoverMonitor.swift'), join(root, 'native/computer/PasteboardGuard.swift'),
       join(root, 'native/computer/VirtualCursorWindow.swift'), join(root, 'native/computer/WindowPreviewStreamer.swift'),
       join(root, 'native/computer/ElectronDragRelay.swift'),
+      // The standalone helper has no .lproj of its own. Let AppKit resolve
+      // default AX role descriptions in the user's language.
+      '-Xlinker', '-sectcreate', '-Xlinker', '__TEXT', '-Xlinker', '__info_plist',
+      '-Xlinker', join(root, 'native/computer/Info.plist'),
       '-framework', 'CoreServices', '-o', executable], { stdio: 'inherit', timeout: 120_000 })
     chmodSync(executable, 0o755)
     const result = JSON.parse(run(executable, ['--self-test'], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] }))

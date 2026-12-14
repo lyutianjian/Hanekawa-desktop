@@ -29,6 +29,28 @@ interface ObservationInput {
   operation?: 'get_state' | 'find' | 'read_content'
 }
 
+// Some web grids acknowledge AXPress without activating the button.
+// Choose one delivery before dispatch, using the unprojected AX ancestry.
+function useGridButtonReturn(snapshot: NonNullable<Binding['snapshot']>, index: number) {
+  if (snapshot.scope !== 'window' || snapshot.projection) return false
+  const { nodes } = snapshot
+  const position = nodes.findIndex(node => node.index === index)
+  const button = nodes[position]!
+  if (button.role !== 'AXButton' || !button.enabled || !button.writableAttributes.includes('AXFocused')) return false
+  let depth = button.depth
+  let row = false
+  for (let i = position - 1; i >= 0 && depth; i--) {
+    const parent = nodes[i]!
+    if (parent.depth >= depth) continue
+    depth--
+    if (parent.depth !== depth || parent.role === 'AXWebArea') return false
+    if (parent.role === 'AXRow') row = true
+    if (parent.role === 'AXTable' || parent.role === 'AXGrid')
+      return row && (snapshot.webRoot || isWebSubtree(nodes, parent.index))
+  }
+  return false
+}
+
 interface PageState {
   omitted: readonly Row[]
   offset: number
@@ -859,7 +881,10 @@ export class DesktopComputerHost implements ComputerHost {
         delivery = 'bg_chromium' as const
       } else {
         controls.markDispatched()
-        const action = actionSchema.parse(await this.native(binding.client, operation, params, controls))
+        const gridButton = operation === 'click' && typeof params.index === 'number' && useGridButtonReturn(snapshot, params.index)
+        const action = actionSchema.parse(gridButton
+          ? await this.native(binding.client, 'press_key', { ...params, key: 'Return', backgroundOnly: true }, controls)
+          : await this.native(binding.client, operation, params, controls))
         delivery = action.delivery
       }
       if (this.trace) {

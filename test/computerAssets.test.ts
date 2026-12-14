@@ -6,11 +6,11 @@ import { dirname, join } from 'node:path'
 
 const { checkComputerProtocolDocs, copyComputerAssets } = await import(new URL('../scripts/copy-computer-assets.mjs', import.meta.url).href)
 const macTest = process.platform === 'darwin' ? test : test.skip
-const passed = JSON.stringify({ passed: true, protocol: 'hanekawa-computer/24', scope: 'protocol helpers only; no GUI access' })
+const passed = JSON.stringify({ passed: true, protocol: 'hanekawa-computer/26', scope: 'protocol helpers only; no GUI access' })
 
 test('the documented Computer protocol must agree with the host schema', () => {
-  checkComputerProtocolDocs('Current: `hanekawa-computer/24`')
-  for (const text of ['', 'hanekawa-computer/23', 'hanekawa-computer/23 and hanekawa-computer/24']) {
+  checkComputerProtocolDocs('Current: `hanekawa-computer/26`')
+  for (const text of ['', 'hanekawa-computer/25', 'hanekawa-computer/25 and hanekawa-computer/26']) {
     assert.throws(() => checkComputerProtocolDocs(text), /protocol mismatch/)
   }
 })
@@ -32,6 +32,9 @@ macTest('only a compiled helper that passes its self-test becomes a build artifa
   copyComputerAssets(root, (command: string, args: string[]) => {
     assert.equal(readFileSync(executable, 'utf8'), 'current helper', 'the live helper stays available through validation')
     if (command === '/usr/bin/xcrun') {
+      const section = args.indexOf('__info_plist')
+      assert.ok(section > 0)
+      assert.match(readFileSync(args[section + 2]!, 'utf8'), /<key>CFBundleAllowMixedLocalizations<\/key>\s*<true\/>/)
       staged = args[args.indexOf('-o') + 1]!
       assert.notEqual(staged, executable)
       writeFileSync(staged, 'compiled helper')
@@ -63,7 +66,7 @@ macTest('compiler and self-test failures leave neither old nor partial native as
       if (stage === 'self-test') throw new Error('Self-test crashed')
       if (stage === 'malformed') return '{invalid'
       return JSON.stringify({ passed: stage !== 'failed',
-        protocol: stage === 'old-protocol' ? 'hanekawa-computer/23' : stage === 'missing-protocol' ? undefined : 'hanekawa-computer/24',
+        protocol: stage === 'old-protocol' ? 'hanekawa-computer/25' : stage === 'missing-protocol' ? undefined : 'hanekawa-computer/26',
         scope: stage === 'wrong-scope' ? 'GUI' : 'protocol helpers only; no GUI access' })
     }))
     assert.equal(existsSync(dest), false)

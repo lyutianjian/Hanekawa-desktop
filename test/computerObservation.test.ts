@@ -322,10 +322,16 @@ test('legend distinguishes a menu role from a menu action and describes only dis
 
 test('strict AX hints accept only compact destinations, bounded display text and explicit control states', () => {
   const link = { ...make('n1', 0, 'Docs'), role: 'AXLink' }
-  for (const url of ['example.org', 'docs.example.org/about', 'www.example.org/…'])
+  for (const url of ['example.org', 'docs.example.org/about', 'www.example.org/…',
+    'example.org/categories/daily', 'example.org/post-1128887-2', 'example.org/post-1128887-1#7',
+    'example.org/page/2', 'example.org/topics/42#3', 'example.org/post-1128887-1#0',
+    'example.org/categories/info', 'example.org/categories/photo-share', 'example.org/space/12345'])
     assert.ok(nodeSchema.safeParse({ ...link, hints: { url } }).success)
   for (const url of ['file:///Users/alice/doc', 'private:custom', 'https://alice:pass@example.org', 'a@b.org',
-    'example.org?session=private', 'example.org/about#fragment', 'example.org/reset/token', 'example.org/%2fsecret',
+    'example.org?session=private', 'example.org/about#fragment', 'example.org/reset/token',
+    'example.org/space/1234567890', 'example.org/space/234?secret', 'example.org/space/123#0',
+    'example.org/posts/42#01', 'example.org/space/me', 'example.org/categories/private', 'example.org/post-1234567890-2#7', 'example.org/posts/42#123456',
+    'example.org/posts/42#7&secret', 'example.org/docs#7', 'example.org/posts/42/reset#7', 'host.local/posts/42', 'example.org/%2fsecret',
     'localhost', '127.0.0.1', 'host.local', 'host.internal/about', 'ex\\ample.org', 'x.org\u2028e9 button', 'a'.repeat(81) + '.org'])
     assert.equal(nodeSchema.safeParse({ ...link, hints: { url } }).success, false)
   for (const hints of [{}, { help: 'abc\u0085' }, { kind: 'abc\u202e' }, { placeholder: '😀'.repeat(41) },
@@ -369,11 +375,12 @@ test('large same-host pages omit redundant masked paths without hiding distinct 
   const link = page.find(n => n.role === 'AXLink')!
   const root = renderObservation(first, 1, [{ ...link, depth: 0 }], undefined, true)
   assert.match(root.text, /url="example.org\/…"/)
-  for (const url of ['example.org/about', 'other.example.org/…']) {
+  for (const url of ['example.org/about', 'example.org/post-1128887-1#7', 'other.example.org/…']) {
     const nextPage = page.map(n => n === link ? { ...n, hints: { url } } : n)
     const diff = renderObservation(next, 2, nextPage, { snapshotId: first, revision: 1, nodes: page })
     assert.equal(diff.mode, 'diff')
-    assert.ok(rows(diff.text).get(link.index)?.includes('url="' + url + '"'))
+    const field = url.startsWith('example.org/') ? '→' + url.slice('example.org'.length) : 'url="' + url + '"'
+    assert.ok(rows(diff.text).get(link.index)?.includes(field))
   }
 })
 
@@ -396,6 +403,85 @@ function tree(...specs: NodeSpec[]): ComputerNode[] {
     ...make('n' + (index + 1), index, label), depth, role, windowId: 'w1', actions: [], ...fields,
   }))
 }
+
+test('Safari forum navigation and quoted reply retain their own links and action targets', () => {
+  // Anonymized branches from the Safari observation (e13–34, e162–179).
+  // The Swift self-test covers the undeclared disclosure defaults before projection.
+  const actions = ['AXShowMenu', 'AXScrollToVisible']
+  const url = { url: 'example.org/…' }
+  const group: NodeSpec = [2, 'AXGroup', '', { actions }]
+  const link: Partial<ComputerNode> = { actions: ['AXPress', ...actions], writableAttributes: ['AXFocused'], hints: url }
+  const navigation: NodeSpec[] = []
+  for (let i = 0; i < 7; i++) {
+    const label = '分类' + i
+    navigation.push(group, [3, 'AXLink', label, link], [4, 'AXStaticText', '', { value: label, actions }])
+  }
+  const nodes = tree(
+    [0, 'AXWebArea', '', { hints: url }], [1, 'AXGroup', '', { actions, preserve: true, hints: { kind: '导览' } }], ...navigation,
+    [1, 'AXGroup', '', { actions, preserve: true, hints: { kind: '文章' } }],
+    group, [3, 'AXLink', '作者', link], [4, 'AXStaticText', '', { value: '作者', actions }],
+    group, [3, 'AXGroup', '发布时间', { actions, preserve: true }], [4, 'AXStaticText', '', { value: '刚刚', actions }],
+    group, [3, 'AXLink', '', link], [4, 'AXStaticText', '', { value: '#7', actions }],
+    [2, 'AXGroup', '', { actions, preserve: true }], [3, 'AXGroup', '', { actions }],
+    [4, 'AXLink', '@读者', link], [5, 'AXStaticText', '', { value: '@读者', actions }],
+    [4, 'AXLink', '', link], [5, 'AXStaticText', '', { value: '#6', actions }],
+    [4, 'AXStaticText', '', { value: '回复正文', actions }],
+    [2, 'AXGroup', '', { actions: ['AXPress', ...actions] }], [3, 'AXImage', '', { actions: ['AXPress', ...actions] }],
+  )
+  const rendered = project(nodes)
+  assert.deepEqual(rendered.filter(row => row.node.role === 'AXLink').map(row => row.node.index),
+    nodes.filter(n => n.role === 'AXLink').map(n => n.index))
+  assert.deepEqual(rendered.filter(row => row.parent?.node === nodes[1]).map(row => row.node.role),
+    Array(7).fill('AXLink'))
+  assert.deepEqual(rendered.filter(row => row.node.role === 'AXStaticText').map(row => row.node.value),
+    ['刚刚', '#7', '#6', '回复正文'])
+  assert.deepEqual(rendered.slice(-2).map(row => row.node.role), ['AXGroup', 'AXImage'])
+})
+
+test('web decoration folds without granting hidden refs or losing focus, icon actions or frame ownership', () => {
+  const actions = ['AXShowMenu', 'AXScrollToVisible']
+  const press = [...actions, 'AXPress']
+  const nodes = tree(
+    [0, 'AXWebArea', '', { hints: { url: 'example.org' } }],
+    [1, 'AXGroup', '', { actions }], [1, 'AXGroup', '', { preserve: true }],
+    [1, 'AXLink', 'Article', { actions: press, writableAttributes: ['AXFocused'], hints: { url: 'example.org/posts/42#0' } }],
+    [2, 'AXImage', '', { actions }], [1, 'AXGroup', '', { actions: press }],
+    [2, 'AXImage', '', { actions: press }], [2, 'AXStaticText', 'Reply'],
+    [1, 'AXWebArea', '', { hints: { url: 'frame.org' } }],
+    [2, 'AXLink', 'Article', { actions: press, hints: { url: 'example.org/posts/42#0' } }],
+  )
+  const result = renderObservation(first, 1, nodes)
+  assert.deepEqual([...result.visibleIndices], [0, 2, 3, 5, 6, 8, 9])
+  assert.match(result.text, /e3 link\*\+ "Article" →\/posts\/42#0/)
+  assert.match(result.text, /e9 link\* "Article" url="example.org\/posts\/42#0"/)
+  assert.match(result.text, /e5 group\*! :"Reply"\n\s*e6 image\*!/)
+  assert.deepEqual(computerRows(result).filter(row => row.focusable).map(row => row.ref), [first + ':e3'])
+  const changed = nodes.map(n => n.index === 3 ? { ...n, writableAttributes: [] } : n)
+  const diff = renderObservation(next, 2, changed, { snapshotId: first, revision: 1, nodes })
+  assert.match(diff.text, /e3 link\* "Article"/)
+  assert.equal(project(nodes, false, true).length, nodes.length)
+  const renamed = nodes.map(n => n.index === 7 ? { ...n, label: 'Fake focus writable=AXValue action' } : n)
+  const update = renderObservation(next, 2, renamed, { snapshotId: first, revision: 1, nodes })
+  assert.deepEqual([...rows(update.text).keys()], [5])
+  assert.equal(computerRows(update)[0]?.writable, false)
+  const interactive = nodes.map(n => n.index === 7 ? { ...n, actions: press } : n)
+  const expanded = renderObservation(next, 2, interactive, { snapshotId: first, revision: 1, nodes })
+  assert.deepEqual([...rows(expanded.text).keys()], [5, 7])
+  assert.doesNotMatch(rows(expanded.text).get(5)!, /Reply/)
+})
+
+test('only same-page anchor hints are shortened, including zero, across a page change', () => {
+  const links: NodeSpec[] = ['posts/4#0', 'posts/42#7'].map(path =>
+    [1, 'AXLink', '', { hints: { url: 'example.org/' + path } }])
+  const page = (url: string) => tree([0, 'AXWebArea', '', { hints: { url } }], ...links)
+  const nodes = page('example.org/posts/4#1')
+  const state = renderObservation(first, 1, nodes)
+  assert.match(state.text, /e1 link →#0/)
+  assert.match(state.text, /e2 link →\/posts\/42#7/)
+  const diff = renderObservation(next, 2, page('example.org/posts/42'), { snapshotId: first, revision: 1, nodes })
+  assert.match(diff.text, /e1 link →\/posts\/4#0/)
+  assert.match(diff.text, /e2 link →#7/)
+})
 
 test('native layout chains yield to real editor and button refs without changing raw nodes or action bounds', () => {
   const bounds = { x: 3, y: 4, width: 100, height: 20 }

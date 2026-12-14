@@ -50,8 +50,12 @@ function tableRows(state) {
     return rows.slice(start, end)
   }
   return children(table).filter(row => row.role === 'AXRow').map(row => {
-    const cells = children(row).filter(cell => cell.role === 'AXCell')
+    // Cell-based NSTableView exposes its two text fields directly. Never
+    // count a nested editor inside an AXCell as an additional column.
+    const cells = children(row).filter(child => depth(child) === depth(row) + 1)
     assert.equal(cells.length, 2)
+    assert.ok(cells.every(cell => cell.role === 'AXCell') ||
+      (table.role === 'AXTable' && cells.every(cell => cell.role === 'AXTextField')))
     const [first, second] = cells.map(cell => [cell, ...children(cell)])
     const has = (text, column = first) => column.some(cell => cell.label === text || cell.value === text)
     return { row, second, has }
@@ -88,13 +92,13 @@ async function web({ bound, read, full, action, stale, stats, fixture }) {
   const grid = await full()
   const rows = tableRows(grid)
   assert.equal(rows.length, 2)
-  const choose = city => one(one(rows.filter(r => r.has(city))).second.filter(c => c.role === 'AXButton' && c.label === 'Choose')).ref
+  const choose = city => one(one(rows.filter(r => r.has(city))).second.filter(c => c.role === 'AXButton' && c.label === 'Choose'))
   const wrong = choose('Lima')
   const right = choose('Lyon')
-  assert.notEqual(wrong, right)
+  assert.notEqual(wrong.ref, right.ref)
   const check = async () => assert.deepEqual(await read(), { values: ['', 'Lyon'], clicks: [0, 1], expanded: false })
-  await action({ operation: 'click', ref: right }, check)
-  await stale(wrong, check)
+  await action({ operation: 'click', ref: right.ref }, check)
+  await stale(wrong.ref, check)
   const final = await full()
   form(final)
   assert.equal(one(computerRows(final).filter(row => row.label === 'Destination')).value, 'Lyon')
@@ -226,7 +230,11 @@ async function measure(fixture, stats) {
       chars: diag.textChars, mode: data.mode, complete: data.complete, reasons: data.truncationReasons,
       readiness: data.readiness, effect: data.action?.effect.status, visual: data.visual?.ax,
       ...(data.mode === 'full' && { rows: rows.length, duplicateDescriptions: rows.length - new Set(descriptions).size }) })
-    if (data.action) assert.equal(diag.delivery, 'ax_semantic')
+    if (data.action) {
+      entry.delivery = diag.delivery
+      if (input.operation === 'click' && ['web-cold', 'electron', 'chromium'].includes(stats.scenario)) assert.ok(['bg_synthetic_focus', 'bg_post_to_pid'].includes(diag.delivery))
+      else assert.equal(diag.delivery, 'ax_semantic')
+    }
     return data
   }
   try {

@@ -177,7 +177,7 @@ export function publicRows(data: ComputerObservation, webRoot: boolean) {
   const reasons: string[] = [...(data.nativeReasons ?? [])]
   const pending = data.nodes.some(busyNode)
   const targets = credentialTargets(data.nodes)
-  const rows = project(data.nodes, webRoot, data.truncated || pending, data.scope === 'application')
+  const rows = project(data.nodes, webRoot, data.truncated || pending, data.scope === 'application' ? 'application' : 'public')
   const children = new Map<Row, Row[]>()
   const blocked = new Set<Row>()
   const busy = new Set<Row>()

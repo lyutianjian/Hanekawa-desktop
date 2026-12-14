@@ -38,11 +38,56 @@ test('content keeps source order, nested boundaries and link-local hints without
   assert.equal(output.complete, true)
   assert.equal(output.reading.status, 'read')
   assert.equal(output.text, [
-    '[Web] "Site"', '  # "公告"', '  ¶', '    "请参考"', '    [Link] "指南" (hint: "example.org/docs")',
-    '    "或"', '    [Link] "指南" (no destination hint)', '  [Web] "Frame"',
-    '    [Link] (hint: "other.org/help")', '      "More"', '[Web] "Separate page"', '  "End."',
+    '[Web] "Site" (hint: "example.org")', ' # "公告"', ' ¶', '  "请参考"', '  [Link] "指南" (hint: "/docs")',
+    '  "或"', '  [Link] "指南"', ' [Web] "Frame"',
+    '  [Link] (hint: "other.org/help")', '   "More"', '[Web] "Separate page"', ' "End."',
   ].join('\n'))
   assert.doesNotMatch(JSON.stringify(output), /snapshotId|nextCursor|identity|actions|Other window title|author|https?:/)
+})
+
+test('web reading keeps distinct page and reply hints without repeating masked destinations', () => {
+  const paths = ['/categories/daily', '/post-1128887-2', '/post-1128887-1#7']
+  const output = read([
+    item('AXWebArea', 0, 'Forum', { hints: { url: 'example.org/post-1128887-1' } }),
+    ...[...paths, '/…'].map(path => item('AXLink', 1, 'Link', { hints: { url: 'example.org' + path } })),
+  ], { scope: 'web' })
+  assert.equal(output.complete, true)
+  for (const hint of ['/categories/daily', '/post-1128887-2', '#7']) assert.ok(output.text.includes(JSON.stringify(hint)))
+  assert.equal(output.text.split('\n').at(-1), ' [Link] "Link"')
+})
+
+test('isolated search hits retain the host and a pressable group does not impersonate its child caption', () => {
+  const data = sample([
+    item('AXWebArea', 0, 'Forum', { hints: { url: 'example.org/posts/42' } }),
+    item('AXLink', 1, 'Jump', { hints: { url: 'example.org/posts/42#0' } }),
+    item('AXGroup', 1, '', { actions: ['AXPress'] }), item('AXImage', 2, '', { actions: ['AXPress'] }),
+    item('AXStaticText', 2, 'Reply'),
+  ], { scope: 'web' })
+  assert.match(findElements(data, 'Jump').result.text, /url="example.org\/posts\/42#0"/)
+  assert.deepEqual([...findElements(data, 'Reply').visible!], [4])
+  assert.match(readContent(data).text, /\[Image\]\n  "Reply"/)
+})
+
+test('forum summaries disappear only when ordered text accounts for the entire value', () => {
+  const body = 'Reply body'
+  const summary = 'Today\nReply body 1 1'
+  const data = sample([
+    item('AXWebArea', 0), item('AXGroup', 1, '', { preserve: true, value: summary }),
+    item('AXLink', 2, 'Author'), item('AXStaticText', 2, 'Today'),
+    item('AXGroup', 2, '', { hints: { kind: 'Article' } }),
+    item('AXLink', 3, '#2'), item('AXStaticText', 3, '', { value: body }),
+    item('AXStaticText', 2, '1'), item('AXStaticText', 2, '1'),
+  ])
+  const output = readContent(data)
+  assert.equal(output.text.split(body).length, 2)
+  assert.equal(data.nodes[1]!.value, summary)
+  assert.deepEqual([...findElements(data, body).visible!], [6])
+  for (const value of ['Today Reply body 1', 'Today Reply body 1 1 extra', 'Reply body Today 1 1']) {
+    const distinct = data.nodes.map(n => n.index === 1 ? { ...n, value } : n)
+    assert.ok(readContent({ ...data, nodes: distinct }).text.includes(value))
+  }
+  const partial = readContent({ ...data, truncated: true, nativeReasons: ['node_limit'] })
+  assert.equal(partial.text.split(body).length, 3)
 })
 
 test('content preserves repeated native list items, rows and empty cells rather than joining independent records', () => {
@@ -53,9 +98,9 @@ test('content preserves repeated native list items, rows and empty cells rather 
     item('AXCell', 3), item('AXRow', 2), item('AXCell', 3, 'Apple'), item('AXCell', 3, '', { value: '5' }),
   ])
   assert.equal(output.text, [
-    '[Document] "Inventory"', '  [List]', '    • "A"', '    • "A"', '      [List]', '        • "B"',
-    '  [Table]', '    [Row]', '      [Cell]', '        "Apple"', '      [Cell] [no text exposed]',
-    '    [Row]', '      [Cell] "Apple"', '      [Cell] "5"',
+    '[Document] "Inventory"', ' [List]', '  • "A"', '  • "A"', '   [List]', '    • "B"',
+    ' [Table]', '  [Row]', '   [Cell]', '    "Apple"', '   [Cell] [no text exposed]',
+    '  [Row]', '   [Cell] "Apple"', '   [Cell] "5"',
   ].join('\n'))
   const selected = read([item('AXRow', 0, 'A'), item('AXRow', 0, 'B')], { scope: 'selection' })
   assert.equal(selected.text, '[Row] "A"\n[Row] "B"')
@@ -112,7 +157,7 @@ test('content separates known and unknown application owners without leaking the
       item('AXWindow', 1, 'Same', { windowId }), item('AXParagraph', 2, 'Note\nBody', { windowId }),
     ]),
   ], { scope: 'application', bounds: undefined, windowId: undefined })
-  assert.equal(output.text, '[?] [Application] "App"\n[w1]   [Window] "Same"\n[w1]     "Note"\n[w1]       | "Body"\n[w2]   [Window] "Same"\n[w2]     "Note"\n[w2]       | "Body"')
+  assert.equal(output.text, '[?] [Application] "App"\n[w1]  [Window] "Same"\n[w1]   "Note"\n[w1]     | "Body"\n[w2]  [Window] "Same"\n[w2]   "Note"\n[w2]     | "Body"')
 })
 
 test('pending and unavailable scopes never supply hidden content or imply successful completion', () => {
@@ -120,7 +165,7 @@ test('pending and unavailable scopes never supply hidden content or imply succes
     item('AXWebArea', 1, 'Sensitive', { hints: { busy: true } }), item('AXStaticText', 2, 'Sensitive')], { scope: 'web' })
   assert.deepEqual(frame.readiness, { status: 'pending', reason: 'web_partial', resamples: 0 })
   assert.deepEqual(frame.reading, { status: 'partial', pending: true })
-  assert.match(frame.text, /Ready.*\n  \[pending\]/)
+  assert.match(frame.text, /Ready.*\n \[pending\]/)
   assert.doesNotMatch(frame.text, /Sensitive/)
   assert.equal(frame.complete, false)
   assert.equal(frame.truncated, false)

@@ -685,7 +685,7 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 
 例如 `shift 旧快照ID:e3..e8 -> e4..e9` 表示这六行的内容不变，旧 e5 现在是 e6。只合并身份、归属、展示内容及层级不变、按原顺序连续平移的已展示行，不跨折叠空洞，不按同名猜测身份。先从旧树取出所有移动和 shift 来源，统一清除来源及删除项，再按新索引填入平移行与显式行，最后统一使用新快照前缀。看不到基线或不能确定新编号时，先在同一范围用 `disableDiffing: true` 重新观察。未展示的折叠行、未确认发布或失败结果中的引用不能操作；批次失败时的观察仅供核对。
 
-窗口移动、缩放或关闭等变化返回 `WINDOW_CHANGED`，用原 `appId` 调用 `get_state` 即可刷新。进程退出或身份变化返回 `PROCESS_CHANGED`，需要重新绑定。原生协议为 `hanekawa-computer/24`。构建时会核对本文、宿主 schema 和 macOS helper 自检报告的协议版本。升级后需重新构建 helper 并重启。
+窗口移动、缩放或关闭等变化返回 `WINDOW_CHANGED`，用原 `appId` 调用 `get_state` 即可刷新。进程退出或身份变化返回 `PROCESS_CHANGED`，需要重新绑定。原生协议为 `hanekawa-computer/26`。构建时会核对本文、宿主 schema 和 macOS helper 自检报告的协议版本。升级后需重新构建 helper 并重启。
 
 `get_state` 另有 `scope: "application"`，读取该应用的菜单栏、聚焦的弹出界面及窗口；无需先选窗口，也可用于没有窗口的应用。`wait_for` 的元素条件也可指定该 scope。应用观察不提供窗口坐标，不能用于物理输入；需要点击坐标或按键时，先用默认 `scope: "window"` 选择窗口并重新观察。切换 scope 返回完整树。当前窗口内的系统文件面板可通过 `hostedBy=open_save_panel` 识别。安全字段先通过角色和子角色检查，已识别的安全字段不读取内容，也不展开其后代。Electron 空壳窗口在批准后按需唤醒。
 
@@ -697,7 +697,9 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 
 `scopeIssue: no_web_area / no_selection / unavailable` 表示当前没有可核实的相应内容，`complete:false`，不能证明某个元素不存在。仅元素条件的 `wait_for` 支持以上范围；纯选区文本不作为元素匹配。树形结果的 `rootRef` 继承范围，语义操作及 `read_text` 会重新核验归属；物理输入及组合截图仍要求默认窗口范围。切换窗口、范围或局部根节点时不沿用旧差分。只能对已发布的行（含差分中保留的行）执行语义操作。省略区间的首个编号仅可用于 `rootRef`，不能据此操作被省略的元素。窗口关闭后，要重新指定 `windowId`，不会自动改读剩余窗口。
 
-只想读内容、不需要操作时，可单独调用 `read_content`。例如：
+概括网页时，已有内容足够就直接使用。需要补读时优先单独调用 `read_content`，并指定 `scope: web`。要求完整阅读或追问是否读完时，先用 `read_page` 核对已有游标对应的缺口，刷新观察会使游标失效。再按 `truncationReasons` 和 `nextRead` 检查长文本、加载状态等限制。分别说明当前页正文、回复和导航、侧栏等控件的覆盖情况。省略控件不代表缺少正文，当前页读完也不能推断后续页面已读。
+
+例如：
 
 ```json
 {"operation":"read_content","appId":"<appId>","scope":"web"}
@@ -724,11 +726,13 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 
 观察行用短名显示常见角色，如 `button`、`link`、`menuItem`、`textField`。传给 `wait_for.role` 时仍用原始 AX 名：`text` 对应 `AXStaticText`，其他短名首字母大写后加 `AX` 前缀，如 `AXMenuItem`。未缩写的角色保留原名。引号内默认是标签；`text ="正文"` 是只有值的静态文本，`value=label` 表示值和标签相同。
 
-在应用提供相应属性时，观察行还会标出 `selected`、`expanded / collapsed`、`checked / unchecked / mixed`、`busy`。缺少标记不代表状态为假。`kind` 补充特殊控件类型，空输入框可显示 `placeholder`；没有标签的控件优先显示简短的 `help`，其次才是可读的 `identifier`。这些提示不替代原生角色、标签、值或引用，不改变 `wait_for` 匹配和动作权限。
+网页树会折叠空布局组、装饰图和重复标题。有独立动作的图标仍保留引用。对于网页分组的汇总值，只有子文本按原顺序完整复现时才省略，保留不同回复及其各自的操作区。合并的子文字不会成为父控件的原生标签，`find` 和 `read_content` 仍按原始子文字检查可读性。
 
-链接、网页和文档的 `url="example.org/about"` 只是来自 AXURL 的目标提示，不会自动访问。只显示符合格式限制的 HTTP(S) 域名和少量常见静态路径，其余路径记作 `/…`；带标签且只会重复网页域名和 `/…` 的链接省略该提示。查询、片段、带凭据的地址、文件链接和非标准地址不进入提示。安全输入框不附加提示。普通界面文字和截图仍可能含私人内容。
+在应用提供相应属性时，观察行还会标出 `selected`、`expanded / collapsed`、`checked / unchecked / mixed`、`busy`。若控件的属性列表未声明展开状态，驱动会忽略系统返回的默认折叠值，让普通网页容器和重复标题可以合并。缺少标记不代表状态为假。`kind` 补充特殊控件类型，空输入框可显示 `placeholder`；没有标签的控件优先显示简短的 `help`，其次才是可读的 `identifier`。这些提示不替代原生角色、标签、值或引用，不改变 `wait_for` 匹配和动作权限。
 
-`press / menu / scroll` 表示 `AXPress / AXShowMenu / AXScrollToVisible`。编号后的首个字段是角色（如 `menu` 表示菜单本身，后置的 `menu` 才是动作）。图例只针对本次显示的行。树头列出的角色默认有 `press`，没有时明确标记 `no-press`；`disabled` 仍表示禁用。角色后的 `*` 代表同时有 `menu` 和 `scroll`。例如 `link* "下一页"` 支持三种动作。其他动作保留原名，实际执行仍由原生控件校验。`focus` 表示可写 `AXFocused`，`@0` 表示选区从 0 开始且长度为 0。`writable` 列出可写属性（限 `AXValue / AXFocused / AXSelectedTextRange`）。网页节点省略与父行相同的 `windowId`。`focus` 单独设置可写 `AXFocused`，不隐式激活应用或发送按键。`select_text` 单独设置可写的 AX 文本选区：`selection: {start, length}` 使用 UTF-16 单位，零长度用于移动光标；`selection: {text, prefix?, suffix?, selectionType?}` 查找唯一的精确文本，前后文必须相邻。重复、未找到、越界或切开 emoji 代理对时在修改前拒绝；不自动改走键盘。结果包含可读取的 `selectedTextRange`。选择和设置字段值不等于追加输入；现有 `type_text` 仍发送 Unicode 键盘事件。范围/匹配规则已通过无 GUI 自检及自有 AppKit 控件的实际选区读回。 `type_text` 在当前光标处输入或替换当前选区，长度上限是 4096 个 UTF-16 单元；每个 Unicode 字素使用成对的按下/释放事件，显式清空修饰键标志并核对编码，不改剪贴板。后台输入在排队后按字素数预估预算，包含批次内所有后台文本；默认总时限 30 秒，2000 或 4096 个 ASCII 字符会在首键前以 `INPUT_BUDGET` 拒绝。可拆小或显式设置更长的 `timeoutMs`（最多 120 秒）。焦点准备后再次核对首键时间，实际速度受目标应用影响；不会自动延长时限、重输或改用粘贴。中途失败若有原生回执会说明已派发的 UTF-16 数量，这不是应用内容读回结果，不能据此重复输入。混合中文、emoji、组合字符、换行与长 emoji 的事件编码及中断规则通过无 GUI 自检；自有 AppKit 控件的实际混合文本输入、选区替换、cmd+a 和拒绝聚焦分支已通过独立状态读回；不能据此扩大为所有应用或输入法均已验证。
+链接、网页和文档的 `url="example.org/about"` 只是来自 AXURL 的目标提示，不会自动访问。显示符合格式限制的 HTTP(S) 域名、常用静态路径、部分公开分类（如 `/categories/daily`）、数字用户主页（如 `/space/12345`）、数字分页和文章路径（如 `/post-1128887-2`）。编号文章可保留最多五位的数字楼层锚点（含 `#0`）。同域链接在树中简写为 `→/post-1128887-1#7`，域名取自最近的网页节点；路径也一致时仅显示楼层（如 `→#7`）；纯文本阅读在 `[Web]` 标出来源，链接提示也可仅显示路径。其余路径记作 `/…`；带标签且只会重复网页域名和 `/…` 的链接省略该提示。查询、其他片段、带凭据的地址、文件链接和非标准地址不进入提示。安全输入框不附加提示。普通界面文字和截图仍可能含私人内容。
+
+`press / menu / scroll` 表示 `AXPress / AXShowMenu / AXScrollToVisible`。编号后的首个字段是角色（如 `menu` 表示菜单本身，后置的 `menu` 才是动作）。图例只针对本次显示的行。树头列出的角色默认有 `press`，没有时明确标记 `no-press`；`disabled` 仍表示禁用。角色后的 `*` 代表同时有 `menu` 和 `scroll`，`+` 表示可聚焦，`!` 表示可按下。例如 `link*+ "下一页"` 支持三种动作和聚焦，`group*! :"回复"` 的文字来自被合并的子节点。其他动作保留原名，实际执行仍由原生控件校验。`focus` 表示可写 `AXFocused`，`@0` 表示选区从 0 开始且长度为 0。`writable` 列出可写属性（限 `AXValue / AXFocused / AXSelectedTextRange`）。网页节点省略与父行相同的 `windowId`。`focus` 单独设置可写 `AXFocused`，不隐式激活应用或发送按键。`select_text` 单独设置可写的 AX 文本选区：`selection: {start, length}` 使用 UTF-16 单位，零长度用于移动光标；`selection: {text, prefix?, suffix?, selectionType?}` 查找唯一的精确文本，前后文必须相邻。重复、未找到、越界或切开 emoji 代理对时在修改前拒绝；不自动改走键盘。结果包含可读取的 `selectedTextRange`。选择和设置字段值不等于追加输入；现有 `type_text` 仍发送 Unicode 键盘事件。范围/匹配规则已通过无 GUI 自检及自有 AppKit 控件的实际选区读回。 `type_text` 在当前光标处输入或替换当前选区，长度上限是 4096 个 UTF-16 单元；每个 Unicode 字素使用成对的按下/释放事件，显式清空修饰键标志并核对编码，不改剪贴板。后台输入在排队后按字素数预估预算，包含批次内所有后台文本；默认总时限 30 秒，2000 或 4096 个 ASCII 字符会在首键前以 `INPUT_BUDGET` 拒绝。可拆小或显式设置更长的 `timeoutMs`（最多 120 秒）。焦点准备后再次核对首键时间，实际速度受目标应用影响；不会自动延长时限、重输或改用粘贴。中途失败若有原生回执会说明已派发的 UTF-16 数量，这不是应用内容读回结果，不能据此重复输入。混合中文、emoji、组合字符、换行与长 emoji 的事件编码及中断规则通过无 GUI 自检；自有 AppKit 控件的实际混合文本输入、选区替换、cmd+a 和拒绝聚焦分支已通过独立状态读回；不能据此扩大为所有应用或输入法均已验证。
 
 动作后 40ms 开始只读采样。界面有变化时约 80ms 后复查；连续两次相同时，下一次尽量对准 200ms 的稳定门槛。只有同一进程、同一范围的完整 AX 树无忙碌信号且至少 200ms 不变，才会返回 `wait.status: settled`。最后一次读取本身耗时不算稳定时间。若能核实具体控件但仍未达到预期，先等至少 500ms 稳定期再报告不符，不猜测普通点击的业务结果。
 
@@ -751,6 +755,8 @@ AX 结果携带 `revision`、`mode: full / diff` 和 `baseRevision`（完整树�
 上述等待逻辑已通过协议模拟、权限回归和构建验证；自有 AppKit 应用中的真实延迟更新和永久不满足条件已分别核对 matched / timed_out。异步 sheet 的出现、关闭及输入/确认也在自有 AppKit 通过；真实业务应用及完整产品流程仍须分别验收。
 
 窗口条件只读取窗口列表，不因选中窗口的 AX 树读取失败而失败；这类等待只返回窗口证据，不生成 AX ref，需要操作时再 `get_state`。内部身份、重排差分及版本基线已有协议回归和原生规则自检，真实 AX 对象相等性及虚拟化列表兼容性仍待更完整的真实场景验证。
+
+Chromium 和 Electron 网页表格中的按钮可能缺少 `AXPress`，也可能确认收到点击却没有改变选项。从窗口级 `get_state` 核对行、列和按钮引用后，直接用 `click(ref)`。对网页表格或网格行内已启用、可聚焦的按钮（含 `no-press`），驱动核实焦点后只发送一次后台 Return。这条规则按 AX 结构识别，适用于各浏览器。其他控件、窄范围和 `find` 结果仍用 `AXPress`。操作后核对实际选中值，驱动不会自动补发。
 
 语义动作使用后台 AX。Electron 表单优先使用 `set_value`，需要提交时可传 `confirm`。匹配文本后，`selectionType` 可选择文本或把光标放在其前后。键盘和指针操作优先定向投递到目标窗口。`move` 接受窗口内的 `x`、`y`，或指向元素的 `ref`，用于悬停。依赖 macOS 物理指针追踪区的控件可能需要前台悬停。`press_key`、`type_text`、`click_at`、`drag`、`scroll`、`move` 和 `paste` 均接受 `foreground: true` 来请求前台输入，或 `backgroundOnly: true` 来限定后台交付。两者不能同时为 `true`。默认模式下，本会话已授权的应用可直接接收常规后台键鼠操作，显式询问或拒绝规则仍然生效。显式前台输入与 `launch` 按高风险审批。后台路径不可用时会返回错误。
 
@@ -790,7 +796,7 @@ macOS 需要为 Hanekawa 授予「辅助功能」，截图还需要「屏幕录�
 
 真机复现必须在**可弹窗的独立 macOS 测试会话**进行。需要已获辅助功能权限的执行链，先运行 `npm run build:desktop`，然后分别执行 `npm run --silent benchmark:computer -- --live=appkit`、`--live=electron`、`--live=chromium`（后两个替换末尾参数）。每次只启动一个临时夹具，可能改变前台；不同时操作或开 Inspector。AppKit 用 Xcode 命令行工具编译双窗版本；另两项只复制项目 Electron 或 `/Applications/Chromium.app` 到私有目录，使用空白 profile 和同一份回环网页，不连接日常浏览器。只对匹配路径、PID 和 bundle 的实例使用 AX，不发全局输入、不截屏、不改权限。缺权限或二进制退出 77，失败非零，不要把跳过计为通过。
 
-- 同名控件必须从公开 AX 行定位。网页填写第二个组合框，按**行和列**点击 Lyon 的 Choose；页面回报实际值、展开状态和两行独立次数。AppKit 检查 A 计数、四行两列反序及选中行，B 编辑器写入和 UTF-16 选区。每步核对另一目标未变，并验证旧引用拒绝。合成用独立状态文件，实窗用页面回报或 AppKit 实际控件值；`effect` 是驱动证据，`verifiedByFixture/attempts` 才是这些脚本动作的验收数。
+- 同名控件必须从公开 AX 行定位。网页填写第二个组合框，按**行和列**定位 Lyon 的 Choose。统一调用 `click`，由宿主选择后台 Return 或 AXPress，实际路径记录在 `calls[].delivery`；页面回报实际值、展开状态和两行独立次数。AppKit 检查 A 计数、四行两列反序及选中行，B 编辑器写入和 UTF-16 选区。每步核对另一目标未变，并验证旧引用拒绝。合成用独立状态文件，实窗用页面回报或 AppKit 实际控件值；`effect` 是驱动证据，`verifiedByFixture/attempts` 才是这些脚本动作的验收数。
 - 看 `calls` 的操作、耗时（ms）、AX 采样次数、输出 UTF-16 长度、重复描述行数（完整显示行去掉序号，不等于冗余控件）、截断原因和拒绝记录；`markers` 只计约定目标。网页 `firstUsableMs` 从 bind 累计到看到两个输入框，含进程绑定与授权，不含夹具启动或验收读回；`warmReadMs` 是同一实例随后一次完整读取。Electron 另记绑定前 AX 开关；Chromium 初始 AX 状态未知，首次读取不一定是冷启动。
 - 合成计时不代表真实 AX IPC。比较版本时应固定机器、构建、起始状态与目标，分别重跑多轮并保留失败样本；不要用一次耗时做性能保证。本矩阵不代表 Safari、访达、系统设置或真实聊天客户端实测，也未运行模型、计算实际 token 或与 Codex 等条件对照。
 

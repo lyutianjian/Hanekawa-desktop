@@ -55,6 +55,9 @@ test('Computer matrix exercises production host leases, control oracles and reco
     assert.equal(cold.calls[0].readiness?.reason, 'ax_wake')
     assert.equal(cold.calls[0].observations, 2)
     assert.equal(warm.calls[0].observations, 1)
+    assert.deepEqual(cold.calls.filter(c => !c.rejected).map(c => c.operation),
+      ['bind', 'get_state', 'set_value', 'get_state', 'click', 'get_state'])
+    assert.equal(warm.calls.filter(c => !c.rejected && c.operation === 'click').length, 1)
     for (const sample of [cold, warm, native]) {
       assert.equal(sample.attempts, sample === native ? 4 : 2)
       assert.equal(sample.calls.filter(c => c.rejected === 'STALE_SNAPSHOT').length, 1)

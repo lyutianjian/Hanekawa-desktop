@@ -1,13 +1,15 @@
+import AppKit
 import Foundation
 import ApplicationServices
 
 // Only a destination *hint*, never an address to open. Do not decode escapes,
 // resolve relative URLs, consult the file system or retain arbitrary path IDs.
 private let destinationRoles: Set<String> = ["AXLink", "AXWebArea", "AXDocument"]
-private let publicRoutes: Set<String> = [
-    "about", "blog", "contact", "docs", "faq", "help", "home", "login",
-    "news", "pricing", "privacy", "search", "settings", "support", "terms",
-]
+// Keep this grammar in sync with nativeSchema.ts. Only numbered content
+// routes may carry a short numeric reply anchor. Never copy arbitrary slugs.
+private let publicRoute = try! NSRegularExpression(pattern: #"^/(?:about|blog|contact|docs|faq|help|home|login|news|pricing|privacy|search|settings|support|terms|termsofservice|providers|friends|award|ruling|sitemap[.]xml|categor(?:y|ies)/(?:daily|general|help|news|tech|market|feedback|discussion|info|review|trade|carpool|promotion|life|dev|photo-share|expose|inside|sandbox)|space/[1-9][0-9]{0,8}|page/[1-9][0-9]{0,4})$"#)
+private let numberedContent = try! NSRegularExpression(pattern: #"^/(?:post-[1-9][0-9]{0,8}(?:-[1-9][0-9]{0,4})?|(?:posts|topics|articles)/[1-9][0-9]{0,8})$"#)
+private let replyAnchor = try! NSRegularExpression(pattern: #"^#(?:0|[1-9][0-9]{0,4})$"#)
 private let domainPattern = try! NSRegularExpression(pattern: #"^(?:[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?\.){1,3}[a-z]{2,16}$"#)
 private let privateSuffixes: Set<String> = ["localhost", "local", "internal", "lan", "onion", "home", "arpa"]
 
@@ -16,14 +18,24 @@ private func destinationHint(_ source: String) -> String? {
           source.utf8.allSatisfy({ (33...126).contains($0) && $0 != 92 }),
           let delimiter = source.range(of: "://"),
           ["http", "https"].contains(source[..<delimiter.lowerBound].lowercased()) else { return nil }
-    let destination = source[delimiter.upperBound...].prefix { $0 != "?" && $0 != "#" }
+    let target = source[delimiter.upperBound...]
+    let destination = target.prefix { $0 != "?" && $0 != "#" }
     let domain = destination.prefix { $0 != "/" }.lowercased()
     // Reject userinfo, IPs, port overrides, private names and escaped authorities.
     guard domain.utf8.count <= 80, domainPattern.firstMatch(in: domain, range: NSRange(domain.startIndex..., in: domain)) != nil,
           let suffix = domain.split(separator: ".").last, !privateSuffixes.contains(String(suffix)) else { return nil }
-    let path = destination.dropFirst(domain.utf8.count)
+    let path = String(destination.dropFirst(domain.utf8.count))
     if path.isEmpty || path == "/" { return domain }
-    return domain + (publicRoutes.contains(String(path.dropFirst())) ? String(path) : "/…")
+    let range = NSRange(path.startIndex..., in: path)
+    if publicRoute.firstMatch(in: path, range: range) != nil { return domain + path }
+    guard numberedContent.firstMatch(in: path, range: range) != nil else { return domain + "/…" }
+    if let hash = target.firstIndex(of: "#") {
+        let fragment = String(target[hash...])
+        if replyAnchor.firstMatch(in: fragment, range: NSRange(fragment.startIndex..., in: fragment)) != nil {
+            return domain + path + fragment
+        }
+    }
+    return domain + path
 }
 
 // Optional hints are not a second channel for raw AXValue, file paths, URLs,
@@ -275,6 +287,8 @@ extension NodeAttributes {
         }
         if inputRoles.contains(role), value.isEmpty, let placeholder = distinct(kAXPlaceholderValueAttribute, limit: 80) {
             hints["placeholder"] = placeholder
+        } else if role == "AXGroup", label.isEmpty, let help = distinct(kAXHelpAttribute, limit: 96) {
+            hints["help"] = help
         } else if controlRoles.contains(role), label.isEmpty {
             if let help = distinct(kAXHelpAttribute, limit: 96) { hints["help"] = help }
             else if let id = distinct(kAXIdentifierAttribute, limit: 32), id.utf8.allSatisfy({ $0 < 128 }),
@@ -287,7 +301,7 @@ extension NodeAttributes {
         if (controlRoles.contains(role) || role == "AXGroup") &&
             (role == "AXUnknown" || !text(kAXSubroleAttribute).isEmpty || (role != "AXGroup" && label.isEmpty && hints.isEmpty)),
            let kind = distinct(kAXRoleDescriptionAttribute, limit: 40),
-           kind.replacingOccurrences(of: " ", with: "").lowercased() != role.dropFirst(2).lowercased(),
+           !isDefaultRoleDescription(kind),
            kind != hints["help"] as? String, kind != hints["placeholder"] as? String {
             hints["kind"] = kind
         }
@@ -365,6 +379,19 @@ func testObservationSemantics() -> [[String: Any]] {
         }
     })
     precondition(calls == 2 && replaced.secure && replaced.text(kAXValueAttribute).isEmpty)
+    for (path, expected) in [
+        ("/categories/info", "/categories/info"), ("/categories/photo-share", "/categories/photo-share"),
+        ("/space/12345?session=test#private", "/space/12345"), ("/space/1234567890", "/…"),
+        ("/space/me", "/…"), ("/post-1128887-1#0", "/post-1128887-1#0"),
+        ("/post-1128887-1#01", "/post-1128887-1"),
+        ("/categories/daily", "/categories/daily"), ("/post-1128887-2", "/post-1128887-2"),
+        ("/post-1128887-1?token=private#7", "/post-1128887-1#7"), ("/topics/42#3", "/topics/42#3"),
+        ("/posts/42#7&secret", "/posts/42"), ("/posts/42#123456", "/posts/42"),
+        ("/categories/private", "/…"), ("/post-1234567890-2#7", "/…"), ("/posts/42%2Fkey", "/…"),
+        ("/posts/42/reset#7", "/…"), ("/docs#7", "/docs"),
+    ] {
+        precondition(destinationHint("https://example.org" + path) == "example.org" + expected)
+    }
     let raw = "https://Docs.example.org/about?session=private&other=unknown#access_token=secret"
     let link = sample("AXLink", ["AXURL": NSURL(string: raw)!, "AXTitle": "关于本站", "AXDescription": raw, "AXValue": raw])
     let content = link.observationContent
@@ -479,8 +506,42 @@ func testObservationSemantics() -> [[String: Any]] {
     precondition(sample("AXButton", ["AXRoleDescription": "toggle button"]).observationContent.hints["kind"] as? String == "toggle button")
     precondition(sample("AXStaticText", ["AXExpanded": false, "AXIdentifier": "saveButton", "AXURL": raw]).observationContent.hints.isEmpty)
     precondition(sample("AXSlider", ["AXValue": 1, "AXSelected": false, "AXExpanded": "false", "AXBusy": false]).observationContent.hints.isEmpty)
+    let icon = sample("AXImage", ["AXURL": NSURL(string: "https://example.org/icon.png")!])
+    precondition(icon.preserveAXBoundary(actionsKnown: true))
+    precondition(!icon.preserveAXBoundary(actionsKnown: true, inWeb: true))
+    precondition(icon.preserveAXBoundary(actionsKnown: false, inWeb: true))
+    let echoIcon = sample("AXImage", ["AXDescription": "Save", "AXHelp": "Save"])
+    precondition(!echoIcon.preserveAXBoundary(actionsKnown: true, inWeb: true))
+    precondition(sample("AXImage", ["AXDescription": "Save", "AXHelp": "Other"]).preserveAXBoundary(actionsKnown: true, inWeb: true))
+    precondition(sample("AXGroup", ["AXHelp": "Like"]).observationContent.hints["help"] as? String == "Like")
     let plain = sample("AXGroup", [:])
     precondition(!plain.preserveAXBoundary(actionsKnown: true) && plain.preserveAXBoundary(actionsKnown: false))
+    // Reduced Safari forum sample: AXExpanded and AXDisclosing read as
+    // zero on the layout wrapper, link and matching text, but are absent
+    // from the supported attribute list.
+    let defaults: [String: Any] = ["AXExpanded": false, "AXDisclosing": false]
+    for role in ["AXGroup", "AXLink", "AXStaticText", "AXImage"] {
+        var fields = defaults
+        if role == "AXGroup" { fields["AXSubrole"] = "AXEmptyGroup" }
+        fields["AXRoleDescription"] = NSAccessibility.Role(rawValue: role).description(with: nil)
+        let raw = sample(role, fields)
+        let display = raw.presentation { ["AXRole", "AXRoleDescription"] }
+        precondition(!display.preserveAXBoundary(actionsKnown: true) && display.observationContent.hints.isEmpty)
+        precondition(!absentAXAttribute(raw[kAXExpandedAttribute]))
+        fields["AXRoleDescription"] = role == "AXStaticText" ? "text" : role.dropFirst(2).lowercased()
+        let english = sample(role, fields).presentation { ["AXRole", "AXRoleDescription"] }
+        precondition(!english.preserveAXBoundary(actionsKnown: true))
+    }
+    let disclosure = sample("AXGroup", defaults)
+    for names: [String]? in [nil, ["AXExpanded"]] {
+        let display = disclosure.presentation { names }
+        precondition(display.preserveAXBoundary(actionsKnown: true))
+        precondition(display.observationContent.hints["expanded"] as? Bool == false)
+    }
+    let open = sample("AXGroup", ["AXExpanded": true]).presentation { [] }
+    precondition(open.observationContent.hints["expanded"] as? Bool == true)
+    let collapsed = sample("AXRow", defaults).presentation { ["AXDisclosing"] }
+    precondition(collapsed.observationContent.hints["expanded"] as? Bool == false)
     let prefix = String(repeating: "x", count: 99)
     let oversized = String(repeating: "\u{301}", count: 150)
     let boundaries = [

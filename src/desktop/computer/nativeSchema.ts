@@ -4,7 +4,7 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/24', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/26', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
@@ -36,8 +36,13 @@ export const nativeEventSchema = z.union([
 export type ComputerNativeEvent = z.infer<typeof nativeEventSchema>
 // The native helper sends a destination hint, never a navigable raw URL.
 // Validate the narrow wire grammar again before storing a snapshot.
-const destinationHint = z.string().max(89).regex(
-  /^(?:[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?\.){1,3}(?!(?:localhost|local|internal|lan|onion|home|arpa)(?:\/|$))[a-z]{2,16}(?:\/(?:about|blog|contact|docs|faq|help|home|login|news|pricing|privacy|search|settings|support|terms|…))?$/)
+const publicDomain = /^(?:[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?\.){1,3}(?!(?:localhost|local|internal|lan|onion|home|arpa)$)[a-z]{2,16}$/
+const publicPath = /^(?:…|about|blog|contact|docs|faq|help|home|login|news|pricing|privacy|search|settings|support|terms|termsofservice|providers|friends|award|ruling|sitemap[.]xml|categor(?:y|ies)\/(?:daily|general|help|news|tech|market|feedback|discussion|info|review|trade|carpool|promotion|life|dev|photo-share|expose|inside|sandbox)|space\/[1-9][0-9]{0,8}|page\/[1-9][0-9]{0,4}|(?:post-[1-9][0-9]{0,8}(?:-[1-9][0-9]{0,4})?|(?:posts|topics|articles)\/[1-9][0-9]{0,8})(?:#(?:0|[1-9][0-9]{0,4}))?)$/
+const destinationHint = z.string().max(108).refine(value => {
+  const slash = value.indexOf('/')
+  const domain = slash < 0 ? value : value.slice(0, slash)
+  return domain.length <= 80 && publicDomain.test(domain) && (slash < 0 || publicPath.test(value.slice(slash + 1)))
+})
 const unsafeHint = /[\p{Cc}\p{Zl}\p{Zp}\p{Cs}\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff/\\:@%=?#]|bearer|password|secret|token|api[-_]?key|[A-Za-z0-9_-]{32}/iu
 const hintText = (limit: number) => z.string().min(1).max(limit).refine(text => !unsafeHint.test(text) && !!text.trim())
 const hintsSchema = z.object({

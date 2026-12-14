@@ -44,8 +44,8 @@ function observe(windowId) {
     add(1, 'AXTable', 'Fixture list')
     p.items.forEach((item, i) => {
       add(2, 'AXRow', '', i === p.selectedRow ? { hints: { selected: true } } : {})
-      add(3, 'AXCell', '', { value: item })
-      add(3, 'AXCell', '', { value: 'cost-' + item.at(-1) })
+      add(3, 'AXTextField', '', { value: item })
+      add(3, 'AXTextField', '', { value: 'cost-' + item.at(-1) })
     })
     return result
   }
@@ -82,7 +82,9 @@ function observe(windowId) {
       add(3, 'AXRow')
       add(4, 'AXCell', '', { value: city })
       add(4, 'AXCell')
-      add(5, 'AXButton', 'Choose', {}, () => {
+      const keyboard = scenario === 'web-cold'
+      add(5, 'AXButton', 'Choose', keyboard ? { actions: [], writableAttributes: ['AXFocused'] } : {}, q => {
+        if (keyboard ? q.method !== 'press_key' || q.key !== 'Return' || !q.backgroundOnly : q.method !== 'click') process.exit(1)
         state.values[1] = city
         state.clicks[i]++
         state.expanded = false
@@ -96,7 +98,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   const send = result => process.stdout.write(JSON.stringify({ id: q.id, result }) + '\n')
   if (q.method === 'bind') {
     save()
-    send({ protocol: 'hanekawa-computer/24', bundleId, processId, launchTimeMs: 17, name: 'Synthetic', windows })
+    send({ protocol: 'hanekawa-computer/26', bundleId, processId, launchTimeMs: 17, name: 'Synthetic', windows })
   } else if (q.method === 'list_windows') send(windows)
   else if (q.method === 'set_target_window') send({ ok: true, windowNumber: 9 })
   else if (q.method === 'end_turn') send({ ok: true })
@@ -106,9 +108,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     const screenshot = { revision: ++revision, sampledAt: Date.now(), processId, windowId: q.windowId,
       bounds, windowNumber: q.windowNumber, width: 8, height: 6, png: readFileSync(join(root, 'blank.png')).toString('base64') }
     send({ screenshot, observation: observe(q.windowId) })
-  } else if (['click', 'set_value', 'select_text'].includes(q.method) && q.revision === revision && handlers.has(q.index)) {
+  } else if (['click', 'press_key', 'set_value', 'select_text'].includes(q.method) && q.revision === revision && handlers.has(q.index)) {
     handlers.get(q.index)(q)
     save()
-    send({ performed: true, observeRequired: true, delivery: 'ax_semantic' })
+    send({ performed: true, observeRequired: true, delivery: q.method === 'press_key' ? 'bg_synthetic_focus' : 'ax_semantic' })
   } else process.exit(1)
 })
