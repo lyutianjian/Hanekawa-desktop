@@ -175,6 +175,8 @@ test('the stylesheet parses exactly, so nothing below can pass vacuously', () =>
       '@container (max-width: 620px) {',
       '@media (max-height: 700px) {',
       '@container composer-bar (inline-size < 320px) {',
+      '@container (max-width: 600px) {',
+      '@container (max-width: 435px) {',
       '@media (hover: none), (pointer: coarse) {',
       '@media (prefers-reduced-motion: reduce) {',
     '@media (forced-colors: active) {',
@@ -404,9 +406,9 @@ test('the palette is the one that was agreed, value for value', () => {
       '--space-6': '32px',
       '--space-7': '48px',
       '--radius-lg': 'var(--radius-panel)',
-      '--radius-panel': '16px',
-      '--radius-md': '12px',
-      '--radius-row': '8px',
+      '--radius-panel': '19px',
+      '--radius-md': '14px',
+      '--radius-row': '9px',
       '--radius-sm': '6px',
       '--radius-xs': '4px',
       '--radius-mark': '2px',
@@ -445,8 +447,8 @@ test('the palette is the one that was agreed, value for value', () => {
       '--ease-overshoot': 'cubic-bezier(0.34, 1.3, 0.64, 1)',
       '--spring': 'linear(0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%, 1.017, 1.077, 1.121, 1.149 24.3%, 1.159, 1.163, 1.161, 1.154 29.9%, 1.129 32.8%, 1.051 39.6%, 1.017 43.1%, 0.991, 0.977 51%, 0.974 53.8%, 0.975 57.1%, 0.997 69.8%, 1.003 76.9%, 1)',
       '--ease-exit': 'cubic-bezier(0.4, 0, 1, 1)',
-      '--reading-measure': '760px',
-      '--reading-gutter': 'clamp(16px, 4cqi, 40px)',
+      '--reading-measure': '720px',
+      '--reading-gutter': 'clamp(28px, 4cqi, 40px)',
       '--composer-overhang': '16px',
       '--composer-input-indent': '0px',
       '--composer-scroll-y': '0px',
@@ -517,10 +519,13 @@ test('the palette is the one that was agreed, value for value', () => {
       '--font-serif':
         '"Source Serif 4 Variable", Georgia, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", serif',
       '--type-display': '28px',
+      '--type-article': '22px',
       '--type-title': '20px',
+      '--type-section': '19px',
+      '--type-subheading': '18px',
       '--type-heading': '17px',
       '--type-body': '15px',
-      '--type-reading': '14px',
+      '--type-reading': '16px',
       '--type-ui': '14px',
       '--type-dense': '13px',
       '--type-meta': '12px',
@@ -531,6 +536,8 @@ test('the palette is the one that was agreed, value for value', () => {
       '--leading-ui': '1.5',
       '--leading-dense': '1.6',
       '--leading-prose': '1.7',
+      '--leading-reading': '1.75',
+      '--leading-section': '1.45',
     },
   )
 
@@ -589,9 +596,9 @@ test('the palette is the one that was agreed, value for value', () => {
       '--space-6': '32px',
       '--space-7': '48px',
       '--radius-lg': 'var(--radius-panel)',
-      '--radius-panel': '16px',
-      '--radius-md': '12px',
-      '--radius-row': '8px',
+      '--radius-panel': '19px',
+      '--radius-md': '14px',
+      '--radius-row': '9px',
       '--radius-sm': '6px',
       '--radius-xs': '4px',
       '--radius-mark': '2px',
@@ -630,8 +637,8 @@ test('the palette is the one that was agreed, value for value', () => {
       '--ease-overshoot': 'cubic-bezier(0.34, 1.3, 0.64, 1)',
       '--spring': 'linear(0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%, 1.017, 1.077, 1.121, 1.149 24.3%, 1.159, 1.163, 1.161, 1.154 29.9%, 1.129 32.8%, 1.051 39.6%, 1.017 43.1%, 0.991, 0.977 51%, 0.974 53.8%, 0.975 57.1%, 0.997 69.8%, 1.003 76.9%, 1)',
       '--ease-exit': 'cubic-bezier(0.4, 0, 1, 1)',
-      '--reading-measure': '760px',
-      '--reading-gutter': 'clamp(16px, 4cqi, 40px)',
+      '--reading-measure': '720px',
+      '--reading-gutter': 'clamp(28px, 4cqi, 40px)',
       '--composer-overhang': '16px',
       '--composer-input-indent': '0px',
       '--composer-scroll-y': '0px',
@@ -702,10 +709,13 @@ test('the palette is the one that was agreed, value for value', () => {
       '--font-serif':
         '"Source Serif 4 Variable", Georgia, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", serif',
       '--type-display': '28px',
+      '--type-article': '22px',
       '--type-title': '20px',
+      '--type-section': '19px',
+      '--type-subheading': '18px',
       '--type-heading': '17px',
       '--type-body': '15px',
-      '--type-reading': '14px',
+      '--type-reading': '16px',
       '--type-ui': '14px',
       '--type-dense': '13px',
       '--type-meta': '12px',
@@ -716,6 +726,8 @@ test('the palette is the one that was agreed, value for value', () => {
       '--leading-ui': '1.5',
       '--leading-dense': '1.6',
       '--leading-prose': '1.7',
+      '--leading-reading': '1.75',
+      '--leading-section': '1.45',
     },
   )
 })
@@ -782,7 +794,10 @@ test('the light block overrides only colours, and adds no token the dark palette
     '--font-mono',
     '--font-serif',
     '--type-display',
+    '--type-article',
     '--type-title',
+    '--type-section',
+    '--type-subheading',
     '--type-heading',
     '--type-body',
     '--type-reading',
@@ -796,6 +811,8 @@ test('the light block overrides only colours, and adds no token the dark palette
     '--leading-ui',
     '--leading-dense',
     '--leading-prose',
+    '--leading-reading',
+    '--leading-section',
   ]
   for (const name of THEME_INDEPENDENT) {
     assert.ok(
@@ -1254,7 +1271,7 @@ test('sizes come from the ladder, and the 11px rung carries no Chinese', () => {
   // Whole pixels only: at 100% scaling Windows hints YaHei to the pixel grid,
   // and the old 12.5px rung had no grid to snap to.
   const LADDER = [...tokens].filter(([name]) => name.startsWith('--type-'))
-  assert.equal(LADDER.length, 10)
+  assert.equal(LADDER.length, 13)
   for (const [name, value] of LADDER) assert.match(value, /^\d+px$/, `${name} is not a whole pixel`)
 
   // Every size names a rung. `inherit` lets a button take its row's size;
@@ -1277,15 +1294,8 @@ test('sizes come from the ladder, and the 11px rung carries no Chinese', () => {
   }
   assert.deepEqual([...micro].sort(), [...MICRO_TEXT].sort(), 'the 11px rung is for figures, Latin and key caps only')
 
-  // The conversation steps its chrome and code down one rung, and is the only
-  // rule that re-points a rung. Code drops to 12px there to stay one step under
-  // the 13px rows around it.
-  const transcript = blockFor('.transcript')
-  assert.ok(declares(transcript, '--type-ui', 'var(--type-dense)'))
-  assert.ok(declares(transcript, '--type-code', '12px'))
   for (const { selector, prop } of declarations) {
-    if (!prop.startsWith('--type-') || selector === ':root') continue
-    assert.equal(selector, '.transcript', `${selector} re-points ${prop}; only the conversation steps the ladder down`)
+    if (prop.startsWith('--type-')) assert.equal(selector, ':root', `${selector} re-points ${prop}`)
   }
 
   // Markdown headings climb one rung each. The old 1.35/1.2/1.08em steps sat so
@@ -1293,16 +1303,30 @@ test('sizes come from the ladder, and the 11px rung carries no Chinese', () => {
   assert.ok(declares(blockFor('.md h1'), 'font-size', 'var(--type-title)'))
   assert.ok(declares(blockFor('.md h2'), 'font-size', 'var(--type-heading)'))
   assert.ok(declares(blockFor('.md h3'), 'font-size', 'var(--type-body)'))
-  assert.ok(declares(blockFor('.md h4, .md h5, .md h6'), 'font-size', 'var(--type-reading)'))
+  assert.ok(declares(blockFor('.md h4, .md h5, .md h6'), 'font-size', 'inherit'))
 })
 
-test('weights are 400 and 600, and mono stays on the weights it ships', () => {
-  // Microsoft YaHei has no Medium: a 500 label set Inter in Medium and its
-  // Chinese in Regular, two weights in one word on Windows. 500 survives only
-  // where no Chinese can appear — the usage card's figures — and on the
-  // JetBrains Mono badge, whose bundled faces are 400 and 500 (a mono 600 would
-  // be Chromium's synthetic bold).
-  const MEDIUM = ['.usage-cell .usage-value', '.file-badge']
+test('the reading scale responds to the available column without shrinking tools', () => {
+  for (const [selector, normal, narrow] of [
+    ['.transcript .item.assistant', 'reading', 'body'],
+    ['.assistant.md h1', 'article', 'title'],
+    ['.assistant.md h2', 'section', 'subheading'],
+    ['.assistant.md h3', 'heading', 'reading'],
+    ['.assistant.md :is(.md-code, .md-inline-code, .md-table)', 'ui', 'dense'],
+  ] as const) {
+    assert.ok(declares(blockFor(selector), 'font-size', `var(--type-${normal})`))
+    const compact = blocks.find((b) => b.at === '@container (max-width: 600px) {' && b.selector === selector)
+    assert.ok(compact && declares(compact, 'font-size', `var(--type-${narrow})`), selector)
+  }
+  for (const selector of ['.run-line', '.step-head', '.session-open']) {
+    assert.ok(declares(blockFor(selector), 'font-size', 'var(--type-dense)'))
+  }
+  assert.ok(declares(blockFor('.md-table-scroll'), 'overflow-x', 'auto'))
+  assert.ok(declares(blockFor('.md .md-table'), 'min-width', 'calc(attr(data-columns type(<integer>)) * 7.6em)'))
+})
+
+test('medium weight is reserved for short labels, figures and the mono badge', () => {
+  const MEDIUM = ['.usage-cell .usage-value', '.file-badge', '.canvas-title', '.session-row.active', '.settings-row-name']
   const medium: string[] = []
   for (const { selector, prop, value } of declarations) {
     if (prop === 'font-weight') {
@@ -1313,7 +1337,7 @@ test('weights are 400 and 600, and mono stays on the weights it ships', () => {
       assert.match(value, /^(?:400|600) /, `${selector} { font: ${value} } takes a weight off the pair`)
     }
   }
-  assert.deepEqual(medium.sort(), MEDIUM.sort(), '500 is for figures and the mono badge only')
+  assert.deepEqual(medium.sort(), MEDIUM.sort(), '500 is reserved for the selected labels, figures and the mono badge')
 
   for (const block of blocks) {
     if (!declares(block, 'font-family', 'var(--font-mono)')) continue
@@ -1322,8 +1346,8 @@ test('weights are 400 and 600, and mono stays on the weights it ships', () => {
 })
 
 test('line heights are a leading token or a box height', () => {
-  // Five leadings, chosen by what the text does (see the tokens' comment). A
-  // bare number would be a sixth nobody chose; `1` is a glyph box (a key cap, a
+  // Leadings are chosen by what the text does (see the tokens' comment). A
+  // bare number would be a leading outside the scale; `1` is a glyph box (a key cap, a
   // ✕), and a pixel value is a row height, not a leading.
   for (const { selector, prop, value } of declarations) {
     if (prop !== 'line-height') continue
@@ -1458,7 +1482,7 @@ test('the newest question owns the screen, and a long one still scrolls from the
   // canvas's top rather than the scroller's.
   assert.ok(declares(scroller, 'margin-top', 'calc(-1 * var(--transcript-tuck))'))
   assert.ok(
-    declares(scroller, 'padding', 'calc(var(--space-2) + var(--transcript-tuck)) var(--reading-gutter) var(--space-2)'),
+    declares(scroller, 'padding', 'calc(var(--space-4) + var(--transcript-tuck)) var(--reading-gutter) var(--space-4)'),
     '.transcript must pay the tuck back in its top padding and keep one step at both edges',
   )
   // The alternative that looks equivalent and is not: in a scroll container,
@@ -2625,7 +2649,7 @@ test('nothing in a turn can widen the transcript', () => {
   }
 })
 
-test('a diff is the only block in a turn that scrolls sideways', () => {
+test('only columnar blocks and display math in a turn scroll sideways', () => {
   // Everything else wraps: a second axis to read one line in is worse than a
   // folded line. A diff keeps it because its gutter and columns line up down the
   // block, and a wrapped `+`/`-` line loses the alignment that makes it readable.
@@ -2642,16 +2666,15 @@ test('a diff is the only block in a turn that scrolls sideways', () => {
   // entirely, and it is `pre-wrap` + `word-break: break-all` — the `auto` there
   // is the vertical cap, and no horizontal overflow can reach it.
   //
-  // `.md-math-display` is the second real exception, admitted for a narrower
-  // reason than the diff's: a typeset equation has no wrapping points at all, so
-  // the choice is a scrollbar or a clipped formula. It is `overflow-x: auto`
-  // with `overflow-y: hidden`, so only the one axis is in play.
-  const SCROLLS_BOTH_AXES = [
+  // Display math can be unbreakable. Tables need enough space for each
+  // column to remain readable even when the panel is narrow.
+  const HORIZONTAL_SCROLLERS = [
     // File tabs, code differences and zoomable media live outside the transcript.
     '.file-tabs',
     '.file-difference',
     '.file-preview-stage',
     '.request-block, #composer-request .block',
+    '.md-table-scroll',
     '.md .md-math-display',
     '.diff',
   ]
@@ -2663,7 +2686,7 @@ test('a diff is the only block in a turn that scrolls sideways', () => {
           (decl.prop === 'overflow-x' && decl.value === 'auto'),
       ))
     .map((block) => block.selector)
-  assert.deepEqual(scrolling, SCROLLS_BOTH_AXES, 'a block in a turn scrolls vertically only')
+  assert.deepEqual(scrolling, HORIZONTAL_SCROLLERS, 'unexpected horizontal scroller')
 
   // The capped bodies say so themselves rather than inheriting it.
   for (const selector of [

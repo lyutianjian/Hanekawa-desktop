@@ -662,11 +662,7 @@ test('content that grows after a paint does not unhook a reader following the ta
 })
 
 test('the items paint inside one reading column, and the scroller stays bare', (t) => {
-  // The reading measure (design_guidance 四.2) is a box, not a `max-width` on the
-  // scroller: the user bubble is right-aligned with `margin-left: auto`, which
-  // only means "the right edge of the column" while the column is a real element,
-  // and the scrollbar has to stay at the panel's edge rather than at 760px.
-  // Verified by mutation: rendering the items straight into the scroller reds this.
+  // The bubble aligns with the reading column and the scrollbar with the panel.
   const { render, column, container, stub } = mount(t)
 
   render(transcript([

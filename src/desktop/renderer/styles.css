@@ -154,9 +154,9 @@
      list items use row, cards and popovers use md. Panels and the composer
      share the window-sized corner. Circles and switches keep their geometry. */
   --radius-lg: var(--radius-panel);
-  --radius-panel: 16px;
-  --radius-md: 12px;
-  --radius-row: 8px;
+  --radius-panel: 19px;
+  --radius-md: 14px;
+  --radius-row: 9px;
   --radius-sm: 6px;
   --radius-xs: 4px;
   --radius-mark: 2px;
@@ -257,7 +257,7 @@
   /* The conversation's reading axis. `.transcript-column` and `.composer-column`
      must both resolve their width from here — sharing one axis is the whole
      reason the composer lines up with the text above it. */
-  --reading-measure: 760px;
+  --reading-measure: 720px;
   /* The gutter the column keeps from the canvas edge. Load-bearing once the
      window is narrower than `--reading-measure`: the column then resolves to
      100% and, without this, text and composer would run flush into the panel's
@@ -265,9 +265,9 @@
      column, so the scrollbar still keeps to the panel's edge, and `#input-row`
      repeats the same value — the two are one axis. */
   /* 4% of the canvas (the `cqi` resolves against `#canvas`, the container),
-     between 16px and 40px: a canvas narrowed by the browser panel stops
+     between 28px and 40px: a canvas narrowed by the browser panel stops
      spending 80px of its width on two empty margins. */
-  --reading-gutter: clamp(16px, 4cqi, 40px);
+  --reading-gutter: clamp(28px, 4cqi, 40px);
   /* How far the composer capsule overhangs the reading column on each side.
      It is not a decoration: `#composer` carries 16px of its own padding, so a
      capsule aligned edge-to-edge with the transcript puts its *text* 16px
@@ -412,45 +412,30 @@
   --font-serif: "Source Serif 4 Variable", Georgia, "PingFang SC", "Microsoft YaHei UI",
                 "Noto Sans CJK SC", serif;
 
-  /* The size ladder (design_guidance 三.3): eight sizes under ten names (a
-     role, not a number, is what a rule asks for), replacing the scatter of
-     9/10/11/12/12.5/13px literals this sheet accumulated. Named `--type-*` and not
-     `--text-*` on purpose: `--text-` is already the neutral *colour* prefix that
-     `rendererStyleTokens` classifies by, and one prefix must not mean two
-     things.
-
-     Whole pixels only. At 100% scaling Windows hints Microsoft YaHei to the
-     pixel grid, and a 12.5px rung has no grid to snap to — it rendered softer
-     than the 12px and 13px text either side of it. `--type-micro` is for
-     figures, Latin and key caps alone: 12px is the floor for Chinese, below
-     which YaHei's strokes close up. The test holds the list of what may use it.
-
-     `--type-dense` is the 13px of the docked cards, the rewind panel, the
-     viewer's labels and the transcript's own chrome — the one step under the
-     chrome that a long run of Chinese still reads comfortably at. */
+  /* Whole pixels keep YaHei crisp at 100% scaling. Micro is for figures,
+     Latin and key caps. Reading sizes are separate from the app's controls. */
   --type-display: 28px;
+  --type-article: 22px;
   --type-title: 20px;
+  --type-section: 19px;
+  --type-subheading: 18px;
   --type-heading: 17px;
+  --type-reading: 16px;
   --type-body: 15px;
-  --type-reading: 14px;
   --type-ui: 14px;
   --type-dense: 13px;
   --type-meta: 12px;
   --type-micro: 11px;
   --type-code: 13px;
 
-  /* Line heights, five. Each rule picks the one for what its text *does*:
-     tight for a display line, heading for titles, ui for the chrome's single
-     lines, dense for cards, code and anything that wraps at 12–13px, prose for
-     the conversation. Chinese has no ascenders or descenders to open the gaps
-     between lines, so a paragraph of it under 1.6 reads as a block: anything
-     that can wrap into several lines of Chinese takes dense or prose. A fixed
-     pixel line-height is a box height, not a leading, and stays on its rule. */
+  /* Multiline Chinese needs more room than labels and single-line headings. */
   --leading-tight: 1.25;
   --leading-heading: 1.35;
+  --leading-section: 1.45;
   --leading-ui: 1.5;
   --leading-dense: 1.6;
   --leading-prose: 1.7;
+  --leading-reading: 1.75;
 
   /* --- diff ---
      Content colours, not interface colours, and exempt from the neutrality rule
@@ -912,6 +897,7 @@ body.resizing #frame::after { transition: none; }
 .canvas-title {
   color: var(--text-primary);
   font-size: var(--type-ui);
+  font-weight: 500;
   /* The title is the one unbounded string up here; everything else is fixed. */
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2293,6 +2279,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
 /* The run's own conversation, drawn by the main transcript's renderer: here it
    is one more block in the panel's scroller, not a scroller of its own, and it
    has no question to lift to the top or a tail to jump to. */
+#subagent-view, #thread-detail-view { container-type: inline-size; }
 #subagent-view .transcript,
 #thread-detail-view .transcript {
   flex: none;
@@ -2323,7 +2310,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   border-radius: var(--radius-row);
   padding: var(--space-1) var(--space-3);
   font: inherit;
-  font-size: var(--type-meta);
+  font-size: var(--type-dense);
 }
 /* The focus ring is a box shadow rather than a border, so gaining focus cannot
    change the box and shift the list below it. A real text input, so `:focus`
@@ -2368,7 +2355,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   padding: var(--space-1) var(--space-2);
   min-height: 28px;
   font: inherit;
-  font-size: var(--type-meta);
+  font-size: var(--type-dense);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -2539,12 +2526,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
      row. */
   padding: 0;
   font: inherit;
-  /* The rows' own size. A heading one rung smaller made the workspace name — the
-     sidebar's most-read label — the *smallest* text in the column. */
-  font-size: var(--type-ui);
-  /* The one label in the column that is read as a *name* rather than as running
-     text: a hair of tracking separates it from the session titles under it
-     without reaching for a second colour or weight (design_guidance 六.2). */
+  font-size: var(--type-dense);
   text-align: left;
   cursor: pointer;
 }
@@ -2767,7 +2749,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 /* After selection, preserving its cursor hairline. */
-.session-row.active { background: var(--surface-active); }
+.session-row.active { background: var(--surface-active); font-weight: 500; }
 .session-open {
   flex: 1 1 auto;
   min-width: 0;
@@ -2779,7 +2761,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   border: 0;
   padding: 0;
   font: inherit;
-  font-size: var(--type-ui);
+  font-size: var(--type-dense);
   text-align: left;
   cursor: pointer;
 }
@@ -3009,13 +2991,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   /* Keep the reading axis centred even with classic, always-visible bars. */
   scrollbar-gutter: stable both-edges;
   margin-top: calc(-1 * var(--transcript-tuck));
-  padding: calc(var(--space-2) + var(--transcript-tuck)) var(--reading-gutter) var(--space-2);
-  /* One step smaller than the rest of the app, and only here: the conversation is
-     the one surface read in long stretches, and its rows, code and tool output
-     step down with the prose. */
-  font-size: var(--type-reading);
-  --type-ui: var(--type-dense);
-  --type-code: 12px;
+  padding: calc(var(--space-4) + var(--transcript-tuck)) var(--reading-gutter) var(--space-4);
   /* A flex column, and **not** `justify-content: flex-end`: in a scroll
      container that makes the top of overflowing content unreachable. Nothing
      here may move the reading column vertically at all now — the pad below does
@@ -3058,28 +3034,8 @@ body.resizing #browser-resizer::after { opacity: 1; }
 .transcript-find-button { display: grid; place-items: center; padding: var(--space-1); border-radius: var(--radius-sm); }
 .transcript-find-button:hover, .transcript .find-match { background: var(--surface-active); }
 .transcript-turn { display: flow-root; }
-/* The reading column, bounded by `--reading-measure`. A full-bleed paragraph is
-   a readability problem rather than a taste one: 760px holds a line near 80
-   Latin characters (about 50 Chinese ones) at the reading size, the measure
-   long-form text is set to. The scroller stays full width so
-   its scrollbar keeps to the panel's edge. Kept in step with
-   `.composer-column` — that is what the shared token is for — or the composer
-   stops sharing the text's axis.
-
-   `margin-top: auto` is what pushes a short conversation down against the
-   composer instead of leaving it stranded under the canvas header (todo V2).
-   `flex-shrink: 0` is load-bearing next to it: as a flex item the column would
-   otherwise be squeezed to the scroller's height, and its content would spill
-   out of a box nothing scrolls. `.pane.empty` is unaffected — it takes the
-   scroller out of the stretch, so there is no free space for the auto margin to
-   eat.
-
-   `width: 100%` is the third load-bearing part: the horizontal `auto` margins
-   that centre the column also *cancel* the flex item's default cross-axis
-   stretch, so without an explicit width the column shrink-to-fits its longest
-   line and a short conversation renders as a narrow strip pushed to the right
-   edge. Block layout (what this was before todo V2 made `.transcript` a flex
-   column) sized it to the container for free; flex layout does not. */
+/* Keep the text and composer on the same axis. The scroller keeps its full
+   width, and the column needs an explicit width alongside its auto margins. */
 /* `min-width: 0` runs the length of the run chain below (`.run`, `.run-card`,
    `.step`, `.step-head`, `.step-body`): a flex or grid item
    refuses to shrink under its own content unless it is told to, and one link
@@ -3116,17 +3072,13 @@ body.resizing #browser-resizer::after { opacity: 1; }
 .transcript-column.settling {
   transition: padding-bottom var(--motion-layout) var(--ease-out);
 }
-/* 24px between turns, and the line-height a wall of prose needs. Both are the
-   rhythm half of design_guidance 四.3 — the old 10px/1.5 ran the assistant's
-   answer and the next question together, and 16px still read as one block once
-   the body size went up. 1.7 is the pairing `--type-body` is specified at. */
 .transcript .item { margin-bottom: var(--space-5); line-height: var(--leading-prose); white-space: pre-wrap; word-break: break-word; }
 /*
   Markdown items are real block elements, so the pre-wrap above would turn
   every newline between blocks into a blank line. Only the code inside a
   fence keeps whitespace.
 */
-.transcript .item.md { white-space: normal; }
+.transcript .item.md { white-space: normal; word-break: normal; }
 /* The user's turn reads as a compact bubble on the right, per
    `design_guidance.md`'s conversation-stream layout — a surface rather than a
    colour, which is what freed `--user` (a blue) from the palette entirely.
@@ -3139,6 +3091,8 @@ body.resizing #browser-resizer::after { opacity: 1; }
   align-items: flex-end;
   width: fit-content;
   max-width: 80%;
+  font-size: var(--type-body);
+  margin-bottom: var(--space-3);
   margin-left: auto;
 }
 .transcript .item.user .user-bubble {
@@ -3171,7 +3125,13 @@ body.resizing #browser-resizer::after { opacity: 1; }
 .user-more:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .user-bubble.clamped.overflow .user-more,
 .user-bubble:not(.clamped) .user-more { display: block; }
-.transcript .item.assistant { color: var(--text-primary); }
+.transcript .item.assistant {
+  color: var(--text-primary);
+  font-size: var(--type-reading);
+  line-height: var(--leading-reading);
+  margin-bottom: 18px;
+}
+.transcript .item.assistant:has(+ .run) { margin-bottom: var(--space-3); }
 /* The images a user message was submitted with (S12): thumbnails *above* the
    bubble and aligned with it, because what was sent was a picture — a line of
    text naming it describes the message instead of being it. The box is capped
@@ -3322,7 +3282,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
    `model/waiting.ts` decides what it says. */
 .run {
   min-width: 0;
-  margin-bottom: var(--space-3);
+  margin-bottom: var(--space-4);
 }
 .waiting { margin-bottom: var(--space-3); }
 .run-line,
@@ -3342,7 +3302,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   color: var(--text-tertiary);
   font: inherit;
   /* Every one-line activity line — thought, run, status, row — is one size. */
-  font-size: var(--type-ui);
+  font-size: var(--type-dense);
   font-variant-numeric: tabular-nums;
   text-align: left;
   cursor: pointer;
@@ -3581,7 +3541,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   background: none;
   color: var(--text-tertiary);
   font: inherit;
-  font-size: var(--type-ui);
+  font-size: var(--type-dense);
   line-height: var(--leading-ui);
   font-variant-numeric: tabular-nums;
   text-align: left;
@@ -3659,7 +3619,7 @@ button.agent-description:hover { color: var(--text-primary); text-decoration: un
   margin-top: var(--space-1);
   color: var(--text-secondary);
   overflow-wrap: anywhere;
-  font-size: var(--type-ui);
+  font-size: var(--type-dense);
   line-height: var(--leading-dense);
 }
 .thinking-body.presence:not(.presence-closing, .presence-closed) { overflow-y: auto; }
@@ -4247,7 +4207,7 @@ button.receipt-head:hover { background: var(--surface-hover); }
   color: var(--text-tertiary);
   padding: 7px var(--space-3);
   font-family: var(--font-mono);
-  font-size: var(--type-ui);
+  font-size: var(--type-dense);
   line-height: var(--leading-dense);
 }
 .transcript .item.tool.failed { color: var(--text-danger); }
@@ -4677,10 +4637,7 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
   /* `.transcript`'s gutter, less the overhang: the capsule reaches closer to the
      canvas edge than the transcript does, so the text inside it still lands on
      the transcript's axis at every window width. */
-  /* Never flush: the overhang cancels the gutter at its 16px floor, and a
-     capsule touching the canvas edge reads as clipped (the browser panel open,
-     a narrow window). */
-  padding: 0 max(var(--space-3), calc(var(--reading-gutter) - var(--composer-overhang))) var(--space-1);
+  padding: 0 calc(var(--reading-gutter) - var(--composer-overhang)) var(--space-1);
 }
 /* The composer's half of the reading column; kept in step with
    `.transcript-column`, so a question and its answer share one axis — one
@@ -5231,9 +5188,7 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
   font: inherit;
   resize: none;
   min-height: 28px;
-  /* Kept in step with `MAX_COMPOSER_HEIGHT_PX` in `dom/composerView.ts`, which
-     is the load-bearing copy: `autosize` clamps `scrollHeight` against it, and
-     a stylesheet cannot do that arithmetic. */
+  /* The rich editor reflows with the canvas. The textarea uses the same cap. */
   max-height: 200px;
 }
 .composer-highlight {
@@ -5249,6 +5204,10 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
   white-space: pre-wrap;
   overflow-wrap: break-word;
   transform: translateY(var(--composer-scroll-y));
+}
+#input, .composer-highlight, .composer-slash-measure {
+  font-size: var(--type-body);
+  line-height: var(--leading-dense);
 }
 #input.decorated { color: transparent; caret-color: var(--text-primary); }
 #input.decorated::selection { color: transparent; }
@@ -6641,7 +6600,7 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
 /* See `#composer-request`: the space between Chinese and Latin, set by the
    type rather than by the writer. Code turns it off again below — a space the
    source does not have would shift its columns. */
-.md { text-autospace: normal; }
+.md { text-autospace: normal; line-break: strict; overflow-wrap: anywhere; }
 .md > :first-child { margin-top: 0; }
 .md > :last-child { margin-bottom: 0; }
 .md p { margin: 0 0 8px; }
@@ -6649,10 +6608,6 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
    one; `markdownView.ts` unwraps the span on `animationend`. */
 .md-fade { animation: md-fade-in var(--motion-text-in) var(--ease-out); }
 @keyframes md-fade-in { from { color: var(--text-secondary); } }
-/* Headings sit on the ladder, not on `em`: 1.35/1.2/1.08em of 14px came to
-   18.9/16.8/15.1px, three steps too close to tell apart and none of them a
-   whole pixel. The margins stay in `em` so a bigger heading gets more air
-   above it than below — it belongs to what follows. */
 .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
   margin: 1.2em 0 0.5em;
   color: var(--text-primary);
@@ -6662,7 +6617,7 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
 .md h1 { font-size: var(--type-title); }
 .md h2 { font-size: var(--type-heading); }
 .md h3 { font-size: var(--type-body); }
-.md h4, .md h5, .md h6 { font-size: var(--type-reading); }
+.md h4, .md h5, .md h6 { font-size: inherit; }
 /* Below h4 size cannot step down any further, so colour does. */
 .md h5, .md h6 { color: var(--text-secondary); }
 .md ul, .md ol { margin: 0 0 8px; padding-left: 1.4rem; }
@@ -6689,6 +6644,8 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
 .md a { color: var(--link); text-decoration: none; }
 .md a:hover { text-decoration: underline; }
 .md .md-inline-code {
+  box-decoration-break: clone;
+  font-variant-ligatures: none;
   background: var(--surface-card);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-xs);
@@ -6696,7 +6653,15 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: calc(1em - 1px);
+  line-break: auto;
+  line-height: var(--leading-section);
   text-autospace: no-autospace;
+}
+/* Keep shortcuts and identifiers together when they fit on the next line.
+   Paths have explicit break opportunities and can use the remaining space. */
+.md .md-inline-code:not(:has(wbr)) {
+  display: inline-block;
+  max-width: 100%;
 }
 .md .md-code {
   position: relative;
@@ -6753,26 +6718,29 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
   margin: 0;
   padding: 10px 12px;
   white-space: pre-wrap;
+  line-break: auto;
   overflow-wrap: anywhere;
   font: inherit;
 }
-.md .md-code code { font: inherit; }
+.md .md-code code { font: inherit; font-variant-ligatures: none; }
 /* With no label line the copy button sits on the code's first row, where it
    covered the end of it while the block was hovered. A bare block keeps a
    column clear for it instead — on every row, since `pre-wrap` decides which
    row is first only at layout time. */
 .md .md-code.bare pre { padding-right: calc(var(--control-sm) + 12px); }
-/* `table-layout: fixed` over a full-width table: an auto table is sized by its
-   own cells' max-content, so one wide row widened the reading column and took
-   the transcript's horizontal scrollbar with it. Fixed divides the measure it
-   has and the cells wrap inside it. */
-/* `separate` with no spacing, because a collapsed table ignores `border-radius`:
-   the outer frame is the table's own border and every inner rule is a cell's
-   top or left edge, so the corners round like every other block in a turn. */
+/* Keep the columns stable as new rows stream in. A wide table scrolls
+   independently, leaving the conversation and its scrollbar in place. */
+.md-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  margin-bottom: var(--space-2);
+}
+.md-table-scroll:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 .md .md-table {
   border-collapse: separate;
   border-spacing: 0;
-  margin: 0 0 8px;
+  min-width: calc(attr(data-columns type(<integer>)) * 7.6em);
+  line-height: var(--leading-dense);
   width: 100%;
   table-layout: fixed;
   border: 1px solid var(--border-subtle);
@@ -6788,6 +6756,46 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
 .md .md-table th { color: var(--text-primary); font-weight: 600; background: var(--surface-card); }
 .md .md-table th:first-child { border-top-left-radius: calc(var(--radius-md) - 1px); }
 .md .md-table th:last-child { border-top-right-radius: calc(var(--radius-md) - 1px); }
+/* Reading typography belongs to answers. File previews, skills and tool
+   details share the Markdown renderer but keep their own type scale. */
+.assistant.md :is(h1, h2, h3, h4, h5, h6) {
+  line-height: var(--leading-section);
+  text-wrap: balance;
+}
+.assistant.md h1 { font-size: var(--type-article); }
+.assistant.md h2 { font-size: var(--type-section); }
+.assistant.md h3 { font-size: var(--type-heading); }
+.assistant.md :is(p, li) { text-wrap: pretty; }
+.assistant.md :is(ul, ol) { padding-left: 1.42em; }
+.assistant.md li { margin-block: var(--space-1); }
+.assistant.md li.md-task { margin-left: -1.42em; }
+.assistant.md :is(.md-code, .md-inline-code, .md-table) { font-size: var(--type-ui); }
+.assistant.md > :is(p, ul, ol, blockquote, .md-code, .md-table-scroll):not(:last-child) {
+  margin-bottom: var(--space-3);
+}
+
+/* Measure the space left after both side panels, including in a narrow
+   thread or subagent view. The main window can stay the same width. */
+@container (max-width: 600px) {
+  .transcript .item.assistant {
+    font-size: var(--type-body);
+    line-height: var(--leading-prose);
+    margin-bottom: 14px;
+  }
+  .transcript .item.user { max-width: 90%; }
+  .assistant.md h1 { font-size: var(--type-title); }
+  .assistant.md h2 { font-size: var(--type-subheading); }
+  .assistant.md h3 { font-size: var(--type-reading); }
+  .assistant.md :is(.md-code, .md-inline-code, .md-table) { font-size: var(--type-dense); }
+  .assistant.md .md-table :is(th, td) { padding-inline: 7px; }
+  .assistant.md > :is(p, ul, ol, blockquote, .md-code, .md-table-scroll):not(:last-child) { margin-bottom: 10px; }
+}
+@container (max-width: 435px) {
+  .transcript .item.user { max-width: 96%; }
+  .assistant.md .md-code:not(.bare) pre { padding-inline: 10px; }
+  #input[contenteditable="true"][data-compact-placeholder]:empty::before { content: attr(data-compact-placeholder); }
+}
+
 /* --- maths ---
    Position and colour only; the glyph metrics belong to `katex.css`, which is
    linked separately for the same reason `fonts.css` is — this sheet is parsed
@@ -7070,7 +7078,8 @@ body.projects-open #browser-resizer,
 .settings-subtitle {
   flex: 1 1 100%;
   color: var(--text-tertiary);
-  font-size: var(--type-meta);
+  font-size: var(--type-dense);
+  line-height: var(--leading-dense);
 }
 
 .settings-project-scope { display: flex; align-items: center; margin-left: auto; }
@@ -7134,7 +7143,7 @@ body.projects-open #browser-resizer,
    the space after it is what says where it ends. No `overflow` either — a row's
    dropdown is positioned against `.settings-menu-shell` and opens below it. */
 .settings-card {
-  margin-bottom: var(--space-5);
+  margin-bottom: var(--space-3);
 }
 
 /* One rung under the page title. The UI face, not the serif: these titles mix
@@ -7143,14 +7152,15 @@ body.projects-open #browser-resizer,
   padding-bottom: var(--space-1);
   color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: var(--type-body);
+  font-size: var(--type-reading);
   font-weight: 600;
 }
 
 .settings-card-note {
   padding-bottom: var(--space-2);
   color: var(--text-secondary);
-  font-size: var(--type-meta);
+  font-size: var(--type-dense);
+  line-height: var(--leading-dense);
 }
 
 /* A card's own actions, on its heading line and right-aligned: they act on the
@@ -7200,7 +7210,7 @@ body.projects-open #browser-resizer,
   gap: var(--space-3);
   min-height: 44px;
   box-sizing: border-box;
-  padding: var(--space-1) 0;
+  padding: 7px 0;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -7218,6 +7228,7 @@ body.projects-open #browser-resizer,
 
 .settings-row-name {
   color: var(--text-primary);
+  font-weight: 500;
 }
 
 /* A row that is a thing on disk rather than a setting gets a leading mark at a
@@ -7295,7 +7306,8 @@ body.projects-open #browser-resizer,
 .settings-row-desc {
   margin-top: 2px;
   color: var(--text-secondary);
-  font-size: var(--type-meta);
+  font-size: var(--type-dense);
+  line-height: var(--leading-dense);
 }
 
 /* A line whose hover text holds the path or fine print behind it. */
@@ -7488,6 +7500,8 @@ body.projects-open #browser-resizer,
   background: transparent;
   color: var(--text-primary);
   font: inherit;
+  font-size: var(--type-dense);
+  line-height: var(--leading-dense);
   text-align: left;
   cursor: pointer;
 }
@@ -7899,7 +7913,7 @@ body.projects-open #browser-resizer,
   white-space: nowrap;
 }
 .settings-skill-status.on { color: var(--text-primary); }
-.settings-skill-kind { color: var(--text-tertiary); font-size: var(--type-reading); }
+.settings-skill-kind { color: var(--text-tertiary); font-size: var(--type-ui); }
 .settings-skill-description {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -7933,7 +7947,7 @@ body.projects-open #browser-resizer,
 }
 .settings-skill-markdown :is(h1, h2, h3, h4, h5, h6) { margin: var(--space-4) 0 var(--space-2); }
 .settings-skill-markdown h1 { font-size: var(--type-body); }
-.settings-skill-markdown :is(h2, h3) { font-size: var(--type-reading); }
+.settings-skill-markdown :is(h2, h3) { font-size: var(--type-ui); }
 .settings-skill-markdown :is(h4, h5, h6) { font-size: var(--type-dense); }
 .settings-skill-markdown p { margin-bottom: var(--space-2); }
 .settings-skill-markdown li { margin: calc(var(--space-1) / 2) 0; }

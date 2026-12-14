@@ -243,9 +243,9 @@ export function createComposerView(els: {
   }
 
   const autosize = () => {
-    // Kept in step with `#composer` / `#input`'s `max-height` in `styles.css`;
-    // this one is load-bearing, because `scrollHeight` has to be clamped by
-    // something the stylesheet cannot know.
+    // The contenteditable grows up to its CSS max-height on every reflow,
+    // including width changes with no input event. Only a textarea needs a measurement.
+    if (richEditor) return
     els.input.style.height = 'auto'
     els.input.style.height = `${Math.min(els.input.scrollHeight, MAX_COMPOSER_HEIGHT_PX)}px`
     syncHighlightScroll()

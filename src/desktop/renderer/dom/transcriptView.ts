@@ -257,10 +257,8 @@ export function createTranscriptView(
   jump.hidden = true
   floatHost.appendChild(jump)
 
-  // One column inside the scroller, not a `max-width` on the scroller itself: the
-  // reading column is ~760px (design_guidance 四.2) while the scrollbar has to stay
-  // at the panel's edge, and the user bubble's right alignment is `margin-left:
-  // auto` — which only means "right of the column" if the column is a real box.
+  // The scroller spans the panel so the scrollbar stays at its edge. Inside
+  // it, a capped column gives the user bubble's auto margin a right edge.
   //
   // Built once and kept: it is the scroller's only child, and rebuilding it would
   // undo the node reuse below at the very first level.

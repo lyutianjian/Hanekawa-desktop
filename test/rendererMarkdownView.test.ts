@@ -77,6 +77,33 @@ test('a streaming shell fence stays coloured as it closes', () => {
   assert.ok(coloured(code).length > 0)
 })
 
+test('inline paths offer directory breaks without changing their text', () => {
+  const owner = stub.createContainer()
+  for (const path of ['src/desktop/renderer.ts', 'C:\\work\\project\\main.ts']) {
+    reconcile(owner, markdownChildren('`' + path + '`', owner))
+    const code = codeOf(stub.inspect(owner))
+    assert.equal(code.text, path)
+    assert.equal(code.children.filter((child) => child.tagName === 'WBR').length, path.startsWith('C:') ? 3 : 2)
+  }
+})
+
+test('a Markdown table owns its scroll area and uses the header to size all rows', () => {
+  const [scroll] = find(render('| a | b | c |\n|---|---|---|\n| 1 | 2 |'), 'md-table-scroll')
+  const [table] = scroll!.children
+  assert.equal(table!.tagName, 'TABLE')
+  assert.equal(table!.attributes.get('data-columns'), '3')
+})
+
+test('streaming another row keeps the horizontal scroll container mounted', () => {
+  const owner = stub.createContainer()
+  const start = '| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |'
+  reconcile(owner, markdownChildren(start, owner))
+  const scroll = owner.firstChild
+  reconcile(owner, markdownChildren(start + '\n| 4 | 5 | 6 |', owner))
+  assert.equal(owner.firstChild, scroll)
+  assert.equal(find(stub.inspect(owner), 'md-table-scroll')[0]!.text, 'abc123456')
+})
+
 test('a task item draws its state as a named icon, not as `[x]` text', () => {
   const marks = find(render('- [ ] todo\n- [x] done'), 'md-check')
   assert.deepEqual(marks.map((mark) => mark.classes), [['md-check'], ['md-check', 'done']])
@@ -98,7 +125,12 @@ for (const [name, growing, closed] of [
     paint(closed!)
     const after = stub.inspect(owner).children
     assert.equal(after[0]!.node, before[0]!.node)
-    assert.notEqual(after[1]!.node, before[1]!.node)
+    if (name === 'table') {
+      assert.equal(after[1]!.node, before[1]!.node)
+      assert.notEqual(after[1]!.children[0]!.node, before[1]!.children[0]!.node)
+    } else {
+      assert.notEqual(after[1]!.node, before[1]!.node)
+    }
     paint(closed!)
     assert.equal(stub.inspect(owner).children[1]!.node, after[1]!.node)
     paint(`${closed}\n\nMore text`)

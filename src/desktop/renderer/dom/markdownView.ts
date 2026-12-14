@@ -55,8 +55,17 @@ export function markdownChildren(content: string, owner?: HTMLElement): HTMLElem
     const cached = previous?.get(segment.id)
     let entry = cached
     if (cached?.signature !== segment.signature) {
-      entry = { signature: segment.signature, node: blockNode(segment.block) }
-      if (fade && fadeNewText(entry.node, cached?.node.textContent ?? '')) faded = true
+      const before = fade ? cached?.node.textContent : undefined
+      let node: HTMLElement
+      // Keep the reader's horizontal position while more rows stream in.
+      if (segment.block.kind === 'table' && cached?.node.classList.contains('md-table-scroll')) {
+        node = cached.node
+        node.replaceChildren(tableNode(segment.block))
+      } else {
+        node = blockNode(segment.block)
+      }
+      entry = { signature: segment.signature, node }
+      if (fade && fadeNewText(node, before ?? '')) faded = true
     }
     next.set(segment.id, entry!)
     return entry!.node
@@ -193,7 +202,7 @@ function blockNode(block: MdBlock): HTMLElement {
       return el('blockquote', undefined, ...block.blocks.map(blockNode))
 
     case 'table':
-      return tableNode(block)
+      return el('div', 'md-table-scroll', tableNode(block))
 
     case 'rule':
       return el('hr')
@@ -284,7 +293,9 @@ function tableNode(block: Extract<MdBlock, { kind: 'table' }>): HTMLElement {
       ...row.map((cell) => el('td', undefined, ...inlineNodes(cell))),
     )),
   )
-  return el('table', 'md-table', head, body)
+  const table = el('table', 'md-table', head, body)
+  table.setAttribute('data-columns', String(block.header.length))
+  return table
 }
 
 function inlineNodes(inline: readonly MdInline[]): Node[] {
@@ -296,8 +307,16 @@ function inlineNode(inline: MdInline): Node {
     case 'text':
       return document.createTextNode(inline.text)
 
-    case 'code':
-      return el('code', 'md-inline-code', inline.text)
+    case 'code': {
+      // Prefer directory boundaries to splitting a filename. A wbr adds no
+      // character to clipboard text, search matches or the streaming prefix.
+      const code = el('code', 'md-inline-code')
+      for (const part of inline.text.split(/(?<=[/\\])(?=[^/\\])/)) {
+        if (code.firstChild) code.appendChild(el('wbr'))
+        code.appendChild(document.createTextNode(part))
+      }
+      return code
+    }
 
     case 'strong':
       return el('strong', undefined, ...inlineNodes(inline.children))
