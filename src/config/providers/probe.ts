@@ -15,7 +15,6 @@ export interface ProbedModel {
   name?: string
   contextWindow?: number
   maxOutputTokens?: number
-  imageInput?: boolean
 }
 
 export type EndpointProbeFailure =
@@ -98,13 +97,11 @@ async function listAnthropic(baseUrl: string | undefined, apiKey: string | undef
   const models: ProbedModel[] = []
   for await (const info of page) {
     if (typeof info.id !== 'string') continue
-    const image = info.capabilities?.image_input?.supported
     models.push({
       id: info.id,
       ...(typeof info.display_name === 'string' && info.display_name ? { name: info.display_name } : {}),
       ...(positive(info.max_input_tokens) ? { contextWindow: info.max_input_tokens } : {}),
       ...(positive(info.max_tokens) ? { maxOutputTokens: info.max_tokens } : {}),
-      ...(typeof image === 'boolean' ? { imageInput: image } : {}),
     })
     if (models.length >= MAX_MODELS) break
   }
@@ -118,13 +115,11 @@ async function listOpenAI(baseUrl: string | undefined, apiKey: string | undefine
   const models: ProbedModel[] = []
   for await (const info of page) {
     if (typeof info.id !== 'string') continue
-    // OpenRouter and several gateways extend the OpenAI shape with these two.
-    const extra = info as { context_length?: unknown; architecture?: { input_modalities?: unknown } }
-    const modalities = extra.architecture?.input_modalities
+    // OpenRouter and several gateways extend the OpenAI shape with a context length.
+    const extra = info as { context_length?: unknown }
     models.push({
       id: info.id,
       ...(positive(extra.context_length) ? { contextWindow: extra.context_length } : {}),
-      ...(Array.isArray(modalities) ? { imageInput: modalities.includes('image') } : {}),
     })
     if (models.length >= MAX_MODELS) break
   }

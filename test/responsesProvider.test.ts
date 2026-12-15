@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { z } from 'zod/v3'
 import { ResponsesProvider } from '../src/config/providers/responsesProvider.js'
 import { buildResponsesPayload } from '../src/config/providers/responsesPayload.js'
-import { createProvider, resolveImageCapability } from '../src/config/providers/registry.js'
+import { createProvider } from '../src/config/providers/registry.js'
 import { classifyError } from '../src/config/retry.js'
 import { resetCacheBreakDetection } from '../src/harness/cacheBreakDetection.js'
 import type { ModelContextItem, ModelRequest, Tool } from '../src/harness/types.js'
@@ -368,13 +368,24 @@ test('the model thinking switch sends no reasoning at all', async () => {
   assert.equal('reasoning' in payloads[0]!, false)
 })
 
-test('the registry builds the Responses adapter and reports its image capability', () => {
+test('the registry builds the Responses adapter', () => {
   assert.ok(createProvider({ provider: 'openai-responses', model: 'gpt-x', apiKey: 'k' }) instanceof ResponsesProvider)
-  assert.equal(resolveImageCapability({ provider: 'openai-responses', supportsImageInput: true }), true)
+})
+
+test('an explicit image opt-out blocks a tool screenshot before sending a Responses request', async () => {
+  const provider = new ResponsesProvider({ provider: 'openai-responses', model: 'gpt-x', apiKey: 'k', supportsImageInput: false })
+  const payloads = install(provider, () => [])
+  await assert.rejects(provider.createMessage(request({
+    contextItems: [
+      { kind: 'tool_use', id: 'call_1', tool: 'Computer', input: {} },
+      { kind: 'tool_result', toolUseId: 'call_1', tool: 'Computer', ok: true, content: 'taken', images: [imageRef('shot')] },
+    ],
+  })), { imageInputBlock: 'model-not-capable' })
+  assert.equal(payloads.length, 0)
 })
 
 test('input_image parts count against the per-request image cap', async () => {
-  const provider = new ResponsesProvider({ provider: 'openai-responses', model: 'gpt-x', apiKey: 'k', supportsImageInput: true })
+  const provider = new ResponsesProvider({ provider: 'openai-responses', model: 'gpt-x', apiKey: 'k' })
   ;(provider as unknown as { maxImagesPerRequest: () => number }).maxImagesPerRequest = () => 1
   const payloads = install(provider, () => [])
   const bytes = { bytes: new Uint8Array([1]), mimeType: 'image/png' as const }

@@ -559,7 +559,6 @@ test('the chip shows the current values, and names the decision while its menu i
       ['icon chip-model-icon', ''],
       ['chip-model-label', 'sonnet'],
       ['chip-effort-label', EFFORT_LABELS.high],
-      ['icon chip-chevron', ''],
     ],
   )
   assert.equal(r.view('chipRuntime').disabled, false)
@@ -573,14 +572,13 @@ test('the chip shows the current values, and names the decision while its menu i
     [
       ['icon chip-model-icon', ''],
       ['chip-prompt-label', '选择思考强度'],
-      ['icon chip-chevron', ''],
     ],
   )
 
   r.composer.closeMenus()
   assert.deepEqual(
     r.view('chipRuntime').children.map((child) => child.className),
-    ['icon chip-model-icon', 'chip-model-label', 'chip-effort-label', 'icon chip-chevron'],
+    ['icon chip-model-icon', 'chip-model-label', 'chip-effort-label'],
     'closing brings the values back',
   )
 })
@@ -592,7 +590,7 @@ test('the context indicator is independent of the chip, and is absent when there
   assert.deepEqual(r.view('contextIndicator').children, [])
   assert.deepEqual(
     r.view('chipRuntime').children.map((child) => child.className),
-    ['icon chip-model-icon', 'chip-model-label', 'chip-effort-label', 'icon chip-chevron'],
+    ['icon chip-model-icon', 'chip-model-label', 'chip-effort-label'],
     'the chip carries the two fields it opens and its own stand-in, and nothing else',
   )
   assert.deepEqual(
@@ -1428,13 +1426,13 @@ test('the grid draws every state, with remove and retry wired per tile', (t) => 
 
 test('an unchanged strip is not rebuilt; the send note rides the submit button', (t) => {
   const r = render(t)
-  const view = stripView({ sendBlockNote: '当前模型不支持图像输入。' })
+  const view = stripView({ sendBlockNote: '有附件导入失败。' })
   r.composer.renderAttachments(view)
   const before = r.attachmentRows().map((row) => row.node)
 
   for (let tick = 0; tick < 5; tick += 1) r.composer.renderAttachments(view)
   assert.deepEqual(r.attachmentRows().map((row) => row.node), before, 'streaming-rate repaints must not rebuild a row under the pointer')
-  assert.match((r.els.submit as { title: string }).title, /当前模型不支持图像输入/)
+  assert.match((r.els.submit as { title: string }).title, /有附件导入失败/)
 
   // The note leaves with the state that caused it.
   r.composer.renderAttachments(stripView())
@@ -1777,13 +1775,13 @@ test('the plan panel draws the whole plan with its path, and only when it change
   assert.equal(stub.inspect(container).text, '还没有计划')
 })
 
-test('long model variants expose their full name, capability, state and keyboard target', (t) => {
+test('long model variants expose their full name, state and keyboard target', (t) => {
   const r = render(t)
   r.composer.renderRuntime(runtime())
   r.stub.click(r.els.chipRuntime)
   const prefix = '通用模型配置_very_long_common_prefix_实验版本_2026_'
   const pickerOptions = ['A', 'B', 'C'].map((key, index) => ({
-    ...MODELS.pickerOptions[0]!, key, label: prefix + key, supportsImageInput: true, isCurrent: index === 0,
+    ...MODELS.pickerOptions[0]!, key, label: prefix + key, isCurrent: index === 0,
   }))
   r.answer(runtimeMenuView({ runtime: runtime(), models: { models: [], pickerOptions } }))
   r.stub.click(r.pickerControls()[0]!.node)
@@ -1791,10 +1789,10 @@ test('long model variants expose their full name, capability, state and keyboard
   assert.deepEqual(items.map((item) => item.children[0]!.text), pickerOptions.map((option) => option.label))
   for (const [index, item] of items.entries()) {
     const name = pickerOptions[index]!.label
-    assert.equal((item.node as HTMLButtonElement).title, `${name} · 视觉`)
-    assert.equal(item.attributes.get('aria-label'), `${name} · 视觉`)
+    assert.equal((item.node as HTMLButtonElement).title, name)
+    assert.equal(item.attributes.get('aria-label'), undefined)
     assert.equal(item.attributes.get('aria-selected'), String(index === 0))
-    assert.equal(item.children[1]!.text, '视觉')
+    assert.equal(item.children.length, index === 0 ? 2 : 1)
   }
   r.stub.dispatch(r.els.chipShell, 'keydown', { key: 'End', target: items[0]!.node })
   assert.equal(r.stub.activeElement() === items[2]!.node, true)

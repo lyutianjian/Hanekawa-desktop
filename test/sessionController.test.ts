@@ -19,7 +19,7 @@ import type { AgentSession } from '../src/runtime/types.js'
 import type { CompactCheckResult } from '../src/harness/compact.js'
 import type { FileHistoryService } from '../src/services/fileHistory/fileHistoryService.js'
 import type { UserInput } from '../src/media/types.js'
-import { assertNewImagesAllowed, TurnImageBlockError } from '../src/harness/turnImages.js'
+import { TurnImageBlockError } from '../src/harness/turnImages.js'
 import { imageErrorCopy } from '../src/media/imageErrors.js'
 import { makeImageAttachmentRef } from './helpers/imageFixtures.js'
 
@@ -62,8 +62,7 @@ async function createHarness(options: {
   fileHistoryInitFails?: boolean
   /** No title yet — the state a session is in until its first message. */
   untitled?: boolean
-  /** The stub loop's image capability; defaults to capable. */
-  imageCapable?: boolean
+  submissionError?: Error
   /** Coordination role stamped on the session. */
   role?: CoordinationRole
   /** The stub loop's usable context window. */
@@ -116,12 +115,10 @@ async function createHarness(options: {
     getActiveModel: () => ({
       model: 'test-model',
       modelKey: options.activeModelKey ?? 'main',
-      ...(options.imageCapable === false ? {} : { supportsImageInput: true }),
     }),
-    // The real submission rule, so the pre-turn-start gate is exercised the
-    // way production wires it — the loop owns the rule, the stub only mirrors.
-    assertImagesAllowedForSubmission: (input: UserInput) =>
-      assertNewImagesAllowed(input.images, options.imageCapable !== false, 'test-model'),
+    assertImagesAllowedForSubmission: () => {
+      if (options.submissionError) throw options.submissionError
+    },
     invalidateRecordsCache: () => { counters.invalidateCalls += 1 },
     getContextBudget: () => ({ usableContextWindow: options.usableContextWindow ?? 1000 }),
     compact: options.compact ?? (async () => ({ compacted: false, usage: usage(0, 0) })),
@@ -414,24 +411,6 @@ test('submit hands the loop the full UserInput — text and image refs intact', 
   await harness.controller.submit({ text: 'hello', images })
 
   assert.deepEqual(seen, [{ text: 'hello', images }])
-})
-
-test('a text-only model rejects an image-bearing submit before turn-start', async () => {
-  const harness = await createHarness({ imageCapable: false })
-
-  const images = [makeImageAttachmentRef({ id: 'img-x', ownerSessionId: 's', name: 'shot.png' })]
-  await assert.rejects(
-    harness.controller.submit({ text: 'look at this', images }),
-    (error: unknown) =>
-      error instanceof Error && /does not accept image input/.test(error.message),
-  )
-
-  // The turn never started: no turn-start, no snapshot, no records on disk.
-  assert.equal(harness.events.filter((event) => event.type === 'turn-start').length, 0)
-  assert.equal(harness.events.filter((event) => event.type === 'turn-end').length, 0)
-  assert.equal(harness.snapshotCalls.length, 0)
-  const stored = await harness.store.loadRecords(harness.session.id)
-  assert.equal(stored.length, 0)
 })
 
 test('a rolled-back turn restores the input images with the text, in order', async () => {
@@ -1450,7 +1429,7 @@ test('a queued submission is accepted when its user record lands, not when the t
 test('a submission refused before its user record is never accepted', async () => {
   let ran = false
   const harness = await createHarness({
-    imageCapable: false,
+    submissionError: new TurnImageBlockError('request-too-large', [], 'Request too large.'),
     run: async () => { ran = true; return okResult() },
   })
   const accepted: string[] = []

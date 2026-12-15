@@ -705,7 +705,7 @@ export function createSidebarView(
   ): HTMLElement => {
     const signature = [
       row.projectRoot, row.sessionId, row.lane ?? '', row.badge, row.active, row.confirmingDelete, row.opening,
-      row.title, row.messageCount, row.roleMarker ?? '', selected, deleteTarget ?? '', trailing?.textContent ?? '',
+      row.title, row.titlePending, row.messageCount, row.roleMarker ?? '', selected, deleteTarget ?? '', trailing?.textContent ?? '',
     ].join('\u0000')
     rowsDrawn.add(row.sessionId)
     const kept = keptRows.get(row.sessionId)

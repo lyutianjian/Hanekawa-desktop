@@ -6,7 +6,6 @@ import path from 'node:path'
 import type { CommandContext, CommandDefinition } from '../../commands/types.js'
 import { VALID_EFFORT_LEVELS, type EffortLevel } from '../../config/effort.js'
 import { saveEffortLevel, saveStartupPermissionMode, type StartupPermissionMode } from '../../config/settings.js'
-import { resolveImageCapability } from '../../config/providers.js'
 import type { PermissionMode, PermissionRequest } from '../../harness/permissions.js'
 import type { RuntimeDiagnostic } from '../../harness/diagnostics.js'
 import type { MessageQueueRecord, SessionRecord } from '../../harness/types.js'
@@ -379,11 +378,6 @@ export class SessionHost implements CoordinationLaneControl {
   private queuePauseDepth = 0
   /**
    * The queued message the runtime refused, and the runtime that refused it.
-   *
-   * Paired with the `AgentSession` rather than the model key so *any* runtime
-   * swap releases the block — a model switch, but equally a settings edit that
-   * turned image input on for the same model. `RuntimeSlot` mints a new session
-   * object for both.
    */
   private queueBlock: { messageId: string; session: AgentSession | undefined } | undefined
   private pendingConfigScope: ProviderConfigChangeScope | undefined
@@ -575,10 +569,6 @@ export class SessionHost implements CoordinationLaneControl {
     // loop folds in whichever model is *active*, so a fallback activation or a
     // plan-model switch is reflected here without a runtime rebuild.
     const budget = session.loop.getContextBudget()
-    // Capability likewise: `getActiveModel().supportsImageInput` is read off the
-    // model actually serving requests — it deliberately opts out of the loop's
-    // plan-model *display* policy — not off whatever the session started on.
-    const activeModel = session.loop.getActiveModel()
     return {
       status: 'ready',
       modelKey: session.modelKey,
@@ -589,7 +579,6 @@ export class SessionHost implements CoordinationLaneControl {
       ...(session.modelConfig.supportedEfforts !== undefined
         ? { supportedEfforts: [...session.modelConfig.supportedEfforts] }
         : {}),
-      ...(activeModel.supportsImageInput ? { supportsImageInput: true } : {}),
       effort: this.runtimeSlot.getEffort(),
       permissionMode: this.scope.permissionGate.getMode(),
     }
@@ -1630,7 +1619,6 @@ export class SessionHost implements CoordinationLaneControl {
       if (resolved?.provider !== undefined) info.provider = resolved.provider
       if (resolved?.contextWindow !== undefined) info.contextWindow = resolved.contextWindow
       if (resolved?.supportedEfforts !== undefined) info.supportedEfforts = [...resolved.supportedEfforts]
-      if (resolveImageCapability(resolved)) info.supportsImageInput = true
       return info
     })
     const defaultModelKey = this.project.config.resolveModelReference(this.project.config.get().defaultModel)

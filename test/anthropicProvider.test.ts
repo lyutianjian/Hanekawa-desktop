@@ -1063,7 +1063,7 @@ test('image blocks leave the cache_control marker count and distribution unchang
 
 test('the provider sends base64 image blocks built from the request byte map', async () => {
   process.env.HANEKAWA_DISABLE_PROMPT_CACHING = '1'
-  const provider = new AnthropicProvider({ model: 'claude-sonnet', apiKey: 'test-key', supportsImageInput: true })
+  const provider = new AnthropicProvider({ model: 'claude-sonnet', apiKey: 'test-key' })
   const requests = captureRequests(provider, () => ({ input_tokens: 10, output_tokens: 1 }))
   const ref = imageRef('img-e2e', { name: 'e2e.png' })
   const bytes = new Uint8Array([137, 80, 78, 71])
@@ -1105,9 +1105,7 @@ function imageRequest(refs: ImageAttachmentRef[], bytesFor: (ref: ImageAttachmen
 }
 
 test('the provider refuses image-bearing requests when the model is not enabled for image input', async () => {
-  // Model switch off: the resolved capability is false even though the
-  // adapter supports images.
-  const provider = new AnthropicProvider({ model: 'claude-sonnet', apiKey: 'test-key' })
+  const provider = new AnthropicProvider({ model: 'claude-sonnet', apiKey: 'test-key', supportsImageInput: false })
   const requests = captureRequests(provider, () => ({ input_tokens: 10, output_tokens: 1 }))
   const ref = imageRef('img-switched-off', { name: 'off.png' })
 
@@ -1118,15 +1116,6 @@ test('the provider refuses image-bearing requests when the model is not enabled 
       && /off\.png/.test(error.message),
   )
   assert.equal(requests.length, 0, 'the request never reaches the endpoint')
-
-  // Adapter-side refusal: a stubbed adapter flag blocks the same way.
-  const adapterOff = new AnthropicProvider({ model: 'claude-sonnet', apiKey: 'test-key', supportsImageInput: true })
-  ;(adapterOff as unknown as { supportsImageInput: () => boolean }).supportsImageInput = () => false
-  const adapterRequests = captureRequests(adapterOff, () => ({ input_tokens: 10, output_tokens: 1 }))
-  await assert.rejects(adapterOff.createMessage(imageRequest([ref], () => new Uint8Array([1]))), (error: unknown) =>
-    error instanceof TurnImageBlockError && error.imageInputBlock === 'model-not-capable',
-  )
-  assert.equal(adapterRequests.length, 0)
 
   // Without images the same provider works untouched.
   await provider.createMessage(cacheRequest())

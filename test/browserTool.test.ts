@@ -431,12 +431,12 @@ test('a screenshot never becomes text, whether it succeeds or not', async () => 
   const { host, calls } = stubHost()
   const tool = createBrowserTool(host)
 
-  const textOnly = await run(tool, { operation: 'page.screenshot', tabId: 'tab-1' })
-  assert.equal(textOnly.ok, false)
-  assert.equal(textOnly.errorCode, 'precondition_failed')
-  assert.equal(textOnly.images, undefined)
-  assert.equal(calls.length, 0, 'a text-only model must not make the browser capture anything')
-  assertNoImageBytes(textOnly)
+  const withoutStore = await run(tool, { operation: 'page.screenshot', tabId: 'tab-1' })
+  assert.equal(withoutStore.ok, false)
+  assert.equal(withoutStore.errorCode, 'precondition_failed')
+  assert.equal(withoutStore.images, undefined)
+  assert.equal(calls.length, 0, 'capture requires an attachment store')
+  assertNoImageBytes(withoutStore)
 
   const ref = makeImageAttachmentRef({ name: 'screenshot-x.test-abcd1234.png' })
   const store: ImageAttachmentImporter = {
@@ -457,7 +457,6 @@ test('a screenshot never becomes text, whether it succeeds or not', async () => 
   }
   const ok = await run(tool, { operation: 'page.screenshot', tabId: 'tab-1' }, context({
     imageAttachments: store,
-    getSupportsImageInput: () => true,
   }))
   assert.equal(ok.ok, true, ok.content)
   assert.deepEqual(ok.images, [ref])
@@ -515,7 +514,7 @@ function imageContext(): ToolContext {
       },
     }),
   }
-  return context({ imageAttachments: store, getSupportsImageInput: () => true })
+  return context({ imageAttachments: store })
 }
 
 test('a screenshot settles by default, says how it went, and can be told not to wait', async () => {

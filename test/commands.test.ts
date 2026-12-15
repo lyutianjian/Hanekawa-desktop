@@ -193,26 +193,6 @@ test('/model with args delegates model switching', async () => {
   assert.equal(output, '')
 })
 
-test('/model prints the image-impact notice on its own', async () => {
-  let output = ''
-  await modelCommand.run('text-only', createContext({
-    writeLine: (message) => {
-      output = message
-    },
-    setModel: (model) => ({
-      ok: true,
-      model: { key: model, providerName: 'openai', model: 'text-only-model' },
-      notice: 'text-only-model does not accept images: the 2 images in this conversation will be sent as file paths instead.',
-    }),
-  }))
-
-  // Reported, never a second confirmation: the switch already happened, and the
-  // notice is the only part of it nothing else on screen carries.
-  assert.match(output, /^text-only-model does not accept images/)
-  assert.match(output, /2 images in this conversation/)
-  assert.doesNotMatch(output, /Model set to/)
-})
-
 test('/model reports available models when switch target is unknown', async () => {
   let output = ''
   let tone: string | undefined

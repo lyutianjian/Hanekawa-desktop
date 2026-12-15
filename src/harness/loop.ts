@@ -67,15 +67,10 @@ import {
 import {
   appendPlaceholderBlocks,
   assertCurrentImagesAvailable,
-  assertNewImagesAllowed,
-  FallbackNotApplicableForImagesError,
-  formatHistoricalProjectionNotice,
   formatMissingHistoricalImagePlaceholder,
-  projectTurnImagesForRequest,
   recordIsCurrentTurn,
   TurnImageBlockError,
   type AttachmentFactsResolver,
-  type RequestImageProjection,
 } from './turnImages.js'
 import {
   assertInputImagesWithinRequestBody,
@@ -107,14 +102,6 @@ export interface ActiveModelRuntime {
   contextWindow?: number
   providerName?: string
   promptCacheRetention?: 'in_memory' | '24h'
-  /**
-   * Effective image-input capability (`resolveImageCapability` of the config
-   * this runtime was built from), carried per model so a fallback, plan, or
-   * override model answers with its own capability rather than the session's
-   * startup model's. Resolved at construction — never a session-scope
-   * snapshot — so a settings toggle reaches the next runtime built.
-   */
-  supportsImageInput?: boolean
   /**
    * The effort levels this model accepts; absent means every level. Carried
    * per model so a subagent on an override model nudges an unsupported level
@@ -198,8 +185,6 @@ export interface AgentLoopOptions {
   criticalSystemReminder?: string
   skills?: SkillDefinition[]
   promptCacheRetention?: 'in_memory' | '24h'
-  /** Effective image-input capability of the primary model; see `ActiveModelRuntime`. */
-  supportsImageInput?: boolean
   /**
    * The session's attachment store, used to import @-mentioned project images
    * at input-preparation time. Absent where no store exists (test loops;
@@ -207,14 +192,6 @@ export interface AgentLoopOptions {
    * plain text, exactly as before this option existed.
    */
   imageAttachments?: AtMentionImageImporter
-  /**
-   * Resolves stored attachment facts (original dimensions, cache path,
-   * existence) for the request path's image rules: the current-input
-   * availability check and the historical-image text projection. Absent where
-   * no store exists — current-input files are then not re-checked at
-   * submission, and historical placeholders fall back to the file-missing
-   * wording only when they cannot be resolved at all.
-   */
   attachmentFacts?: AttachmentFactsResolver
   /**
    * Loads send-version image bytes for the request path. Consulted only after
@@ -361,26 +338,9 @@ export class AgentLoop {
   // recordsCache, or recordStream.
   private inFlight: Promise<unknown> | null = null
   private activeRunOverrides: ActiveRunOverrides | undefined
-  /** Last (capability x image set) state the loop notified about, for notice dedup. */
-  private lastImageProjectionSignature: string | undefined
-  /** Last (cap x kept set) media-strip state the loop notified about, same rule. */
   private lastMediaStripSignature: string | undefined
-  /** Last (byte budget x kept set) request-size state, same once-per-state rule. */
   private lastImageByteStripSignature: string | undefined
-  /**
-   * Last combined image state the loop built a request from. When it moves —
-   * capability flip, omitted-set change, cap change — the usage baseline
-   * describes a request whose image content no longer matches, so the run
-   * loop must re-estimate instead of reusing it (design §11.2).
-   */
-  private lastImageRequestSignature: string | undefined
   private imageRequestStateChanged = false
-  /**
-   * New (current-turn) images the last request build carried, straight from
-   * the turn-image projection so "new" cannot mean two different things here
-   * and there. Read when an automatic fallback asks whether it applies.
-   */
-  private currentRequestNewImages: ImageAttachmentRef[] = []
   private stepsSinceTaskTool = 0
 
   constructor(private readonly options: AgentLoopOptions) {
@@ -391,7 +351,6 @@ export class AgentLoop {
       contextWindow: options.contextWindow ?? MODEL_CONTEXT_WINDOW_DEFAULT,
       providerName: options.provider.name,
       promptCacheRetention: options.promptCacheRetention,
-      supportsImageInput: options.supportsImageInput,
     }
     this.modelState = {
       current: primary,
@@ -399,10 +358,6 @@ export class AgentLoop {
       fallback: options.fallbackModel,
     }
     this.options.toolContext.appendMetric = (metric) => this.emitMetric(metric)
-    // Live image-input capability for the Read tool's image branch: reads the
-    // model actually serving the loop (fallback/plan/override switches
-    // included), never a session-startup snapshot (design §9.1).
-    this.options.toolContext.getSupportsImageInput = () => this.activeModel.supportsImageInput === true
     this.options.toolRunner.addRecordListener((record) => {
       this.noteRecordAppended(record)
     })
@@ -417,13 +372,7 @@ export class AgentLoop {
    *
    * Plan mode shows the *primary* model rather than the plan model: the switch
    * is transient and role-driven, and naming the plan model would read as the
-   * session having changed models. `supportsImageInput` does not follow that
-   * policy — it is a capability, not a label, and the UI gates whether images
-   * can be attached at all on it. Reporting the primary model's capability while
-   * a text-only plan model serves the request would offer an attachment the
-   * provider then rejects, so the flag comes off the model that will actually
-   * run — `requestModel`, which resolves plan routing before the turn starts
-   * too, not just once a request is in flight.
+   * session having changed models.
    */
   getActiveModel(): Omit<ActiveModelRuntime, 'provider'> {
     const visibleModel = this.isPlanModelActive() ? this.modelState.primary : this.activeModel
@@ -433,7 +382,6 @@ export class AgentLoop {
       contextWindow: visibleModel.contextWindow,
       providerName: visibleModel.providerName,
       promptCacheRetention: visibleModel.promptCacheRetention,
-      supportsImageInput: this.requestModel.supportsImageInput,
     }
   }
 
@@ -510,25 +458,9 @@ export class AgentLoop {
     return this.enqueue(() => this.runInternal({ retryOf: failure }, signal))
   }
 
-  /**
-   * Layer-2 submission preparation (design §9.2): the same new-image rule the
-   * loop enforces, exposed for the session controller to call *before* it
-   * emits turn-start, so a blocked submission never surfaces as a turn that
-   * started and failed. Covers the input's explicit images only — @-mentioned
-   * images are imported inside run(), where the same rule runs again before
-   * any record exists. Reads live model state (an override model included),
-   * so it cannot act on stale capability information.
-   */
+  /** Check the explicit attachments against request limits before recording the turn. */
   assertImagesAllowedForSubmission(input: UserInput, overrides?: AgentRunOverrides): void {
-    // The model that will actually serve the request, not the one the status
-    // bar names: in plan mode with a text-only plan model, gating on the
-    // primary would accept an attachment the request then has to reject
-    // (design §9.1, last row).
     const model = overrides?.model ?? this.nextRoleModel()
-    assertNewImagesAllowed(input.images, model.supportsImageInput, model.model)
-    // The per-request count cap also gates submission, so an input that alone
-    // exceeds it fails before anything is recorded — the request-path strip
-    // re-checks with the model actually serving each iteration.
     const maxImages = resolveMaxMediaItems(model.provider.maxImagesPerRequest?.())
     if (input.images && input.images.length > maxImages) {
       throw new TurnImageBlockError(
@@ -537,7 +469,7 @@ export class AgentLoop {
         formatTooManyImagesBlockedMessage(input.images.length, maxImages),
       )
     }
-    // The request-size budget also gates submission, the same way (design
+    // The request-size budget also gates submission (design
     // §11.1): an input whose images alone would serialize over the body limit
     // fails before anything is recorded. History and text only the request
     // build can know refine this at send time.
@@ -663,15 +595,7 @@ export class AgentLoop {
     const turnImages = mentionImages && mentionImages.images.length > 0
       ? [...(userInput.images ?? []), ...mentionImages.images]
       : userInput.images
-    // New-image gate (design §9.2): runs before the user record exists, so a
-    // blocked submission leaves the session untouched and the draft survives
-    // in the shell. Queued inputs reach this gate only when they are actually
-    // recorded — waiting never turns new images into degradable history.
-    // Read off the model that will serve the next request — plan routing and
-    // a temporary override included — so a text-only plan model blocks here
-    // rather than after the user record exists (design §9.1, last row).
     const submissionModel = this.requestModel
-    assertNewImagesAllowed(turnImages, submissionModel.supportsImageInput, submissionModel.model)
     await assertCurrentImagesAvailable(turnImages, this.options.attachmentFacts)
     // Request-size gate, same position (design §11.1): an input whose images
     // alone exceed the body limit never becomes a record.
@@ -844,7 +768,6 @@ export class AgentLoop {
     let lastForegroundResponseUsage: TokenUsage | undefined
     let pendingAssistantStreamContent = ''
     this.pendingSubagentTranscriptUsage = { ...EMPTY_TOKEN_USAGE }
-    this.currentRequestNewImages = []
     const retrying = 'retryOf' in start
     let turnId: string
     let userMessage: ChatMessage & { type: 'message' }
@@ -918,10 +841,7 @@ export class AgentLoop {
         const fixedOverheadTokens = await this.fixedRequestOverheadTokens()
         const preparedRecords = await this.loadPreparedRecords(turnId, userMessage.id)
         if (this.consumeImageRequestStateChanged()) resetModelRequestState(false)
-        const imageTokenStrategy = resolveImageTokenStrategy(
-          this.activeModel.providerName,
-          this.activeModel.supportsImageInput,
-        )
+        const imageTokenStrategy = resolveImageTokenStrategy(this.activeModel.providerName)
         const interruptionContext = await this.consumeTurnInterruptionContext(preparedRecords, userMessage.content)
         const progressive = applyProgressiveCompaction({
           records: preparedRecords,
@@ -1051,20 +971,10 @@ export class AgentLoop {
         })).response
         pendingAssistantStreamContent = ''
       } catch (error) {
-        if (error instanceof FallbackTriggeredError) {
-          const outcome = this.activateFallback(cacheSource)
-          if (outcome === 'activated') {
-            pendingAssistantStreamContent = ''
-            resetModelRequestState()
-            continue
-          }
-          if (outcome === 'blocked-by-images') {
-            throw new FallbackNotApplicableForImagesError(
-              error.originalError ?? error,
-              this.modelState.fallback?.model ?? 'the fallback model',
-              this.currentRequestNewImages,
-            )
-          }
+        if (error instanceof FallbackTriggeredError && this.activateFallback(cacheSource)) {
+          pendingAssistantStreamContent = ''
+          resetModelRequestState()
+          continue
         }
         throw error
       }
@@ -1453,7 +1363,6 @@ export class AgentLoop {
     if (source.planModeBridge) fork.planModeBridge = source.planModeBridge
     if (source.askUserQuestionBridge) fork.askUserQuestionBridge = source.askUserQuestionBridge
     if (source.imageAttachments) fork.imageAttachments = source.imageAttachments
-    if (source.getSupportsImageInput) fork.getSupportsImageInput = source.getSupportsImageInput
     // Configuration is account-level, not session state: a forked call reaches
     // the same owning config the original context did.
     if (source.modelConfig) fork.modelConfig = source.modelConfig
@@ -1480,15 +1389,8 @@ export class AgentLoop {
   }
 
   /**
-   * Loads the send-version bytes for the images the final request still
-   * carries (design §11.1 step 5): runs after the capability projection, the
-   * count cap, and compaction have all settled what stays, so bytes load
-   * exactly once per request build and no earlier phase ever touches them.
-   *
-   * A ref whose files cannot be loaded follows the same layering as the
-   * capability projection: one on the current turn blocks the request —
-   * current pixels are never dropped silently — while history degrades to the
-   * file-missing placeholder. That substitution is a pure projection over
+   * Load bytes after compaction and request limits. Missing current files
+   * block the request, while missing history gets a file-missing placeholder. That substitution is a pure projection over
    * this request's record copies; JSONL and the records cache keep their refs.
    */
   private async prepareRequestImages(
@@ -1596,10 +1498,7 @@ export class AgentLoop {
 
   private async loadPreparedRecords(turnId?: string, userMessageId?: string): Promise<SessionRecord[]> {
     const loaded = await this.loadRecordsOnce()
-    const imageTokenStrategy = resolveImageTokenStrategy(
-      this.activeModel.providerName,
-      this.activeModel.supportsImageInput,
-    )
+    const imageTokenStrategy = resolveImageTokenStrategy(this.activeModel.providerName)
     // Built from the log the first time through, before this turn's results
     // exist: everything already there was already sent, so it freezes as-is.
     this.trimState ??= ToolResultTrimState.fromRecords(loaded.records)
@@ -1621,24 +1520,7 @@ export class AgentLoop {
     }
     logDiagnostics([...loaded.diagnostics, ...prepared.diagnostics])
     if (!turnId) return prepared.records
-    // Per-request image rules (design §9.1, §11.1): history degrades to text
-    // placeholders for a text-only model, new images never do. Runs after
-    // pairing repair and before compaction, on the model actually serving this
-    // iteration — a fallback, plan, or retry-primary switch re-derives it —
-    // and is a pure projection: the records cache and JSONL keep their images.
-    const projection = await projectTurnImagesForRequest({
-      records: prepared.records,
-      currentTurnId: turnId,
-      currentUserMessageId: userMessageId,
-      supportsImageInput: this.activeModel.supportsImageInput,
-      modelLabel: this.activeModel.model,
-      ...(this.options.attachmentFacts ? { resolveAttachmentFacts: this.options.attachmentFacts } : {}),
-    })
-    // The image-count cap runs on what the projection left in the request
-    // (design §11.1: projection before budget): history, current input, and
-    // tool images all count; a lower adapter limit tightens the local cap;
-    // the oldest history leaves first and this turn's images are protected.
-    const stripped = stripExcessMediaItems(projection.records, {
+    const stripped = stripExcessMediaItems(prepared.records, {
       currentTurnId: turnId,
       ...(userMessageId ? { currentUserMessageId: userMessageId } : {}),
       maxMediaItems: resolveMaxMediaItems(this.activeModel.provider.maxImagesPerRequest?.()),
@@ -1663,11 +1545,8 @@ export class AgentLoop {
           : ''),
       )
     }
-    this.currentRequestNewImages = projection.newImages
-    this.noteImageProjection(projection)
     this.noteMediaStrip(stripped)
     this.noteImageByteStrip(byteStripped)
-    this.noteImageRequestState(projection, stripped, byteStripped)
     return byteStripped.records
   }
 
@@ -1703,27 +1582,10 @@ export class AgentLoop {
     })
   }
 
-  /**
-   * Notifies once per distinct (capability, image set) degradation — not per
-   * tool step or per turn — and stays quiet when a capable model takes over
-   * again, while still remembering that state so re-degrading the same set
-   * later notifies again.
-   */
-  private noteImageProjection(projection: RequestImageProjection): void {
-    if (projection.signature === this.lastImageProjectionSignature) return
-    this.lastImageProjectionSignature = projection.signature
-    if (projection.projectedImageCount === 0) return
-    this.options.onStreamEvent?.({
-      type: 'image_capability_notice',
-      message: formatHistoricalProjectionNotice(projection.projectedImageCount, projection.missingImageCount),
-      omittedImageCount: projection.projectedImageCount,
-      ...(projection.missingImageCount > 0 ? { missingImageCount: projection.missingImageCount } : {}),
-    })
-  }
-
-  /** Same once-per-state rule for count-cap omissions (design §11.1 step 3). */
+  // A changed image set invalidates the previous token estimate even without a notice.
   private noteMediaStrip(strip: MediaStripResult): void {
     if (strip.signature === this.lastMediaStripSignature) return
+    if (this.lastMediaStripSignature !== undefined) this.imageRequestStateChanged = true
     this.lastMediaStripSignature = strip.signature
     if (strip.omittedImages.length === 0) return
     this.options.onStreamEvent?.({
@@ -1734,9 +1596,9 @@ export class AgentLoop {
     })
   }
 
-  /** Same once-per-state rule for request-size omissions (design §11.1 step 3). */
   private noteImageByteStrip(strip: ImageByteStripResult): void {
     if (strip.signature === this.lastImageByteStripSignature) return
+    if (this.lastImageByteStripSignature !== undefined) this.imageRequestStateChanged = true
     this.lastImageByteStripSignature = strip.signature
     if (strip.omittedImages.length === 0) return
     this.options.onStreamEvent?.({
@@ -1745,25 +1607,6 @@ export class AgentLoop {
       omittedImageCount: strip.omittedImages.length,
       maxImageRequestBytes: strip.maxImageRequestBytes,
     })
-  }
-
-  /**
-   * Remembers the image state the request was built from. Any move —
-   * capability flip, a different omitted set or a different cap — means the
-   * next request no longer continues the previous one, so the per-request
-   * state resets. Model switches cover this too (via the model-request reset),
-   * so this catches the image-only changes between them.
-   */
-  private noteImageRequestState(
-    projection: RequestImageProjection,
-    strip: MediaStripResult,
-    byteStrip: ImageByteStripResult,
-  ): void {
-    const signature = `${projection.signature}|${strip.signature}|${byteStrip.signature}`
-    if (this.lastImageRequestSignature !== undefined && signature !== this.lastImageRequestSignature) {
-      this.imageRequestStateChanged = true
-    }
-    this.lastImageRequestSignature = signature
   }
 
   private consumeImageRequestStateChanged(): boolean {
@@ -1830,7 +1673,7 @@ export class AgentLoop {
       toolContext: this.options.toolContext,
       env,
       dynamicToolSearchEnabled,
-      imageTokenStrategy: resolveImageTokenStrategy(this.activeModel.providerName, this.activeModel.supportsImageInput),
+      imageTokenStrategy: resolveImageTokenStrategy(this.activeModel.providerName),
     }
   }
 
@@ -2024,7 +1867,7 @@ export class AgentLoop {
       tools: this.currentTools,
       system: this.options.system,
       contextManagement: this.activeContextManagement,
-      imageTokenStrategy: resolveImageTokenStrategy(this.activeModel.providerName, this.activeModel.supportsImageInput),
+      imageTokenStrategy: resolveImageTokenStrategy(this.activeModel.providerName),
       discoveredToolNames: this.options.toolContext.discoveredToolNames,
       promptCacheRetention: this.activeModel.promptCacheRetention,
       turnId,
@@ -2472,13 +2315,7 @@ export class AgentLoop {
     return mergeHooks(this.options.hooks, this.activeRunOverrides?.hooks)
   }
 
-  /**
-   * The model the *next* request will actually be built on — plan routing and
-   * an active fallback included. `syncRoleModel` applies it at the top of each
-   * loop iteration; capability reporting and the submission gate read it so
-   * they judge the model that will serve the request rather than the one the
-   * input bar happens to name (design §9.1, last row).
-   */
+  /** Submission limits and role routing use the same model, including an active fallback. */
   private nextRoleModel(): ActiveModelRuntime {
     if (this.modelState.fallback && this.isSameModel(this.modelState.current, this.modelState.fallback)) {
       return this.modelState.current
@@ -2511,27 +2348,14 @@ export class AgentLoop {
     return Boolean(this.options.planModel && this.isSameModel(this.activeModel, this.options.planModel))
   }
 
-  /**
-   * Automatic fallback (design §9.1): a text-only fallback does not apply to a
-   * turn that carries new images. Reporting that as its own outcome — rather
-   * than switching and letting the next request build throw — is what lets the
-   * caller keep the failure that asked for the fallback, and is why the same
-   * incompatible target is never retried in a loop.
-   */
-  private activateFallback(
-    cacheSource: ReturnType<typeof agentCacheSource>,
-  ): 'activated' | 'unavailable' | 'blocked-by-images' {
-    if (this.activeRunOverrides?.model) return 'unavailable'
+  private activateFallback(cacheSource: ReturnType<typeof agentCacheSource>): boolean {
+    if (this.activeRunOverrides?.model) return false
     const fallback = this.modelState.fallback
-    if (!fallback) return 'unavailable'
-    if (this.isSameModel(fallback, this.activeModel)) return 'unavailable'
-    if (fallback.supportsImageInput !== true && this.currentRequestNewImages.length > 0) {
-      return 'blocked-by-images'
-    }
-
+    if (!fallback) return false
+    if (this.isSameModel(fallback, this.activeModel)) return false
     this.switchActiveModel(fallback, cacheSource)
     this.modelState.fallbackActivatedAt = Date.now()
-    return 'activated'
+    return true
   }
 
   private retryPrimaryIfReady(cacheSource: ReturnType<typeof agentCacheSource>): boolean {

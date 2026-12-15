@@ -26,7 +26,6 @@ const MODELS: WireModelsResult = {
       modelKey: 'sonnet',
       modelId: 'claude-sonnet-5',
       providerName: 'anthropic',
-      supportsImageInput: true,
       isCurrent: true,
       isDefault: true,
     },
@@ -69,10 +68,8 @@ test('each row carries the picker rows, actions and marks included', () => {
   const [model, effort] = view.entries
 
   assert.deepEqual(model!.rows.map((row) => row.id), ['sonnet', 'opus'])
-  // A name and nothing else — except the image marker, the one attribute worth
-  // the flyout's width when the current model has just refused an image.
   assert.deepEqual(model!.rows.map((row) => [row.label, row.detail]), [
-    ['Sonnet', '视觉'],
+    ['Sonnet', ''],
     ['Opus', ''],
   ])
   assert.equal(model!.rows[0]!.current, true)

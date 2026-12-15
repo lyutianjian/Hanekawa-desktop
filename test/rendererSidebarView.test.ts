@@ -134,6 +134,20 @@ function tieredState(): Partial<SidebarState> {
   }
 }
 
+test('the sidebar reveals the unchanged fallback when title generation times out', (t) => {
+  const { render, root } = mount(t)
+  const state = tieredState()
+  const lane = { ...state.lanes![0]!, sessionTitle: '首条消息' }
+  const title = () => find(sessionRows(root())[0]!, 'session-title')!
+  render(viewOf({ ...state, lanes: [{ ...lane, titlePending: true }] }))
+  assert.ok(title().classes.includes('pending'))
+  render(viewOf({ ...state, lanes: [lane] }))
+  assert.ok(!title().classes.includes('pending'))
+  assert.equal(find(title(), 'session-title-run')?.text, '首条消息')
+  render(viewOf({ ...state, lanes: [{ ...lane, sessionTitle: '生成的标题' }] }))
+  assert.equal(find(title(), 'session-title-run')?.text, '生成的标题')
+})
+
 test('the sidebar opens on the search box: there is no workspace header', (t) => {
   // The dropdown that used to live here made a workspace something you navigated
   // *to* before you could see its sessions. Every workspace is a heading in the

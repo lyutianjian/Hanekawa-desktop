@@ -38,17 +38,9 @@ export type ModelStreamEvent =
   | { type: 'compact'; phase: 'start' | 'end' }
   | { type: 'context_trim_notice'; message: string; trimmedCount: number }
   /**
-   * The loop degraded a request's historical images to text placeholders
-   * because the serving model cannot accept images (design §9.1). Emitted
-   * once per distinct (capability, image set) state — not per tool step —
-   * and carries text only, never image bytes.
-   */
-  | { type: 'image_capability_notice'; message: string; omittedImageCount: number; missingImageCount?: number }
-  /**
    * The loop omitted images to keep a request within its image-count cap
    * (design §11.1 step 3): oldest history first, the current turn's images
-   * protected. Emitted once per distinct (cap, kept set) state — like the
-   * capability notice, not per tool step — and carries text only.
+   * protected. Emitted once per distinct (cap, kept set) state.
    */
   | { type: 'media_limit_notice'; message: string; omittedImageCount: number; maxImages: number }
   /**
@@ -702,12 +694,6 @@ export interface ToolContext {
    * so its images join the parent's artifact tree (design §12.3).
    */
   imageAttachments?: ImageAttachmentImporter
-  /**
-   * Live image-input capability of the model currently serving the loop —
-   * including fallback, plan, and override switches — installed by the loop.
-   * Absent means "not capable".
-   */
-  getSupportsImageInput?(): boolean
   abortSignal?: AbortSignal
   appendRecord?(record: SessionRecord): Promise<void>
   /** Per call, register a local acknowledgement for a successful, uncut result
@@ -1110,13 +1096,6 @@ export interface ModelResponse {
 export interface ModelProvider {
   name: string
   supportsDynamicToolSearch?(): boolean
-  /**
-   * Whether this adapter implements image input. Mirrors the class's static
-   * capability flag so a live request path can ask the provider it is actually
-   * holding; `resolveImageCapability` is the shared entry point that combines
-   * this with the model config's switch.
-   */
-  supportsImageInput?(): boolean
   /**
    * This adapter's own per-request image-count limit, when it declares one
    * below the local default (design §8). `undefined` means "no adapter limit

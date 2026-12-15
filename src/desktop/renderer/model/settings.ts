@@ -129,7 +129,6 @@ export interface ModelDraftRow {
   readonly displayName: string
   readonly contextWindow: string
   readonly maxOutputTokens: string
-  readonly supportsImageInput: boolean
   readonly thinkingOff: boolean
   /** Empty means every level, as in the config. */
   readonly supportedEfforts: readonly EffortLevel[]
@@ -573,7 +572,6 @@ export interface SettingsModelRowView {
   readonly maxOutputTokens: string
   readonly expanded: boolean
   readonly thinking: boolean
-  readonly imageInput: boolean
   readonly effortsOpen: boolean
   readonly effortSummary: string
   /** `locked`: the last level still on, which cannot be switched off. */
@@ -823,26 +821,16 @@ function projectOne(snapshot: WireSettingsSnapshot, change: SettingsChange): Wir
       return { ...snapshot, endpoints: upsert(snapshot.endpoints, row, (item) => item.name) }
     }
     case 'set-model': {
-      const previous = snapshot.models.find((model) => model.key === change.key)
       const row: WireModelInfo = {
         key: change.key,
         model: change.model,
         ...(change.endpoint !== undefined ? { endpoint: change.endpoint } : {}),
         ...(change.provider !== undefined ? { provider: change.provider } : {}),
         ...(change.contextWindow !== undefined ? { contextWindow: change.contextWindow } : {}),
-        ...(change.supportsImageInput !== undefined ? { supportsImageInput: change.supportsImageInput } : {}),
         ...(change.maxOutputTokens !== undefined ? { maxOutputTokens: change.maxOutputTokens } : {}),
         ...(change.supportedEfforts !== undefined ? { supportedEfforts: change.supportedEfforts } : {}),
         ...(change.thinkingOff ? { thinkingOff: true } : {}),
         ...(change.pricing ? { pricing: change.pricing } : {}),
-        // The raw switch projects, but the effective marker cannot: it is the
-        // host's registry call, so it is kept from the previous row only while
-        // the switch stays on and re-arrives with the next snapshot. Turning
-        // the switch off drops it immediately, which is the direction that
-        // must never lag.
-        ...(change.supportsImageInput === true && previous?.imageCapable === true
-          ? { imageCapable: true }
-          : {}),
         // Optimistic on purpose: the host answers with the truth a moment later,
         // and drawing 「无法解析」 on a model the user just typed would be a
         // warning about nothing.
@@ -2416,7 +2404,6 @@ function modelRowView(row: ModelDraftRow, snapshot: WireSettingsSnapshot): Setti
     maxOutputTokens: row.maxOutputTokens,
     expanded: row.expanded === true,
     thinking: !row.thinkingOff,
-    imageInput: row.supportsImageInput,
     effortsOpen: row.effortsOpen === true,
     effortSummary: levels.length === VALID_EFFORT_LEVELS.length ? '全部' : levels.map((level) => EFFORT_LABELS[level]).join('、'),
     efforts: VALID_EFFORT_LEVELS.map((level) => ({
@@ -2683,7 +2670,6 @@ function modelChange(
     ...(target !== undefined ? { endpoint: target } : {}),
     ...(row.provider ? { provider: row.provider } : {}),
     ...(contextWindow !== undefined ? { contextWindow } : {}),
-    ...(row.supportsImageInput ? { supportsImageInput: true } : {}),
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
     ...(row.thinkingOff ? { thinkingOff: true } : {}),
@@ -2728,7 +2714,6 @@ function seedModelRow(model: WireModelInfo, rowId: string): ModelDraftRow {
     displayName: model.key === model.model ? '' : model.key,
     contextWindow: model.contextWindow === undefined ? '' : String(model.contextWindow),
     maxOutputTokens: model.maxOutputTokens === undefined ? '' : String(model.maxOutputTokens),
-    supportsImageInput: model.supportsImageInput === true,
     thinkingOff: model.thinkingOff === true,
     supportedEfforts: model.supportedEfforts ?? [],
     inputPrice: priceText(model.pricing?.inputPerMillionTokens),
@@ -2748,7 +2733,6 @@ function newModelRow(seq: number, listed?: ProbedModel): ModelDraftRow {
     displayName: '',
     contextWindow: listed?.contextWindow ? String(listed.contextWindow) : '',
     maxOutputTokens: listed?.maxOutputTokens ? String(listed.maxOutputTokens) : '',
-    supportsImageInput: listed?.imageInput === true,
     thinkingOff: false,
     supportedEfforts: [],
     inputPrice: '',
@@ -2898,7 +2882,6 @@ function modelMeta(model: ProbedModel): string | undefined {
   const parts = [
     model.name && model.name !== model.id ? model.name : undefined,
     model.contextWindow ? `${Math.round(model.contextWindow / 1000)}k 上下文` : undefined,
-    model.imageInput ? '支持图片' : undefined,
   ].filter((part) => part !== undefined)
   return parts.length > 0 ? parts.join(' · ') : undefined
 }
@@ -2987,7 +2970,7 @@ export type SettingsIntent =
   | { kind: 'remove-model-row'; rowId: string }
   | { kind: 'toggle-model-row'; rowId: string }
   | { kind: 'model-row-field'; rowId: string; field: ModelRowTextField; value: string }
-  | { kind: 'model-row-switch'; rowId: string; field: 'thinking' | 'imageInput'; value: boolean }
+  | { kind: 'model-row-thinking'; rowId: string; value: boolean }
   | { kind: 'toggle-row-efforts'; rowId: string }
   | { kind: 'toggle-row-prices'; rowId: string }
   /** Switches one level; the last level still on stays on. */
@@ -3331,9 +3314,8 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       if (row?.[intent.field] === intent.value) return { state }
       return withModelRow(state, intent.rowId, (item) => ({ ...item, [intent.field]: intent.value }), true)
     }
-    case 'model-row-switch':
-      return withModelRow(state, intent.rowId, (row) =>
-        intent.field === 'thinking' ? { ...row, thinkingOff: !intent.value } : { ...row, supportsImageInput: intent.value }, true)
+    case 'model-row-thinking':
+      return withModelRow(state, intent.rowId, (row) => ({ ...row, thinkingOff: !intent.value }), true)
     case 'model-row-effort':
       return withModelRow(state, intent.rowId, (row) => {
         const on = new Set(row.supportedEfforts.length === 0 ? VALID_EFFORT_LEVELS : row.supportedEfforts)

@@ -1790,7 +1790,7 @@ test('a composer row too narrow for the model name swaps it for an icon, not for
     'the narrow row shows the icon',
   )
   assert.ok(
-    declares(blockIn(CONDITION, '.chip-model-label, .chip-effort-label, .chip-prompt-label, .chip-chevron'), 'display', 'none'),
+    declares(blockIn(CONDITION, '.chip-model-label, .chip-effort-label, .chip-prompt-label'), 'display', 'none'),
     'the words go together — an icon alone still says the chip is there, whichever two or one it was showing',
   )
   // The other controls are round and fixed at every width; only the chip gives.
@@ -3011,7 +3011,7 @@ test('only running tool labels shimmer in an opened group, with readable motion 
 test('model names and cascade details can wrap without squeezing marks or separating answers', () => {
   assert.ok(declares(blockFor('.chip-model-option'), 'display', 'grid'))
   assert.ok(declares(blockFor('.chip-model-option .btn-label'), 'overflow-wrap', 'anywhere'))
-  assert.ok(declares(blockFor('.chip-model-note'), 'white-space', 'nowrap'))
+  assert.ok(declares(blockFor('.chip-model-option .icon'), 'grid-column', '2'))
   assert.ok(declares(blockFor('.settings-confirm'), 'flex-wrap', 'wrap'))
   assert.ok(declares(blockFor('.settings-confirm-text'), 'min-width', '0'))
   assert.ok(declares(blockFor('.settings-confirm-text'), 'overflow-wrap', 'anywhere'))

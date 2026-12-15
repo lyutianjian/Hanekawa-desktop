@@ -23,21 +23,8 @@ import { normalizeOpenAIUsage, reportProviderUsage } from './usage.js'
 
 export class OpenAIProvider implements ModelProvider {
   name = 'openai'
-  /**
-   * Adapter image-input capability: Chat Completions accepts `image_url` data
-   * URLs in user content. Static so `resolveImageCapability` can read it off
-   * the class without building a client; the instance method is what a live
-   * request path consults.
-   */
-  static readonly supportsImageInput = true
   private client: OpenAI
-  /**
-   * The model-config half of image capability, snapshotted at construction.
-   * Combined with the adapter's own flag this reproduces
-   * `resolveImageCapability` exactly (see AnthropicProvider's note on why the
-   * registry function itself cannot be imported here).
-   */
-  private readonly imageInputEnabled: boolean
+  private readonly imageInputEnabled: boolean | undefined
   private readonly thinkingOff: boolean
   private readonly thinkingFormat: string | undefined
 
@@ -48,7 +35,7 @@ export class OpenAIProvider implements ModelProvider {
       // withRetry owns retries; SDK retries would multiply its budget.
       maxRetries: 0,
     })
-    this.imageInputEnabled = config.supportsImageInput === true
+    this.imageInputEnabled = config.supportsImageInput
     this.thinkingOff = config.thinking?.type === 'disabled'
     this.thinkingFormat = config.thinkingFormat
   }
@@ -57,14 +44,8 @@ export class OpenAIProvider implements ModelProvider {
     return false
   }
 
-  supportsImageInput(): boolean {
-    return OpenAIProvider.supportsImageInput
-  }
-
   async createMessage(request: ModelRequest): Promise<ModelResponse> {
-    // Final capability re-check (design §11.1): runs before any attempt is
-    // made, so a bypassed call path fails once, loudly, without retries.
-    assertRequestImageCapability(request, this.imageInputEnabled && this.supportsImageInput())
+    assertRequestImageCapability(request, this.imageInputEnabled)
     const compat = resolveChatCompat(this.client.baseURL, this.thinkingFormat)
     const thinking = wantsThinking(request, this.thinkingOff) ? 'on' as const : 'off' as const
     const thinkingFields = Object.keys(chatThinkingParams(compat.thinkingFormat, thinking === 'on', request.effort))
@@ -318,9 +299,9 @@ function augmentImageEndpointRejection(error: unknown, request: ModelRequest, en
 
   const wrapped = new Error(
     `Endpoint ${endpoint} (model ${request.model}) rejected a request carrying `
-    + `${request.imageBytes.size} image(s): ${redactImageBytesFromText(error.message)}. A custom endpoint that declares `
-    + 'vision support may not accept standard data URL image parts; if so, turn off this '
-    + "model's image capability switch. No protocol was switched, no image was dropped, and "
+    + `${request.imageBytes.size} image(s): ${redactImageBytesFromText(error.message)}. This endpoint may not accept standard data URL image parts. `
+    + 'For a text-only model, set supportsImageInput to false in config.json. '
+    + 'No protocol was switched, no image was dropped, and '
     + 'the capability setting was not changed automatically.',
   )
   const wrappedWithError = wrapped as Error & { status?: number; cause?: unknown }

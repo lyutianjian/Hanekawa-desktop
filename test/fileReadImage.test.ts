@@ -36,7 +36,7 @@ async function withProject(run: (project: string) => Promise<void>): Promise<voi
 
 function imageContext(
   project: string,
-  overrides: Partial<Pick<ToolContext, 'imageAttachments' | 'getSupportsImageInput'>> = {},
+  overrides: Partial<Pick<ToolContext, 'imageAttachments'>> = {},
 ): ToolContext {
   return {
     cwd: project,
@@ -47,18 +47,16 @@ function imageContext(
   }
 }
 
-/** A capable model plus the real store — the shape a wired session has. */
-function capableContext(project: string): ToolContext {
+function storedContext(project: string): ToolContext {
   return imageContext(project, {
     imageAttachments: new ImageAttachmentService(project),
-    getSupportsImageInput: () => true,
   })
 }
 
 test('Read returns a caption and image ref for a PNG without touching read state', async () => {
   await withProject(async (project) => {
     await copyFile(fixtureImagePath('transparent.png'), path.join(project, 'shot.png'))
-    const context = capableContext(project)
+    const context = storedContext(project)
 
     const result = await readFileTool.execute({ filePath: 'shot.png' }, context)
     assert.equal(result.ok, true, result.content)
@@ -91,7 +89,7 @@ test('Read applies EXIF orientation facts in the caption', async () => {
     // Stored 64x48 with orientation tag 6: the upright image is 48x64, and
     // the send version is rotated to match.
     await copyFile(fixtureImagePath('exif-orientation.jpg'), path.join(project, 'photo.jpg'))
-    const result = await readFileTool.execute({ filePath: 'photo.jpg' }, capableContext(project))
+    const result = await readFileTool.execute({ filePath: 'photo.jpg' }, storedContext(project))
 
     assert.equal(result.ok, true, result.content)
     assert.match(result.content, /oriented original 48x64/)
@@ -102,7 +100,7 @@ test('Read applies EXIF orientation facts in the caption', async () => {
 test('Read notes the first frame of an animated GIF', async () => {
   await withProject(async (project) => {
     await copyFile(fixtureImagePath('animated.gif'), path.join(project, 'spin.gif'))
-    const result = await readFileTool.execute({ filePath: 'spin.gif' }, capableContext(project))
+    const result = await readFileTool.execute({ filePath: 'spin.gif' }, storedContext(project))
 
     assert.equal(result.ok, true, result.content)
     assert.match(result.content, /first frame of an animated image/)
@@ -113,7 +111,7 @@ test('a wrong extension still reads as an image when the content says so', async
   await withProject(async (project) => {
     // PNG bytes named .jpg: the extension only nominates, the sniff decides.
     await copyFile(fixtureImagePath('png-named-jpg.jpg'), path.join(project, 'disguised.jpg'))
-    const result = await readFileTool.execute({ filePath: 'disguised.jpg' }, capableContext(project))
+    const result = await readFileTool.execute({ filePath: 'disguised.jpg' }, storedContext(project))
 
     assert.equal(result.ok, true, result.content)
     assert.equal(result.images?.[0]?.mimeType, 'image/png')
@@ -124,7 +122,7 @@ test('a wrong extension still reads as an image when the content says so', async
 test('a text file with an image extension stays a text read', async () => {
   await withProject(async (project) => {
     await writeFile(path.join(project, 'notes.png'), 'hello\nworld\n', 'utf8')
-    const context = capableContext(project)
+    const context = storedContext(project)
 
     const result = await readFileTool.execute({ filePath: 'notes.png' }, context)
     assert.equal(result.ok, true)
@@ -141,7 +139,7 @@ test('an SVG keeps its text semantics even under an image extension', async () =
   await withProject(async (project) => {
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect/></svg>\n'
     await writeFile(path.join(project, 'icon.png'), svg, 'utf8')
-    const result = await readFileTool.execute({ filePath: 'icon.png' }, capableContext(project))
+    const result = await readFileTool.execute({ filePath: 'icon.png' }, storedContext(project))
 
     assert.equal(result.ok, true)
     assert.match(result.content, /<rect\/>/)
@@ -149,35 +147,10 @@ test('an SVG keeps its text semantics even under an image extension', async () =
   })
 })
 
-test('a text-only model gets precondition_failed, never bytes', async () => {
-  await withProject(async (project) => {
-    await copyFile(fixtureImagePath('transparent.png'), path.join(project, 'shot.png'))
-
-    const explicit = imageContext(project, {
-      imageAttachments: new ImageAttachmentService(project),
-      getSupportsImageInput: () => false,
-    })
-    const refused = await readFileTool.execute({ filePath: 'shot.png' }, explicit)
-    assert.equal(refused.ok, false)
-    assert.equal(refused.errorCode, 'precondition_failed')
-    assert.deepEqual(refused.errorDetails, { reason: 'model-not-capable' })
-    assert.match(refused.content, /does not accept image input/)
-    assert.equal(refused.images, undefined)
-    assertNoImageBytes(refused)
-
-    // An absent probe means the same thing: not capable.
-    const absent = imageContext(project, {
-      imageAttachments: new ImageAttachmentService(project),
-    })
-    const refusedToo = await readFileTool.execute({ filePath: 'shot.png' }, absent)
-    assert.equal(refusedToo.errorCode, 'precondition_failed')
-  })
-})
-
 test('no attachment store means precondition_failed, not a binary text read', async () => {
   await withProject(async (project) => {
     await copyFile(fixtureImagePath('transparent.png'), path.join(project, 'shot.png'))
-    const context = imageContext(project, { getSupportsImageInput: () => true })
+    const context = imageContext(project)
 
     const result = await readFileTool.execute({ filePath: 'shot.png' }, context)
     assert.equal(result.ok, false)
@@ -191,7 +164,7 @@ test('no attachment store means precondition_failed, not a binary text read', as
 test('offset and limit are rejected for images', async () => {
   await withProject(async (project) => {
     await copyFile(fixtureImagePath('transparent.png'), path.join(project, 'shot.png'))
-    const context = capableContext(project)
+    const context = storedContext(project)
 
     const windowed = await readFileTool.execute({ filePath: 'shot.png', offset: 2 }, context)
     assert.equal(windowed.ok, false)
@@ -210,7 +183,7 @@ test('unsupported formats and undecodable files fail with distinct reasons', asy
   await withProject(async (project) => {
     // A BMP header: sniffed, named, and rejected with a conversion hint.
     await writeFile(path.join(project, 'legacy.bmp'), Buffer.concat([Buffer.from('BM'), Buffer.alloc(64)]))
-    const bmp = await readFileTool.execute({ filePath: 'legacy.bmp' }, capableContext(project))
+    const bmp = await readFileTool.execute({ filePath: 'legacy.bmp' }, storedContext(project))
     assert.equal(bmp.ok, false)
     assert.equal(bmp.errorCode, 'invalid_input')
     assert.deepEqual(bmp.errorDetails, { reason: 'unsupported-format' })
@@ -218,7 +191,7 @@ test('unsupported formats and undecodable files fail with distinct reasons', asy
     assertNoImageBytes(bmp)
 
     await copyFile(fixtureImagePath('corrupt.png'), path.join(project, 'broken.png'))
-    const corrupt = await readFileTool.execute({ filePath: 'broken.png' }, capableContext(project))
+    const corrupt = await readFileTool.execute({ filePath: 'broken.png' }, storedContext(project))
     assert.equal(corrupt.ok, false)
     assert.equal(corrupt.errorCode, 'invalid_input')
     assert.deepEqual(corrupt.errorDetails, { reason: 'decode-failed' })
@@ -235,7 +208,7 @@ test('image reads settle through the ToolRunner with paired records', async () =
 
     const success = await runner.run(
       { id: 'call-1', name: 'Read', input: { filePath: 'shot.png' } },
-      capableContext(project),
+      storedContext(project),
     )
     assert.equal(success.ok, true, success.content)
     assert.equal(success.images?.length, 1)
@@ -245,14 +218,10 @@ test('image reads settle through the ToolRunner with paired records', async () =
     const useRecord = emitted.find((record) => (record as { type?: string }).type === 'tool_use')
     assert.ok(useRecord, 'tool_use record emitted')
 
-    // A text-only model still settles the same call: paired, structured, no images.
     emitted.length = 0
     const refused = await runner.run(
       { id: 'call-2', name: 'Read', input: { filePath: 'shot.png' } },
-      imageContext(project, {
-        imageAttachments: new ImageAttachmentService(project),
-        getSupportsImageInput: () => false,
-      }),
+      imageContext(project),
     )
     assert.equal(refused.ok, false)
     assert.equal(refused.errorCode, 'precondition_failed')
@@ -278,7 +247,7 @@ test('an explicit deny rule cannot be bypassed by the image branch', async () =>
 
     const denied = await runner.run(
       { id: 'call-1', name: 'Read', input: { filePath: 'shot.png' } },
-      imageContext(project, { imageAttachments: never, getSupportsImageInput: () => true }),
+      imageContext(project, { imageAttachments: never }),
     )
     assert.equal(denied.ok, false)
     assert.equal(denied.errorCode, 'permission_denied')
@@ -286,7 +255,7 @@ test('an explicit deny rule cannot be bypassed by the image branch', async () =>
   })
 })
 
-test('the loop installs a live capability probe and runTool keeps it with the store', async () => {
+test('runTool retains the attachment store on its forked context', async () => {
   await withProject(async (project) => {
     await copyFile(fixtureImagePath('transparent.png'), path.join(project, 'shot.png'))
 
@@ -313,40 +282,11 @@ test('the loop installs a live capability probe and runTool keeps it with the st
       }),
       toolContext,
       recordStream: new MemoryRecordStream(),
-      supportsImageInput: true,
     })
 
-    // The probe reads the model actually serving the loop, not a snapshot:
-    // absent option means not capable.
-    assert.equal(toolContext.getSupportsImageInput?.(), true)
-
-    // runTool executes on a forked context; the store and the probe must
-    // survive the fork or every isolated read would degrade to a precondition.
     const record = await loop.runTool({ id: 'call-1', name: 'Read', input: { filePath: 'shot.png' } })
     assert.equal(record.ok, true, record.content)
     assert.equal(record.images?.length, 1)
     assertNoImageBytes(record)
-  })
-})
-
-test('a loop without image capability reports not capable through the probe', async () => {
-  await withProject(async (project) => {
-    const provider: ModelProvider = {
-      name: 'fake',
-      async createMessage() {
-        return { content: 'seen', toolCalls: [], usage: { inputTokens: 0, cacheReadInputTokens: 0, outputTokens: 0 } }
-      },
-    }
-    const toolContext = imageContext(project)
-    new AgentLoop({
-      provider,
-      model: 'fake-model',
-      tools: [],
-      contextBuilder: new ContextBuilder(),
-      toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async () => {} }),
-      toolContext,
-      recordStream: new MemoryRecordStream(),
-    })
-    assert.equal(toolContext.getSupportsImageInput?.(), false)
   })
 })

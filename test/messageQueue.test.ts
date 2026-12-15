@@ -376,8 +376,6 @@ describe('messageQueue', () => {
       createdAt: base,
     }]
     let gateCalls = 0
-    // A queue accepted under an image-capable model must survive a restart
-    // under a text-only one: the pump decides what to do with it, not replay.
     const gated = new MessageQueue(
       'session-a',
       records,

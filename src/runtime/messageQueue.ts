@@ -11,18 +11,7 @@ import type { ImageAttachmentRef, UserInput } from '../media/types.js'
 export type QueuedMessage = PersistedQueuedMessage
 export type PersistQueueRecord = (sessionId: string, record: MessageQueueRecord) => Promise<void>
 
-/**
- * The accept-time gate (design §12.2): "the import and the new-image capability
- * check happen before the message is accepted into the queue".
- *
- * Injected rather than imported so this module keeps its runtime-only
- * dependencies, and owned here rather than at the two call sites so the rule
- * cannot fork between the shells: a throw leaves nothing persisted and the
- * snapshot untouched, which is exactly what both composers need to hand the
- * draft back. It is *not* re-run by `hydrate`/`replayMessageQueue` — a queue
- * persisted under an image-capable model must survive a restart under a
- * text-only one; the second check happens when the pump hands the message off.
- */
+/** Validate new drafts before persisting them. Replay keeps previously accepted messages. */
 export type ValidateQueuedInput = (input: UserInput) => void | Promise<void>
 
 /**

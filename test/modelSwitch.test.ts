@@ -31,8 +31,6 @@ function createDeps(overrides: {
   availableModelKeys?: string[]
   resolveModelInput?: (input: string) => string | undefined
   createRuntimeThrows?: string
-  /** Capability of the runtime `createRuntime` hands back, per model key. */
-  supportsImageInput?: (modelKey: string) => boolean
   records?: SessionRecord[]
   /** The routing as config holds it; absent means every role inherits. */
   routing?: Routing
@@ -88,14 +86,6 @@ function createDeps(overrides: {
           modelKey,
           modelConfig: { model: `${modelKey}-model` },
           providerName: 'anthropic',
-          // The switch reads image capability off the new runtime's loop --
-          // the same resolution the request path uses, never the model name.
-          loop: {
-            getActiveModel: () => ({
-              model: `${modelKey}-model`,
-              supportsImageInput: overrides.supportsImageInput?.(modelKey) ?? false,
-            }),
-          },
         } as unknown as AgentSession
       },
       getSession: () => session,
@@ -218,8 +208,6 @@ test('switchModel explains inherit rather than calling it unknown', () => {
   assert.ok(!other.ok && other.message.includes('未知模型：sonnet-9'))
 })
 
-// --- image impact of a manual switch (S21, design §9.1) ----------------------
-
 /** A conversation carrying one image, as the switch sees it. */
 function recordsWithImage(): SessionRecord[] {
   return [
@@ -235,43 +223,13 @@ function recordsWithImage(): SessionRecord[] {
   ]
 }
 
-test('switching to a text-only model is allowed and reports what happens to the history', () => {
+test('switching models with historical images needs no capability probe', () => {
   const { deps, calls } = createDeps({ records: recordsWithImage() })
 
   const result = activateModelKey(deps, 'other')
 
-  // History never refuses a manual switch -- it only changes the next request.
   assert.ok(result.ok)
   assert.deepEqual(calls.replaced, ['other'])
-  assert.ok(result.notice)
-  assert.match(result.notice, /other-model does not accept images/)
-  assert.match(result.notice, /1 image in this conversation/)
-  assert.match(result.notice, /sent as file paths/)
-  assert.match(result.notice, /originals are kept/)
-})
-
-test('switching back to an image-capable model says the history is sent again', () => {
-  const { deps } = createDeps({
-    records: recordsWithImage(),
-    supportsImageInput: (modelKey) => modelKey === 'other',
-  })
-
-  const result = activateModelKey(deps, 'other')
-
-  assert.ok(result.ok && result.notice)
-  assert.match(result.notice, /will be sent again/)
-  // Old turns a summary already replaced are not re-expanded, and saying so
-  // is the difference between "restored" and "restored where it still exists".
-  assert.match(result.notice, /not re-expanded/)
-})
-
-test('a conversation with no images gets no image notice', () => {
-  const { deps } = createDeps()
-
-  const result = switchModel(deps, 'other')
-
-  assert.ok(result.ok)
-  assert.equal(result.notice, undefined)
 })
 
 test('a failed config save does not turn a live switch into a failure', async () => {

@@ -114,10 +114,6 @@ function modelRow(option: ModelPickerOption, layout: 'full' | 'compact'): Surfac
     !compact && option.modelId && !names.includes(option.modelId) ? option.modelId : undefined,
     compact ? undefined : option.providerName,
     !compact && option.isDefault ? '默认' : undefined,
-    // Host-resolved (`resolveImageCapability` via `buildModelPickerOptions`):
-    // the row answers "can I send images to this one", which is exactly the
-    // moment a user opens this picker — right after a model refused an image.
-    option.supportsImageInput ? '视觉' : undefined,
   ].filter((part): part is string => typeof part === 'string' && part.length > 0).join(' · ')
 
   return {

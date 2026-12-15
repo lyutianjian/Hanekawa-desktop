@@ -443,15 +443,15 @@ test('a model row opens to its switches, and the effort levels are one switch ea
 
   apply({ kind: 'toggle-model-row', rowId: 'saved-0' })
   const switches = findAll(findOne(item(), 'settings-model-detail'), 'settings-model-switch')
-  assert.deepEqual(switches.map((line) => line.text), ['支持扩展思考', '支持图片输入'])
+  assert.deepEqual(switches.map((line) => line.text), ['支持扩展思考'])
   const numbers = findAll(findOne(item(), 'settings-model-detail'), 'settings-model-number')
   assert.deepEqual(
     numbers.map((box) => (child(box, 'settings-input').node as HTMLInputElement).placeholder),
     ['默认 200K', '默认 128K'],
     'an empty limit names the value the request actually uses',
   )
-  stub.click(findOne(switches[1]!, 'settings-toggle').node)
-  assert.deepEqual(intents.at(-1), { kind: 'model-row-switch', rowId: 'saved-0', field: 'imageInput', value: true })
+  stub.click(findOne(switches[0]!, 'settings-toggle').node)
+  assert.deepEqual(intents.at(-1), { kind: 'model-row-thinking', rowId: 'saved-0', value: false })
 
   const trigger = findOne(findOne(item(), 'settings-model-levels'), 'settings-levels-trigger')
   assert.equal(trigger.attributes.get('aria-expanded'), 'false')
@@ -464,7 +464,7 @@ test('a model row opens to its switches, and the effort levels are one switch ea
   assert.deepEqual(intents, [{ kind: 'model-row-effort', rowId: 'saved-0', level: 'high' }])
 
   // Thinking off: there are no levels left to pick.
-  apply({ kind: 'model-row-switch', rowId: 'saved-0', field: 'thinking', value: false })
+  apply({ kind: 'model-row-thinking', rowId: 'saved-0', value: false })
   assert.equal(findAll(item(), 'settings-model-levels').length, 0)
 
   // The prices fold the same way, with four boxes and a currency once open.

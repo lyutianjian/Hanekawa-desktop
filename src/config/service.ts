@@ -68,19 +68,7 @@ export interface ModelConfig {
    * expanded into the equivalent set on load.
    */
   supportedEfforts?: EffortLevel[]
-  /**
-   * Whether this model accepts image input — the user's declaration about the
-   * endpoint behind it, not something probed or inferred from the model name,
-   * the endpoint, or `contextWindow`. Absent means off, and only a strict
-   * `true` means on; a config written with `"true"` or `1` is off.
-   *
-   * Half of the effective capability: `resolveImageCapability` ANDs it with the
-   * provider adapter's own implementation. Two models on one endpoint may
-   * differ, which is why this lives on the model and not the endpoint. Not a
-   * session-scope field — it is re-read whenever a runtime is built, so a
-   * settings change reaches the next request rather than being pinned to the
-   * session that was open when it was made.
-   */
+  /** Image input defaults to enabled. Set false to reject requests with images. */
   supportsImageInput?: boolean
 }
 
@@ -92,12 +80,9 @@ export interface ModelConfig {
  * is what makes "off is absence" work for the switches they do own. That same
  * rebuild silently drops everything they don't own, so a JSON-configured field
  * would survive exactly until the first unrelated edit.
- *
- * `supportsImageInput`, `thinking` and `pricing` are *not* here: the form owns a widget for each, so
- * the forms seed and send it, and carrying it here would override a deliberate
- * switch-off with the stale on-disk value on every save.
  */
 const JSON_ONLY_MODEL_FIELDS = [
+  'supportsImageInput',
   'apiKey',
   'baseUrl',
   'promptCaching',

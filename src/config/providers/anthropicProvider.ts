@@ -59,27 +59,13 @@ function isOfficialAnthropicEndpoint(baseUrl: string): boolean {
 
 export class AnthropicProvider implements ModelProvider {
   name = 'anthropic'
-  /**
-   * Adapter image-input capability: the Messages API accepts base64 image
-   * blocks. Static so `resolveImageCapability` can read it off the class
-   * without building a client; the instance method is what a live request
-   * path consults.
-   */
-  static readonly supportsImageInput = true
   private client: Anthropic
   /** Captured up front: tests replace `client` with a stub that has no `baseURL`. */
   private readonly endpoint: string
   private maxOutputTokens: number | undefined
   private readonly nativeToolSearch: boolean
   private readonly promptCaching: PromptCachingMode
-  /**
-   * The model-config half of image capability, snapshotted at construction
-   * (providers are rebuilt per model switch). Combined with the adapter's own
-   * flag this reproduces `resolveImageCapability` exactly — the registry's
-   * function cannot be imported here without an import cycle, and the two
-   * facts it reads are this class's own static and this switch.
-   */
-  private readonly imageInputEnabled: boolean
+  private readonly imageInputEnabled: boolean | undefined
   /** The model's own thinking switch, ANDed with the session's. */
   private readonly thinkingOff: boolean
 
@@ -95,7 +81,7 @@ export class AnthropicProvider implements ModelProvider {
     this.maxOutputTokens = config.maxOutputTokens
     this.nativeToolSearch = isOfficialAnthropicEndpoint(this.endpoint)
     this.promptCaching = config.promptCaching ?? 'auto'
-    this.imageInputEnabled = config.supportsImageInput === true
+    this.imageInputEnabled = config.supportsImageInput
     this.thinkingOff = config.thinking?.type === 'disabled'
   }
 
@@ -103,14 +89,8 @@ export class AnthropicProvider implements ModelProvider {
     return this.nativeToolSearch && !isExperimentalToolSearchBetaDisabled()
   }
 
-  supportsImageInput(): boolean {
-    return AnthropicProvider.supportsImageInput
-  }
-
   async createMessage(request: ModelRequest): Promise<ModelResponse> {
-    // Final capability re-check (design §11.1): runs before any attempt is
-    // made, so a bypassed call path fails once, loudly, without retries.
-    assertRequestImageCapability(request, this.imageInputEnabled && this.supportsImageInput())
+    assertRequestImageCapability(request, this.imageInputEnabled)
     if (this.thinkingOff) request = { ...request, thinking: { type: 'disabled' } }
     return withRetry(
       async (attempt) => {

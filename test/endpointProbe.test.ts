@@ -35,7 +35,7 @@ test('a working OpenAI-compatible endpoint answers its models, sorted, with what
   assert.equal(result.ok, true)
   assert.ok(result.ok)
   assert.deepEqual(result.models, [
-    { id: 'alpha', contextWindow: 128000, imageInput: true },
+    { id: 'alpha', contextWindow: 128000 },
     { id: 'zeta' },
   ])
   assert.equal(result.baseUrl, undefined, 'the address given was right')
@@ -64,7 +64,7 @@ test('a wrong key behind an address one /v1 off is reported as the key, not the 
   assert.equal(!result.ok && result.reason, 'auth')
 })
 
-test('an Anthropic endpoint reports context, output and image capability per model', async (t) => {
+test('an Anthropic endpoint reports context and output limits per model', async (t) => {
   const base = await serve(t, (req, res) => {
     if (!req.url?.startsWith('/v1/models')) return json(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'x' } })
     if (req.headers['x-api-key'] !== 'sk-ant') return json(res, 401, { type: 'error', error: { type: 'authentication_error', message: 'x' } })
@@ -86,7 +86,7 @@ test('an Anthropic endpoint reports context, output and image capability per mod
   const result = await probeEndpoint({ provider: 'anthropic', baseUrl: base, apiKey: 'sk-ant' })
   assert.ok(result.ok)
   assert.deepEqual(result.models, [
-    { id: 'claude-x', name: 'Claude X', contextWindow: 200000, maxOutputTokens: 64000, imageInput: true },
+    { id: 'claude-x', name: 'Claude X', contextWindow: 200000, maxOutputTokens: 64000 },
   ])
 })
 

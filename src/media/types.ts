@@ -79,7 +79,7 @@ export interface ImageAttachmentMetadata {
  * final pre-send check.
  */
 export const IMAGE_INPUT_ERROR_REASONS = [
-  /** The request's model is not image-capable (switch off, or adapter lacks it). */
+  /** Image input is disabled in the model configuration. */
   'model-not-capable',
   /** The file's format is outside the first version's set (BMP, HEIC, TIFF, AVIF…). */
   'unsupported-format',

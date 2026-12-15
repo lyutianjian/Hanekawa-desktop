@@ -62,7 +62,7 @@ export interface MediaStripResult {
  * already has been, and the input's own images never are (an input that alone
  * exceeds the cap blocks instead, without silently dropping current images).
  *
- * A pure projection like the capability projection it runs after: JSONL and
+ * A pure projection: JSONL and
  * cached files keep every image, so a wider cap on a later request restores
  * them.
  */
@@ -214,7 +214,7 @@ function mediaStripSignature(cap: number, occurrences: readonly ImageOccurrence[
 /**
  * The placeholder the model receives instead of pixels. It states why the
  * image is absent and that no visual content follows — never a description of
- * the image (the same honesty rule the capability projection follows).
+ * the image.
  */
 function formatOmittedImagePlaceholder(
   ref: ImageAttachmentRef,

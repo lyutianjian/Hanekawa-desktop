@@ -2322,7 +2322,7 @@ nativeTest('application AX retires a closed preview target without losing consen
 
 function shotContext(f: Awaited<ReturnType<typeof fixture>>, failure?: { index: number; throws: boolean }): ToolContext {
   let index = 0
-  return { cwd: f.root, sessionId: 'chat-1', readFiles: new Set(), getSupportsImageInput: () => true, imageAttachments: {
+  return { cwd: f.root, sessionId: 'chat-1', readFiles: new Set(), imageAttachments: {
     async importImage(sessionId, _bytes, name) {
       index++
       if (failure?.index === index) {

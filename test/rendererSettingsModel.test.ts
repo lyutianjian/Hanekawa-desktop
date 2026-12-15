@@ -389,7 +389,6 @@ function modelRow(overrides: Partial<ModelRow> = {}): ModelRow {
     displayName: '',
     contextWindow: '',
     maxOutputTokens: '',
-    supportsImageInput: false,
     thinkingOff: false,
     supportedEfforts: [],
     inputPrice: '',
@@ -540,19 +539,18 @@ test('blank numeric fields and switches left at their default are omitted, not s
   assert.deepEqual(changes[1], { scope: 'provider', kind: 'set-model', key: 'claude-new', model: 'claude-new', endpoint: 'fresh' })
 })
 
-test('the image-input and thinking switches round-trip through the dialog', () => {
+test('the thinking switch round-trips through the dialog', () => {
   const snapshot = snapshotOf({
-    models: [{ key: 'big', model: 'claude-big', endpoint: 'main', supportsImageInput: true, imageCapable: true, resolves: true }],
+    models: [{ key: 'big', model: 'claude-big', endpoint: 'main', resolves: true }],
     routing: { main: 'big', plan: 'inherit', compact: 'inherit', sessionTitle: 'inherit', subagent: [] },
   })
   // Seeded from the snapshot, or editing another field would silently reset
   // the user's declaration.
   const opened = editMain(snapshot)
   const seeded = providerForm(opened).models[0]
-  assert.equal(seeded?.imageInput, true)
   assert.equal(seeded?.thinking, true)
 
-  const off = apply(opened, { kind: 'model-row-switch', rowId: 'saved-0', field: 'thinking', value: false })
+  const off = apply(opened, { kind: 'model-row-thinking', rowId: 'saved-0', value: false })
   assert.equal(providerForm(off).models[0]?.thinking, false)
   const changes = draftToChanges(off.draft!, snapshot)
   assert.deepEqual(changes, [{
@@ -561,25 +559,11 @@ test('the image-input and thinking switches round-trip through the dialog', () =
     key: 'big',
     model: 'claude-big',
     endpoint: 'main',
-    supportsImageInput: true,
     thinkingOff: true,
   }])
 
-  // Optimistic: the raw switch and a kept-alive marker must not blink off
-  // between save and refresh.
   const projected = projectSnapshot(snapshot, pendingOf(...(changes as SettingsChange[]))).models.find((model) => model.key === 'big')
-  assert.equal(projected?.supportsImageInput, true)
-  assert.equal(projected?.imageCapable, true)
   assert.equal(projected?.thinkingOff, true)
-
-  // Switching image input off omits the field, and the dropped marker is
-  // immediate — the one direction that must never lag behind the host.
-  const imageOff = apply(opened, { kind: 'model-row-switch', rowId: 'saved-0', field: 'imageInput', value: false })
-  const offChanges = draftToChanges(imageOff.draft!, snapshot) as SettingsChange[]
-  assert.equal('supportsImageInput' in offChanges[0]!, false)
-  const offRow = projectSnapshot(snapshot, pendingOf(...offChanges)).models.find((model) => model.key === 'big')
-  assert.equal(offRow?.supportsImageInput, undefined)
-  assert.equal(offRow?.imageCapable, undefined)
 })
 
 test('prices round-trip through the dialog and are checked before saving', () => {
@@ -2145,7 +2129,7 @@ test('a new provider opens straight on the form, and 获取模型列表 fills it
     result: {
       ok: true,
       latencyMs: 120,
-      models: [{ id: 'deepseek-chat', contextWindow: 128000, maxOutputTokens: 8000, imageInput: true }, { id: 'deepseek-reasoner' }],
+      models: [{ id: 'deepseek-chat', contextWindow: 128000, maxOutputTokens: 8000 }, { id: 'deepseek-reasoner' }],
     },
   }).state
   form = providerForm(state)
@@ -2174,7 +2158,6 @@ test('a new provider opens straight on the form, and 获取模型列表 fills it
       model: 'deepseek-chat',
       endpoint: 'deepseek',
       contextWindow: 128000,
-      supportsImageInput: true,
       maxOutputTokens: 8000,
     },
     { scope: 'provider', kind: 'set-model', key: 'typed-in', model: 'typed-in', endpoint: 'deepseek' },

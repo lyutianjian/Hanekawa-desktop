@@ -1,5 +1,5 @@
 import type { ImageAttachmentRef } from '../../../media/types.js'
-import { formatImageFailure, imageErrorCopy } from '../../../media/imageErrors.js'
+import { formatImageFailure } from '../../../media/imageErrors.js'
 
 /**
  * The composer's draft image attachments (design §6.1, session S11).
@@ -141,13 +141,12 @@ export function attachmentDraftsIncomplete(drafts: AttachmentDrafts): boolean {
 
 /** The same list as the send gate's own words; `undefined` when a send may go. */
 export type AttachmentSendGate =
-  | { readonly kind: 'config' | 'failed' | 'model'; readonly note: string }
+  | { readonly kind: 'config' | 'failed'; readonly note: string }
   /** Nothing to refuse — but the images are still arriving, so a send must wait for them. */
   | { readonly kind: 'importing' }
 
-export interface AttachmentRuntimeCaps {
+export interface AttachmentRuntimeStatus {
   status?: 'ready' | 'needs_configuration'
-  supportsImageInput?: boolean
 }
 
 export function attachmentDraftsFull(drafts: AttachmentDrafts): boolean {
@@ -215,21 +214,9 @@ export interface AttachmentStripView {
   readonly rows: readonly AttachmentRowView[]
   /** How many images would ride the next submission. */
   readonly readyCount: number
-  /**
-   * Why the send button should explain itself instead of sending: pending or
-   * failed drafts, or images against a model that cannot take them. Absent
-   * when there is nothing to say.
-   */
   readonly sendBlockNote?: string
 }
 
-/**
- * The send gate's own words, built from the shared reason copy (S24) so the
- * pre-flight note and the host's rejection name the same exit. Only the
- * composer-specific affordance (the model chip) is added on top.
- */
-const NOT_CAPABLE_COPY = imageErrorCopy('model-not-capable')!
-const NOT_CAPABLE_NOTE = `${NOT_CAPABLE_COPY.label}。可点击输入栏的模型芯片切换模型。${NOT_CAPABLE_COPY.action}`
 const FAILED_NOTE = '有附件导入失败；重试或移除后才能发送。'
 const CONFIG_NOTE = '请先配置可用模型。点击“配置模型”打开设置，草稿会保留。'
 
@@ -243,31 +230,22 @@ const CONFIG_NOTE = '请先配置可用模型。点击“配置模型”打开�
  */
 export function attachmentSendGate(
   drafts: AttachmentDrafts,
-  runtime: AttachmentRuntimeCaps | undefined,
+  runtime: AttachmentRuntimeStatus | undefined,
 ): AttachmentSendGate | undefined {
   if (runtime?.status === 'needs_configuration') return { kind: 'config', note: CONFIG_NOTE }
   if (drafts.some((draft) => draft.kind === 'failed')) return { kind: 'failed', note: FAILED_NOTE }
-  const carries = drafts.some((draft) => draft.kind === 'ready' || draft.kind === 'importing')
-  if (carries && runtime !== undefined && runtime.supportsImageInput !== true) {
-    return { kind: 'model', note: NOT_CAPABLE_NOTE }
-  }
   if (drafts.some((draft) => draft.kind === 'importing')) return { kind: 'importing' }
   return undefined
 }
 
 /**
- * The strip plus the send gate. The runtime arrives as the snapshot's
- * capability subset: `undefined` means no snapshot yet, in which case nothing
- * is blocked — the host's submission gate (S15/S19) is the authority and the
- * renderer's copy is the *why*, shown before the round trip that would fail.
- *
  * `previews` answers a ready row's attachment id with the thumbnail data URL
  * the pane already holds, or `undefined` when it does not. The lookup (not the
  * map) keeps this pure and lets the pane own the LRU.
  */
 export function attachmentStripView(
   drafts: AttachmentDrafts,
-  runtime: AttachmentRuntimeCaps | undefined,
+  runtime: AttachmentRuntimeStatus | undefined,
   previews: (imageId: string) => string | undefined = () => undefined,
 ): AttachmentStripView {
   const rows: AttachmentRowView[] = drafts.map((draft, index) => {

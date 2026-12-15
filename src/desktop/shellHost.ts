@@ -8,7 +8,7 @@ import { homedir } from 'node:os'
 import { mkdir, readFile, rm } from 'node:fs/promises'
 import { maskKey } from '../config/maskKey.js'
 import { VALID_EFFORT_LEVELS, normalizeSupportedEfforts } from '../config/effort.js'
-import { resolveImageCapability, SUPPORTED_PROVIDER_NAMES } from '../config/providers/registry.js'
+import { SUPPORTED_PROVIDER_NAMES } from '../config/providers/registry.js'
 import { probeEndpoint } from '../config/providers/probe.js'
 import { carryJsonOnlyModelFields } from '../config/service.js'
 import type { Config, ModelConfig } from '../config/service.js'
@@ -573,7 +573,6 @@ const SETTINGS_CHANGE_SCHEMAS = {
       provider: z.string().optional(),
       endpoint: z.string().optional(),
       contextWindow: z.number().optional(),
-      supportsImageInput: z.boolean().optional(),
       maxOutputTokens: z.number().optional(),
       supportedEfforts: z.array(z.enum(VALID_EFFORT_LEVELS)).optional(),
       thinkingOff: z.boolean().optional(),
@@ -2262,13 +2261,6 @@ export class ShellHost<
       if (model.provider !== undefined) info.provider = model.provider
       if (model.endpoint !== undefined) info.endpoint = model.endpoint
       if (model.contextWindow !== undefined) info.contextWindow = model.contextWindow
-      // The raw switch is what the edit form seeds from; the effective marker is
-      // `resolveImageCapability` against the endpoint the model references, so
-      // the renderer never needs the provider registry to draw the list.
-      if (model.supportsImageInput === true) info.supportsImageInput = true
-      if (resolveImageCapability(model, model.endpoint ? raw.endpoints?.[model.endpoint] : undefined)) {
-        info.imageCapable = true
-      }
       if (model.maxOutputTokens !== undefined) info.maxOutputTokens = model.maxOutputTokens
       if (model.supportedEfforts !== undefined) info.supportedEfforts = [...model.supportedEfforts]
       if (model.thinking?.type === 'disabled') info.thinkingOff = true
@@ -2998,15 +2990,6 @@ function applyProviderChange(
       if (change.provider !== undefined && change.provider !== '') model.provider = change.provider
       if (change.endpoint !== undefined && change.endpoint !== '') model.endpoint = change.endpoint
       if (change.contextWindow !== undefined) model.contextWindow = change.contextWindow
-      // Form-managed fields are replaced, so the form seeds them from the
-      // snapshot. Everything the form has no widget for — the cache policy —
-      // is carried over instead, or a context-window edit here would quietly
-      // delete it from `config.json`.
-      // Form-owned: the form seeds it from the snapshot, so
-      // an untouched switch round-trips and an omitted one means off. The carry
-      // below must not own this field, or a deliberate switch-off would be
-      // overridden by the stale on-disk value.
-      if (change.supportsImageInput !== undefined) model.supportsImageInput = change.supportsImageInput
       if (change.maxOutputTokens !== undefined) model.maxOutputTokens = change.maxOutputTokens
       // Normalized here as well as in the form: a full selection is "no
       // restriction", and writing it out would freeze today's five levels into

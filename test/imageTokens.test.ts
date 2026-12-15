@@ -61,7 +61,7 @@ test('conservative strategy is the larger of the two known formulas', () => {
   )
 })
 
-test('a text-only model sends no image pixels, so its image-token cost is zero', () => {
+test('text-only fragment accounting skips image tokens', () => {
   assert.equal(estimateImageTokens({ width: 2000, height: 1125 }, 'none'), 0)
   assert.equal(countImageTokens([ref()], 'none'), 0)
 })
@@ -85,15 +85,11 @@ test('countImageTokens sums across refs and is empty-set friendly', () => {
 
 // --- strategy resolution and the approximate label ---------------------------
 
-test('resolveImageTokenStrategy maps capability and provider onto a strategy', () => {
-  assert.equal(resolveImageTokenStrategy('anthropic', true), 'anthropic')
-  assert.equal(resolveImageTokenStrategy('openai', true), 'openai')
-  assert.equal(resolveImageTokenStrategy('custom-gateway', true), 'conservative')
-  assert.equal(resolveImageTokenStrategy(undefined, true), 'conservative')
-  // Capability wins: an image-capable provider serving a text-only model
-  // sends no pixels, so no image tokens are budgeted.
-  assert.equal(resolveImageTokenStrategy('anthropic', false), 'none')
-  assert.equal(resolveImageTokenStrategy('anthropic', undefined), 'none')
+test('resolveImageTokenStrategy maps provider onto a strategy', () => {
+  assert.equal(resolveImageTokenStrategy('anthropic'), 'anthropic')
+  assert.equal(resolveImageTokenStrategy('openai'), 'openai')
+  assert.equal(resolveImageTokenStrategy('custom-gateway'), 'conservative')
+  assert.equal(resolveImageTokenStrategy(undefined), 'conservative')
 })
 
 test('only the conservative strategy is labelled approximate', () => {
@@ -123,7 +119,6 @@ test('a message with images costs clearly more than the same message without', (
     countMessageTokens(withImage, 'anthropic'),
     textOnly + 3000,
   )
-  // 'none' is the text-only model's honest count: pixels are projected away.
   assert.equal(countMessageTokens(withImage, 'none'), textOnly)
 })
 

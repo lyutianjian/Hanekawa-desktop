@@ -557,15 +557,6 @@ async function screenshot(
   settle: boolean,
   imageIndex: number,
 ): Promise<ToolResult> {
-  if (context.getSupportsImageInput?.() !== true) {
-    return {
-      ok: false,
-      content:
-        'Cannot take a screenshot: the current model does not accept image input. Use page.text.snapshot or page.elements.snapshot instead, or switch to an image-capable model.',
-      errorCode: 'precondition_failed',
-      errorDetails: { reason: 'model-not-capable' },
-    }
-  }
   const store = context.imageAttachments
   if (!store) {
     return {

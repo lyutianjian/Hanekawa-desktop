@@ -428,20 +428,6 @@ export interface WireModelInfo {
   provider?: string
   endpoint?: string
   contextWindow?: number
-  /**
-   * The raw `supportsImageInput` switch off the config entry — the user's
-   * declaration, not the effective capability. Present only when on; this is
-   * what the edit form seeds from, so editing another field cannot reset it.
-   */
-  supportsImageInput?: boolean
-  /**
-   * Effective image-input capability — `resolveImageCapability` of the model
-   * against its endpoint, computed host-side because the renderer cannot reach
-   * the provider registry. Present only when true; this is the list marker.
-   * Can differ from `supportsImageInput`: a switch on a provider whose adapter
-   * carries no images reads as on-but-not-capable.
-   */
-  imageCapable?: boolean
   maxOutputTokens?: number
   /** The effort levels this model accepts; absent means every level. */
   supportedEfforts?: EffortLevel[]
@@ -692,17 +678,10 @@ export type SettingsChange =
       provider?: string
       endpoint?: string
       contextWindow?: number
-      /**
-       * The image-input switch, form-owned: absent means
-       * off, and the host's rebuild is how a switch-off gets removed from
-       * `config.json`. `true` is the only on value — the same strict rule
-       * `ModelConfig` applies.
-       */
-      supportsImageInput?: boolean
       maxOutputTokens?: number
       /** Absent means "no restriction" — the form never sends an empty list. */
       supportedEfforts?: EffortLevel[]
-      /** Form-owned like `supportsImageInput`: absent turns the model's thinking back on. */
+      /** Absent turns the model's thinking back on. */
       thinkingOff?: boolean
       /** Form-owned: absent removes the model's pricing. */
       pricing?: ModelPricing

@@ -138,7 +138,7 @@ test('the strip labels every state, animates nothing, and renumbers on removal',
   drafts = beginAttachmentImport(drafts, pathSource('C:/pics/bad.png'), 'd3')
   drafts = settleAttachmentImport(drafts, 'd3', IMPORT_FAIL)!
 
-  const view = attachmentStripView(drafts, { supportsImageInput: true })
+  const view = attachmentStripView(drafts, { status: 'ready' })
   assert.deepEqual(view.rows.map((row) => row.state), ['ready', 'importing', 'failed'])
   assert.equal(view.rows[0]?.label, '图片 1：shot.png，1920×1080，动画首帧')
   assert.equal(view.rows[1]?.label, '图片 2：waiting.png')
@@ -153,30 +153,24 @@ test('the strip labels every state, animates nothing, and renumbers on removal',
   // the message is staged and its pictures join it when they land.
   assert.equal(view.sendBlockNote, '有附件导入失败；重试或移除后才能发送。')
 
-  const inFlight = attachmentStripView(drafts.slice(0, 2), { supportsImageInput: true })
+  const inFlight = attachmentStripView(drafts.slice(0, 2), { status: 'ready' })
   assert.equal(inFlight.sendBlockNote, undefined, 'importing is waited for, not refused')
 
   const after = removeAttachmentDraft(drafts, 'd1').drafts
-  const renumbered = attachmentStripView(after, { supportsImageInput: true })
+  const renumbered = attachmentStripView(after, { status: 'ready' })
   assert.equal(renumbered.rows[0]?.label, '图片 1：waiting.png')
 })
 
-test('a text-only model explains itself while drafts stay addable', () => {
+test('ready drafts need no model capability declaration', () => {
   const drafts = restoredAttachmentDrafts([ref('img-1')])
-  const view = attachmentStripView(drafts, { supportsImageInput: false })
-  assert.match(view.sendBlockNote ?? '', /当前模型不支持图像输入/)
-  assert.match(view.sendBlockNote ?? '', /模型芯片|\/model/, 'the way out names itself')
+  const view = attachmentStripView(drafts, { status: 'ready' })
   assert.equal(view.readyCount, 1, 'adding, viewing and removing stay possible')
-
-  const capable = attachmentStripView(drafts, { supportsImageInput: true })
-  assert.equal(capable.sendBlockNote, undefined)
-  // No snapshot yet: the host's submission gate (S15/S19) is the authority.
   const snapshotless = attachmentStripView(drafts, undefined)
   assert.equal(snapshotless.sendBlockNote, undefined)
 })
 
-test('a plain-text draft set against a text-only model has nothing to explain', () => {
-  const view = attachmentStripView([], { supportsImageInput: false })
+test('an empty attachment strip has no warning', () => {
+  const view = attachmentStripView([], { status: 'ready' })
   assert.equal(view.rows.length, 0)
   assert.equal(view.sendBlockNote, undefined)
 })
@@ -193,22 +187,16 @@ test('the send gate separates "refused" from "wait for the pictures"', () => {
   ]
 
   assert.equal(attachmentSendGate([], { status: 'ready' }), undefined)
-  assert.deepEqual(attachmentSendGate(ready, { supportsImageInput: true }), undefined)
+  assert.deepEqual(attachmentSendGate(ready, { status: 'ready' }), undefined)
 
   // The mid-flight answer: not a refusal, so the pane stages the message.
-  assert.deepEqual(attachmentSendGate(importing, { supportsImageInput: true }), { kind: 'importing' })
+  assert.deepEqual(attachmentSendGate(importing, { status: 'ready' }), { kind: 'importing' })
 
-  assert.equal(attachmentSendGate(failed, { supportsImageInput: true })?.kind, 'failed')
-
-  // A failed draft is the more actionable answer, and it wins over a model that
-  // could not take the pictures anyway.
-  const textOnly = { supportsImageInput: false }
-  assert.equal(attachmentSendGate(importing, textOnly)?.kind, 'model')
-  assert.equal(attachmentSendGate(failed, textOnly)?.kind, 'failed')
+  assert.equal(attachmentSendGate(failed, { status: 'ready' })?.kind, 'failed')
 
   // Configuration outranks everything: nothing can be sent at all.
   assert.equal(
-    attachmentSendGate(failed, { status: 'needs_configuration', supportsImageInput: false })?.kind,
+    attachmentSendGate(failed, { status: 'needs_configuration' })?.kind,
     'config',
   )
 })
@@ -233,11 +221,11 @@ test('only image files become paste sources; their bytes are copied out of the p
 test('a ready row carries its image id and the cached thumbnail URL, or neither', () => {
   const drafts: AttachmentDrafts = [{ kind: 'ready', draftId: 'd1', ref: ref('img-1') }]
 
-  const cold = attachmentStripView(drafts, { supportsImageInput: true })
+  const cold = attachmentStripView(drafts, { status: 'ready' })
   assert.equal(cold.rows[0]!.imageId, 'img-1')
   assert.equal(cold.rows[0]!.thumbUrl, undefined, 'no URL until the on-demand load settles')
 
-  const warm = attachmentStripView(drafts, { supportsImageInput: true }, (id) =>
+  const warm = attachmentStripView(drafts, { status: 'ready' }, (id) =>
     id === 'img-1' ? 'data:image/png;base64,AA' : undefined)
   assert.equal(warm.rows[0]!.thumbUrl, 'data:image/png;base64,AA')
 
@@ -247,7 +235,7 @@ test('a ready row carries its image id and the cached thumbnail URL, or neither'
     { kind: 'importing', draftId: 'd2', name: 'w.png', source: { kind: 'path', path: 'w.png' } },
     { kind: 'failed', draftId: 'd3', name: 'bad.png', source: { kind: 'path', path: 'bad.png' }, reason: 'decode-failed', message: 'nope' },
   ]
-  const rows = attachmentStripView(mixed, { supportsImageInput: true }).rows
+  const rows = attachmentStripView(mixed, { status: 'ready' }).rows
   assert.deepEqual(rows.map((row) => row.imageId), ['img-1', undefined, undefined])
 })
 

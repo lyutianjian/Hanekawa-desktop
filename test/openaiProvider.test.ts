@@ -499,7 +499,6 @@ test('endpoint rejections of image-bearing requests surface endpoint, model and 
       provider: 'openai',
       model: 'gpt-test',
       apiKey: 'test-key',
-      supportsImageInput: true,
     })
     const ref = imageRef('img-reject', { name: 'reject.png' })
     const thrown = Object.assign(new Error('Invalid request: image_url content type not supported'), { status: 400 })
@@ -526,6 +525,7 @@ test('endpoint rejections of image-bearing requests surface endpoint, model and 
       assert.match(error.message, /Endpoint https:\/\/api\.openai\.com\/v1 \(model gpt-test\) rejected a request carrying 1 image\(s\)/)
       assert.match(error.message, /image_url content type not supported/)
       assert.match(error.message, /may not accept standard data URL image parts/)
+      assert.match(error.message, /supportsImageInput to false in config\.json/)
       assert.match(error.message, /No protocol was switched, no image was dropped, and the capability setting was not changed automatically/)
       assert.equal((error as Error & { status?: number }).status, 400)
       assert.equal((error as { cause?: unknown }).cause, thrown)
@@ -603,8 +603,7 @@ test('the provider refuses image-bearing requests when the model is not enabled 
       provider: 'openai',
       model: 'gpt-test',
       apiKey: 'test-key',
-      // Model switch off: the resolved capability is false even though the
-      // adapter supports images.
+      supportsImageInput: false,
     })
     const ref = imageRef('img-switched-off', { name: 'off.png' })
     let calls = 0
@@ -629,34 +628,6 @@ test('the provider refuses image-bearing requests when the model is not enabled 
         && /off\.png/.test(error.message),
     )
     assert.equal(calls, 0, 'the request never reaches the endpoint')
-
-    // Adapter-side refusal: a stubbed adapter flag blocks the same way.
-    const adapterOff = new OpenAIProvider({
-      provider: 'openai',
-      model: 'gpt-test',
-      apiKey: 'test-key',
-      supportsImageInput: true,
-    })
-    ;(adapterOff as unknown as { supportsImageInput: () => boolean }).supportsImageInput = () => false
-    let adapterCalls = 0
-    installFakeClient(adapterOff, async () => {
-      adapterCalls += 1
-      return openAIResponse('r', 0)
-    })
-    await assert.rejects(adapterOff.createMessage({
-      ...baseRequest(source),
-      messages: [{
-        id: 'u1',
-        role: 'user',
-        content: 'look',
-        images: [ref],
-        createdAt: imageCreatedAt,
-      }],
-      imageBytes: new Map([[ref.id, imageBytesFor(new Uint8Array([1]))]]),
-    }), (error: unknown) =>
-      error instanceof TurnImageBlockError && error.imageInputBlock === 'model-not-capable',
-    )
-    assert.equal(adapterCalls, 0)
 
     // Without images the same provider works untouched.
     await provider.createMessage(baseRequest(source))

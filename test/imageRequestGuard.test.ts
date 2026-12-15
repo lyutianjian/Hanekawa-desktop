@@ -106,6 +106,7 @@ test('the provider capability check only fires for image-bearing requests', () =
   const bearing = request({
     messages: [{ id: 'm1', role: 'user', content: 'a', images: [ref('img-1')], createdAt: '2026-09-09T00:00:00Z' }],
   })
+  assert.doesNotThrow(() => assertRequestImageCapability(bearing, undefined))
   assert.doesNotThrow(() => assertRequestImageCapability(bearing, true))
   assert.throws(
     () => assertRequestImageCapability(bearing, false),
@@ -118,7 +119,7 @@ test('the provider capability check only fires for image-bearing requests', () =
   )
   assert.match(
     formatProviderCapabilityBlockedMessage('m1', [ref('img-1')]),
-    /Enable this model's image capability switch/,
+    /supportsImageInput in config\.json/,
   )
 })
 

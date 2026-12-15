@@ -4,8 +4,6 @@ export { ResponsesProvider } from './responsesProvider.js'
 export {
   ProviderRegistry,
   createProvider,
-  providerSupportsImageInput,
-  resolveImageCapability,
 } from './registry.js'
 export {
   buildAnthropicMessages,

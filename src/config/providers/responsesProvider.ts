@@ -27,10 +27,8 @@ const TURN_STATE_HEADER = 'x-codex-turn-state'
 
 export class ResponsesProvider implements ModelProvider {
   name = 'openai-responses'
-  /** `input_image` data URLs in user messages and function outputs. */
-  static readonly supportsImageInput = true
   private client: OpenAI
-  private readonly imageInputEnabled: boolean
+  private readonly imageInputEnabled: boolean | undefined
   private readonly thinkingOff: boolean
   private readonly turnStates = new Map<string, { turnId: string; state: string }>()
 
@@ -42,7 +40,7 @@ export class ResponsesProvider implements ModelProvider {
       maxRetries: 0,
       defaultHeaders: { 'User-Agent': CODEX_USER_AGENT, originator: CODEX_ORIGINATOR },
     })
-    this.imageInputEnabled = config.supportsImageInput === true
+    this.imageInputEnabled = config.supportsImageInput
     this.thinkingOff = config.thinking?.type === 'disabled'
   }
 
@@ -50,12 +48,8 @@ export class ResponsesProvider implements ModelProvider {
     return false
   }
 
-  supportsImageInput(): boolean {
-    return ResponsesProvider.supportsImageInput
-  }
-
   async createMessage(request: ModelRequest): Promise<ModelResponse> {
-    assertRequestImageCapability(request, this.imageInputEnabled && this.supportsImageInput())
+    assertRequestImageCapability(request, this.imageInputEnabled)
     const thinking = wantsThinking(request, this.thinkingOff) ? 'on' as const : 'off' as const
     const key = `${this.client.baseURL}\0${request.model}`
     return withRetry(

@@ -111,30 +111,8 @@ test('the result crosses the wire and carries no credentials', () => {
   assert.ok(!serialized.includes('secret.example.com'), 'baseUrl must not reach a renderer')
 })
 
-test('rows carry the effective image capability, not the raw switch', () => {
-  const options = buildModelPickerOptions(
-    stubConfig({
-      models: {
-        vision: { supportsImageInput: true },
-        off: { supportsImageInput: false },
-        // A non-boolean switch is off, same as resolveImageCapability.
-        stringy: { supportsImageInput: 'true' as never },
-        unlisted: {},
-        // Switch on, but the provider's adapter does not implement image input.
-        future: { provider: 'made-up', supportsImageInput: true },
-      },
-    }),
-    'vision',
-    ['vision', 'off', 'stringy', 'unlisted', 'future'],
-  )
-
-  // Absent rather than `false`: the field only crosses the wire when true, so
-  // `option.supportsImageInput === true` is the whole marker contract.
-  assert.deepEqual(
-    options.map((option) => option.supportsImageInput),
-    [true, undefined, undefined, undefined, undefined],
-  )
-  // The raw switch never reaches the wire on its own: a non-boolean value does
-  // not ride along under the same name.
-  assert.equal('supportsImageInput' in (options[2] ?? {}), false)
+test('model picker rows omit image settings', () => {
+  const config = stubConfig({ models: { text: { supportsImageInput: false } } })
+  const [row] = buildModelPickerOptions(config, 'text', ['text'])
+  assert.equal('supportsImageInput' in row!, false)
 })

@@ -42,8 +42,8 @@ export interface ImageErrorCopy {
 
 const COPY: Record<ImagePresentableErrorReason, ImageErrorCopy> = {
   'model-not-capable': {
-    label: '当前模型不支持图像输入',
-    action: '用 /model 切换到支持图像的模型，或移除图片后重发。',
+    label: '当前模型已禁用图片输入',
+    action: '用 /model 切换模型，或检查 config.json 中的 supportsImageInput 设置。',
   },
   'unsupported-format': {
     label: '图片格式不支持',

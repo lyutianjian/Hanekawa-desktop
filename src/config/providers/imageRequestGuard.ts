@@ -63,15 +63,9 @@ export function collectRequestImageRefs(request: ModelRequest): ImageAttachmentR
   return [...byId.values()]
 }
 
-/**
- * The provider-side capability re-check (design §11.1, §13): whatever the UI
- * and the loop already decided, the adapter a request actually reaches refuses
- * image-bearing requests it is not enabled for, so a bypassed call path fails
- * loudly instead of putting image blocks on a model that cannot see them.
- * `capable` is the resolved capability — model switch AND adapter support.
- */
-export function assertRequestImageCapability(request: ModelRequest, capable: boolean): void {
-  if (capable) return
+/** Enforce a model opt-out against the final user and tool images before any network attempt. */
+export function assertRequestImageCapability(request: ModelRequest, setting: boolean | undefined): void {
+  if (setting === undefined || setting === true) return
   const refs = collectRequestImageRefs(request)
   if (refs.length === 0) return
   throw new TurnImageBlockError(
@@ -85,7 +79,7 @@ export function formatProviderCapabilityBlockedMessage(model: string, refs: read
   const plural = refs.length === 1 ? '' : 's'
   return `Model ${model} is not enabled for image input, but the request carries ${refs.length} image${plural} `
     + `(${refs.map((ref) => ref.name).join(', ')}). The request was not sent. `
-    + `Enable this model's image capability switch, or send the images to an image-capable model.`
+    + `Choose an image-capable model or check supportsImageInput in config.json.`
 }
 
 /**

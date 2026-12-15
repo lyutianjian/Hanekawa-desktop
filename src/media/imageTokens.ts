@@ -28,7 +28,7 @@ export type ImageTokenStrategy =
    * says so, and server-side usage remains the consumption authority.
    */
   | 'conservative'
-  /** A model that will not receive image pixels at all (text-only projection). */
+  /** Count text separately when caching context fragments. */
   | 'none'
 
 /** What a counter assumes when it is not told which model is serving. */
@@ -66,17 +66,7 @@ export function countImageTokens(
   return total
 }
 
-/**
- * The strategy for the model actually serving a request. A model that cannot
- * accept images sends none (they leave the request as text placeholders), so
- * its image-token cost is zero; known providers get their own formula;
- * everything else is estimated conservatively.
- */
-export function resolveImageTokenStrategy(
-  providerName: string | undefined,
-  supportsImageInput: boolean | undefined,
-): ImageTokenStrategy {
-  if (supportsImageInput !== true) return 'none'
+export function resolveImageTokenStrategy(providerName: string | undefined): ImageTokenStrategy {
   if (providerName === 'anthropic') return 'anthropic'
   if (providerName === 'openai' || providerName === 'openai-responses') return 'openai'
   return 'conservative'

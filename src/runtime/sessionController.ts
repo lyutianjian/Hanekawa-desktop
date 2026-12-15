@@ -422,11 +422,6 @@ export class SessionController {
       : options
     if (this.shouldCompactIdle(loop)) runOverrides = { ...runOverrides, compactBeforeSend: true }
 
-    // Submission preparation (design §9.2): the new-image gate runs before
-    // turn-start is emitted and before any record exists, so a blocked input
-    // stays a rejected submit — the caller's draft is untouched — instead of a
-    // turn that started and immediately failed. Shares the rule the loop
-    // re-checks per request; @-mentioned images are gated inside run().
     loop.assertImagesAllowedForSubmission(input, runOverrides)
 
     await this.runTurn({
@@ -619,10 +614,7 @@ export class SessionController {
   /**
    * Persists why a turn stopped, so a reopened session still says so.
    *
-   * A mid-turn image block (a fallback or plan route onto a text-only model,
-   * the provider's final check) arrives with its exit attached (design §13,
-   * S24). A provider HTTP error, a bad endpoint, or an outage passes through
-   * word for word: labelling those as an image problem would be a lie. A write
+   * Provider errors retain their original message. A write
    * that fails must not hide the failure itself, so it falls back to a notice.
    */
   private async recordTurnFailure(

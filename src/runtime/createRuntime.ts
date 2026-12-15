@@ -1,4 +1,4 @@
-import { createProvider, resolveImageCapability } from '../config/providers.js'
+import { createProvider } from '../config/providers.js'
 import { buildMemoryIndexContext, buildMemoryPrompt, readMemoryIndex } from '../services/memory/memoryPrompt.js'
 import { createMemoryIndexWatch } from '../services/memory/memoryIndexWatch.js'
 import { composeProjectContext, readUserInstructions } from '../services/context/projectContext.js'
@@ -102,7 +102,6 @@ export function createActiveModelRuntimeFactory(
       contextWindow: resolveContextWindow(targetModelConfig, contextManagement),
       providerName: targetProvider.name,
       promptCacheRetention: targetModelConfig.promptCacheRetention,
-      supportsImageInput: resolveImageCapability(targetModelConfig),
       supportedEfforts: targetModelConfig.supportedEfforts,
     }
   }
@@ -351,7 +350,6 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       contextWindow: resolveContextWindow(targetModelConfig, contextManagement),
       providerName: targetProvider.name,
       promptCacheRetention: targetModelConfig.promptCacheRetention,
-      supportsImageInput: resolveImageCapability(targetModelConfig),
       supportedEfforts: targetModelConfig.supportedEfforts,
       fallbackModel,
       tools: () => runtimeTools,
@@ -493,7 +491,6 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       ...(watch ? { memoryIndexWatch: watch } : {}),
       skills: getSkills(),
       promptCacheRetention: targetModelConfig.promptCacheRetention,
-      supportsImageInput: resolveImageCapability(targetModelConfig),
       contextManagement,
       isGitRepo,
       hooks: getSettings().hooks,

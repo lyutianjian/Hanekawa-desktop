@@ -537,18 +537,6 @@ export function createSettingsView(
       input.setAttribute('aria-label', `第 ${position} 行 · ${ariaLabel}`)
       return input
     }
-    const toggle = (name: 'thinking' | 'imageInput', label: string, value: boolean): HTMLElement => {
-      const line = node(`${key}:${name}-line`, 'div', 'settings-model-switch')
-      reconcile(line, [
-        el('span', undefined, label),
-        keptToggle(`${key}:${name}`, {
-          value,
-          ariaLabel: label,
-          onChange: (next) => onIntent({ kind: 'model-row-switch', rowId: row.rowId, field: name, value: next }),
-        }),
-      ])
-      return line
-    }
     const labelled = (slot: string, label: string, input: HTMLInputElement): HTMLElement => {
       const box = node(`${key}:${slot}-box`, 'label', 'settings-model-number')
       reconcile(box, [el('span', undefined, label), input])
@@ -650,10 +638,18 @@ export function createSettingsView(
           box.appendChild(copyButton('settings-model-copy', '复制模型 ID', () => copyText(fullId.textContent ?? '')))
         })
       }
+      const thinking = node(`${key}:thinking-line`, 'div', 'settings-model-switch')
+      reconcile(thinking, [
+        el('span', undefined, '支持扩展思考'),
+        keptToggle(`${key}:thinking`, {
+          value: row.thinking,
+          ariaLabel: '支持扩展思考',
+          onChange: (value) => onIntent({ kind: 'model-row-thinking', rowId: row.rowId, value }),
+        }),
+      ])
       reconcile(detail, [
         identity,
-        toggle('thinking', '支持扩展思考', row.thinking),
-        toggle('imageInput', '支持图片输入', row.imageInput),
+        thinking,
         numbers,
         levels,
         prices,

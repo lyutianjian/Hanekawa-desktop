@@ -22,7 +22,7 @@ import { getCompactPrompt } from '../src/prompts/compactPrompt.js'
 import type { SessionMetricInput } from '../src/harness/metrics.js'
 import type { RecordStream } from '../src/harness/recordStream.js'
 import type { ChatMessage, ModelProvider, ModelRequest, ModelStreamEvent, SessionRecord, TokenUsage, Tool } from '../src/harness/types.js'
-import { FallbackNotApplicableForImagesError, TurnImageBlockError } from '../src/harness/turnImages.js'
+import { TurnImageBlockError } from '../src/harness/turnImages.js'
 import { FallbackTriggeredError } from '../src/config/retry.js'
 import { resetAutoCompactFailureState } from '../src/harness/compact.js'
 import { fixtureImagePath, loadFixtureBytes, makeImageAttachmentRef } from './helpers/imageFixtures.js'
@@ -255,7 +255,6 @@ test('a UserInput with images persists the refs on the user message record', asy
     toolRunner: runner,
     toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
     recordStream: recordStreamFor(records),
-    supportsImageInput: true,
   })
 
   const first = makeImageAttachmentRef({ id: 'img-a', ownerSessionId: 's1', name: 'first.png' })
@@ -306,7 +305,6 @@ test('@-mentioned project images import at input preparation and bind to the use
       toolRunner: runner,
       toolContext: { cwd: dir, sessionId: 's1', readFiles: new Set() },
       recordStream: recordStreamFor(records),
-      supportsImageInput: true,
       imageAttachments: {
         importImage: async (sessionId, bytes, name) => {
           assert.equal(sessionId, 's1')
@@ -772,7 +770,7 @@ test('plan mode text-only response ends turn normally as assistant message', asy
   }
 })
 
-test('plan mode reports the plan model image capability, not the primary label it shows', async () => {
+test('plan mode routes requests to the plan model while displaying the primary', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-loop-plan-image-'))
   clearAllPlanSlugs()
   try {
@@ -810,8 +808,6 @@ test('plan mode reports the plan model image capability, not the primary label i
       provider,
       model: 'fake-model',
       modelKey: 'main',
-      // An image-capable primary paired with a text-only plan model.
-      supportsImageInput: true,
       tools: [],
       contextBuilder: new ContextBuilder(),
       toolRunner: new ToolRunner([], gate, {
@@ -841,16 +837,13 @@ test('plan mode reports the plan model image capability, not the primary label i
     const active = loop.getActiveModel()
     // The *label* still names the primary — that display policy is unchanged.
     assert.equal(active.model, 'fake-model')
-    // The *capability* follows the model serving the request, or the UI would
-    // offer an attachment the plan model rejects.
-    assert.equal(active.supportsImageInput, undefined)
   } finally {
     clearAllPlanSlugs()
     await rm(cwd, { recursive: true, force: true })
   }
 })
 
-test('plan routing gates new images on the plan model, before any record exists', async () => {
+test('plan routing passes new images to the selected provider', async () => {
   const records: SessionRecord[] = []
   let primaryCalls = 0
   let planCalls = 0
@@ -863,18 +856,17 @@ test('plan routing gates new images on the plan model, before any record exists'
   }
   const planProvider: ModelProvider = {
     name: 'plan',
-    async createMessage() {
+    async createMessage(request) {
+      assert.deepEqual(request.messages.flatMap(message => message.images ?? []), [ref])
       planCalls += 1
       return { content: 'plan answered', toolCalls: [] }
     },
   }
-  let mode: PermissionMode = 'plan'
+  const mode: PermissionMode = 'plan'
   const loop = new AgentLoop({
     provider: primaryProvider,
     model: 'capable-primary',
     modelKey: 'primary',
-    // The input bar names this image-capable primary even in plan mode.
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: new ToolRunner([], new PermissionGate(async () => true), {
@@ -884,7 +876,7 @@ test('plan routing gates new images on the plan model, before any record exists'
     permissionMode: () => mode,
     planModel: {
       provider: planProvider,
-      model: 'text-only-plan',
+      model: 'plan-model',
       modelKey: 'plan',
       providerName: 'plan',
     },
@@ -893,33 +885,13 @@ test('plan routing gates new images on the plan model, before any record exists'
 
   const ref = makeImageAttachmentRef({ id: 'img-plan', ownerSessionId: 's21-plan', name: 'shot.png' })
 
-  // Layer 1: the capability the UI reads follows the model that will serve the
-  // request, so the composer refuses the attachment instead of offering it.
-  assert.equal(loop.getActiveModel().supportsImageInput, undefined)
-  // Layer 2: the submission gate names the plan model, not the primary.
-  assert.throws(
-    () => loop.assertImagesAllowedForSubmission({ text: 'look', images: [ref] }),
-    (error: unknown) => {
-      assert.ok(error instanceof TurnImageBlockError)
-      assert.equal(error.imageInputBlock, 'model-not-capable')
-      assert.match(error.message, /text-only-plan/)
-      return true
-    },
-  )
-  await assert.rejects(
-    loop.run({ text: 'look', images: [ref] }),
-    (error: unknown) => error instanceof TurnImageBlockError,
-  )
-  assert.equal(records.length, 0, 'nothing is recorded for a submission blocked by plan routing')
-  assert.equal(primaryCalls + planCalls, 0)
-
-  // Leaving plan mode re-resolves against the primary, with no new runtime.
-  mode = 'default'
-  assert.equal(loop.getActiveModel().supportsImageInput, true)
   loop.assertImagesAllowedForSubmission({ text: 'look', images: [ref] })
+  await loop.run({ text: 'look', images: [ref] })
+  assert.equal(planCalls, 1)
+  assert.equal(primaryCalls, 0)
 })
 
-test('a temporary model override decides image capability for the run it covers', async () => {
+test('a temporary override receives images for its run', async () => {
   const records: SessionRecord[] = []
   const capableProvider: ModelProvider = {
     name: 'capable',
@@ -929,15 +901,15 @@ test('a temporary model override decides image capability for the run it covers'
   }
   const overrideProvider: ModelProvider = {
     name: 'override',
-    async createMessage() {
-      throw new Error('the override request must be blocked before it is sent')
+    async createMessage(request) {
+      assert.deepEqual(request.messages.flatMap(message => message.images ?? []), [ref])
+      return { content: 'override', toolCalls: [] }
     },
   }
   const loop = new AgentLoop({
     provider: capableProvider,
     model: 'capable-primary',
     modelKey: 'primary',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: new ToolRunner([], new PermissionGate(async () => true), {
@@ -951,22 +923,14 @@ test('a temporary model override decides image capability for the run it covers'
   const overrides = {
     model: {
       provider: overrideProvider,
-      model: 'text-only-override',
+      model: 'override-model',
       modelKey: 'override',
       providerName: 'override',
     },
   }
 
-  await assert.rejects(
-    loop.run({ text: 'look', images: [ref] }, undefined, undefined, overrides),
-    (error: unknown) => {
-      assert.ok(error instanceof TurnImageBlockError)
-      assert.match(error.message, /text-only-override/)
-      return true
-    },
-  )
-  assert.equal(records.length, 0)
-  // Without the override the same input goes through on the primary.
+  const result = await loop.run({ text: 'look', images: [ref] }, undefined, undefined, overrides)
+  assert.equal(result.content, 'override')
   assert.equal((await loop.run({ text: 'look', images: [ref] })).content, 'ok')
 })
 
@@ -3925,40 +3889,6 @@ test('the next turn checks auto-compact against the last response usage, not a r
 
 // --- turn image rules (S15, design §9) --------------------------------------
 
-test('a text-only model blocks new images before any record is written', async () => {
-  const records: SessionRecord[] = []
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      throw new Error('provider must not be called')
-    },
-  }
-  const runner = new ToolRunner([], new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const loop = new AgentLoop({
-    provider,
-    model: 'text-only-model',
-    tools: [],
-    contextBuilder: new ContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    recordStream: recordStreamFor(records),
-  })
-
-  const ref = makeImageAttachmentRef({ id: 'img-gate', ownerSessionId: 's1', name: 'queued.png' })
-  // A queued message is the current input the moment its dequeued run starts
-  // — waiting never turns its images into degradable history.
-  await assert.rejects(
-    loop.run({ text: 'queued earlier, executing now', images: [ref] }),
-    (error: unknown) =>
-      error instanceof TurnImageBlockError
-      && error.imageInputBlock === 'model-not-capable'
-      && error.images.length === 1,
-  )
-  assert.equal(records.length, 0)
-})
-
 test('a current input whose cached files are gone is blocked before any record', async () => {
   const records: SessionRecord[] = []
   const provider: ModelProvider = {
@@ -3973,7 +3903,6 @@ test('a current input whose cached files are gone is blocked before any record',
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,
@@ -3995,202 +3924,7 @@ test('a current input whose cached files are gone is blocked before any record',
   assert.equal(records.length, 0)
 })
 
-test('a text-only model projects historical images as text and notifies once per state', async () => {
-  const historyImage = makeImageAttachmentRef({ id: 'img-old', ownerSessionId: 's1', name: 'shot.png' })
-  const historyToolImage = makeImageAttachmentRef({ id: 'img-old-tool', ownerSessionId: 's1', name: 'read.png' })
-  const records: SessionRecord[] = [
-    {
-      type: 'message',
-      id: 'old-user',
-      role: 'user',
-      content: 'what is this',
-      images: [historyImage],
-      turnId: 'turn-old',
-      createdAt: '2026-09-08T00:00:00.000Z',
-    },
-    {
-      type: 'message',
-      id: 'old-assistant',
-      role: 'assistant',
-      content: 'an earlier answer',
-      turnId: 'turn-old',
-      createdAt: '2026-09-08T00:00:01.000Z',
-    },
-    {
-      type: 'tool_use',
-      id: 'old-call',
-      tool: 'Probe',
-      input: {},
-      riskLevel: 'safe',
-      turnId: 'turn-old',
-      createdAt: '2026-09-08T00:00:02.000Z',
-    },
-    {
-      type: 'tool_result',
-      id: 'old-result',
-      toolUseId: 'old-call',
-      tool: 'Probe',
-      ok: true,
-      content: 'probed',
-      images: [historyToolImage],
-      turnId: 'turn-old',
-      createdAt: '2026-09-08T00:00:03.000Z',
-    },
-  ]
-  const requests: ModelRequest[] = []
-  let providerCalls = 0
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage(request) {
-      providerCalls += 1
-      requests.push(request)
-      if (providerCalls === 1) {
-        return {
-          content: '',
-          toolCalls: [{ id: 'call-1', name: 'Probe', input: {} }],
-          usage: { inputTokens: 1, cacheReadInputTokens: 0, outputTokens: 1 },
-        }
-      }
-      return {
-        content: 'summarized',
-        toolCalls: [],
-        usage: { inputTokens: 1, cacheReadInputTokens: 0, outputTokens: 1 },
-      }
-    },
-  }
-  const tools: Tool[] = [testTool('Probe')]
-  const runner = new ToolRunner(tools, new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const streamEvents: ModelStreamEvent[] = []
-  const loop = new AgentLoop({
-    provider,
-    model: 'text-only-model',
-    tools,
-    contextBuilder: new ContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    recordStream: recordStreamFor(records),
-    attachmentFacts: {
-      resolveAttachmentFacts: async (ref) => ({
-        ok: true,
-        facts: {
-          originalWidth: 3840,
-          originalHeight: 2160,
-          localPath: `C:/cache/${ref.id}/original.png`,
-        },
-      }),
-    },
-    onStreamEvent: (event) => { streamEvents.push(event) },
-  })
-
-  const response = await loop.run({ text: 'summarize the screenshot' })
-  assert.equal(response.content, 'summarized')
-  assert.equal(providerCalls, 2)
-
-  // Every request the provider saw is image-free and carries the honest
-  // placeholders instead — across the tool round-trip too (request rebuild).
-  assert.equal(requests.length, 2)
-  for (const request of requests) {
-    for (const message of request.messages) {
-      assert.equal(message.images, undefined)
-    }
-    for (const item of request.contextItems ?? []) {
-      if (item.kind === 'message') assert.equal(item.message.images, undefined)
-      if (item.kind === 'tool_result') assert.equal(item.images, undefined)
-    }
-    const oldUser = request.messages.find((message) => message.content.includes('what is this'))
-    assert.equal(
-      oldUser?.content,
-      'what is this\n\n[Historical image omitted for this text-only model:\n'
-        + 'shot.png, original 3840x2160, cached at C:/cache/img-old/original.png.\n'
-        + 'The pixels are not present in this request.]',
-    )
-  }
-
-  // The projection is request-only: the persisted records keep their images
-  // and their original text, so switching back restores the pixels.
-  const persistedOldUser = records.find((record) => record.id === 'old-user')
-  assert.equal(persistedOldUser?.type, 'message')
-  assert.equal(persistedOldUser?.type === 'message' ? persistedOldUser.content : undefined, 'what is this')
-  assert.deepEqual(persistedOldUser?.type === 'message' ? persistedOldUser.images : undefined, [historyImage])
-  const persistedOldResult = records.find((record) => record.id === 'old-result')
-  assert.equal(persistedOldResult?.type, 'tool_result')
-  assert.deepEqual(persistedOldResult?.type === 'tool_result' ? persistedOldResult.images : undefined, [historyToolImage])
-
-  // The degradation notice fires once for this (model, image set) state — not
-  // again on the second request after the tool step.
-  const notices = streamEvents.filter((event) => event.type === 'image_capability_notice')
-  assert.equal(notices.length, 1)
-  if (notices[0]?.type === 'image_capability_notice') {
-    assert.equal(notices[0].omittedImageCount, 2)
-    assert.match(notices[0].message, /2 historical images/)
-    assert.match(notices[0].message, /replaced with file paths/)
-  }
-})
-
-test('an automatic fallback to a text-only model does not apply to a turn with new images', async () => {
-  const records: SessionRecord[] = []
-  let providerCalls = 0
-  const primaryProvider: ModelProvider = {
-    name: 'primary',
-    async createMessage() {
-      providerCalls += 1
-      throw new FallbackTriggeredError(new Error('529 overloaded'), 3)
-    },
-  }
-  const fallbackProvider: ModelProvider = {
-    name: 'fallback',
-    async createMessage() {
-      throw new Error('fallback request must be blocked before it is sent')
-    },
-  }
-  const runner = new ToolRunner([], new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const loop = new AgentLoop({
-    provider: primaryProvider,
-    model: 'capable-model',
-    modelKey: 'primary',
-    supportsImageInput: true,
-    fallbackModel: {
-      provider: fallbackProvider,
-      model: 'text-only-fallback',
-      modelKey: 'fallback',
-      providerName: 'fallback',
-    },
-    tools: [],
-    contextBuilder: new ContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    recordStream: recordStreamFor(records),
-  })
-
-  const ref = makeImageAttachmentRef({ id: 'img-fb', ownerSessionId: 's1', name: 'shot.png' })
-  // The turn started under a capable model, so the user message exists; the
-  // fallback switch must not buy a degradation by making the images look old.
-  await assert.rejects(
-    loop.run({ text: 'look at this', images: [ref] }),
-    (error: unknown) => {
-      assert.ok(error instanceof FallbackNotApplicableForImagesError)
-      assert.equal(error.imageInputBlock, 'model-not-capable')
-      // The outage that asked for the fallback survives — replacing it with
-      // only the image reason would misreport why the turn failed.
-      assert.match(error.message, /529 overloaded/)
-      assert.equal((error.cause as Error).message, '529 overloaded')
-      assert.match(error.message, /text-only-fallback/)
-      assert.deepEqual(error.images, [ref])
-      return true
-    },
-  )
-  // One primary attempt and no fallback attempt: refusing to switch is also
-  // what stops the same incompatible target being retried in a loop.
-  assert.equal(providerCalls, 1)
-  const user = records.find((record) => record.type === 'message' && record.role === 'user')
-  assert.deepEqual(user?.type === 'message' ? user.images : undefined, [ref])
-})
-
-test('an automatic fallback to a text-only model still applies when only history carries images', async () => {
+test('automatic fallback keeps both historical and current images', async () => {
   const oldImage = makeImageAttachmentRef({ id: 'img-hist', ownerSessionId: 's1', name: 'old.png' })
   const records: SessionRecord[] = [
     {
@@ -4216,21 +3950,19 @@ test('an automatic fallback to a text-only model still applies when only history
     name: 'fallback',
     async createMessage(request) {
       fallbackRequests.push(request)
-      return { content: 'answered without pixels', toolCalls: [] }
+      return { content: 'compared', toolCalls: [] }
     },
   }
   const runner = new ToolRunner([], new PermissionGate(async () => true), {
     onRecord: async (record) => { records.push(record) },
   })
-  const streamEvents: ModelStreamEvent[] = []
   const loop = new AgentLoop({
     provider: primaryProvider,
     model: 'capable-model',
     modelKey: 'primary',
-    supportsImageInput: true,
     fallbackModel: {
       provider: fallbackProvider,
-      model: 'text-only-fallback',
+      model: 'fallback-model',
       modelKey: 'fallback',
       providerName: 'fallback',
     },
@@ -4239,27 +3971,15 @@ test('an automatic fallback to a text-only model still applies when only history
     toolRunner: runner,
     toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
     recordStream: recordStreamFor(records),
-    attachmentFacts: {
-      resolveAttachmentFacts: async (ref) => ({
-        ok: true,
-        facts: { originalWidth: 800, originalHeight: 600, localPath: `C:/cache/${ref.id}/original.png` },
-      }),
-    },
-    onStreamEvent: (event) => { streamEvents.push(event) },
   })
 
-  const result = await loop.run({ text: 'and now in words' })
+  const current = makeImageAttachmentRef({ id: 'img-current', ownerSessionId: 's1', name: 'new.png' })
+  const result = await loop.run({ text: 'compare', images: [current] })
 
-  assert.equal(result.content, 'answered without pixels')
+  assert.equal(result.content, 'compared')
   assert.equal(primaryCalls, 1)
-  assert.equal(fallbackRequests.length, 1, 'history-only images do not stop the fallback')
-  assert.equal(fallbackRequests[0].imageBytes, undefined)
-  const degraded = fallbackRequests[0].messages.find((message) =>
-    message.content.includes('Historical image omitted for this text-only model'))
-  assert.ok(degraded, 'the history degrades to a placeholder rather than blocking the turn')
-  assert.equal(degraded.images, undefined)
-  const notice = streamEvents.find((event) => event.type === 'image_capability_notice')
-  assert.ok(notice, 'the user is told why the history is not visible to the fallback model')
+  assert.equal(fallbackRequests.length, 1)
+  assert.deepEqual(fallbackRequests[0]!.messages.flatMap(message => message.images ?? []), [oldImage, current])
 })
 
 
@@ -4320,7 +4040,6 @@ test('an adapter limit below the local cap omits the oldest history and notifies
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools,
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,
@@ -4373,8 +4092,6 @@ test('an adapter limit below the local cap omits the oldest history and notifies
     assert.equal(notices[0].maxImages, 2)
     assert.match(notices[0].message, /limit of 2 images/)
   }
-  // The capability notice stays silent: the model is image-capable.
-  assert.equal(streamEvents.some((event) => event.type === 'image_capability_notice'), false)
 })
 
 test('the local 100-image cap applies when no adapter limit is declared', async () => {
@@ -4405,7 +4122,6 @@ test('the local 100-image cap applies when no adapter limit is declared', async 
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,
@@ -4452,7 +4168,6 @@ test('submission is blocked when the input alone exceeds the model request cap',
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,
@@ -4518,7 +4233,6 @@ test('a mid-run model switch drops the usage baseline and re-estimates with imag
   let primaryCalls = 0
   const primaryProvider: ModelProvider = {
     name: 'primary',
-    // Text-only: the historical image leaves this request as a placeholder.
     async createMessage() {
       primaryCalls += 1
       if (primaryCalls === 1) {
@@ -4551,26 +4265,22 @@ test('a mid-run model switch drops the usage baseline and re-estimates with imag
   })
   const loop = new AgentLoop({
     provider: primaryProvider,
-    model: 'text-only-model',
+    model: 'primary-model',
     modelKey: 'primary',
-    contextWindow: 35_000,
+    contextWindow: 150_000,
     fallbackModel: {
       provider: fallbackProvider,
       model: 'capable-fallback',
       modelKey: 'fallback',
       providerName: 'fallback',
-      supportsImageInput: true,
       contextWindow: 35_000,
     },
     tools,
     contextBuilder: cheapContextBuilder(),
     toolRunner: runner,
     toolContext: { cwd: process.cwd(), sessionId: 's16-baseline', readFiles: new Set() },
-    // Threshold ~2000: the projected text-only request stays below it, but the
-    // capable fallback's request (with the image's ~5.3k estimated tokens)
-    // crosses it — but only when the baseline is dropped and the records are
-    // re-counted.
-    contextManagement: { contextWindow: 35_000, autoCompactReserveRatio: 0.9428 },
+    // The primary has room for the image, the smaller fallback needs compaction.
+    contextManagement: { contextWindow: 150_000, autoCompactReserveRatio: 0.9428 },
     recordStream: recordStreamFor(records),
   })
 
@@ -4623,7 +4333,6 @@ test('final-send image bytes load once per request build and ride the ModelReque
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,
@@ -4694,7 +4403,6 @@ test('an unloadable historical image degrades to a file-missing placeholder whil
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,
@@ -4754,7 +4462,6 @@ test('an unloadable current-turn image stops the request instead of dropping it 
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,
@@ -4821,7 +4528,6 @@ test('the request-size budget omits the oldest historical images before bytes lo
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,
@@ -4900,7 +4606,6 @@ test('an input whose images alone exceed the request-body limit is rejected befo
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,
@@ -4994,7 +4699,6 @@ test('userPromptSubmit hooks receive attachment metadata beside the verbatim pro
   const loop = new AgentLoop({
     provider,
     model: 'capable-model',
-    supportsImageInput: true,
     tools: [],
     contextBuilder: new ContextBuilder(),
     toolRunner: runner,

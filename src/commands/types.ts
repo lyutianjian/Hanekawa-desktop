@@ -32,13 +32,7 @@ export interface CommandModelInfo {
 }
 
 export type SetModelResult =
-  /**
-   * `notice` is informational only — a manual switch is never refused because
-   * of images already in the conversation (design §9.1). It describes what the
-   * new model will do with them, and callers render it next to the success
-   * line rather than as a confirmation prompt.
-   */
-  | { ok: true; model: CommandModelInfo; notice?: string }
+  | { ok: true; model: CommandModelInfo }
   | { ok: false; message: string; availableModels?: string[] }
 
 export interface CommandSubagentDetails {

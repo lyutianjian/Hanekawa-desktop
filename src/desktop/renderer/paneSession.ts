@@ -717,8 +717,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
    * This pane's draft image attachments (S11). Per pane like the text draft:
    * the strip and the send gate below read the same list, so a background
    * pane's import can settle into its own state without touching the composer
-   * the *active* pane is painting. Adding while text-only still works —
-   * viewing and deleting are never gated on the model's capability.
+   * the *active* pane is painting.
    */
   let draftImages: AttachmentDrafts = Object.freeze([])
   /** Dropped files and folders waiting beside the text draft, per pane like the images. */
@@ -1182,8 +1181,6 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
       contextGaugeView(client.getContextUsedTokens(), runtime),
       deps.isCoordinator?.() ?? false,
     )
-    // The strip's send-gate half follows the same snapshot: a model switch to
-    // or away from image capability changes what the button should explain.
     renderAttachmentGate()
     const session = client.getSession()
     if (session) deps.status.renderSession(session)
@@ -2195,9 +2192,6 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
       ? undefined
       : attachmentSendGate(draftImages, client.getRuntimeSnapshot())
     if (gate !== undefined && gate.kind !== 'importing') {
-      // Failed attachments, images against a text-only model, or no model at
-      // all: the rest of the input is not sent as though it were complete, and
-      // nothing is cleared.
       fail(gate.note)
       return
     }
@@ -2534,11 +2528,6 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
    * instead of starting a turn. A slash command is *not* queued — commands are
    * not prompts. The composer is cleared optimistically, then restored on
    * failure, text and attachments together.
-   *
-   * The gate is `send()`'s: a queued message is a message, so failed imports and
-   * images in front of a text-only model stop it here rather than being queued
-   * into a refusal the user cannot fix later. Pictures still arriving do not:
-   * they stage the message, exactly as they do for a submitted one.
    */
   async function queueMessage(): Promise<void> {
     const raw = deps.composer.value()

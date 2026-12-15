@@ -370,7 +370,7 @@ const MODELS: WireModelsResult = {
   defaultModelKey: 'sonnet',
   pickerOptions: [
     { key: 'haiku', label: 'haiku', modelKey: 'haiku', modelId: 'claude-haiku', providerName: 'anthropic', isCurrent: false, isDefault: false },
-    { key: 'sonnet', label: 'sonnet', modelKey: 'sonnet', modelId: 'claude-sonnet', providerName: 'anthropic', supportsImageInput: true, isCurrent: true, isDefault: true },
+    { key: 'sonnet', label: 'sonnet', modelKey: 'sonnet', modelId: 'claude-sonnet', providerName: 'anthropic', isCurrent: true, isDefault: true },
     { key: 'broken', label: 'broken', disabledReason: 'no model configured', isCurrent: false, isDefault: false },
   ],
 }
@@ -381,9 +381,7 @@ test('the model picker marks the current model and explains a disabled one', () 
   assert.deepEqual(view.rows.map((row) => row.id), ['haiku', 'sonnet', 'broken'])
   assert.equal(view.rows[1]?.current, true)
   assert.match(view.rows[1]?.detail ?? '', /默认/)
-  // The capability marker rides in the detail, host-resolved — the row answers
-  // "can I send images to this one", which is why a user opens this picker.
-  assert.match(view.rows[1]?.detail ?? '', /视觉/)
+  assert.doesNotMatch(view.rows[1]?.detail ?? '', /视觉/)
   assert.doesNotMatch(view.rows[0]?.detail ?? '', /视觉/)
   assert.equal(view.rows[2]?.disabled, true)
   assert.equal(view.rows[2]?.disabledReason, 'no model configured')
@@ -542,14 +540,14 @@ test('a clicked completion accepts or submits exactly where Enter does', () => {
 })
 
 test('model names and IDs are deduplicated without changing the selected command key', () => {
-  const option = { key: 'route', label: '主力模型', isCurrent: true, isDefault: true, providerName: 'provider', supportsImageInput: true }
+  const option = { key: 'route', label: '主力模型', isCurrent: true, isDefault: true, providerName: 'provider' }
   const row = (modelKey: string, modelId: string) => modelPickerView({
     models: [], pickerOptions: [{ ...option, modelKey, modelId }],
   }).rows[0]!
   assert.equal(row('主力模型', '主力模型').label, '主力模型')
-  assert.equal(row('主力模型', '主力模型').detail, 'provider · 默认 · 视觉')
+  assert.equal(row('主力模型', '主力模型').detail, 'provider · 默认')
   assert.equal(row('route', 'route').label, '主力模型 — route')
-  assert.equal(row('route', 'route').detail, 'provider · 默认 · 视觉')
-  assert.equal(row('route', 'raw').detail, 'raw · provider · 默认 · 视觉')
+  assert.equal(row('route', 'route').detail, 'provider · 默认')
+  assert.equal(row('route', 'raw').detail, 'raw · provider · 默认')
   assert.deepEqual(row('route', 'raw').action, { kind: 'run-command', line: '/model route' })
 })

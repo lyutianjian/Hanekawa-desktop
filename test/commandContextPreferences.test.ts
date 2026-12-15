@@ -93,7 +93,6 @@ function createContext(options: {
       providerName: 'anthropic',
       loop: {
         clearCachedSections: () => {},
-        getActiveModel: () => ({ supportsImageInput: false }),
       },
     }),
   } as unknown as SessionScope

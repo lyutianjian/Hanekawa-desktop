@@ -141,17 +141,6 @@ async function tryReadImage(
   const sniffed = sniffImage(bytes)
   if (!sniffed || sniffed.format === 'svg') return undefined
 
-  // Capability first: the most useful error for the model is the one that
-  // changes its strategy. Never binary garbage, never Base64.
-  if (context.getSupportsImageInput?.() !== true) {
-    return {
-      ok: false,
-      content: `Cannot read '${filePath}' as an image: the current model does not accept image input, and image bytes are not returned as text. Switch to an image-capable model first.`,
-      errorCode: 'precondition_failed',
-      errorDetails: { reason: 'model-not-capable' },
-    }
-  }
-
   const store = context.imageAttachments
   if (!store) {
     return {

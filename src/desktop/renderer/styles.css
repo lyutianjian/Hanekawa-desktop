@@ -5668,7 +5668,6 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
 /* The one part of the bar that gives. It keeps its `title`, so the model and the
    level are one hover away, and the chip's `aria-label` carries them for a
    screen reader. */
-.chip-chevron { flex: 0 0 auto; width: 12px; height: 12px; color: var(--text-tertiary); }
 .chip-model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chip-effort-label { color: var(--text-tertiary); flex: 0 0 auto; }
 /* Drawn only while the menu is open, in place of the two values
@@ -5695,7 +5694,7 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
     border-radius: var(--radius-pill);
   }
   .chip-model-icon { display: inline-flex; }
-  .chip-model-label, .chip-effort-label, .chip-prompt-label, .chip-chevron { display: none; }
+  .chip-model-label, .chip-effort-label, .chip-prompt-label { display: none; }
 }
 /* The pointer's answer is the capsule, never a hairline: an outline drawn inside
    the composer's own edge reads as a box around the text rather than as the
@@ -5861,7 +5860,7 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
 .chip-model-list { max-height: min(46vh, 22rem); overflow-y: auto; display: flex; flex-direction: column; }
 .chip-model-option {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 14px;
+  grid-template-columns: minmax(0, 1fr) 14px;
   flex: none;
   align-items: center;
   gap: var(--space-2);
@@ -5879,9 +5878,8 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
 /* The check has a column even on unselected rows. Keep the suffix visible
    by wrapping the name; a long disabled reason gets its own line. */
 .chip-model-option .btn-label { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-.chip-model-note { grid-column: 2; white-space: nowrap; color: var(--text-secondary); font-size: var(--type-meta); }
 .chip-model-reason { grid-column: 1 / -1; grid-row: 2; overflow-wrap: anywhere; color: var(--text-secondary); font-size: var(--type-meta); }
-.chip-model-option .icon { grid-column: 3; grid-row: 1; color: var(--text-primary); width: 14px; height: 14px; }
+.chip-model-option .icon { grid-column: 2; grid-row: 1; color: var(--text-primary); width: 14px; height: 14px; }
 .chip-model-option:hover:enabled { background: var(--surface-hover); }
 .chip-model-option.disabled { opacity: var(--opacity-disabled); cursor: default; }
 .chip-picker-empty { padding: var(--space-2); color: var(--text-tertiary); font-size: var(--type-meta); }

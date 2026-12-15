@@ -42,8 +42,8 @@ export function createComputerTool(host: ComputerHost): Tool {
       if (context.abortSignal?.aborted) return failed('ABORTED', 'Computer operation cancelled before dispatch.', 'not_delivered')
       const operations = input.operation === 'batch' ? input.steps : [input]
       const needsImage = operations.some(op => op.operation === 'screenshot' || (op.operation === 'get_state' && op.includeScreenshot))
-      if (needsImage && (context.getSupportsImageInput?.() !== true || !context.imageAttachments)) {
-        return { ok: false, content: 'Screenshots require an image-capable model and an attachment store. Use get_state or switch models.', errorCode: 'precondition_failed' }
+      if (needsImage && !context.imageAttachments) {
+        return { ok: false, content: 'Screenshots require an attachment store. Use get_state without a screenshot.', errorCode: 'precondition_failed' }
       }
       const approveApp = appApproverFor(context)
       let response: ComputerResponse

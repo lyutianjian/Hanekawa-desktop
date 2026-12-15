@@ -113,7 +113,6 @@ test('screenshots import real pixels, keep coordinate mapping and never record b
   assert.equal((await tool.execute({ operation: 'screenshot', appId }, context)).errorCode, 'precondition_failed')
   assert.equal(calls.length, 0)
   const image = makeImageAttachmentRef({ name: 'computer-window.png' })
-  context.getSupportsImageInput = () => true
   context.imageAttachments = { importImage: async (sessionId, bytes) => {
     assert.equal(sessionId, 'chat-1'); assert.equal(bytes.toString(), 'pixels')
     return { ok: true, value: { ref: image, metadata: { originalWidth: 800, originalHeight: 600, sentWidth: image.width, sentHeight: image.height, localPath: '/scratch/shot.png' }, animated: false } }
@@ -125,7 +124,7 @@ test('screenshots import real pixels, keep coordinate mapping and never record b
   assertNoImageBytes(result)
 })
 
-test('application and combined observations validate scope and require image capability before host access', async () => {
+test('application and combined observations validate scope and require attachment storage before host access', async () => {
   const { tool, calls, context } = fixture()
   for (const input of [
     { operation: 'get_state', appId, scope: 'application', windowId: 'w1' },

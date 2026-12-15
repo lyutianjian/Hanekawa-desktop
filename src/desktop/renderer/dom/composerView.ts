@@ -124,7 +124,7 @@ export interface ComposerView {
   renderAttachments(view: AttachmentStripView, paths?: readonly AttachedPath[]): void
   /**
    * Why the send button cannot send right now, when it has a say: pending or
-   * failed attachments, or drafts against a model with no image capability.
+   * failed attachments, or an unconfigured model.
    * Carried on the button's `title`/`aria-label` rather than disabling it —
    * the click still reaches the pane, which explains itself in the transcript.
    */
@@ -854,16 +854,16 @@ export function createComposerView(els: {
     list.setAttribute('role', 'listbox')
     list.setAttribute('aria-label', model.title)
     modelItems = model.rows.map((row) => {
-      const note = row.disabledReason ?? row.detail
+      const note = row.disabledReason
       const description = note ? `${row.label} · ${note}` : row.label
       const item = button(`chip-model-option${row.disabled ? ' disabled' : ''}`, row.label,
         description, () => chooseRuntimeRow(row), { enabled: !row.disabled && row.action !== undefined })
       // nameButton normally suppresses a repeated title. The full model name
-      // is useful on every option, not just those with a capability marker.
+      // is useful on every option.
       item.title = description
       item.setAttribute('role', 'option')
       item.setAttribute('aria-selected', String(row.current === true))
-      if (note) item.appendChild(el('span', row.disabledReason ? 'chip-model-reason' : 'chip-model-note', note))
+      if (note) item.appendChild(el('span', 'chip-model-reason', note))
       if (row.current) item.appendChild(icon('check'))
       return item
     })
@@ -900,7 +900,6 @@ export function createComposerView(els: {
       ...(open || loading
         ? [el('span', 'chip-prompt-label', loading ? '加载中…' : chip.label)]
         : [el('span', 'chip-model-label', chip.model), el('span', 'chip-effort-label', chip.effort)]),
-      icon('chevron-down', 'icon chip-chevron'),
     )
     const title = loading ? `正在加载模型，点击取消\n${chip.title}` : chip.title
     els.chipRuntime.title = title
