@@ -635,7 +635,7 @@ Grep 优先使用 ripgrep。未安装时，内置搜索也支持跨行匹配，`
 - 规划与交互：`EnterPlanMode`、`ExitPlanMode`、`AskUserQuestion`、`TaskCreate`、`TaskList`、`TaskGet`、`TaskUpdate`
 - 其他：`Agent`、`SendMessage`、`Skill`、`ToolSearch`、`Config`
 
-`Edit` / `MultiEdit` 可以直接替换从搜索、Bash 或对话中已知的准确文本，无需为了满足前置条件再调用一次 `Read`。替换始终匹配磁盘上的当前内容；文件其他位置有修改时保留这些修改，目标文本找不到、匹配不唯一或批量范围重叠时不写入。需要了解周边逻辑时仍应先读取。已有文件的整文件覆盖（`Write`）、删除和 notebook 编辑仍要求先读过且文件未过期。
+`Edit` / `MultiEdit` 可以直接替换从搜索、Bash 或对话中已知的准确文本，无需为了满足前置条件再调用一次 `Read`。替换始终匹配磁盘上的当前内容；文件其他位置有修改时保留这些修改，目标文本找不到、匹配不唯一或批量范围重叠时不写入。精确匹配失败时可匹配弯直引号并保留引号风格；另仅对 `.txt` 未启用 `replaceAll` 的唯一完整行片段，允许忽略行尾普通空格，不调整缩进。批量失败按索引汇总问题，过长的诊断会省略。需要了解周边逻辑时仍应先读取。已有文件的整文件覆盖（`Write`）、删除和 notebook 编辑仍要求先读过且文件未过期。
 
 字符串编辑保持原编码、BOM、换行风格和文件权限，只接受 UTF-8 或带 BOM 的 UTF-16LE 文本。对应文件的 `Read` deny/ask 规则也约束编辑工具的内部读取；`Read` allow 规则不会授权写入。
 

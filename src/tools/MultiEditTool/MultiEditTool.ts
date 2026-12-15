@@ -1,19 +1,20 @@
 import { z } from 'zod/v3'
 import type { Tool } from '../../harness/types.js'
 import { resolveToolPath } from '../../utils/paths.js'
-import { prepareFileEdit, rememberReadFile } from '../fileState.js'
-import { assertTargetUnchanged } from '../pathSafety.js'
-import { findStringMatches, multipleMatchFailure, noMatchFailure, replaceLiteralMatch, preserveQuoteStyle } from '../FileEditTool/FileEditTool.js'
+import { assertEditUnchanged, prepareFileEdit, rememberReadFile } from '../fileState.js'
+import { locateEdit, replacement, spliceEdit, type EditLocation, type StringEdit } from '../editLocations.js'
+import { multipleMatchFailure, noMatchFailure } from '../FileEditTool/FileEditTool.js'
 import { patchDetail } from '../editPatch.js'
 import { writeTextFile } from '../textFile.js'
 import { trackFileEdit } from '../trackFileEdit.js'
 import { DESCRIPTION } from './prompt.js'
 import { configFileView, restoreConfigApiKeys } from '../configFileView.js'
 
-interface MultiEditItem {
-  oldString: string
-  newString: string
-  replaceAll?: boolean
+const MAX_ISSUES = 12
+
+interface ResolvedEdit extends EditLocation {
+  index: number
+  value: string
 }
 
 export const multiEditTool: Tool = {
@@ -23,7 +24,8 @@ export const multiEditTool: Tool = {
   inputSchema: z.object({
     filePath: z.string().min(1).describe('Path to the file. Relative paths resolve against the working directory.'),
     edits: z.array(z.object({
-      oldString: z.string().min(1).describe('Exact text to replace. Use \\n for line breaks; never include Read\'s line-number prefixes.'),
+      // Validate emptiness alongside the other indexed preconditions, before any write.
+      oldString: z.string().describe('Non-empty exact text to replace. Use \\n for line breaks; never include Read\'s line-number prefixes.'),
       newString: z.string().describe('Replacement text. Empty string deletes the matched text.'),
       replaceAll: z.boolean().optional().describe('Replace every occurrence of this edit\'s oldString instead of requiring exactly one match.'),
     }).strict()).min(1).describe('Edits applied to the original content. Ranges must not overlap.'),
@@ -47,7 +49,10 @@ export const multiEditTool: Tool = {
     return typeof filePath === 'string' ? `Editing ${filePath}` : 'Editing file'
   },
   async execute(input, context) {
-    const { filePath, edits } = input as { filePath: string; edits: MultiEditItem[] }
+    const { filePath, edits } = input as { filePath: string; edits: StringEdit[] }
+    if (!edits.length) {
+      return { ok: false, errorCode: 'invalid_input', content: 'At least one edit is required.' }
+    }
     const absolute = resolveToolPath(context, filePath)
     if (absolute.toLowerCase().endsWith('.ipynb')) {
       return {
@@ -61,56 +66,61 @@ export const multiEditTool: Tool = {
     const { target, file, notice } = prepared
     const raw = file.content
     const originalContent = configFileView(absolute, raw)
-    // Validate all edits against the original content and find match positions
-    const resolved: Array<{ oldString: string; newString: string; index: number; start: number; end: number }> = []
-    for (const [index, edit] of edits.entries()) {
-      const label = `edits[${index}].oldString`
-      if (edit.oldString.length === 0) {
-        return { ok: false, content: `Refusing to edit: ${label} must not be empty.`, errorCode: 'precondition_failed' }
+    const resolved: ResolvedEdit[] = []
+    const issues: string[] = []
+    let omitted = 0
+    function report(describe: () => string) {
+      if (issues.length >= MAX_ISSUES) {
+        omitted++
+        return
       }
-
-      const matches = findStringMatches(originalContent, edit.oldString)
-      if (matches.length === 0) {
-        return noMatchFailure(originalContent, edit.oldString, label)
-      }
-      if (matches.length > 1 && !edit.replaceAll) {
-        return multipleMatchFailure(edit.oldString, matches, label)
-      }
-      for (const match of matches) {
-        // When matched via quote normalization, preserve the file's quote style in newString
-        const actualOld = originalContent.substring(match.index, match.index + edit.oldString.length)
-        const effectiveNewString = match.matchedViaNormalization
-          ? preserveQuoteStyle(edit.oldString, actualOld, edit.newString)
-          : edit.newString
-        resolved.push({ oldString: edit.oldString, newString: effectiveNewString, index, start: match.index, end: match.index + edit.oldString.length })
-      }
+      // Keep whole lines only: don't split a token before tool-output redaction.
+      const message = describe()
+      const cut = message.lastIndexOf('\n', 780)
+      issues.push(message.length <= 800 ? message : message.slice(0, Math.max(0, cut)) + '\n[… omitted]')
     }
 
-    // Check for overlapping edit ranges
-    for (let i = 0; i < resolved.length; i++) {
-      for (let j = i + 1; j < resolved.length; j++) {
-        const a = resolved[i]!
-        const b = resolved[j]!
-        if (a.start < b.end && b.start < a.end) {
-          return {
-            ok: false,
-            content: `Overlapping edits: edits[${a.index}] (${a.start}..${a.end}) overlaps with edits[${b.index}] (${b.start}..${b.end}). Each character can only be edited once.`,
-            errorCode: 'precondition_failed',
-          }
+    for (const [index, edit] of edits.entries()) {
+      const label = `edits[${index}].oldString`
+      if (!edit.oldString) {
+        report(() => `${label} must not be empty.`)
+        continue
+      }
+      const matches = locateEdit(target.canonical, originalContent, edit)
+      if (!matches.length) {
+        report(() => noMatchFailure(originalContent, edit.oldString, label).content)
+      } else if (matches.length > 1 && !edit.replaceAll) {
+        report(() => multipleMatchFailure(originalContent, edit.oldString, matches, label).content)
+      } else {
+        for (const match of matches) {
+          resolved.push({ ...match, index, value: replacement(originalContent, match, edit) })
         }
       }
     }
 
-    // Apply edits from bottom to top so earlier positions remain valid
-    resolved.sort((a, b) => b.start - a.start)
+    // The furthest-reaching previous range also catches nested overlaps.
+    resolved.sort((a, b) => a.start - b.start)
+    let furthest: ResolvedEdit | undefined
+    for (const current of resolved) {
+      const previous = furthest
+      if (previous && current.start < previous.end) {
+        report(() => `Overlapping edits: edits[${previous.index}] (${previous.start}..${previous.end}) overlaps with edits[${current.index}] (${current.start}..${current.end}).`)
+      }
+      if (!previous || current.end > previous.end) furthest = current
+    }
+    if (issues.length) {
+      if (omitted) issues.push(`${omitted} additional issues omitted.`)
+      return { ok: false, errorCode: 'precondition_failed', content: issues.join('\n\n') }
+    }
+
     let nextContent = originalContent
-    for (const edit of resolved) {
-      nextContent = replaceLiteralMatch(nextContent, edit.oldString, edit.newString, edit.start)
+    for (const edit of resolved.reverse()) {
+      nextContent = spliceEdit(nextContent, edit, edit.value)
     }
 
     nextContent = restoreConfigApiKeys(absolute, nextContent, raw)
     await trackFileEdit(context, absolute)
-    const changed = await assertTargetUnchanged(target, filePath)
+    const changed = await assertEditUnchanged(prepared, filePath)
     if (changed) {
       return changed
     }

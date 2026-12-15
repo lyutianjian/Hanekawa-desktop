@@ -1,8 +1,8 @@
-import { open, stat } from 'node:fs/promises'
+import { lstat, open, stat } from 'node:fs/promises'
 import type { ReadFileState, ToolContext, ToolResult } from '../harness/types.js'
 import type { BigIntStats, Stats } from 'node:fs'
 import { decodeTextBuffer, readEditableTextFile, readTextFile, readTextFromHandle, type LineEndings, type TextFileRead } from './textFile.js'
-import { resolveSafeTarget, type SafeTarget } from './pathSafety.js'
+import { assertTargetUnchanged, resolveSafeTarget, type SafeTarget } from './pathSafety.js'
 
 type FileSignature = Pick<ReadFileState, 'mtimeMs' | 'ctimeMs' | 'size' | 'dev' | 'ino'>
 
@@ -268,8 +268,28 @@ export function getReadFileContent(absolute: string, context: ToolContext): stri
 }
 
 /** String replacements use current disk content; their matching text is the precondition. */
+interface PreparedEdit {
+  target: SafeTarget
+  file: TextFileRead
+  notice: string
+  before: BigIntStats
+}
+
+export async function assertEditUnchanged(edit: PreparedEdit, filePath: string): Promise<ToolResult | undefined> {
+  const changed = await assertTargetUnchanged(edit.target, filePath)
+  if (changed) return changed
+  // The path can still refer to the same inode after an in-place save during backup.
+  const current = await lstat(edit.target.canonical, { bigint: true }).catch(() => undefined)
+  if (current && sameFile(edit.before, current)) return undefined
+  return {
+    ok: false,
+    content: `Refusing to modify ${filePath}: the target changed after it was checked. Read it again before retrying.`,
+    errorCode: 'stale_file',
+  }
+}
+
 export async function prepareFileEdit(absolute: string, filePath: string, context: ToolContext): Promise<
-  { target: SafeTarget; file: TextFileRead; notice: string } | { error: ToolResult }
+  PreparedEdit | { error: ToolResult }
 > {
   const resolved = await resolveSafeTarget(absolute, filePath, { approvedTarget: context.approvedWriteTarget })
   if ('error' in resolved) return resolved
@@ -280,6 +300,10 @@ export async function prepareFileEdit(absolute: string, filePath: string, contex
       content: `Cannot edit ${filePath}: ${target.identity.kind === 'missing' ? 'file does not exist' : 'target is not a regular file'}.`,
       errorCode: target.identity.kind === 'missing' ? 'not_found' : 'invalid_input',
     } }
+  }
+  const before = await lstat(target.canonical, { bigint: true })
+  if (!before.isFile() || Number(before.dev) !== target.identity.dev || Number(before.ino) !== target.identity.ino) {
+    return { error: { ok: false, content: `Refusing to modify ${filePath}: target changed before reading.`, errorCode: 'stale_file' } }
   }
   const file = await readEditableTextFile(target.canonical)
   if (!file) {
@@ -293,5 +317,5 @@ export async function prepareFileEdit(absolute: string, filePath: string, contex
   const notice = previous !== undefined && previous !== file.content
     ? '\nThe file changed since it was last read. The replacements matched its current content; other changes were preserved. Read it before edits that depend on surrounding code.'
     : ''
-  return { target, file, notice }
+  return { target, file, notice, before }
 }

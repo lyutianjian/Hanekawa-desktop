@@ -2,8 +2,8 @@ import { z } from 'zod/v3'
 import type { Tool, ToolResult } from '../../harness/types.js'
 import { resolveToolPath } from '../../utils/paths.js'
 import { patchDetail } from '../editPatch.js'
-import { prepareFileEdit, rememberReadFile } from '../fileState.js'
-import { assertTargetUnchanged } from '../pathSafety.js'
+import { assertEditUnchanged, prepareFileEdit, rememberReadFile } from '../fileState.js'
+import { locateEdit, replacement, spliceEdit, type EditLocation } from '../editLocations.js'
 import { writeTextFile } from '../textFile.js'
 import { trackFileEdit } from '../trackFileEdit.js'
 import { DESCRIPTION } from './prompt.js'
@@ -50,28 +50,23 @@ export const editFileTool: Tool = {
     const { target, file, notice } = prepared
     const raw = file.content
     const original = configFileView(absolute, raw)
-    const matches = findStringMatches(original, oldString)
+    const edit = { oldString, newString, replaceAll }
+    const matches = locateEdit(target.canonical, original, edit)
     if (matches.length === 0) {
       return noMatchFailure(original, oldString)
     }
     if (matches.length > 1 && !replaceAll) {
-      return multipleMatchFailure(oldString, matches)
+      return multipleMatchFailure(original, oldString, matches)
     }
 
-    // When matched via quote normalization, preserve the file's quote style in newString
     let nextContent = original
-    // Bottom-to-top so each earlier index stays valid after the splice.
-    for (const match of [...matches].reverse()) {
-      const actualOld = original.substring(match.index, match.index + oldString.length)
-      const effectiveNewString = match.matchedViaNormalization
-        ? preserveQuoteStyle(oldString, actualOld, newString)
-        : newString
-      nextContent = replaceLiteralMatch(nextContent, oldString, effectiveNewString, match.index)
+    for (const match of matches.reverse()) {
+      nextContent = spliceEdit(nextContent, match, replacement(original, match, edit))
     }
 
     nextContent = restoreConfigApiKeys(absolute, nextContent, raw)
     await trackFileEdit(context, absolute)
-    const changed = await assertTargetUnchanged(target, filePath)
+    const changed = await assertEditUnchanged(prepared, filePath)
     if (changed) {
       return changed
     }
@@ -101,157 +96,32 @@ function filePathSummary(input: unknown): string | null {
   return typeof filePath === 'string' ? filePath : null
 }
 
-export function replaceLiteralMatch(content: string, oldString: string, newString: string, index: number): string {
-  return content.slice(0, index) + newString + content.slice(index + oldString.length)
-}
-
-// --- Quote normalization for fuzzy matching ---
-
-const LEFT_SINGLE = '‘'   // '
-const RIGHT_SINGLE = '’'  // '
-const LEFT_DOUBLE = '“'   // "
-const RIGHT_DOUBLE = '”'  // "
-
-export function normalizeQuotes(s: string): string {
-  return s
-    .replaceAll(LEFT_SINGLE, "'")
-    .replaceAll(RIGHT_SINGLE, "'")
-    .replaceAll(LEFT_DOUBLE, '"')
-    .replaceAll(RIGHT_DOUBLE, '"')
-}
-
-/**
- * Try to find `searchString` in `fileContent`. Returns the actual substring
- * from the file if found (exact match first, then quote-normalized fallback),
- * or null if not found at all.
- */
-export function findActualString(fileContent: string, searchString: string): string | null {
-  if (fileContent.includes(searchString)) {
-    return searchString
-  }
-  const normalizedSearch = normalizeQuotes(searchString)
-  const normalizedFile = normalizeQuotes(fileContent)
-  const idx = normalizedFile.indexOf(normalizedSearch)
-  if (idx !== -1) {
-    return fileContent.substring(idx, idx + searchString.length)
-  }
-  return null
-}
-
-function isOpeningContext(chars: string[], index: number): boolean {
-  if (index === 0) return true
-  const prev = chars[index - 1]
-  return prev === ' ' || prev === '\t' || prev === '\n' || prev === '\r' ||
-    prev === '(' || prev === '[' || prev === '{' || prev === '—' || prev === '–'
-}
-
-function applyCurlyDoubleQuotes(s: string): string {
-  const chars = [...s]
-  let open = true
-  for (let i = 0; i < chars.length; i++) {
-    if (chars[i] === '"') {
-      chars[i] = open ? LEFT_DOUBLE : RIGHT_DOUBLE
-      open = !open
-    }
-  }
-  return chars.join('')
-}
-
-function applyCurlySingleQuotes(s: string): string {
-  const chars = [...s]
-  let open = true
-  for (let i = 0; i < chars.length; i++) {
-    if (chars[i] === "'") {
-      // Apostrophe between two letters → right single (contraction like don't)
-      const prev = i > 0 ? chars[i - 1] : ''
-      const next = i < chars.length - 1 ? chars[i + 1] : ''
-      const isContraction = /\p{L}/u.test(prev) && /\p{L}/u.test(next)
-      chars[i] = isContraction ? RIGHT_SINGLE : (isOpeningContext(chars, i) ? LEFT_SINGLE : RIGHT_SINGLE)
-      if (!isContraction) open = !open
-    }
-  }
-  return chars.join('')
-}
-
-/**
- * When oldString was matched via quote normalization, convert straight quotes
- * in newString back to the curly style found in the file.
- */
-export function preserveQuoteStyle(oldString: string, actualOldString: string, newString: string): string {
-  if (oldString === actualOldString) return newString
-  const hasDouble = actualOldString.includes(LEFT_DOUBLE) || actualOldString.includes(RIGHT_DOUBLE)
-  const hasSingle = actualOldString.includes(LEFT_SINGLE) || actualOldString.includes(RIGHT_SINGLE)
-  if (!hasDouble && !hasSingle) return newString
-  let result = newString
-  if (hasDouble) result = applyCurlyDoubleQuotes(result)
-  if (hasSingle) result = applyCurlySingleQuotes(result)
-  return result
-}
-
-// --- Match context ---
-
-export interface StringMatchContext {
+interface StringMatchContext {
   index: number
   line: number
   column: number
   context: string
-  matchedViaNormalization?: boolean
 }
 
-export function findStringMatches(content: string, search: string): StringMatchContext[] {
-  if (search.length === 0) {
-    return []
-  }
-
-  // Try exact match first (fast path)
-  const matches: StringMatchContext[] = []
-  let index = content.indexOf(search)
-  while (index !== -1) {
-    matches.push(matchContext(content, index))
-    index = content.indexOf(search, index + search.length)
-  }
-  if (matches.length > 0) {
-    return matches
-  }
-
-  // Fallback: quote-normalized match
-  // Normalize both sides so curly quotes in the file match straight quotes from the model
-  const normalizedSearch = normalizeQuotes(search)
-  const normalizedContent = normalizeQuotes(content)
-  // If normalization didn't change either string, there are no curly quotes to bridge
-  if (normalizedSearch === search && normalizedContent === content) {
-    return []
-  }
-  const normalizedIndex = normalizedContent.indexOf(normalizedSearch)
-  if (normalizedIndex === -1) {
-    return []
-  }
-  // Collect all normalized match positions
-  const normalizedPositions: number[] = [normalizedIndex]
-  let nextPos = normalizedIndex + normalizedSearch.length
-  while (true) {
-    const found = normalizedContent.indexOf(normalizedSearch, nextPos)
-    if (found === -1) break
-    normalizedPositions.push(found)
-    nextPos = found + normalizedSearch.length
-  }
-  return normalizedPositions.map(i => ({ ...matchContext(content, i), matchedViaNormalization: true }))
+function excerpt(text: string): string {
+  return text.length <= 640 ? text : '[Long excerpt omitted; use Read for these lines.]'
 }
 
-export function multipleMatchFailure(oldString: string, matches: StringMatchContext[], label = 'oldString'): ToolResult {
-  if (matches.length === 0) {
-    return noMatchFailure('', oldString, label)
-  }
+export function multipleMatchFailure(content: string, oldString: string, matches: EditLocation[], label = 'oldString'): ToolResult {
+  const shown = matches.slice(0, 5).map(match => matchContext(content, match.start))
+  const trailing = matches[0]?.method === 'trailing-spaces'
+  const header = trailing
+    ? `Found ${matches.length} possible matches for ${label} ignoring trailing spaces. Copy exact text with surrounding lines; replaceAll cannot use this fallback.`
+    : `Found ${matches.length} matches for ${label}, but replaceAll is false. To change every occurrence set replaceAll: true; to change one, extend ${label} with surrounding lines until it is unique.`
+  const sections = shown.map((match, offset) =>
+    `Match ${offset + 1} at line ${match.line}, column ${match.column}:\n${match.context}`)
+  const truncated = matches.length > shown.length
+  const footer = truncated ? `\nShowing first ${shown.length} of ${matches.length} matches.` : ''
   return {
     ok: false,
-    content: formatMatchFailure(label, matches),
+    content: `${header}\n\n${sections.join('\n\n')}${footer}`,
     errorCode: 'precondition_failed',
-    errorDetails: {
-      oldStringLength: oldString.length,
-      occurrences: matches.length,
-      matches: matches.slice(0, 5),
-      truncated: matches.length > 5,
-    },
+    errorDetails: { oldStringLength: oldString.length, occurrences: matches.length, matches: shown, truncated },
   }
 }
 
@@ -261,19 +131,20 @@ export function multipleMatchFailure(oldString: string, matches: StringMatchCont
  * is the overwhelmingly common cause once line endings are normalized.
  */
 export function noMatchFailure(content: string, oldString: string, label = 'oldString'): ToolResult {
-  const reason = diagnoseNearMiss(content, oldString)
-  const actual = reason ? linesMatchingIgnoringIndent(content, oldString) : null
-  const closest = reason ? null : mostSimilarLines(content, oldString)
+  // A failed match must not run a quadratic similarity scan on a large file.
+  const diagnose = content.length <= 128_000 && oldString.length <= 4096
+    && content.length * oldString.length <= 4_000_000
+  const reason = diagnose ? diagnoseNearMiss(content, oldString) : null
+  const actual = reason ? linesMatchingIgnoringIndent(content, oldString.replace(/\n$/, '')) : null
+  const closest = !diagnose || actual ? null : mostSimilarLines(content, oldString)
   const advice = actual
-    ? `${reason} Lines ${actual.start}-${actual.end} as they appear in the file:\n${actual.text}`
-    : reason
-      ? `${reason} Re-read the file and copy the text exactly as it appears.`
-      : closest
-        ? `The most similar text in the file is lines ${closest.start}-${closest.end}. If that is the target, copy it exactly from here:\n${closest.text}`
-        : 'Read the file again and copy the exact text, including indentation. If the text appears more than once, include surrounding lines to make it unique.'
+    ? `${reason} Lines ${actual.start}-${actual.end} as they appear in the file:\n${excerpt(actual.text)}`
+    : closest
+      ? `The most similar text in the file is lines ${closest.start}-${closest.end}. If that is the target, copy it exactly from here:\n${excerpt(closest.text)}`
+      : 'Read the file again and copy the exact text, including indentation. If the text appears more than once, include surrounding lines to make it unique.'
   return {
     ok: false,
-    content: `String to replace not found in file (${label}).\n${advice}\n\n${label}:\n${oldString}`,
+    content: `String to replace not found in file (${label}).\n${reason && !actual ? reason + ' ' : ''}${advice}\n\n${label}:\n${excerpt(oldString)}`,
     errorCode: 'precondition_failed',
     errorDetails: {
       oldStringLength: oldString.length,
@@ -293,8 +164,8 @@ function diagnoseNearMiss(content: string, oldString: string): string | null {
   if (content.replace(/\s+/g, '').includes(oldString.replace(/\s+/g, ''))) {
     return 'The text is present but the line breaks or spacing differ.'
   }
-  if (/^\s*\d+\t/m.test(oldString)) {
-    return "oldString still carries Read's line-number prefixes; those are not part of the file."
+  if (/^[ \t]*\d+\t/m.test(oldString)) {
+    return "oldString may include Read's line-number prefixes; verify whether these are actual file columns."
   }
   return null
 }
@@ -374,21 +245,5 @@ function matchContext(content: string, index: number): StringMatchContext {
     })
     .join('\n')
 
-  return { index, line, column, context: snippet }
-}
-
-function formatMatchFailure(label: string, matches: StringMatchContext[]): string {
-  const header = [
-    `Found ${matches.length} matches for ${label}, but replaceAll is false.`,
-    'To change every occurrence set replaceAll: true; to change one, extend',
-    `${label} with surrounding lines until it is unique.`,
-  ].join(' ')
-
-  const shown = matches.slice(0, 5)
-  const sections = shown.map((match, offset) => [
-    `Match ${offset + 1} at line ${match.line}, column ${match.column}:`,
-    match.context,
-  ].join('\n'))
-  const truncated = matches.length > shown.length ? `\nShowing first ${shown.length} of ${matches.length} matches.` : ''
-  return `${header}\n\n${sections.join('\n\n')}${truncated}`
+  return { index, line, column, context: excerpt(snippet) }
 }

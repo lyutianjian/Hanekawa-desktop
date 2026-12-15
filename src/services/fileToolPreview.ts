@@ -1,5 +1,8 @@
 import { readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { locateEdit, replacement, spliceEdit, type EditLocation, type StringEdit } from '../tools/editLocations.js'
+import { configFileView } from '../tools/configFileView.js'
+import { decodeTextBuffer, normalizeToLf } from '../tools/textFile.js'
 import { resolveToolPath } from '../utils/paths.js'
 
 /**
@@ -58,15 +61,9 @@ export type FileToolPreview = FileToolDiffPreview | FileToolMessagePreview
 
 const TOO_LARGE_MESSAGE = 'File is too large to preview.'
 
-interface EditItem {
-  oldString: string
-  newString: string
-}
-
-interface ResolvedEdit extends EditItem {
+interface ResolvedEdit extends EditLocation {
   index: number
-  start: number
-  end: number
+  value: string
 }
 
 export function buildFileToolPreview(
@@ -92,7 +89,12 @@ export function buildFileToolPreview(
     }
   }
 
-  const readFile = options.readFile ?? defaultReadFile
+  const isEdit = toolName === 'Edit' || toolName === 'MultiEdit'
+  const readFile = (file: string) => {
+    if (!options.readFile) return defaultReadFile(file, isEdit)
+    const raw = options.readFile(file)
+    return isEdit && typeof raw === 'string' ? normalizeToLf(raw) : raw
+  }
   if (toolName === 'Write') {
     return buildWritePreview(input, filePath, absolute, readFile)
   }
@@ -153,7 +155,7 @@ function buildEditPreview(
     return messagePreview('Edit preview unavailable', filePath, 'File content is not available for preview.')
   }
 
-  const matches = findLiteralMatches(original, edit.oldString)
+  const matches = locateEdit(absolute, original, edit)
   if (matches.length !== 1) {
     return messagePreview(
       'Edit preview unavailable',
@@ -167,7 +169,7 @@ function buildEditPreview(
     title: 'Edit file',
     filePath,
     oldText: original,
-    newText: replaceAt(original, edit.oldString, edit.newString, matches[0]!),
+    newText: spliceEdit(original, matches[0]!, replacement(original, matches[0]!, edit)),
     summary: `${relativeLabel(filePath)} will be edited`,
   }
 }
@@ -182,12 +184,13 @@ function buildMultiEditPreview(
     return messagePreview('MultiEdit preview unavailable', filePath, 'Missing edits array.')
   }
 
-  const edits: EditItem[] = []
+  const edits: StringEdit[] = []
   for (const [index, item] of input.edits.entries()) {
-    if (!isRecord(item) || typeof item.oldString !== 'string' || typeof item.newString !== 'string') {
+    const edit = isRecord(item) ? parseEdit(item) : undefined
+    if (!edit) {
       return messagePreview('MultiEdit preview unavailable', filePath, `edits[${index}] is invalid.`)
     }
-    edits.push({ oldString: item.oldString, newString: item.newString })
+    edits.push(edit)
   }
 
   const original = readFile(absolute)
@@ -200,7 +203,7 @@ function buildMultiEditPreview(
 
   const resolved: ResolvedEdit[] = []
   for (const [index, edit] of edits.entries()) {
-    const matches = findLiteralMatches(original, edit.oldString)
+    const matches = locateEdit(absolute, original, edit)
     if (matches.length !== 1) {
       return messagePreview(
         'MultiEdit preview unavailable',
@@ -208,8 +211,8 @@ function buildMultiEditPreview(
         `Expected exactly one match for edits[${index}].oldString, found ${matches.length}.`,
       )
     }
-    const start = matches[0]!
-    resolved.push({ ...edit, index, start, end: start + edit.oldString.length })
+    const match = matches[0]!
+    resolved.push({ ...match, index, value: replacement(original, match, edit) })
   }
 
   for (let i = 0; i < resolved.length; i++) {
@@ -228,7 +231,7 @@ function buildMultiEditPreview(
 
   let nextText = original
   for (const edit of [...resolved].sort((a, b) => b.start - a.start)) {
-    nextText = replaceAt(nextText, edit.oldString, edit.newString, edit.start)
+    nextText = spliceEdit(nextText, edit, edit.value)
   }
 
   return {
@@ -259,7 +262,7 @@ function buildDeletePreview(filePath: string, absolute: string, readFile: ReadFi
   }
 }
 
-function defaultReadFile(absolutePath: string): ReadFileResult {
+function defaultReadFile(absolutePath: string, isEdit: boolean): ReadFileResult {
   let size: number
   try {
     const stats = statSync(absolutePath)
@@ -272,6 +275,7 @@ function defaultReadFile(absolutePath: string): ReadFileResult {
   // into the host's heap only to decide it is undisplayable.
   if (size > PREVIEW_MAX_FILE_BYTES) return PREVIEW_CONTENT_TOO_LARGE
   try {
+    if (isEdit) return configFileView(absolutePath, decodeTextBuffer(readFileSync(absolutePath)).content)
     return readFileSync(absolutePath, 'utf8')
   } catch {
     return undefined
@@ -358,26 +362,11 @@ function formatPreviewSize(chars: number): string {
   return `${chars} B`
 }
 
-function parseEdit(input: Record<string, unknown>): EditItem | undefined {
+function parseEdit(input: Record<string, unknown>): StringEdit | undefined {
   if (typeof input.oldString !== 'string' || typeof input.newString !== 'string') {
     return undefined
   }
-  return { oldString: input.oldString, newString: input.newString }
-}
-
-function findLiteralMatches(content: string, search: string): number[] {
-  if (search.length === 0) return []
-  const matches: number[] = []
-  let index = content.indexOf(search)
-  while (index !== -1) {
-    matches.push(index)
-    index = content.indexOf(search, index + search.length)
-  }
-  return matches
-}
-
-function replaceAt(content: string, oldString: string, newString: string, index: number): string {
-  return content.slice(0, index) + newString + content.slice(index + oldString.length)
+  return { oldString: input.oldString, newString: input.newString, replaceAll: input.replaceAll === true }
 }
 
 function messagePreview(title: string, filePath: string, message: string): FileToolMessagePreview {

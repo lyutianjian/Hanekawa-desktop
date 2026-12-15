@@ -116,6 +116,27 @@ test('Bash extracted keys and split background output are redacted before model 
   assert.doesNotMatch(spilled.content, /sk-config-private/)
 })
 
+test('MultiEdit aggregates failures against the redacted view without recording or changing keys', async t => {
+  const h = await setup(t)
+  const before = await readFile(h.file)
+  const result = await h.run('MultiEdit', {
+    filePath: h.file,
+    edits: [
+      { oldString: '"apiKey": "[REDACTED]"', newString: '' },
+      { oldString: 'api', newString: 'test' },
+      { oldString: '', newString: 'test' },
+      { oldString: 'not present', newString: 'test' },
+    ],
+  })
+  assert.equal(result.ok, false)
+  assert.match(result.content, /edits\[1\]/)
+  assert.match(result.content, /edits\[2\]/)
+  assert.match(result.content, /edits\[3\]/)
+  assert.match(result.content, /\[REDACTED\]/)
+  assert.doesNotMatch(JSON.stringify([result, h.records]), /sk-config-private/)
+  assert.deepEqual(await readFile(h.file), before)
+})
+
 test('Edit and MultiEdit match the redacted config view and preserve API keys', async (t) => {
   const h = await setup(t)
   await h.run('Read', { filePath: h.file })

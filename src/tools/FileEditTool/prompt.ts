@@ -7,8 +7,9 @@ Usage:
 - If you already know the exact text from Grep, Bash, or the conversation, edit it directly; a prior Read is not required. Use Read when you need surrounding context.
 - Replacements match the CURRENT file on disk. Changes elsewhere are preserved; a missing or ambiguous match fails without writing. Read deny/ask rules still apply to the internal read.
 - In global config.json/settings.json, match the displayed [REDACTED] API-key placeholders as shown. Existing keys are preserved when other fields change; to rename an endpoint/model, use Settings to carry its key over.
-- \`oldString\` must match the file byte for byte, including indentation. Strip Read's line-number prefix before matching, and write line breaks as \\n.
+- \`oldString\` should match the file exactly, including indentation. Strip Read's line-number prefix before matching, and write line breaks as \\n.
 - Matching runs on LF-normalized content, so a CRLF file matches an LF \`oldString\`; the file's original line endings and encoding are restored on write.
+- Only after an exact miss: curly/straight quote matching preserves file style. Separately, in .txt only, a unique whole-line match may ignore trailing ASCII spaces unless replaceAll is true. No indentation correction.
 - Only UTF-8 and BOM-marked UTF-16LE text are editable. Binary files and unsupported encodings are rejected.
 - The edit FAILS unless \`oldString\` occurs exactly once. Either widen it with surrounding lines until it is unique, or pass \`replaceAll: true\` to change every occurrence (the right choice for renaming a symbol).
 - Prefer the smallest unique \`oldString\` — usually two to four adjacent lines.
