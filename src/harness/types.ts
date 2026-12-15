@@ -722,9 +722,10 @@ export interface ToolContext {
   modelConfig?: ModelConfigPort
   planModeBridge?: PlanModeBridge
   askUserQuestionBridge?: AskUserQuestionBridge
-  /** Active provider name ('anthropic' | 'openai') — used by ToolSearchTool to format results. */
+  /** Native reference support, not inferred from a provider name or model alias. */
+  nativeToolSearch?: boolean
   providerName?: string
-  /** Full unfiltered tool list for ToolSearchTool scoring. */
+  /** Live allowed catalog, including undeclared tools, for ToolSearch scoring. */
   _allTools?: Tool[]
   /** Available discoveries for the post-compaction restore. */
   discoveredToolNames?: Set<string>
@@ -915,8 +916,7 @@ export interface Tool {
    * Most tools return a string content; ToolSearch overrides this to emit
    * tool_reference content blocks for Anthropic's dynamic tool loading.
    * When not defined, the default behavior wraps result.content as plain text.
-   * The optional `context` parameter provides providerName and _allTools
-   * for provider-aware formatting (e.g. OpenAI schemas as text).
+   * The context records whether native references can be emitted.
    */
   mapToolResultToToolResultBlockParam?(result: unknown, toolUseID: string, context?: ToolContext): ToolResultBlockParam
   execute(input: unknown, context: ToolContext): Promise<ToolResult>
@@ -1021,6 +1021,7 @@ export interface ContextToolResult {
   tool: string
   ok: boolean
   content: string
+  discoveredTools?: string[]
   /** Pre-mapped API block (e.g. tool_reference for ToolSearch). */
   apiResultBlock?: ToolResultBlockParam
   /** Images carried from the persisted tool_result record. */
@@ -1070,12 +1071,12 @@ export interface ModelRequest {
   retry?: { maxRetries?: number; signal?: AbortSignal; callerKind?: 'interactive' | 'background'; persistent?: boolean }
   cacheSource: CacheBreakSource
   cacheRuntime?: CacheRuntime
-  /** When true, the Anthropic payload builder adds defer_loading and the tool-reference beta header. */
+  /** Discovery enabled for this request, independent of native extension support. */
   hasDeferredTools?: boolean
-  /** All deferred tool names from the FULL (unfiltered) tool list. Used for <available-deferred-tools>. */
+  /** Deferred names in the current allowed catalog, including previously discovered ones. */
   allDeferredToolNames?: Set<string>
-  /** Deferred names with actual native references in this selected request. */
-  postCompactDiscoveredNames?: Set<string>
+  /** Same transient tail as counted in the context budget. */
+  deferredAnnouncement?: string
   /**
    * Send-version bytes for the image refs this request still carries, keyed
    * by attachment id. Loaded once, after the final send decision (design
@@ -1108,6 +1109,9 @@ export interface ModelResponse {
 
 export interface ModelProvider {
   name: string
+  /** The adapter can serialize a client-side search result and transient catalog. */
+  readonly supportsClientToolSearch?: boolean
+  /** Native extension only, including endpoint and beta checks. */
   supportsDynamicToolSearch?(): boolean
   /**
    * This adapter's own per-request image-count limit, when it declares one

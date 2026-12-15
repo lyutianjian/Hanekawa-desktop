@@ -992,7 +992,7 @@ test('an image ref without loaded bytes fails the payload build instead of silen
   assert.throws(() => buildAnthropicPayload({ ...request, imageBytes: new Map() }), /img-missing-bytes/)
 })
 
-test('pre-mapped apiResultBlock tool results keep their priority shape untouched', () => {
+test('a stale ToolSearch reference cannot reach an undeclared tool or a non-native endpoint', () => {
   // Isolate the branch's shape from the last-message cache breakpoint, which
   // decorates whichever block happens to be last.
   process.env.HANEKAWA_DISABLE_PROMPT_CACHING = '1'
@@ -1021,7 +1021,7 @@ test('pre-mapped apiResultBlock tool results keep their priority shape untouched
   assert.deepEqual(blocks, [{
     type: 'tool_result',
     tool_use_id: 'call-ts',
-    content: [{ type: 'tool_reference', tool_name: 'Read' }],
+    content: '{"matches":[]}',
     is_error: false,
   }])
 })

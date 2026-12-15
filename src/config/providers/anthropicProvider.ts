@@ -86,6 +86,8 @@ export class AnthropicProvider implements ModelProvider {
     this.thinkingOff = config.thinking?.type === 'disabled'
   }
 
+  readonly supportsClientToolSearch = true
+
   supportsDynamicToolSearch(): boolean {
     return this.nativeToolSearch && !isExperimentalToolSearchBetaDisabled()
   }

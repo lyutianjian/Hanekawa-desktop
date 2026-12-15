@@ -40,6 +40,8 @@ export class OpenAIProvider implements ModelProvider {
     this.thinkingFormat = config.thinkingFormat
   }
 
+  readonly supportsClientToolSearch = true
+
   supportsDynamicToolSearch(): boolean {
     return false
   }

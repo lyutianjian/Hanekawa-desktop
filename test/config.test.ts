@@ -1528,7 +1528,7 @@ test('buildAnthropicPayload gates dynamic ToolSearch independently of caching', 
     ],
     hasDeferredTools: true,
     allDeferredToolNames: new Set(['DeferredTool']),
-    postCompactDiscoveredNames: new Set(['DeferredTool']),
+    deferredAnnouncement: '<available-deferred-tools>\nDeferredTool\n</available-deferred-tools>',
   }
 
   const nativePayload = buildAnthropicPayload(request, undefined, { dynamicToolSearch: true }) as unknown as { messages: Array<Record<string, unknown>>; tools: Array<Record<string, unknown>> }
@@ -1537,11 +1537,11 @@ test('buildAnthropicPayload gates dynamic ToolSearch independently of caching', 
   assert.match(JSON.stringify(nativePayload.messages.at(-1)), /<available-deferred-tools>/)
   assert.doesNotMatch(JSON.stringify(nativePayload.messages.at(-1)), /cache_control|__hanekawaTransient/)
   assert.match(JSON.stringify(nativePayload.messages[0]), /hello.*cache_control/)
-  assert.equal(nativePayload.tools.find((tool) => tool.name === 'DeferredTool')?.defer_loading, true)
+  assert.equal(nativePayload.tools.find((tool) => tool.name === 'DeferredTool')?.defer_loading, undefined)
   assert.deepEqual(getAnthropicBetaHeaders(request, { dynamicToolSearch: true }), ['advanced-tool-use-2025-11-20'])
 
   const thirdPartyPayload = buildAnthropicPayload(request) as unknown as { messages: Array<Record<string, unknown>>; tools: Array<Record<string, unknown>> }
-  assert.equal(JSON.stringify(thirdPartyPayload.messages).includes('<available-deferred-tools>'), false)
+  assert.equal(JSON.stringify(thirdPartyPayload.messages).includes('<available-deferred-tools>'), true)
   assert.equal(thirdPartyPayload.tools.some((tool) => 'defer_loading' in tool), false)
   assert.deepEqual(getAnthropicBetaHeaders(request), [])
   assert.equal(countCacheControlMarkers(thirdPartyPayload), countCacheControlMarkers(nativePayload))

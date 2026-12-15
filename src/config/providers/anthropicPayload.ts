@@ -1,7 +1,7 @@
+import { projectToolSearch } from '../../utils/toolSearch.js'
 import type Anthropic from '@anthropic-ai/sdk'
-import { deferredAnnouncement } from '../../utils/toolSearch.js'
 import type { ImageAttachmentRef } from '../../media/types.js'
-import type { ChatMessage, ModelContextItem, ModelRequest, RequestImageBytes, ThinkingBlock, Tool } from '../../harness/types.js'
+import type { ChatMessage, ModelRequest, RequestImageBytes, ThinkingBlock, Tool } from '../../harness/types.js'
 import { getCachedToolSchema } from '../../harness/toolApiSchema.js'
 import {
   addCacheBreakpoints,
@@ -126,8 +126,7 @@ function eligibleThinkingBlocks(message: ChatMessage, request: ModelRequest): Th
   return blocks
 }
 
-export function buildAnthropicMessages(request: ModelRequest) {
-  const contextItems = request.contextItems ?? request.messages.map((message) => ({ kind: 'message', message }) satisfies ModelContextItem)
+export function buildAnthropicMessages(request: ModelRequest, contextItems = projectToolSearch(request).contextItems) {
   const messages: Array<Record<string, unknown>> = []
   let pendingToolResults: Array<Record<string, unknown>> = []
 
@@ -221,7 +220,7 @@ export function buildAnthropicMessages(request: ModelRequest) {
 
     // Use pre-mapped API block when available (e.g. tool_reference for ToolSearch),
     // otherwise fall back to plain-text content. Images ride only the plain
-    // branch: pre-mapped blocks are ToolSearch schemas and never carry images,
+    // branch: pre-mapped blocks are mapped search results and never carry images,
     // so they cannot serve as a path around the shared capability and cap
     // checks the bytes already passed.
     if (item.apiResultBlock) {
@@ -263,12 +262,13 @@ export function buildAnthropicTools(
   enablePromptCaching = false,
   runtime?: CacheRuntime,
   deferredToolNames?: Set<string>,
+  volatileNames = deferredToolNames,
 ) {
   // MCP servers reconnect and ToolSearch discovers tools mid-session, so those
   // schemas churn between requests. Keep them behind the marker: a volatile tool
   // appearing or vanishing then only changes the suffix, leaving the cached
   // built-in prefix (and the system + messages downstream of it) intact.
-  const isVolatile = (tool: Tool) => tool.isMcp === true || deferredToolNames?.has(tool.name) === true
+  const isVolatile = (tool: Tool) => tool.isMcp === true || volatileNames?.has(tool.name) === true
   const stable = tools.filter((tool) => !isVolatile(tool))
   const volatile = tools.filter(isVolatile)
   const ordered = [...stable, ...volatile]
@@ -297,31 +297,10 @@ export interface AnthropicPayloadOptions {
 export function buildAnthropicPayload(request: ModelRequest, maxOutputTokens?: number, options: AnthropicPayloadOptions = {}) {
   const enableCaching = options.promptCaching !== false && getPromptCachingEnabled()
   const dynamicToolSearch = options.dynamicToolSearch === true && request.hasDeferredTools === true
-  // The loop supplies only names referenced in the selected history; direct
-  // calls, JSON-only discoveries and compacted names need regular definitions.
-  const deferLoadingNames = dynamicToolSearch
-    ? (request.postCompactDiscoveredNames ?? new Set<string>())
-    : undefined
-  // ALL deferred tool names from the full (unfiltered) tool list for <available-deferred-tools>.
-  const announcement = dynamicToolSearch ? deferredAnnouncement(request.allDeferredToolNames) : undefined
-  const tools = buildAnthropicTools(request.tools, enableCaching, request.cacheRuntime, deferLoadingNames)
-  let messages: Array<Record<string, unknown>> = buildAnthropicMessages(request)
+  const { contextItems, deferLoadingNames } = projectToolSearch(request, dynamicToolSearch)
+  const tools = buildAnthropicTools(request.tools, enableCaching, request.cacheRuntime, deferLoadingNames, request.allDeferredToolNames)
+  const messages = buildAnthropicMessages(request, contextItems)
   const systemBlocks = request.systemBlocks ?? (request.system ? [request.system] : [])
-
-  // Announce ALL deferred tool names (not just discovered ones) so the model
-  // knows the full set reachable via ToolSearch. The list moves whenever an
-  // MCP server connects or drops, so it rides the per-request tail: as the
-  // first message, every such change would void the whole cached history.
-  if (announcement) {
-    messages = [
-      ...messages,
-      {
-        role: 'user',
-        content: anthropicContent(announcement),
-        [TRANSIENT_MESSAGE_KEY]: true,
-      },
-    ]
-  }
 
   // Build thinking config: adaptive by default, or from request
   let thinking: { type: 'adaptive' } | { type: 'enabled'; budget_tokens: number } | undefined

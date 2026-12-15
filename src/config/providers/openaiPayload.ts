@@ -1,7 +1,8 @@
+import { projectToolSearch } from '../../utils/toolSearch.js'
 import { createHash } from 'node:crypto'
 import OpenAI from 'openai'
 import type { ImageAttachmentRef } from '../../media/types.js'
-import type { ModelContextItem, ModelRequest, RequestImageBytes, Tool } from '../../harness/types.js'
+import type { ModelRequest, RequestImageBytes, Tool } from '../../harness/types.js'
 import { toolToAPISchema } from '../../harness/toolApiSchema.js'
 import { splitSystemForCaching } from '../../harness/cacheControl.js'
 import { chatThinkingParams, resolveChatCompat, type ChatCompat } from './openaiCompat.js'
@@ -76,7 +77,7 @@ export function buildOpenAIMessages(
   request: ModelRequest,
   options: OpenAIPayloadOptions = {},
 ): OpenAI.Chat.ChatCompletionMessageParam[] {
-  const contextItems = request.contextItems ?? request.messages.map((message) => ({ kind: 'message', message }) satisfies ModelContextItem)
+  const { contextItems } = projectToolSearch(request)
   // o1 and later read `developer` in place of `system`; compatible servers
   // mostly know only `system`.
   const instructionRole = options.compat?.official ? 'developer' as const : 'system' as const
@@ -171,7 +172,6 @@ export function buildOpenAIMessages(
       continue
     }
 
-    // Use apiResultBlock content when available (e.g. ToolSearch schemas text for OpenAI)
     const toolContent = item.apiResultBlock
       ? (typeof item.apiResultBlock.content === 'string' ? item.apiResultBlock.content : item.content)
       : item.content
@@ -181,7 +181,7 @@ export function buildOpenAIMessages(
       tool_call_id: item.toolUseId,
     })
     // Images ride only the plain tool_result branch: pre-mapped blocks are
-    // ToolSearch schemas and never carry images (same precedence as the
+    // mapped search results and never carry images (same precedence as the
     // Anthropic builder), so they cannot serve as a path around the shared
     // capability and cap checks the bytes already passed.
     if (!item.apiResultBlock && item.images && item.images.length > 0) {

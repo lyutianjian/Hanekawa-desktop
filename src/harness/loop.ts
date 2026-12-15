@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import { ContextBuilder, INSTRUCTIONS_MESSAGE_ID } from './contextBuilder.js'
-import { nativeReferenceNames, selectRequestTools } from '../utils/toolSearch.js'
+import { selectRequestTools } from '../utils/toolSearch.js'
 import type { ContextSources } from './contextBreakdown.js'
 import type { EnvironmentInfo } from './contextBuilder.js'
 import { ToolRunner } from './toolRunner.js'
@@ -1633,7 +1633,8 @@ export class AgentLoop {
     return selectRequestTools({
       tools: this.currentTools,
       contextWindowSize: getContextWindowForModel(this.activeContextManagement),
-      providerSupportsDynamicToolSearch: this.activeModel.provider.supportsDynamicToolSearch?.() ?? false,
+      providerSupportsToolSearch: this.activeModel.provider.supportsClientToolSearch
+        || this.activeModel.provider.supportsDynamicToolSearch?.() === true,
     }, records)
   }
 
@@ -1754,7 +1755,7 @@ export class AgentLoop {
       turnId,
       hasDeferredTools: selection.enabled,
       allDeferredToolNames: selection.allDeferredToolNames,
-      postCompactDiscoveredNames: selection.enabled ? nativeReferenceNames(built.contextItems, selection.discovered) : undefined,
+      deferredAnnouncement: selection.announcement,
       ...(imageSend.imageBytes ? { imageBytes: imageSend.imageBytes } : {}),
     }
     return {
@@ -1971,6 +1972,7 @@ export class AgentLoop {
   private async runToolCallsInOrder(calls: ToolCall[], signal?: AbortSignal, turnId?: string): Promise<ToolResultRecord[]> {
     const results: ToolResultRecord[] = []
     const available = this.currentTools
+    this.options.toolContext.nativeToolSearch = this.activeModel.provider.supportsDynamicToolSearch?.() === true
     this.options.toolContext.providerName = this.activeModel.providerName
     this.options.toolContext._allTools = available
     const prepared = calls.map(call => this.options.toolRunner.prepareModelCall(call, available))

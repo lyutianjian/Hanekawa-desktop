@@ -1,6 +1,5 @@
 import { z } from 'zod/v3'
 import type { Tool, ToolContext, ToolResult, ToolResultBlockParam } from '../../harness/types.js'
-import { toolToAPISchema } from '../../harness/toolApiSchema.js'
 import { toolSearchMatches } from '../../utils/toolSearch.js'
 import { isDeferredTool, getPrompt, TOOL_SEARCH_TOOL_NAME } from './prompt.js'
 
@@ -158,20 +157,6 @@ function searchToolsWithKeywords(
     .map(item => item.name)
 }
 
-/**
- * Build the JSON schema text for matched tools (used by OpenAI provider).
- */
-function buildSchemasText(matchNames: string[], allTools: Tool[]): string {
-  const lines: string[] = []
-  for (const name of matchNames) {
-    const tool = allTools.find(t => t.name === name)
-    if (!tool) continue
-    const schema = toolToAPISchema(tool)
-    lines.push(JSON.stringify({ description: tool.description, name: tool.name, parameters: schema }, null, 2))
-  }
-  return `<functions>\n${lines.join('\n')}\n</functions>`
-}
-
 const inputSchema = z.object({
   query: z.string().describe(
     'Query to find deferred tools. Use "select:<tool_name>" for direct selection, or keywords to search.',
@@ -179,11 +164,7 @@ const inputSchema = z.object({
   max_results: z.number().optional().default(5).describe('Maximum number of results to return (default: 5)'),
 })
 
-/**
- * Structured output from ToolSearchTool.call().
- * Mirrors ClaudeCode's Output type — the actual API serialization
- * is handled by mapToolResultToToolResultBlockParam.
- */
+/** Durable search result; provider payloads project it for the current endpoint. */
 interface ToolSearchOutput {
   matches: string[]
   query: string
@@ -199,48 +180,16 @@ export const toolSearchTool: Tool = {
   isConcurrencySafe: true,
   maxResultSizeChars: 100_000,
 
-  /**
-   * Returns tool_result with provider-appropriate content.
-   *
-   * For Anthropic: returns tool_reference blocks that the API expands server-side.
-   * For OpenAI: returns schemas as formatted <functions> text (no tool_reference).
-   *
-   * The `result` parameter is the ToolResult from execute(), where content
-   * is JSON.stringify(ToolSearchOutput). We parse it to extract matches.
-   * The optional `context` provides _allTools for schema lookup (OpenAI path).
-   */
+  // Persist compact results. A retained native reference is evidence for
+  // defer_loading, but must still be validated against the destination request.
   mapToolResultToToolResultBlockParam(result: unknown, toolUseID: string, context?: ToolContext): ToolResultBlockParam {
     const matches = toolSearchMatches((result as ToolResult).content)
-
-    if (matches.length === 0) {
-      return {
-        type: 'tool_result',
-        tool_use_id: toolUseID,
-        content: 'No matching deferred tools found',
-      }
-    }
-
-    const isAnthropic = !context?.providerName || context.providerName === 'anthropic'
-    if (isAnthropic) {
-      // Return tool_reference blocks — the Anthropic API expands these
-      // into full tool definitions in the model's context.
-      return {
-        type: 'tool_result',
-        tool_use_id: toolUseID,
-        content: matches.map(name => ({
-          type: 'tool_reference' as const,
-          tool_name: name,
-        })),
-      }
-    }
-
-    // OpenAI: return schemas as formatted text (no tool_reference equivalent)
-    const allTools = context?._allTools ?? []
-    const schemasText = buildSchemasText(matches, allTools)
     return {
       type: 'tool_result',
       tool_use_id: toolUseID,
-      content: schemasText,
+      content: context?.nativeToolSearch && matches.length
+        ? matches.map(tool_name => ({ type: 'tool_reference' as const, tool_name }))
+        : JSON.stringify({ matches }),
     }
   },
 
@@ -263,21 +212,14 @@ export const toolSearchTool: Tool = {
         .filter(Boolean)
 
       const found: string[] = []
-      const missing: string[] = []
       for (const toolName of requested) {
         const tool =
           deferredTools.find(t => t.name.toLowerCase() === toolName.toLowerCase()) ??
           tools.find(t => t.name.toLowerCase() === toolName.toLowerCase())
-        if (tool) {
-          if (!found.includes(tool.name)) found.push(tool.name)
-        } else {
-          missing.push(toolName)
-        }
+        if (tool && !found.includes(tool.name)) found.push(tool.name)
       }
 
       // Always return JSON so the session can recover matches for both providers.
-      // mapToolResultToToolResultBlockParam handles Anthropic tool_reference;
-      // OpenAI gets schemas as text via buildSchemasText in the tool_result content.
       const output: ToolSearchOutput = { matches: found, query, totalDeferredTools: deferredTools.length }
       return { content: JSON.stringify(output), ok: true }
     }

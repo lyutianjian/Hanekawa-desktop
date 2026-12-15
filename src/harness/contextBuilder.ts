@@ -813,6 +813,7 @@ function recordItem(record: SessionRecord): ModelContextItem | undefined {
       tool: record.tool,
       ok: record.ok,
       content: record.content,
+      ...(record.discoveredTools ? { discoveredTools: record.discoveredTools } : {}),
       ...(record.apiResultBlock ? { apiResultBlock: record.apiResultBlock } : {}),
       ...(record.images ? { images: record.images } : {}),
     }

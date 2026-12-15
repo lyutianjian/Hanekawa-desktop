@@ -573,7 +573,7 @@ test('agent loop merges per-run hooks only for the active turn', async () => {
   assert.doesNotMatch(hookMessages[1] ?? '', /skill hook/)
 })
 
-test('agent loop filters deferred tools only when provider supports dynamic ToolSearch', async () => {
+test('agent loop retains deferred tools found through native ToolSearch', async () => {
   const original = process.env.HANEKAWA_TOOL_SEARCH
   process.env.HANEKAWA_TOOL_SEARCH = 'true'
   const records: SessionRecord[] = [
@@ -641,7 +641,7 @@ test('agent loop filters deferred tools only when provider supports dynamic Tool
   }
 })
 
-test('agent loop fully inlines tools and removes ToolSearch when provider lacks dynamic support', async () => {
+test('agent loop fully inlines tools when provider supports neither client nor native search', async () => {
   const original = process.env.HANEKAWA_TOOL_SEARCH
   process.env.HANEKAWA_TOOL_SEARCH = 'true'
   const records: SessionRecord[] = []

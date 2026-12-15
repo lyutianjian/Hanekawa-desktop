@@ -1,5 +1,6 @@
+import { projectToolSearch } from '../../utils/toolSearch.js'
 import type OpenAI from 'openai'
-import type { ModelContextItem, ModelRequest } from '../../harness/types.js'
+import type { ModelRequest } from '../../harness/types.js'
 import { toolToAPISchema } from '../../harness/toolApiSchema.js'
 import { buildOpenAIPromptCacheKey, imageDataUrls } from './openaiPayload.js'
 
@@ -40,7 +41,7 @@ function isFunctionCall(item: unknown): item is { type: 'function_call'; call_id
  * the reasoning.
  */
 export function buildResponsesInput(request: ModelRequest, cacheBreakpoints = false): InputItem[] {
-  const contextItems = request.contextItems ?? request.messages.map((message) => ({ kind: 'message', message }) satisfies ModelContextItem)
+  const { contextItems } = projectToolSearch(request)
   const toolUseIds = new Set(contextItems.flatMap((item) => item.kind === 'tool_use' ? [item.id] : []))
   const replayedCalls = new Set<string>()
   const input: InputItem[] = []
@@ -85,7 +86,6 @@ export function buildResponsesInput(request: ModelRequest, cacheBreakpoints = fa
       continue
     }
 
-    // Use apiResultBlock content when available (e.g. ToolSearch schemas text for OpenAI)
     const text = item.apiResultBlock
       ? (typeof item.apiResultBlock.content === 'string' ? item.apiResultBlock.content : item.content)
       : item.content

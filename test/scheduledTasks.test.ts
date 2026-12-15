@@ -108,7 +108,7 @@ test('main session tool uses the same store and cannot mutate another project or
 test('ToolSearch defers scheduled tasks until discovered and supports Chinese and cron keywords', async () => {
   const tool = createScheduledTaskTool({ forProject: async () => [] }, '/a')
   const tools = [toolSearchTool, tool]
-  const state = resolveToolSearchState({ tools, contextWindowSize: 200000, providerSupportsDynamicToolSearch: true })
+  const state = resolveToolSearchState({ tools, contextWindowSize: 200000, providerSupportsToolSearch: true })
   assert.equal(state.enabled, true)
   assert.deepEqual(state.deferredTools, [tool])
   assert.deepEqual(filterToolsForRequest(tools, new Set()), [toolSearchTool])

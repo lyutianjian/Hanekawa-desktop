@@ -1070,7 +1070,7 @@ test('WebSearch tool is registered and has correct properties', () => {
 test('ToolSearch prompt text has no mojibake artifacts', () => {
   assert.doesNotMatch(toolSearchTool.description, /鈥|鈹|—/)
   assert.match(toolSearchTool.description, /select:Read,Edit,Grep/)
-  assert.match(toolSearchTool.description, /<functions>/)
+  assert.doesNotMatch(toolSearchTool.description, /<functions>/)
 })
 
 // ToolSearch mode and auto:N threshold
@@ -1207,7 +1207,7 @@ test('resolveToolSearchState enables auto only above schema-size threshold', () 
     assert.equal(resolveToolSearchState({
       tools: [deferred, toolSearchTool],
       contextWindowSize: 100_000,
-      providerSupportsDynamicToolSearch: true,
+      providerSupportsToolSearch: true,
     }).enabled, false)
 
     process.env.HANEKAWA_TOOL_SEARCH = 'auto:1'
@@ -1215,7 +1215,7 @@ test('resolveToolSearchState enables auto only above schema-size threshold', () 
     assert.equal(resolveToolSearchState({
       tools: [deferred, toolSearchTool],
       contextWindowSize: 1_000,
-      providerSupportsDynamicToolSearch: true,
+      providerSupportsToolSearch: true,
     }).enabled, true)
   } finally {
     setEnv('HANEKAWA_TOOL_SEARCH', origSearch)
@@ -1234,7 +1234,7 @@ test('resolveToolSearchState excludes alwaysLoad tools from deferred names', () 
     const state = resolveToolSearchState({
       tools: [deferred, alwaysLoad, toolSearchTool],
       contextWindowSize: 100_000,
-      providerSupportsDynamicToolSearch: true,
+      providerSupportsToolSearch: true,
     })
 
     assert.equal(state.enabled, true)
