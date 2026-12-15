@@ -2,6 +2,7 @@ import { z } from 'zod/v3'
 import type { Tool } from '../../harness/types.js'
 import { validateJsonSchemaInput, type JsonSchema } from '../../harness/toolValidation.js'
 import type { McpToolClient } from './client.js'
+import { compactMcpSchema } from './compactSchema.js'
 import type { McpTool } from './types.js'
 
 const DEFAULT_MCP_TOOL_TIMEOUT_MS = 60_000
@@ -13,7 +14,7 @@ export function wrapMcpTool(serverName: string, mcpTool: McpTool, client: McpToo
     name: `mcp__${serverName}__${mcpTool.name}`,
     description: mcpTool.description,
     inputSchema: z.unknown(),
-    apiInputSchema: normalizeMcpInputSchema(mcpTool.inputSchema),
+    apiInputSchema: compactMcpSchema(normalizeMcpInputSchema(mcpTool.inputSchema)),
     validateInput: (input) => validateJsonSchemaInput(mcpTool.inputSchema, input),
     riskLevel: hasReadOnlyHint ? 'safe' : 'confirm',
     isReadOnly: hasReadOnlyHint,
