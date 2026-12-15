@@ -256,10 +256,12 @@ export function browserParams(step: BrowserStep): readonly BrowserParam[] {
       return params([['目标', elementTarget(input)], ['勾选', input['checked'] === true ? '是' : '否']])
     case 'page.hover':
       return params([['目标', elementTarget(input)]])
+    case 'page.screenshot':
+      return input['fullPage'] === true ? params([['范围', '整页']]) : []
     case 'page.scroll':
       return params([
         ['目标', elementTarget(input)],
-        ['方向', input['direction'] === undefined ? undefined : STRINGS[String(input['direction'])]],
+        ['方向', input['direction'] === undefined ? undefined : DIRECTIONS[String(input['direction'])]],
         ['距离', input['amount'] === undefined ? undefined : `${value(input['amount'])} px`],
       ])
     case 'page.wait_for':
@@ -286,9 +288,12 @@ export function browserParams(step: BrowserStep): readonly BrowserParam[] {
   }
 }
 
+const DIRECTIONS: Readonly<Record<string, string | undefined>> = {
+  up: '向上', down: '向下', left: '向左', right: '向右', top: '到顶部', bottom: '到底部',
+}
+
 const STRINGS: Readonly<Record<string, string | undefined>> = {
   left: '左键', right: '右键', middle: '中键',
-  up: '向上', down: '向下', top: '到顶部', bottom: '到底部',
   visible: '可见', hidden: '隐藏', attached: '已加载', detached: '已移除',
   enabled: '可用', disabled: '不可用', checked: '已勾选', unchecked: '未勾选',
   domcontentloaded: 'DOM 就绪', load: '加载完成', networkidle: '网络空闲',

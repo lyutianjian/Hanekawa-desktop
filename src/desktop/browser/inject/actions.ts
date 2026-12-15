@@ -19,6 +19,7 @@
  *   which would otherwise accept a click nobody can see.
  */
 
+import type { BrowserScrollRequest } from '../../../runtime/protocol/browserHost.js'
 import type { InjDocument, InjElement, InjGlobal, InjWindow } from './dom.js'
 import { hkFlag } from './elements.js'
 import { hkName, hkParent, hkProp, hkRole, hkSensitive, hkString, hkTag, hkTrim, hkVisible } from './semantics.js'
@@ -120,13 +121,15 @@ export interface CheckStateResult {
 export interface ScrollOptions {
   ref?: string
   selector?: string
-  direction: 'up' | 'down' | 'top' | 'bottom'
-  /** Pixels for `up`/`down`. Absent means most of a viewport. */
+  direction: NonNullable<BrowserScrollRequest['direction']>
+  /** Pixels along the chosen axis. Absent means most of a viewport. */
   amount?: number
   viewportFraction: number
 }
 
 export interface ScrollResult {
+  scrollX: number
+  maxScrollX: number
   scrollY: number
   maxScrollY: number
   viewport: number
@@ -542,6 +545,8 @@ export function hkCheckState(doc: InjDocument, g: InjGlobal, opts: CheckStateOpt
 
 export function hkScrollPage(doc: InjDocument, win: InjWindow, g: InjGlobal, opts: ScrollOptions): ScrollResult {
   const root = doc.documentElement
+  const width = root === null ? 0 : Number(hkProp(root, 'scrollWidth'))
+  const maxScrollX = Math.max(0, (Number.isFinite(width) ? width : 0) - win.innerWidth)
   const height = root === null ? 0 : Number(hkProp(root, 'scrollHeight'))
   const maxScrollY = Math.max(0, (Number.isFinite(height) ? height : 0) - win.innerHeight)
   let target: string
@@ -557,13 +562,19 @@ export function hkScrollPage(doc: InjDocument, win: InjWindow, g: InjGlobal, opt
     win.scrollTo({ top: maxScrollY, behavior: 'instant' })
     target = 'bottom'
   } else {
-    const step = opts.amount !== undefined ? opts.amount : Math.round(win.innerHeight * opts.viewportFraction)
-    win.scrollBy({ top: opts.direction === 'up' ? -step : step, behavior: 'instant' })
+    const horizontal = opts.direction === 'left' || opts.direction === 'right'
+    const extent = horizontal ? win.innerWidth : win.innerHeight
+    const step = opts.amount ?? Math.round(extent * opts.viewportFraction)
+    const delta = opts.direction === 'up' || opts.direction === 'left' ? -step : step
+    if (horizontal) win.scrollBy({ left: delta, behavior: 'instant' })
+    else win.scrollBy({ top: delta, behavior: 'instant' })
     target = opts.direction + ' ' + step + 'px'
   }
 
   const scrollY = win.scrollY
   return {
+    scrollX: win.scrollX,
+    maxScrollX,
     scrollY,
     maxScrollY,
     viewport: win.innerHeight,

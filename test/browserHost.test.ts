@@ -12,7 +12,7 @@ class FakeDebugger extends EventEmitter {
   isAttached() { return this.attached }
   attach() { this.attached = true }
   detach() { this.attached = false; this.emit('detach', {}, 'closed') }
-  async sendCommand(method: string) {
+  async sendCommand(method: string, _params?: Record<string, unknown>) {
     this.sent.push(method)
     await this.wait?.()
     return {}
@@ -25,10 +25,48 @@ class FakeContents extends EventEmitter {
   isDestroyed() { return false }
   isDevToolsOpened() { return false }
   getURL() { return 'https://browser.test' }
-  async executeJavaScriptInIsolatedWorld() { this.reads++; return { w: 390, h: 844, dpr: 3 } }
+  async executeJavaScriptInIsolatedWorld(): Promise<unknown> { this.reads++; return { w: 390, h: 844, dpr: 3 } }
 }
 
 const caller = { sessionId: 'browser-session', turnId: 'browser-turn' }
+
+test('full-page capture scales the document before rasterizing and never substitutes a viewport', async () => {
+  const contents = new FakeContents()
+  const size = { x: 0, y: 0, width: 1400, height: 4000 }
+  const png = Buffer.alloc(24)
+  png.writeUInt32BE(700, 16)
+  png.writeUInt32BE(2000, 20)
+  contents.executeJavaScriptInIsolatedWorld = async () => 2
+  let capture: unknown
+  let fail = false
+  contents.debugger.sendCommand = async (method, params) => {
+    if (method === 'Page.getLayoutMetrics') return { cssContentSize: size }
+    assert.equal(method, 'Page.captureScreenshot')
+    capture = params
+    return fail ? {} : { data: png.toString('base64') }
+  }
+  const noop = () => {}
+  const host = new DesktopBrowserHost({
+    laneForSession: () => 'lane',
+    tabs: {
+      onTakeOver: () => noop, onUserInput: () => noop, onRelease: () => noop,
+      describe: () => [{ tabId: 'tab', lane: 'lane', url: 'https://browser.test', loading: false }],
+      pageFor: () => ({ tabId: 'tab', contents, generation: 1, domReady: true }),
+      setTakenOver: noop, setAgentActive: noop, takeConsoleErrors: () => [],
+    } as unknown as BrowserTabHost,
+  })
+  try {
+    const take = () => host.screenshot(caller, 'tab', { fullPage: true, settle: false })
+    const shot = await take()
+    assert.deepEqual(capture, { format: 'png', captureBeyondViewport: true, clip: { ...size, scale: 0.25 } })
+    assert.deepEqual([shot.cssWidth, shot.cssHeight, shot.width, shot.height], [1400, 4000, 700, 2000])
+    fail = true
+    await assert.rejects(take(), { code: 'PAGE_NOT_READY' })
+  } finally {
+    host.dispose()
+    contents.debugger.detach()
+  }
+})
 
 test('input waits for a first frame once per document and retries after capture failure', async () => {
   const contents = new FakeContents()

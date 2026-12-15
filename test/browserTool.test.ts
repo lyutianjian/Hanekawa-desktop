@@ -522,6 +522,23 @@ function imageContext(): ToolContext {
   return context({ imageAttachments: store })
 }
 
+test('full-page screenshots use document dimensions without viewport click instructions', async () => {
+  const { host, calls } = stubHost({
+    screenshot: async (...args: unknown[]) => {
+      calls.push({ method: 'screenshot', args })
+      return { bytes: Buffer.from([1]), name: 's.png', width: 800, height: 1600, cssWidth: 1200, cssHeight: 2400 }
+    },
+  })
+  const input = normalizeToolInput('Browser', { operation: 'page.screenshot', tabId: 'tab-1', fullPage: 'true' })
+  const shot = await run(createBrowserTool(host), input, imageContext())
+  assert.deepEqual(calls[0]?.args[2], { settle: true, fullPage: true })
+  assert.match(shot.content, /Document: cssWidth=1200 cssHeight=2400/)
+  assert.doesNotMatch(shot.content, /multiply a point/)
+  for (const direction of ['left', 'right']) {
+    assert.ok(validateBrowserInput({ operation: 'page.scroll', tabId: 't', direction }).ok)
+  }
+})
+
 test('a screenshot settles by default, says how it went, and can be told not to wait', async () => {
   const { host, calls } = stubHost({
     screenshot: async (...args: unknown[]) => {

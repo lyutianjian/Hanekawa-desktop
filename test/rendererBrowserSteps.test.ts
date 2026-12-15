@@ -94,7 +94,8 @@ test('the expanded body lists the arguments that produced the result', () => {
     { label: '选择器', value: '#ready' },
     { label: '稳定', value: '500 ms' },
   ])
-  // A screenshot's only argument is whether it waited, which the picture answers.
+  assert.deepEqual(browserParams(step('page.scroll', { direction: 'left' })), [{ label: '方向', value: '向左' }])
+  assert.deepEqual(browserParams(step('page.screenshot', { fullPage: true })), [{ label: '范围', value: '整页' }])
   assert.deepEqual(browserParams(step('page.screenshot', { tabId: 't', settle: true })), [])
 })
 

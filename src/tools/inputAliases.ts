@@ -105,7 +105,7 @@ const BROWSER_SPEC: AliasSpec = {
   },
   arrays: ['keys'],
   numbers: ['timeoutMs', 'maxChars', 'limit', 'clickCount', 'amount', 'index', 'stableForMs', 'x', 'y', 'width', 'height', 'deviceScaleFactor'],
-  booleans: ['interactiveOnly', 'visibleOnly', 'includeBounds', 'clear', 'submit', 'checked', 'mobile', 'reset', 'settle'],
+  booleans: ['interactiveOnly', 'visibleOnly', 'includeBounds', 'clear', 'submit', 'checked', 'mobile', 'reset', 'settle', 'fullPage'],
 }
 
 const COMPUTER_SPEC: AliasSpec = {

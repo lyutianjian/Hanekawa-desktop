@@ -15,6 +15,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { IMAGE_SEND_LONG_EDGE } from '../../media/imageRequestLimits.js'
 
 import type {
   BrowserActionResult,
@@ -288,18 +289,19 @@ export class DesktopBrowserHost implements BrowserHost {
     // latter stays as the fallback for when the debugger is unavailable (DevTools
     // holds it), and there a stale-but-real frame beats no picture.
     const bounds = callBounds(request.signal)
-    const bytes = (await captureViaCdp(page, bounds)) ?? (await captureViaWindow(page))
+    const document = request.fullPage ? await captureDocument(page, bounds) : undefined
+    const bytes = document ? document.bytes : (await captureViaCdp(page, bounds)) ?? (await captureViaWindow(page))
     if (bytes === undefined) throw notCaptured()
     this.ownership.assertAllowed(caller.sessionId, revision)
     const { width, height } = pngSize(bytes)
     if (width === 0 || height === 0) throw notCaptured()
-    this.inputFrames.set(page.contents, page.generation)
+    if (!document) this.inputFrames.set(page.contents, page.generation)
     const shot: BrowserScreenshot = { bytes, name: screenshotName(this.rowFor(tabId)?.url ?? ''), width, height }
     if (report !== undefined) shot.settle = describeSettle(report)
-    const viewport = await readViewport(page, bounds)
-    if (viewport !== undefined) {
-      shot.cssWidth = viewport.width
-      shot.cssHeight = viewport.height
+    const area = document ?? await readViewport(page, bounds)
+    if (area !== undefined) {
+      shot.cssWidth = area.width
+      shot.cssHeight = area.height
     }
     return this.reading(tabId, shot)
   }
@@ -683,6 +685,29 @@ function notCaptured(): BrowserHostError {
     'The page could not be captured right now. Try again, or read the page with page.text.snapshot.',
     true,
   )
+}
+
+/** A window capture cannot substitute for a document, even when CDP is busy. */
+async function captureDocument(page: BrowserPage, bounds?: CallBounds): Promise<ViewportResult & { bytes: Buffer }> {
+  const release = cdpLease(page)()
+  try {
+    const send = cdpSender(page, bounds)
+    const metrics = await send('Page.getLayoutMetrics') as { cssContentSize?: ViewportResult & { x: number; y: number } }
+    const size = metrics.cssContentSize
+    if (!size || !(size.width > 0 && size.height > 0)) throw notCaptured()
+    const dpr = await pageEvaluator(page, bounds)('window.devicePixelRatio') as number
+    // Scale in Chromium before allocating a bitmap for a potentially very tall document.
+    const scale = Math.min(1, IMAGE_SEND_LONG_EDGE / (Math.max(size.width, size.height) * dpr))
+    const result = await withTimeout(send('Page.captureScreenshot', {
+      format: 'png',
+      captureBeyondViewport: true,
+      clip: { ...size, scale },
+    }), SCREENSHOT_TIMEOUT_MS) as { data?: string } | undefined
+    if (!result?.data) throw notCaptured()
+    return { width: size.width, height: size.height, bytes: Buffer.from(result.data, 'base64') }
+  } finally {
+    release()
+  }
 }
 
 async function captureViaCdp(page: BrowserPage, bounds?: CallBounds): Promise<Buffer | undefined> {

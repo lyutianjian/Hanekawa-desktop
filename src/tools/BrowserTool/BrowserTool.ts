@@ -435,7 +435,7 @@ async function run(host: BrowserHost, input: StepInput, context: ToolContext, im
       return snapshotResult(operation, snapshot)
     }
     case 'page.screenshot':
-      return screenshot(host, session, input.tabId, context, input.settle !== false, imageIndex)
+      return screenshot(host, session, input, context, imageIndex)
     case 'page.click': {
       const result = await host.click(session, input.tabId, action({
         ref: input.ref,
@@ -539,9 +539,8 @@ function action<T extends object>(value: T, context: ToolContext): T & { signal?
 async function screenshot(
   host: BrowserHost,
   caller: BrowserCaller,
-  tabId: string,
+  input: Extract<StepInput, { operation: 'page.screenshot' }>,
   context: ToolContext,
-  settle: boolean,
   imageIndex: number,
 ): Promise<ToolResult> {
   const store = context.imageAttachments
@@ -554,7 +553,8 @@ async function screenshot(
     }
   }
 
-  const shot = await host.screenshot(caller, tabId, action({ settle }, context))
+  const { tabId, fullPage, settle = true } = input
+  const shot = await host.screenshot(caller, tabId, action({ settle, fullPage }, context))
   const imported = await store.importImage(context.sessionId, shot.bytes, shot.name)
   if (!imported.ok) {
     return {
@@ -583,10 +583,12 @@ async function screenshot(
   return {
     ok: true,
     content: [
-      `Screenshot of the visible area of tab ${tabId}.`,
+      fullPage ? `Full-page screenshot of tab ${tabId}.` : `Screenshot of the visible area of tab ${tabId}.`,
       ...(shot.settle === undefined ? [] : [shot.settle]),
       caption,
-      ...coordinateLines(shot, ref.width),
+      ...(fullPage
+        ? [`Document: cssWidth=${shot.cssWidth} cssHeight=${shot.cssHeight}. Scroll and take a viewport screenshot before page.click_at.`]
+        : coordinateLines(shot, ref.width)),
       'The picture is attached as pixels; no text was extracted from it.',
       ...(shot.consoleErrors === undefined ? [] : ['', renderConsoleErrors(shot.consoleErrors)]),
     ].join('\n'),

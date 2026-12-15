@@ -125,7 +125,7 @@ export interface HoverRequest {
 export interface ScrollRequest {
   ref?: string
   selector?: string
-  direction?: 'up' | 'down' | 'top' | 'bottom'
+  direction?: ScrollOptions['direction']
   amount?: number
 }
 
@@ -389,9 +389,10 @@ export function scrollPage(deps: InputDeps, request: ScrollRequest): Promise<Act
     const result = unwrap<ScrollResult>(await deps.evaluate(scrollScript(options)))
     deps.check()
 
+    const x = `x=${Math.round(result.scrollX)} of ${Math.round(result.maxScrollX)}`
     const position = `y=${Math.round(result.scrollY)} of ${Math.round(result.maxScrollY)}`
     const end = result.atBottom ? ' (bottom of the page)' : ''
-    return { text: `scrolled ${result.target}: ${position}${end}. url=${result.url} title=${result.title}` }
+    return { text: `scrolled ${result.target}: ${position}${end}, ${x}. url=${result.url} title=${result.title}` }
   })
 }
 

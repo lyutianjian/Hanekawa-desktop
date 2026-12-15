@@ -31,6 +31,8 @@ import type { WireBrowserRect, WireBrowserTabInfo } from '../shellProtocol.js'
 import { ConsoleErrors } from './console.js'
 import { BrowserHostError } from './errors.js'
 import { faviconDataUrl } from './favicon.js'
+import { shiftWheelScript } from './inject/shiftWheel.js'
+import { AUTOMATION_WORLD_ID } from './limits.js'
 import { isInputActive } from './input.js'
 import { LocalFileServer } from './localServer.js'
 import { NetworkActivity, type NetworkState } from './network.js'
@@ -712,7 +714,12 @@ export class BrowserTabHost {
     })
 
     contents.on('dom-ready', () => {
-      if (alive()) entry.domReadyGeneration = entry.generation
+      if (!alive()) return
+      entry.domReadyGeneration = entry.generation
+      const generation = entry.generation
+      void contents.executeJavaScriptInIsolatedWorld(AUTOMATION_WORLD_ID, [{ code: shiftWheelScript }]).catch((error) => {
+        if (alive() && entry.generation === generation) console.warn('Could not enable Shift+wheel', error)
+      })
     })
 
     contents.on('did-finish-load', () => {

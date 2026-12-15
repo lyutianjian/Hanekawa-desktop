@@ -33,6 +33,7 @@ import {
   viewportScript,
   unwrap,
 } from '../src/desktop/browser/inject/bundle.js'
+import { shiftWheelScript } from '../src/desktop/browser/inject/shiftWheel.js'
 import { BrowserHostError } from '../src/desktop/browser/errors.js'
 import {
   FIELD_MAX_NAME,
@@ -264,7 +265,7 @@ function windowFor(): {
   scrollX: number
   scrollY: number
   scrollBehaviors: string[]
-  scrollBy: (options: { top?: number; behavior?: string }) => void
+  scrollBy: (options: { left?: number; top?: number; behavior?: string }) => void
   scrollTo: (options: { top?: number; behavior?: string }) => void
   Event: new (type: string, init?: { bubbles?: boolean; composed?: boolean }) => { type: string }
 } {
@@ -281,8 +282,9 @@ function windowFor(): {
     scrollX: 0,
     scrollY: 0,
     scrollBehaviors: [] as string[],
-    scrollBy: (options: { top?: number; behavior?: string }) => {
+    scrollBy: (options: { left?: number; top?: number; behavior?: string }) => {
       win.scrollBehaviors.push(String(options.behavior))
+      win.scrollX = Math.max(0, win.scrollX + (options.left ?? 0))
       win.scrollY = Math.max(0, win.scrollY + (options.top ?? 0))
     },
     scrollTo: (options: { top?: number; behavior?: string }) => {
@@ -744,6 +746,47 @@ test('a text that was not seen is only "hidden" when the whole page was looked a
   const cut = runCondition(sandbox, { text: 'Spinner', state: 'hidden', maxNodes: 5 })
   assert.equal(cut.matched, false)
   assert.match(cut.observed, /hit its budget/)
+})
+
+test('Shift+wheel scrolls the nearest horizontal area once and respects native gestures', () => {
+  class Area {
+    scrollWidth = 1200
+    clientWidth = 400
+    x = 0
+    scrollBy({ left }: { left: number }) { this.x += left }
+  }
+  const root = new Area()
+  const child = new Area()
+  let wheel!: (event: object) => void
+  vm.runInNewContext(shiftWheelScript, {
+    Element: Area, document: { scrollingElement: root },
+    window: { addEventListener: (_name: string, listener: typeof wheel) => { wheel = listener } },
+    getComputedStyle: () => ({ overflowX: 'auto' }),
+  })
+  let prevented = 0
+  const event = {
+    shiftKey: true, cancelable: true, deltaY: 120,
+    composedPath: () => [child, root], preventDefault: () => { prevented++ },
+  }
+  wheel(event)
+  wheel({ ...event, deltaX: 30 })
+  wheel({ ...event, shiftKey: false })
+  wheel({ ...event, defaultPrevented: true })
+  assert.equal(prevented, 1)
+  assert.equal(child.x, 120)
+  assert.equal(root.x, 0)
+})
+
+test('horizontal scroll uses the viewport width and preserves vertical position', () => {
+  const body = el('body', { props: { scrollWidth: 3000, scrollHeight: 4000 } })
+  const sandbox = { document: documentFor(body), window: windowFor() }
+  sandbox.window.scrollY = 125
+  const right = runScroll(sandbox, { direction: 'right' })
+  assert.equal(right.scrollX, 1152)
+  assert.equal(right.maxScrollX, 1720)
+  const left = runScroll(sandbox, { direction: 'left', amount: 150 })
+  assert.equal(left.scrollX, 1002)
+  assert.equal(left.scrollY, 125)
 })
 
 test('scrolling moves the window and reports where it stopped', () => {

@@ -1,7 +1,7 @@
 import sharp from 'sharp'
 import type { Metadata } from 'sharp'
 import type { ImageMimeType, ImageInputErrorReason } from '../media/types.js'
-import { MAX_IMAGE_SEND_BYTES } from '../media/imageRequestLimits.js'
+import { IMAGE_SEND_LONG_EDGE, MAX_IMAGE_SEND_BYTES } from '../media/imageRequestLimits.js'
 
 /**
  * Image decoding, normalization, and the send-version compression ladder
@@ -27,7 +27,7 @@ export const IMAGE_PROCESS_DEFAULTS = {
   maxDecodedPixels: 40_000_000,
   /** Send versions are scaled down to this long edge; small images are never
    *  enlarged. */
-  sendLongEdge: 2_000,
+  sendLongEdge: IMAGE_SEND_LONG_EDGE,
   /** Max size of one send-version file (Base64 of this is ≈ 5,000,000 chars).
    *  Same policy number the request path's final check enforces — see
    *  `media/imageRequestLimits.ts`. */

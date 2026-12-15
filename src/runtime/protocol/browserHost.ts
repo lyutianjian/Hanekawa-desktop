@@ -58,8 +58,8 @@ export interface BrowserScreenshot {
   width: number
   height: number
   /**
-   * The viewport the image shows, in CSS pixels, when the page answered; the
-   * space `page.click_at` takes. `width / cssWidth` is the capture's scale.
+   * The captured viewport or full document in CSS pixels.
+   * Only viewport coordinates apply to `page.click_at`. `width / cssWidth` is the capture's scale.
    */
   cssWidth?: number
   cssHeight?: number
@@ -70,6 +70,8 @@ export interface BrowserScreenshot {
 }
 
 export interface BrowserScreenshotRequest {
+  /** Capture the document at its current layout instead of the viewport. */
+  fullPage?: boolean
   /** Wait for the page to stop moving first. Default true. */
   settle?: boolean
   signal?: AbortSignal
@@ -152,7 +154,7 @@ export interface BrowserHoverRequest extends BrowserTarget {
 }
 
 export interface BrowserScrollRequest extends BrowserTarget {
-  direction?: 'up' | 'down' | 'top' | 'bottom'
+  direction?: 'up' | 'down' | 'left' | 'right' | 'top' | 'bottom'
   amount?: number
   signal?: AbortSignal
 }

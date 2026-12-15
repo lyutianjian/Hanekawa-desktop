@@ -18,6 +18,9 @@ import type { ImageAttachmentRef } from './types.js'
  */
 export const MAX_IMAGE_SEND_BYTES = 3_750_000
 
+/** Limit the long edge before rasterizing full pages and when importing images. */
+export const IMAGE_SEND_LONG_EDGE = 2_000
+
 /**
  * Local limit for a whole serialized request body (design §11.1). Under the
  * strictest gateway seen in use (DashScope rejects bodies over 16 MiB), so

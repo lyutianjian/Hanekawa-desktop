@@ -127,6 +127,7 @@ export const browserInputSchema = z.discriminatedUnion('operation', [
   z
     .object({
       operation: z.literal('page.screenshot'),
+      fullPage: z.boolean().optional().describe('Capture the full document at its current layout. Default false (viewport only).'),
       tabId,
       settle: z
         .boolean()
@@ -200,10 +201,10 @@ export const browserInputSchema = z.discriminatedUnion('operation', [
       tabId,
       ...target,
       direction: z
-        .enum(['up', 'down', 'top', 'bottom'])
+        .enum(['up', 'down', 'left', 'right', 'top', 'bottom'])
         .optional()
         .describe('Default down. Ignored when a ref or selector is given.'),
-      amount: z.number().int().positive().optional().describe('Pixels for up/down. Default most of a viewport.'),
+      amount: z.number().int().positive().optional().describe('Pixels for up/down/left/right. Default most of a viewport.'),
     })
     .strict(),
   z

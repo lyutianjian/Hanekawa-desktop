@@ -81,6 +81,8 @@ function harness(options: {
     ...options.target,
   }
   const scroll = {
+    scrollX: 0,
+    maxScrollX: 1200,
     scrollY: 900,
     maxScrollY: 4000,
     viewport: 720,
