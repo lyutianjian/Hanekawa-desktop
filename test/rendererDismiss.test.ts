@@ -11,6 +11,7 @@ import {
 } from '../src/desktop/renderer/dom/dismiss.js'
 import { focusByKey, followPointer, heldFocusKey, rovingFocus, trapTab } from '../src/desktop/renderer/dom/focus.js'
 import { createImageViewerView } from '../src/desktop/renderer/dom/imageViewerView.js'
+import { createTaskMenus } from '../src/desktop/renderer/dom/taskSelect.js'
 import { openImageViewer } from '../src/desktop/renderer/model/imageViewer.js'
 
 /**
@@ -394,4 +395,23 @@ test('the image viewer keeps Tab inside itself and can take focus on its own fac
   stub.dispatch(layer, 'keydown', { key: 'Tab', shiftKey: true, target: first.node })
   assert.equal(stub.activeElement(), last.node)
   viewer.close()
+})
+
+test('task menus focus the current option and consume Escape before the editor closes', (t) => {
+  const { stub, page } = mount(t)
+  const menus = createTaskMenus()
+  const { node } = menus.select('执行频率', { daily: '每天', weekly: '每周' }, 'weekly')
+  const trigger = node.querySelector('button')!
+  stub.click(trigger)
+  const selected = node.querySelectorAll('.settings-menu-item')[1]
+  assert.equal(stub.activeElement(), selected)
+  stub.dispatch(node, 'focusout', { relatedTarget: null })
+  const escape = stub.dispatch(node, 'keydown', { key: 'Escape', target: selected })
+  assert.ok(escape.defaultPrevented && escape.propagationStopped)
+  assert.equal(stub.activeElement(), trigger)
+  assert.equal(menus.close(), false)
+
+  stub.click(trigger)
+  stub.dispatch(node, 'focusout', { relatedTarget: page })
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false')
 })

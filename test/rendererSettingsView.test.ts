@@ -184,13 +184,17 @@ test('the nav draws one section per group, labelled, in order', (t) => {
   }
 })
 
-test('the close button sits in the card, outside the replaced region', (t) => {
-  const { view, render } = mount(t)
-  const closeBefore = findOne(view(), 'settings-close').node
-  assert.equal(child(view(), 'settings-panel').children.at(-1)?.node, closeBefore)
-  // The column is what gets rebuilt; the close button is not.
+test('the settings title and close button stay above both scrolling regions across category changes', (t) => {
+  const { view, render, stub, intents } = mount(t)
+  const panel = child(view(), 'settings-panel')
+  const titlebar = child(panel, 'settings-titlebar')
+  assert.equal(panel.children[0]?.node, titlebar.node)
+  assert.equal(child(titlebar, 'settings-titlebar-title').text, '设置')
+  const close = child(titlebar, 'settings-close').node
   render(stateOf({ category: 'permissions' }))
-  assert.equal(findOne(view(), 'settings-close').node, closeBefore)
+  assert.equal(child(region(view(), 'settings-titlebar'), 'settings-close').node, close)
+  stub.click(close)
+  assert.deepEqual(intents, [{ kind: 'close' }])
 })
 
 test('a press on the scrim closes settings; one inside the card does not', (t) => {
@@ -726,6 +730,21 @@ test('focus leaving the screen closes the menu; the view’s own repaint does no
 
   stub.dispatch(container, 'focusout', { relatedTarget: outside })
   assert.deepEqual(intents, [{ kind: 'close-menu' }])
+})
+
+test('pressing the open settings trigger closes its menu once, after focus returns from the list', (t) => {
+  const { stub, host, view, state } = mountRemoval(t, stateOf())
+  const trigger = child(mainRoutingPill(view()), 'settings-pill').node
+  stub.click(trigger)
+  assert.equal(state().openMenu, 'row:routing:main')
+  stub.dispatchDocument('pointerdown', { target: trigger })
+  stub.dispatchDocument('mousedown', { target: trigger })
+  stub.dispatch(host, 'focusout', { relatedTarget: trigger })
+  stub.focus(trigger)
+  stub.dispatchDocument('pointerup', { target: trigger })
+  stub.click(trigger)
+  assert.equal(state().openMenu, undefined)
+  assert.equal(child(mainRoutingPill(view()), 'settings-pill').attributes.get('aria-expanded'), 'false')
 })
 
 test('moving focus from a trigger to its own item is not a departure', (t) => {

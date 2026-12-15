@@ -3,23 +3,12 @@ import type { Schedule } from '../../../runtime/schedule.js'
 import { frequencies, modes, nextRunText, weekdays } from '../model/scheduledTasks.js'
 import { button } from './controls.js'
 import { el } from './dom.js'
-import { icon, type IconName } from './icons.js'
+import { icon } from './icons.js'
+import type { TaskSelect } from './taskSelect.js'
 
 export const localNotice = '本地任务需要 Hanekawa 保持运行、电脑唤醒并联网。错过的时间不会补跑。'
 
-export function taskSelect(label: string, options: Record<string, string>, value?: string): HTMLSelectElement {
-  const select = el('select', 'st-select')
-  select.setAttribute('aria-label', label)
-  for (const [key, name] of Object.entries(options)) select.add(new Option(name, key))
-  if (value !== undefined) select.value = value
-  return select
-}
-
-function toolbarField(symbol: IconName, select: HTMLSelectElement): HTMLElement {
-  return el('label', 'st-picker', icon(symbol), select, icon('chevron-down'))
-}
-
-function scheduleFields(initial: Schedule) {
+function scheduleFields(taskSelect: TaskSelect, initial: Schedule) {
   const frequency = taskSelect('执行频率', frequencies, initial.kind)
   const day = taskSelect('星期', Object.fromEntries(weekdays.entries()), initial.kind === 'weekly' ? String(initial.day) : '1')
   const minutes = Array.from({ length: 60 }, (_, i) => [i, '第 ' + i + ' 分钟'])
@@ -35,7 +24,7 @@ function scheduleFields(initial: Schedule) {
   cron.value = initial.kind === 'custom' ? initial.expression : ''
   const zone = el('span', 'st-muted', Intl.DateTimeFormat().resolvedOptions().timeZone)
   const hint = el('div', 'st-muted')
-  const row = el('div', 'st-line st-schedule', frequency, day, minute, time, cron, zone)
+  const row = el('div', 'st-line st-schedule', frequency.node, day.node, minute.node, time, cron, zone)
   const read = (): Schedule => {
     const kind = frequency.value as Schedule['kind']
     switch (kind) {
@@ -48,8 +37,8 @@ function scheduleFields(initial: Schedule) {
   }
   function refresh(): void {
     const value = read()
-    day.hidden = value.kind !== 'weekly'
-    minute.hidden = value.kind !== 'hour'
+    day.node.hidden = value.kind !== 'weekly'
+    minute.node.hidden = value.kind !== 'hour'
     time.hidden = !('time' in value)
     time.disabled = time.hidden
     time.required = true
@@ -72,7 +61,7 @@ function scheduleFields(initial: Schedule) {
 }
 
 export function taskForm(
-  catalog: TaskCatalog, activeRoot: string | undefined, task: ScheduledTask | undefined,
+  taskSelect: TaskSelect, catalog: TaskCatalog, activeRoot: string | undefined, task: ScheduledTask | undefined,
   cancel: () => void, save: (input: TaskInput) => Promise<void>,
 ): HTMLFormElement {
   const name = el('input', 'st-input')
@@ -93,17 +82,13 @@ export function taskForm(
   }
   const projects = Object.fromEntries(catalog.projects.map(p => [p.root, p.name]))
   const root = task?.projectRoot ?? activeRoot ?? catalog.projects[0]?.root
-  const project = taskSelect('执行目录', projects, root)
-  for (const option of Array.from(project.options)) {
-    option.title = catalog.projects.find(p => p.root === option.value)!.path
-  }
-  const mode = taskSelect('执行权限', modes, task?.mode ?? 'readonly')
-  const model = taskSelect('执行模型', {
-    '': '默认模型', ...Object.fromEntries(catalog.models.map(item => [item.key, item.key])),
-  }, task?.model ?? '')
-  const environment = el('div', 'st-line st-env',
-    toolbarField('folder', project), toolbarField('shield', mode), toolbarField('cpu', model))
-  const schedule = scheduleFields(task?.schedule ?? { kind: 'daily', time: '09:00' })
+  const paths = new Map(catalog.projects.map(p => [p.root, p.path]))
+  const project = taskSelect('执行目录', projects, root, 'folder', paths)
+  const mode = taskSelect('执行权限', modes, task?.mode ?? 'readonly', 'shield')
+  const models = { '': '默认模型', ...Object.fromEntries(catalog.models.map(item => [item.key, item.key])) }
+  const model = taskSelect('执行模型', models, task?.model ?? '', 'cpu')
+  const environment = el('div', 'st-line st-env', project.node, mode.node, model.node)
+  const schedule = scheduleFields(taskSelect, task?.schedule ?? { kind: 'daily', time: '09:00' })
   const submit = el('button', 'st-button st-primary', task ? '保存' : '创建任务')
   submit.type = 'submit'
   const error = el('div', 'st-danger')
@@ -115,9 +100,7 @@ export function taskForm(
     el('div', 'st-line st-actions', button('st-button', '取消', '取消', cancel), submit))
   let saving = false
   function validate() {
-    const selected = catalog.projects.find(item => item.root === project.value)
-    project.title = selected?.path ?? ''
-    error.textContent = !selected ? '原项目不可用，请选择执行目录' : model.selectedIndex < 0 ? '原模型不可用，请重新选择' : ''
+    error.textContent = !paths.has(project.value) ? '原项目不可用，请选择执行目录' : !Object.hasOwn(models, model.value) ? '原模型不可用，请重新选择' : ''
     submit.disabled = saving || !!error.textContent || !form.checkValidity() ||
       ![name, description, instructions].every(control => control.value.trim())
   }

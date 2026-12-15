@@ -116,18 +116,16 @@ export function createSettingsView(
     return !control || !container.contains(control)
   })
 
-  // Focus leaving the open dropdown closes it. `relatedTarget === null` is this
-  // view's own repaint — every render can fire one — and focus moving between the
-  // menu's own rows is not a departure. The screen is too wide a scope: Tab from
-  // a row lands on a nearby pill or field and the old menu used to stay standing.
+  // Pressing the trigger moves focus back from the list before click toggles
+  // it. Only leaving the whole shell should close the menu during focusout.
   container.addEventListener('focusout', (event) => {
     // A spurious close repaints the control receiving focus before its click.
     if (lastOpenMenu === undefined) return
     const next = event.relatedTarget
     if (next === null) return
     const openPill = Array.from(container.querySelectorAll('.settings-pill')).find((pill) => pill.classList.contains('open'))
-    const open = openPill?.parentElement?.querySelector('.settings-menu') ?? null
-    if (open !== null && next instanceof Node && open.contains(next)) return
+    const shell = openPill?.closest('.settings-menu-shell')
+    if (next instanceof Node && shell?.contains(next)) return
     onIntent({ kind: 'close-menu' })
   })
 
@@ -150,8 +148,8 @@ export function createSettingsView(
   // Keep the scroller separate from the content reconciled on each render.
   const column = el('div', 'settings-column')
   body.appendChild(column)
-  const panel = el('div', 'settings-panel')
-  for (const part of [nav, body, close]) panel.appendChild(part)
+  const titlebar = el('div', 'settings-titlebar', el('span', 'settings-titlebar-title', '设置'), close)
+  const panel = el('div', 'settings-panel', titlebar, nav, body)
   container.appendChild(panel)
   // The scrim, and only the scrim: a press inside the panel bubbles here too.
   container.addEventListener('pointerdown', (event) => {

@@ -4,7 +4,8 @@ import { modes, nextRunText, runStatus, scheduleText, taskState, visibleTasks } 
 import { button, confirmationButton, toggleField } from './controls.js'
 import { el, replace } from './dom.js'
 import { icon } from './icons.js'
-import { localNotice, taskForm, taskSelect } from './scheduledForm.js'
+import { localNotice, taskForm } from './scheduledForm.js'
+import { createTaskMenus, type TaskSelect } from './taskSelect.js'
 
 interface Handlers {
   activeRoot(): string | undefined
@@ -18,7 +19,7 @@ function breadcrumbs(title: string, back: () => void) {
     button('st-button st-link', '定时任务', '返回定时任务', back), icon('chevron-right'), el('span', 'st-name', title))
 }
 
-function listPage(getTasks: () => ScheduledTask[], create: () => void, select: (id: string) => void) {
+function listPage(taskSelect: TaskSelect, getTasks: () => ScheduledTask[], create: () => void, select: (id: string) => void) {
   const title = el('h1', '', '定时任务')
   const add = button('st-button st-primary', '新建任务', '新建任务', create, { icon: 'plus' })
   const empty = el('div', 'st-empty', icon('timer'), el('h2', '', '还没有定时任务'),
@@ -43,18 +44,21 @@ function listPage(getTasks: () => ScheduledTask[], create: () => void, select: (
   }
   const tools = el('div', 'st-line st-tools', title)
   const controls = el('div', 'st-line st-filters')
-  const fields = [query, filter, sort]
+  const fields = [
+    { node: query, reset: () => { query.value = '' }, focus: () => query.focus() },
+    filter, sort,
+  ]
   const icons = ['search', 'list-filter', 'arrow-down-up'] as const
-  fields.forEach((field, index) => {
+  fields.forEach(({ node: field, reset, focus }, index) => {
     field.hidden = true
     const toggle = button('st-button st-link', '', ['搜索', '筛选', '排序'][index], () => {
       field.hidden = !field.hidden
       toggle.setAttribute('aria-expanded', String(!field.hidden))
-      controls.hidden = fields.every(item => item.hidden)
+      controls.hidden = fields.every(item => item.node.hidden)
       if (field.hidden) {
-        field.value = ''
+        reset()
         draw()
-      } else field.focus()
+      } else focus()
     }, { icon: icons[index] })
     toggle.setAttribute('aria-expanded', 'false')
     field.addEventListener('input', draw)
@@ -68,7 +72,7 @@ function listPage(getTasks: () => ScheduledTask[], create: () => void, select: (
     const hasTasks = getTasks().length > 0
     empty.hidden = hasTasks
     tools.querySelectorAll<HTMLElement>('.st-link').forEach(toggle => { toggle.hidden = !hasTasks })
-    controls.hidden = !hasTasks || fields.every(item => item.hidden)
+    controls.hidden = !hasTasks || fields.every(item => item.node.hidden)
     grid.hidden = notice.hidden = !hasTasks
     const parent = hasTasks ? tools : empty
     if (add.parentNode !== parent) parent.append(add)
@@ -78,6 +82,7 @@ function listPage(getTasks: () => ScheduledTask[], create: () => void, select: (
 }
 
 export function createScheduledPage(root: HTMLElement, client: ShellClient, handlers: Handlers) {
+  const menus = createTaskMenus()
   let tasks: ScheduledTask[] = []
   let catalog: TaskCatalog
   let selected: string | undefined
@@ -90,7 +95,7 @@ export function createScheduledPage(root: HTMLElement, client: ShellClient, hand
   function list() {
     creating = false
     selected = undefined
-    overview ??= listPage(() => tasks, () => editor(), id => {
+    overview ??= listPage(menus.select, () => tasks, () => editor(), id => {
       selected = id
       render()
       root.scrollTop = 0
@@ -112,6 +117,7 @@ export function createScheduledPage(root: HTMLElement, client: ShellClient, hand
     node.addEventListener('close', () => {
       node.remove()
       if (modal !== node) return
+      menus.close()
       modal = undefined
       render()
     })
@@ -137,7 +143,7 @@ export function createScheduledPage(root: HTMLElement, client: ShellClient, hand
   }
 
   function editor(task?: ScheduledTask) {
-    const form = taskForm(catalog, handlers.activeRoot(), task, () => task ? modal?.close() : list(),
+    const form = taskForm(menus.select, catalog, handlers.activeRoot(), task, () => task ? modal?.close() : list(),
       input => change({ kind: 'save', taskId: task?.id, input }))
     if (task) dialog('编辑定时任务', form)
     else {
@@ -232,6 +238,7 @@ export function createScheduledPage(root: HTMLElement, client: ShellClient, hand
       })
     },
     close() {
+      menus.close()
       generation++
       client.onTasksChanged = undefined
       modal?.close()
@@ -248,6 +255,10 @@ export function createScheduledPage(root: HTMLElement, client: ShellClient, hand
       if (next && task?.enabled) next.textContent = nextRunText(task.schedule)
     },
     handleKey(event: KeyboardEvent) {
+      if (event.key === 'Escape' && menus.close()) {
+        event.preventDefault()
+        return true
+      }
       if (modal) return true
       if (event.key !== 'Escape' || (!creating && !selected)) return false
       event.preventDefault()

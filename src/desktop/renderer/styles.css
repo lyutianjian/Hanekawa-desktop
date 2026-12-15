@@ -6914,14 +6914,13 @@ body.projects-open #browser-resizer,
 #settings:focus { outline: none; }
 
 .settings-panel {
-  display: flex;
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   width: 100%;
   max-width: 1200px;
   height: 100%;
   max-height: 860px;
-  /* Load-bearing: without it a flex child refuses to shrink below its content
-     and the card grows past the window instead of scrolling inside it. No
-     `overflow` here: a row's dropdown would be clipped by it. */
   min-height: 0;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-panel);
@@ -6929,27 +6928,16 @@ body.projects-open #browser-resizer,
   box-shadow: var(--shadow-modal);
 }
 
-.settings-close {
-  position: absolute;
-  top: var(--space-3);
-  right: var(--space-3);
-  display: inline-flex;
+.settings-titlebar {
+  grid-column: 1 / -1;
+  display: flex;
   align-items: center;
-  justify-content: center;
-  width: var(--control-md);
-  height: var(--control-md);
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-tertiary);
-  cursor: pointer;
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
 }
-.settings-close:hover { background: var(--surface-hover); color: var(--text-primary); }
 
 .settings-nav {
   display: flex;
-  flex: 0 0 196px;
   border-right: 1px solid var(--border-subtle);
   flex-direction: column;
   gap: 2px;
@@ -7039,7 +7027,6 @@ body.projects-open #browser-resizer,
 }
 
 .settings-body {
-  flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
@@ -7816,6 +7803,7 @@ body.projects-open #browser-resizer,
   padding: var(--space-4) var(--space-4) var(--space-2) var(--space-5);
 }
 
+.settings-titlebar-title,
 .settings-dialog-title {
   flex: 1 1 auto;
   min-width: 0;
@@ -7824,6 +7812,7 @@ body.projects-open #browser-resizer,
   font-weight: 600;
 }
 
+.settings-close,
 .settings-dialog-close {
   display: inline-flex;
   align-items: center;
@@ -7838,6 +7827,7 @@ body.projects-open #browser-resizer,
   cursor: pointer;
 }
 
+.settings-close:hover,
 .settings-dialog-close:hover { background: var(--surface-hover); color: var(--text-primary); }
 
 .settings-dialog-body {
@@ -9888,7 +9878,7 @@ body.projects-open #browser-resizer,
 .st-empty > .icon { width: 64px; height: 64px; stroke-width: 1.25; }
 .st-empty h2, .st-head h2 { font-size: var(--type-heading); font-weight: 600; margin: var(--space-5) 0 0; }
 .st-empty p { color: var(--text-secondary); margin: var(--space-2) 0 var(--space-5); }
-.st-button, .st-card, .st-input, .st-select {
+.st-button, .st-card, .st-input {
   color: inherit;
   font: inherit;
   border: 0;
@@ -9896,7 +9886,7 @@ body.projects-open #browser-resizer,
   border-radius: var(--radius-row);
   min-width: 0;
 }
-.st-button, .st-card, .st-select { cursor: pointer; }
+.st-button, .st-card { cursor: pointer; }
 .st-button {
   display: inline-flex;
   flex: none;
@@ -9973,22 +9963,39 @@ body.projects-open #browser-resizer,
 .st-form > .st-danger:empty { display: none; }
 .st-notice { padding: var(--space-3) var(--space-4); border: 1px solid var(--border-strong); border-radius: var(--radius-md); }
 .st-field { display: grid; gap: var(--space-2); font-size: var(--type-dense); }
-.st-input, .st-select { padding: 6px var(--space-2); font-size: var(--type-ui); max-width: 100%; }
-.st-input:focus, .st-select:focus-visible { outline: 1px solid var(--focus-ring); }
+.st-input { padding: 6px var(--space-2); font-size: var(--type-ui); max-width: 100%; }
+.st-input:focus { outline: 1px solid var(--focus-ring); }
 textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: auto; resize: none; }
 .st-env { flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
-.st-picker { position: relative; display: flex; align-items: center; max-width: 35%; color: var(--text-secondary); }
-.st-picker:first-child { margin-right: auto; max-width: 45%; }
-.st-picker .icon { position: absolute; left: var(--space-1); pointer-events: none; }
-.st-picker .icon:last-child { left: auto; right: var(--space-1); width: 12px; }
-.st-picker .st-select {
-  appearance: none;
-  background: transparent;
-  padding: 6px 20px 6px 22px;
-  font-size: var(--type-dense);
-  text-overflow: ellipsis;
+.st-select { min-width: 0; max-width: 100%; anchor-scope: --task-picker; }
+.st-select .settings-pill {
+  anchor-name: --task-picker;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--surface-base);
+  font-size: var(--type-ui);
 }
-.st-picker .st-select:hover { background: var(--surface-hover); color: var(--text-primary); }
+.st-select .settings-pill .btn-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-select .settings-pill .icon { flex: none; }
+.st-env .st-select { max-width: 35%; }
+.st-env .st-select:first-child { margin-right: auto; max-width: 45%; }
+.st-env .settings-pill { background: transparent; color: var(--text-secondary); font-size: var(--type-dense); }
+.st-select .settings-pill.open { background: var(--surface-active); }
+.st-select .settings-menu {
+  position: fixed;
+  position-anchor: --task-picker;
+  inset: anchor(bottom) auto auto anchor(left);
+  margin-block: var(--space-1);
+  position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  min-width: max(anchor-size(width), 8rem);
+  width: max-content;
+  max-width: min(26rem, 80vw);
+  max-height: min(240px, 42vh);
+  overscroll-behavior: contain;
+}
+.st-env .st-select:last-child .settings-menu { left: auto; right: anchor(right); }
+.st-select .settings-menu-item { flex: none; }
+.st-select .settings-menu-item .btn-label { white-space: normal; overflow-wrap: anywhere; }
 .st-schedule { flex-wrap: wrap; }
 .st-cron { width: 178px; font-family: var(--font-mono); }
 .st-actions { justify-content: flex-end; }
