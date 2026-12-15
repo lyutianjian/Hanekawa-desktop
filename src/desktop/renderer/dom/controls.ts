@@ -1,3 +1,4 @@
+import { onPressOutside } from './dismiss.js'
 import { el, reconcile } from './dom.js'
 import { createPresence } from './presence.js'
 import { followPointer, rovingFocus } from './focus.js'
@@ -176,51 +177,101 @@ export function updateToggleField(node: HTMLButtonElement, options: ToggleOption
   node.classList.toggle('on', options.value)
 }
 
-/**
- * A select. `value` is assigned *after* the options are appended — assigning it
- * to an empty select silently does nothing, which reads as "the control forgot
- * the user's setting" and is invisible in review.
- */
-export function selectField(options: {
-  className?: string
-  value: string
-  ariaLabel: string
-  choices: ReadonlyArray<{ value: string; label: string; disabled?: boolean }>
-  onChange: (value: string) => void
-}): HTMLSelectElement {
-  const node = el('select', options.className ?? 'settings-select')
-  node.setAttribute('aria-label', options.ariaLabel)
-  for (const choice of options.choices) {
-    const option = el('option')
-    option.value = choice.value
-    option.textContent = choice.label
-    if (choice.disabled) option.disabled = true
-    node.appendChild(option)
+export function createMenuGroup() {
+  let active: (() => void) | undefined
+
+  function close() {
+    if (!active) return false
+    active()
+    return true
   }
-  node.value = options.value
-  node.addEventListener('change', () => options.onChange(node.value))
-  return node
+
+  function bind(node: HTMLElement, paint: (open: boolean) => void) {
+    let stop: (() => void) | undefined
+
+    function collapse() {
+      stop?.()
+      stop = undefined
+      active = undefined
+      paint(false)
+    }
+
+    function toggle() {
+      if (stop) return collapse()
+      close()
+      active = collapse
+      stop = onPressOutside([node], close)
+      paint(true)
+    }
+
+    node.addEventListener('focusout', event => {
+      const next = event.relatedTarget
+      if (stop && next instanceof Node && !node.contains(next)) collapse()
+    })
+    node.addEventListener('keydown', event => {
+      if (!stop || event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      collapse()
+    })
+    return toggle
+  }
+
+  return { bind, close }
 }
 
-/**
- * A pill dropdown: a trigger button plus a `role="listbox"` of buttons.
- *
- * Used for the settings *rows*; the header's project picker and the form fields
- * stay on `selectField`, because a native `<select>` is keyboard- and
- * screen-reader-complete for free and a form is a keyboard flow. Everything this
- * one has to re-implement by hand is below.
- *
- * Open intent lives in `SettingsState.openMenu`; each retained shell owns its
- * visual phase and keeps the focused option across data refreshes.
- */
-/**
- * `pillSelect` for a *set*: every option is checkable and a click does not close.
- *
- * Shares the `.settings-menu-shell` class rather than inventing one, so
- * `settingsView.ts`'s single `onPressOutside(['.settings-menu-shell'])` closes
- * this too — with `openMenu` and the screen's Escape handler that is all three
- * dismissal routes, none of them written twice.
- */
+interface SelectOptions {
+  value: string
+  ariaLabel: string
+  choices: ReadonlyArray<{ value: string; label: string }>
+  enabled?: boolean
+  onChange: (value: string) => void
+}
+
+const fields = new WeakMap<HTMLElement, (options: SelectOptions) => void>()
+
+/** A self-contained pill for forms and filters whose owners retain the shell. */
+export function selectField(options: SelectOptions, owner?: HTMLElement): HTMLElement {
+  const shell = owner ?? el('div', 'settings-menu-shell anchored-select')
+  let update = fields.get(shell)
+  if (!update) {
+    let current = options
+    let expanded = false
+    const menus = createMenuGroup()
+    const toggle = menus.bind(shell, paint)
+    function paint(open: boolean) {
+      expanded = open
+      pillSelect({
+        ...current, open, onToggle: toggle,
+        enabled: current.enabled !== false && current.choices.length > 0,
+        onChange(value) {
+          current = { ...current, value }
+          menus.close()
+          current.onChange(value)
+        },
+        onFirstItem(first) {
+          const items = shell.querySelectorAll<HTMLButtonElement>('.settings-menu-item')
+          for (const item of items) item.tabIndex = -1
+          if (!shell.contains(document.activeElement) || document.activeElement === shell.querySelector('button')) {
+            const index = current.choices.findIndex(choice => choice.value === current.value)
+            const selected = items[index] ?? first
+            selected.focus()
+          }
+        },
+        onCloseFocus: trigger => trigger.focus(),
+      }, shell)
+    }
+    update = next => {
+      current = next
+      if (expanded && (next.enabled === false || !next.choices.length)) menus.close()
+      else paint(expanded)
+    }
+    fields.set(shell, update)
+  }
+  update(options)
+  return shell
+}
+
 interface MenuFieldOptions {
   summary: string
   ariaLabel: string

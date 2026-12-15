@@ -896,23 +896,26 @@ describe('Settings model ChatGPT OAuth flow', () => {
     const edit = applySettingsIntent(base, { kind: 'edit-endpoint', name: 'work' })
     const form = settingsView(edit.state).form
     assert.ok(form?.kind === 'provider')
-    assert.equal(form.fields.find(field => field.id === 'accountId')?.value, bob.accountId)
+    assert.ok(!form.fields.some(field => field.id === 'accountId'))
+    const removing = applySettingsIntent(base, { kind: 'request-remove', target: { kind: 'endpoint', name: 'chatgpt' } })
+    assert.match(settingsView(removing.state).confirming?.message ?? '', /alice@example.com/)
+    assert.deepEqual(applySettingsIntent(removing.state, { kind: 'confirm-remove' }).changes, [
+      { scope: 'provider', kind: 'remove-endpoint', name: 'chatgpt', disconnectAccountId: 'alice' },
+    ])
     assert.deepEqual(applySettingsIntent(edit.state, { kind: 'chatgpt-oauth-login', reconnect: true }).oauthAction,
       { kind: 'start', accountId: bob.accountId })
     const probe = applySettingsIntent(edit.state, { kind: 'test-endpoint' })
     assert.equal(probe.probe?.auth?.accountId, bob.accountId)
     const changed = applySettingsIntent(probe.state, { kind: 'draft-field', field: 'accountId', value: alice.accountId })
-    const late = applySettingsIntent(changed.state, {
+    assert.equal(changed.state, probe.state)
+    const disconnect = applySettingsIntent(probe.state, { kind: 'chatgpt-oauth-disconnect' })
+    assert.deepEqual(disconnect.oauthAction, { kind: 'disconnect', accountId: bob.accountId })
+    const late = applySettingsIntent(disconnect.state, {
       kind: 'probe-result', seq: probe.probe!.seq, result: { ok: true, latencyMs: 1, models: [{ id: 'late' }] },
     })
-    assert.equal(late.state, changed.state)
-    const changes = draftToChanges(changed.state.draft!, base.snapshot!)
-    assert.ok(Array.isArray(changes) && changes[0]?.kind === 'set-endpoint')
-    assert.equal(changes[0].auth?.accountId, alice.accountId)
-    const disconnect = applySettingsIntent(changed.state, { kind: 'chatgpt-oauth-disconnect' })
-    assert.deepEqual(disconnect.oauthAction, { kind: 'disconnect', accountId: 'alice' })
+    assert.equal(late.state, disconnect.state)
     const disconnected = applySettingsIntent(disconnect.state, {
-      kind: 'chatgpt-oauth-result', action: 'disconnect', result: { status: { accounts: [bob], legacyAccountId: 'alice' } },
+      kind: 'chatgpt-oauth-result', action: 'disconnect', result: { status: { accounts: [alice], legacyAccountId: 'alice' } },
     })
     assert.ok('error' in draftToChanges(disconnected.state.draft!, disconnected.state.snapshot!))
     assert.equal(applySettingsIntent(disconnected.state, { kind: 'test-endpoint' }).probe, undefined)
@@ -920,13 +923,20 @@ describe('Settings model ChatGPT OAuth flow', () => {
     const adding = applySettingsIntent(base, { kind: 'new-endpoint' })
     const added = applySettingsIntent(adding.state, { kind: 'draft-field', field: 'authMode', value: 'chatgpt-oauth' })
     assert.equal(added.probe, undefined)
-    const selected = applySettingsIntent(added.state, { kind: 'draft-field', field: 'accountId', value: bob.accountId })
-    const started = applySettingsIntent(selected.state, { kind: 'test-endpoint' })
+    const duplicate = applySettingsIntent(added.state, {
+      kind: 'chatgpt-oauth-result', action: 'login', result: { accountId: bob.accountId, status: base.snapshot!.chatGptOAuth! },
+    })
+    assert.match(duplicate.state.chatGptOAuthError ?? '', /work/)
+    assert.equal(duplicate.probe, undefined)
+    const third = { accountId: 'third', expiresAt: 100 }
+    const started = applySettingsIntent(added.state, {
+      kind: 'chatgpt-oauth-result', action: 'login', result: { accountId: third.accountId, status: { accounts: [alice, bob, third], legacyAccountId: 'alice' } },
+    })
     const listed = applySettingsIntent(started.state, {
       kind: 'probe-result', seq: started.probe!.seq, result: { ok: true, latencyMs: 1, models: [{ id: 'gpt-5' }] },
     })
     const picked = applySettingsIntent(listed.state, { kind: 'toggle-picked-model', id: 'gpt-5' })
-    const saved = draftToChanges(picked.state.draft!, base.snapshot!)
+    const saved = draftToChanges(picked.state.draft!, picked.state.snapshot!)
     assert.ok(Array.isArray(saved) && saved[1]?.kind === 'set-model')
     assert.equal(saved[1].model, 'gpt-5')
     assert.equal(saved[1].key, 'gpt-5 (chatgpt-2)')
@@ -975,7 +985,7 @@ describe('Settings model ChatGPT OAuth flow', () => {
       assert.equal(started.state.draft.authMode, 'chatgpt-oauth')
       // Cannot save before login completes.
       const blocked = draftToChanges(
-        { ...started.state.draft, models: [{ rowId: 'r1', model: 'gpt-5', displayName: '', contextWindow: '', maxOutputTokens: '', supportedEfforts: [], thinkingOff: false, inputPrice: '', outputPrice: '', cacheWritePrice: '', cacheReadPrice: '', currency: 'USD' }] },
+        { ...started.state.draft, models: [{ rowId: 'r1', model: 'gpt-5', displayName: '', contextWindow: '', maxOutputTokens: '', supportedEfforts: [], thinkingOff: false }] },
         started.state.snapshot!,
       )
       assert.ok('error' in blocked)

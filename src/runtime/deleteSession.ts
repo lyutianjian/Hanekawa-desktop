@@ -9,16 +9,9 @@ import { removeSessionAttachmentsAt } from '../services/imageAttachments/imageAt
 import { assertSafeSessionId, type SessionMeta } from '../sessions/service.js'
 
 /**
- * Everything one session leaves on disk, deleted in one place.
- *
- * This exists because "delete a session" had no owner. `SessionStore.delete`
- * removes three files and an index entry — which is all it can, since the other
- * artifacts belong to modules that sit *above* `sessions/` in the layering and
- * calling back down would be a cycle. So the composition has to live somewhere,
- * and until this module it lived in the Electron shell: `ShellHost.deleteSession`
- * called the store and then removed the session's snapshots, which left two more
- * directories behind, and any second deletion path (a `/delete` command, a TUI
- * list, a cleanup job) would have started from zero and leaked all three.
+ * SessionStore deletes the transcript and index entry, retaining usage for
+ * global statistics. Snapshots, attachments and worktrees belong to services
+ * above the store and are removed here.
  *
  * `runtime/` is the layer that already depends on both `harness/` and
  * `services/`, so it is the only place the full list can be named.
@@ -33,7 +26,7 @@ export interface SessionArtifactStore {
 }
 
 /**
- * Deletes every artifact of one session.
+ * Deletes a session and its associated working files.
  *
  * `sessionId` must be the id the store **resolved**, not a prefix: `store.delete`
  * accepts a prefix but every path below turns the string into a directory or

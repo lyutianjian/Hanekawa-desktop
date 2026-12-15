@@ -1,3 +1,4 @@
+import { createUsagePricingView } from './usagePricingView.js'
 import type { WireShellUsageDashboardResult } from '../../shellProtocol.js'
 import {
   computeUsageDashboard,
@@ -23,7 +24,7 @@ import {
   type UsageGroupRow,
   type UsageTrendPoint,
 } from '../model/usageDashboard.js'
-import { button } from './controls.js'
+import { button, selectField } from './controls.js'
 import { el, replace } from './dom.js'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -31,6 +32,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg'
 export interface UsageDashboardViewHandle {
   readonly element: HTMLElement
   /** Fetches fresh dashboard data from the host and repaints. */
+  enter(): Promise<void>
   refresh(): Promise<void>
   /** Directly injects data (useful for tests). */
   setData(data: WireShellUsageDashboardResult): void
@@ -72,6 +74,7 @@ function svgEl<K extends keyof SVGElementTagNameMap>(
 
 export function createUsageDashboardView(
   loadDashboard: () => Promise<WireShellUsageDashboardResult>,
+  pricingRequest: Parameters<typeof createUsagePricingView>[0],
   now: () => Date = () => new Date(),
 ): UsageDashboardViewHandle {
   let data: WireShellUsageDashboardResult | undefined
@@ -98,35 +101,25 @@ export function createUsageDashboardView(
     rangeGroup.appendChild(btn)
   }
 
-  const endpointSelect = el('select', 'ud-select')
-  endpointSelect.setAttribute('aria-label', '按供应商筛选')
-  endpointSelect.addEventListener('change', () => {
-    // Changing endpoint resets model filter if it no longer applies.
-    query = { ...query, endpoint: endpointSelect.value, model: '', page: 0 }
+  const endpointSelect = el('div', 'settings-menu-shell anchored-select ud-select')
+  const modelSelect = el('div', 'settings-menu-shell anchored-select ud-select')
+  function updateCurrency(next: DashboardQuery['currency']) {
+    query = { ...query, currency: next }
+    pricing.setCurrency(next)
+    saveCurrencyPrefs(next.currency, next.usdToCny)
     paint()
-  })
-
-  const modelSelect = el('select', 'ud-select')
-  modelSelect.setAttribute('aria-label', '按模型筛选')
-  modelSelect.addEventListener('change', () => {
-    query = { ...query, model: modelSelect.value, page: 0 }
-    paint()
-  })
-
-  const currencySelect = el('select', 'ud-select ud-select-compact')
-  currencySelect.setAttribute('aria-label', '统一显示币种')
-  for (const [value, label] of [['CNY', 'CNY ¥'], ['USD', 'USD $']] as const) {
-    const opt = el('option', undefined, label)
-    opt.value = value
-    currencySelect.appendChild(opt)
   }
-  currencySelect.value = query.currency.currency
-  currencySelect.addEventListener('change', () => {
-    const next: DisplayCurrency = currencySelect.value === 'USD' ? 'USD' : 'CNY'
-    query = { ...query, currency: { ...query.currency, currency: next } }
-    saveCurrencyPrefs(query.currency.currency, query.currency.usdToCny)
-    paint()
+
+  const currencySelect = selectField({
+    ariaLabel: '统一显示币种',
+    value: query.currency.currency,
+    choices: [{ value: 'CNY', label: 'CNY ¥' }, { value: 'USD', label: 'USD $' }],
+    onChange(value) {
+      const currency = value === 'USD' ? 'USD' : 'CNY'
+      updateCurrency({ ...query.currency, currency })
+    },
   })
+  currencySelect.classList.add('ud-select')
 
   const rateInput = el('input', 'ud-rate-input')
   rateInput.type = 'text'
@@ -137,9 +130,7 @@ export function createUsageDashboardView(
     const next = normalizeRate(rateInput.value, query.currency.usdToCny)
     rateInput.value = String(next)
     if (next !== query.currency.usdToCny) {
-      query = { ...query, currency: { ...query.currency, usdToCny: next } }
-      saveCurrencyPrefs(query.currency.currency, query.currency.usdToCny)
-      paint()
+      updateCurrency({ ...query.currency, usdToCny: next })
     }
   }
   rateInput.addEventListener('change', commitRate)
@@ -166,31 +157,15 @@ export function createUsageDashboardView(
   )
 
   const body = el('div', 'ud-body')
-  const element = el('div', 'ud-root', toolbar, body)
+  const pricing = createUsagePricingView(pricingRequest, query.currency)
+  const element = el('div', 'ud-root', toolbar, pricing.element, body)
   element.setAttribute('data-usage-dashboard', '')
 
-  // --- helpers for select reconciliation ---
-  function syncSelectOptions(
-    select: HTMLSelectElement,
-    allLabel: string,
-    options: readonly { value: string; label: string; count: number }[],
-    current: string,
-  ): void {
-    const sig = JSON.stringify([allLabel, options.map((o) => [o.value, o.label, o.count])])
-    if (select.dataset.sig !== sig) {
-      const nodes: HTMLElement[] = []
-      const allOpt = el('option', undefined, allLabel)
-      allOpt.value = ''
-      nodes.push(allOpt)
-      for (const opt of options) {
-        const option = el('option', undefined, `${opt.label} (${formatExactInt(opt.count)})`)
-        option.value = opt.value
-        nodes.push(option)
-      }
-      replace(select, ...nodes)
-      select.dataset.sig = sig
-    }
-    if (select.value !== current) select.value = current
+  function filterChoices(all: string, options: UsageDashboardViewModel['modelOptions']) {
+    return [
+      { value: '', label: all },
+      ...options.map(opt => ({ value: opt.value, label: opt.label + ' (' + formatExactInt(opt.count) + ')' })),
+    ]
   }
 
   // --- section builders ---
@@ -655,19 +630,16 @@ export function createUsageDashboardView(
     table.setAttribute('aria-label', '请求日志')
     const scroller = el('div', 'md-table-scroll ud-table-scroll', table)
 
-    const pageSizeSelect = el('select', 'ud-select ud-select-compact')
-    pageSizeSelect.setAttribute('aria-label', '每页条数')
-    for (const size of LOG_PAGE_SIZES) {
-      const opt = el('option', undefined, `${size} 条/页`)
-      opt.value = String(size)
-      pageSizeSelect.appendChild(opt)
-    }
-    pageSizeSelect.value = String(logs.pageSize)
-    pageSizeSelect.addEventListener('change', () => {
-      const nextSize = Number(pageSizeSelect.value) || 20
-      query = { ...query, pageSize: nextSize, page: 0 }
-      paint()
+    const pageSizeSelect = selectField({
+      ariaLabel: '每页条数',
+      value: String(logs.pageSize),
+      choices: LOG_PAGE_SIZES.map(size => ({ value: String(size), label: size + ' 条/页' })),
+      onChange(value) {
+        query = { ...query, pageSize: Number(value), page: 0 }
+        paint()
+      },
     })
+    pageSizeSelect.classList.add('ud-select')
 
     const prevBtn = button('ud-page-btn', '上一页', '上一页', () => {
       if (logs.page > 0) {
@@ -757,8 +729,22 @@ export function createUsageDashboardView(
     }
 
     const vm = computeUsageDashboard(data, query, now())
-    syncSelectOptions(endpointSelect, '全部供应商', vm.endpointOptions, query.endpoint)
-    syncSelectOptions(modelSelect, '全部模型', vm.modelOptions, query.model)
+    selectField({
+      ariaLabel: '按供应商筛选', value: query.endpoint,
+      choices: filterChoices('全部供应商', vm.endpointOptions),
+      onChange(endpoint) {
+        query = { ...query, endpoint, model: '', page: 0 }
+        paint()
+      },
+    }, endpointSelect)
+    selectField({
+      ariaLabel: '按模型筛选', value: query.model,
+      choices: filterChoices('全部模型', vm.modelOptions),
+      onChange(model) {
+        query = { ...query, model, page: 0 }
+        paint()
+      },
+    }, modelSelect)
 
     replace(
       body,
@@ -770,6 +756,7 @@ export function createUsageDashboardView(
   }
 
   async function refresh(): Promise<void> {
+    void pricing.refresh()
     const seq = ++loadSeq
     loading = true
     error = undefined
@@ -792,6 +779,11 @@ export function createUsageDashboardView(
 
   return {
     element,
+    enter() {
+      query = createDefaultDashboardQuery(query.currency)
+      moreOpen = false
+      return refresh()
+    },
     refresh,
     setData(next) {
       data = next

@@ -1,3 +1,4 @@
+import { modelPrices } from '../config/modelPricing.js'
 import { createProvider } from '../config/providers.js'
 import type { ChatGptOAuthTokenProvider } from '../config/oauth/types.js'
 import { buildMemoryIndexContext, buildMemoryPrompt, readMemoryIndex } from '../services/memory/memoryPrompt.js'
@@ -39,6 +40,7 @@ import { resolveSessionModelSelection } from './sessionSelection.js'
 import { START_THREAD_TOOL_NAME, buildStartThreadDescription } from '../tools/StartThreadTool/prompt.js'
 
 function createModelProvider(
+  config: ConfigService,
   modelKey: string,
   modelConfig: ModelConfig,
   oauthTokenProvider?: ChatGptOAuthTokenProvider,
@@ -62,29 +64,33 @@ function createModelProvider(
   // Every runtime's provider comes through here, so each response is priced by
   // the model that actually served it.
   const endpoint = modelConfig.endpoint?.trim() || undefined
-  return withPricing(provider, modelConfig.pricing, { ...(endpoint ? { endpoint } : {}), modelKey })
+  return withPricing(provider, () => {
+    const current = config.getModel(modelKey)
+    return modelPrices.price(modelKey, current?.model === modelConfig.model ? current : modelConfig)
+  }, { ...(endpoint ? { endpoint } : {}), modelKey })
 }
 
 /** Attaches `pricing`'s cost and model identity to every response's usage, on the provider itself. */
 export function withPricing(
   provider: ModelProvider,
-  pricing: ModelPricing | undefined,
+  pricing: ModelPricing | undefined | (() => ModelPricing | undefined),
   identity?: Pick<RequestUsageMeta, 'endpoint' | 'modelKey'>,
 ): ModelProvider {
   const createMessage = provider.createMessage.bind(provider)
   provider.createMessage = async (request) => {
+    const rates = typeof pricing === 'function' ? pricing() : pricing
     const response = await createMessage({
       ...request,
       ...(request.onUsage
         ? {
             onUsage: (usage: TokenUsage, meta?: RequestUsageMeta) => {
               const merged = identity || meta ? { ...identity, ...meta } : undefined
-              request.onUsage!(priceUsage(usage, pricing), merged)
+              request.onUsage!(priceUsage(usage, rates), merged)
             },
           }
         : {}),
     })
-    return response.usage ? { ...response, usage: priceUsage(response.usage, pricing) } : response
+    return response.usage ? { ...response, usage: priceUsage(response.usage, rates) } : response
   }
   return provider
 }
@@ -112,7 +118,7 @@ export function createActiveModelRuntimeFactory(
     if (!targetModelConfig) {
       throw new RuntimeStartupError('unknown_model', `Unknown model: ${modelKey}`)
     }
-    const targetProvider = createModelProvider(modelKey, targetModelConfig, oauthTokenProvider)
+    const targetProvider = createModelProvider(config, modelKey, targetModelConfig, oauthTokenProvider)
     return {
       provider: targetProvider,
       model: targetModelConfig.model,

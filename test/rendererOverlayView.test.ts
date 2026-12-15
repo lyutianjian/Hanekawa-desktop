@@ -521,12 +521,12 @@ test('the scrims are positioned against the canvas and stack above every popover
   // menu does the same inside the side panel's thread list. Task pickers also
   // escape the scrolling editor, anchored to their trigger even near an edge.
   // The temporary session drag image is attached to the body for DataTransfer.setDragImage.
-  assert.equal(decl('.st-select .settings-pill', 'anchor-name'), '--task-picker')
-  assert.equal(decl('.st-select .settings-menu', 'position-anchor'), '--task-picker')
-  assert.match(decl('.st-select .settings-menu', 'position-try-fallbacks') ?? '', /flip-block/)
+  assert.equal(decl('.anchored-select .settings-pill', 'anchor-name'), '--field-picker')
+  assert.equal(decl('.anchored-select .settings-menu', 'position-anchor'), '--field-picker')
+  assert.match(decl('.anchored-select .settings-menu', 'position-try-fallbacks') ?? '', /flip-block/)
   assert.deepEqual(
     fixed.map((block) => block.selector).sort(),
-    ['#lightbox', '#settings', '.project-menu', '.session-drag-preview', '.settings-dialog-layer', '.st-select .settings-menu', '.thread-menu', 'body.browser-maximized #browser-panel'],
+    ['#lightbox', '#settings', '.anchored-select .settings-menu', '.project-menu', '.session-drag-preview', '.settings-dialog-layer', '.thread-menu', 'body.browser-maximized #browser-panel'],
     'only the window-wide screens use the viewport',
   )
 

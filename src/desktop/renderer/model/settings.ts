@@ -32,7 +32,7 @@ import {
   type EffortLevel,
 } from '../../../config/effort.js'
 import { SESSION_TITLE_OFF, isSessionTitleOff } from '../../../config/routing.js'
-import { CHATGPT_OAUTH_API_BASE_URL, CHATGPT_OAUTH_DEFAULT_ENDPOINT, type ChatGptOAuthAccount, type CodexQuota } from '../../../config/oauth/types.js'
+import { boundAccountId, CHATGPT_OAUTH_API_BASE_URL, CHATGPT_OAUTH_DEFAULT_ENDPOINT, type ChatGptOAuthAccount, type CodexQuota } from '../../../config/oauth/types.js'
 
 /**
  * The settings screen: pick a category, edit one thing at a time, save.
@@ -138,28 +138,17 @@ export interface ModelDraftRow {
   readonly thinkingOff: boolean
   /** Empty means every level, as in the config. */
   readonly supportedEfforts: readonly EffortLevel[]
-  /** Per-million-token prices as typed; all four empty means unpriced. */
-  readonly inputPrice: string
-  readonly outputPrice: string
-  readonly cacheWritePrice: string
-  readonly cacheReadPrice: string
-  readonly currency: string
   /** A model-level `provider` override from a hand-written config, carried as is. */
   readonly provider?: string
   /** An unassigned row's endpoint reference, carried as is: it may name one not configured. */
   readonly endpoint?: string
   readonly expanded?: boolean
   readonly effortsOpen?: boolean
-  readonly pricesOpen?: boolean
 }
 
 /** The row fields one text box each edits. */
 export type ModelRowTextField =
   | 'model' | 'displayName' | 'contextWindow' | 'maxOutputTokens'
-  | 'inputPrice' | 'outputPrice' | 'cacheWritePrice' | 'cacheReadPrice' | 'currency'
-
-/** The two currencies the form offers; a hand-written other one is kept as a third choice. */
-const PRICE_CURRENCIES = ['USD', 'CNY'] as const
 
 /**
  * One change that has been sent and not yet answered.
@@ -577,8 +566,8 @@ export interface SettingsOAuthView {
   }
   readonly needsLogin?: boolean
   readonly connected: boolean
-  readonly addingProvider: boolean
-  readonly loginLabel: string
+  readonly unbound: boolean
+  readonly available: readonly { id: string; label: string }[]
   readonly busy?: 'login' | 'disconnect'
   readonly summary: string
   readonly detail?: string
@@ -613,15 +602,6 @@ export interface SettingsModelRowView {
   readonly effortSummary: string
   /** `locked`: the last level still on, which cannot be switched off. */
   readonly efforts: ReadonlyArray<{ readonly level: EffortLevel; readonly label: string; readonly on: boolean; readonly locked: boolean }>
-  readonly pricesOpen: boolean
-  /** 「未设置」 or 「$3 / $15」 — input and output, beside the section's name. */
-  readonly priceSummary: string
-  readonly inputPrice: string
-  readonly outputPrice: string
-  readonly cacheWritePrice: string
-  readonly cacheReadPrice: string
-  readonly currency: string
-  readonly currencyChoices: ReadonlyArray<{ readonly value: string; readonly label: string }>
   /** Saved but not resolvable — the warning the old model list drew. */
   readonly warning?: string
 }
@@ -760,7 +740,7 @@ function cardMatches(card: SettingsCard, query: string): boolean {
  * its cards. `appearance` is renderer-local, so it can answer with no snapshot;
  * the four host pages fall back to label-only until one is loaded.
  */
-const USAGE_SEARCH_KEYWORDS = '用量统计 token 金额 成本 费用 缓存 命中率 tps 速度 首字 ttft 请求日志 模型 供应商'
+const USAGE_SEARCH_KEYWORDS = '用量统计 模型定价 价格 同步 models.dev token 金额 成本 费用 缓存 命中率 tps 速度 首字 ttft 请求日志 模型 供应商'
 
 function categoryMatches(category: SettingsCategory, state: SettingsState, query: string): boolean {
   if (matchesQuery(query, CATEGORY_LABELS[category])) return true
@@ -876,7 +856,6 @@ function projectOne(snapshot: WireSettingsSnapshot, change: SettingsChange): Wir
         ...(change.maxOutputTokens !== undefined ? { maxOutputTokens: change.maxOutputTokens } : {}),
         ...(change.supportedEfforts !== undefined ? { supportedEfforts: change.supportedEfforts } : {}),
         ...(change.thinkingOff ? { thinkingOff: true } : {}),
-        ...(change.pricing ? { pricing: change.pricing } : {}),
         // Optimistic on purpose: the host answers with the truth a moment later,
         // and drawing 「无法解析」 on a model the user just typed would be a
         // warning about nothing.
@@ -1403,7 +1382,7 @@ const THEME_LABELS: Record<ThemePreference, string> = {
   light: '浅色',
 }
 
-/** Junk from the DOM `<select>` narrows back to the union. */
+/** Narrow the selected value back to the union. */
 function asThemePreference(value: string): ThemePreference {
   return value === 'dark' || value === 'light' ? value : 'system'
 }
@@ -1434,14 +1413,13 @@ function appearanceCards(pref: ThemePreference): SettingsCard[] {
   ]
 }
 
-/**
- * The question, with the cascade spelled out.
- *
- * Removing an endpoint takes its models with it now, so the confirmation names
- * them: a cascade the user is not told about is a data loss they find out about
- * afterwards. Read off the snapshot, which already carries each model's endpoint
- * — no wire field was added for this.
- */
+function lastBoundAccount(name: string, snapshot?: WireSettingsSnapshot): ChatGptOAuthAccount | undefined {
+  const auth = snapshot?.endpoints.find(endpoint => endpoint.name === name)?.auth
+  const id = boundAccountId(auth, snapshot?.chatGptOAuth)
+  if (!id || snapshot?.endpoints.some(endpoint => endpoint.name !== name && boundAccountId(endpoint.auth, snapshot.chatGptOAuth) === id)) return undefined
+  return selectedAccount(snapshot, id)
+}
+
 function removeConfirmMessage(target: RemoveTarget, snapshot: WireSettingsSnapshot): string {
   if (target.kind === 'skill') {
     const skill = snapshot.skills.find((candidate) => candidate.name === target.name)
@@ -1455,8 +1433,10 @@ function removeConfirmMessage(target: RemoveTarget, snapshot: WireSettingsSnapsh
   const cascade = snapshot.models
     .filter((model) => model.endpoint === target.name)
     .map((model) => model.key)
-  if (cascade.length === 0) return `删除服务商 ${target.name}？`
-  return `删除服务商 ${target.name}？将同时删除模型 ${cascade.join('、')}。`
+  const account = lastBoundAccount(target.name, snapshot)
+  const models = cascade.length ? `将同时删除模型 ${cascade.join('、')}。` : ''
+  const login = account ? `将同时移除本机 ChatGPT 账号 ${accountLabel(account, snapshot.chatGptOAuth?.accounts)}。` : ''
+  return `删除服务商 ${target.name}？${models}${login}`
 }
 
 function confirmAnchor(target: RemoveTarget): SettingsAnchor {
@@ -2482,16 +2462,10 @@ function accountLabel(account: ChatGptOAuthAccount, accounts: ChatGptOAuthAccoun
   return duplicate ? `${label} · ${account.accountId.slice(0, 8)}` : label
 }
 
-function accountField(snapshot: WireSettingsSnapshot, accountId?: string): SettingsFormField {
-  const accounts = snapshot.chatGptOAuth?.accounts ?? []
-  const choices = accounts.map(account => ({
-    value: account.accountId,
-    label: accountLabel(account, accounts) + (account.needsLogin ? '（需重新登录）' : ''),
-  }))
-  if (!selectedAccount(snapshot, accountId)) {
-    choices.unshift({ value: accountId ?? '', label: accountId ? '绑定的账号已断开' : '请选择账号' })
-  }
-  return { id: 'accountId', label: 'ChatGPT 账号', value: accountId ?? '', choices }
+function bindingConflict(snapshot: WireSettingsSnapshot, draft: EndpointDraft, id: string): string | undefined {
+  const bound = snapshot.endpoints.filter(endpoint => boundAccountId(endpoint.auth, snapshot.chatGptOAuth) === id)
+  if (bound.some(endpoint => endpoint.name === draft.originalName)) return undefined
+  return bound[0] ? `该账号已绑定服务商「${bound[0].name}」，请使用其他账号。` : undefined
 }
 
 function oauthViewFor(
@@ -2507,10 +2481,9 @@ function oauthViewFor(
     ? '正在浏览器中完成 ChatGPT 登录…'
     : busy === 'disconnect'
       ? '正在断开 ChatGPT 连接…'
-      : oauth?.needsLogin ? '请重新登录以切换到 Codex OAuth'
-      : oauth ? `已登录 ${accountLabel(oauth, snapshot.chatGptOAuth?.accounts)}` : accountId ? '绑定的账号已断开' : '请选择或登录 ChatGPT 账号'
-  const bound = snapshot.endpoints.filter(endpoint => endpoint.auth?.type === 'chatgpt-oauth'
-    && (endpoint.auth.accountId ?? snapshot.chatGptOAuth?.legacyAccountId) === accountId)
+      : oauth?.needsLogin ? `${accountLabel(oauth)} · 需重新登录`
+      : oauth ? `已登录 ${accountLabel(oauth, snapshot.chatGptOAuth?.accounts)}` : accountId ? '绑定的账号已断开' : '登录一个 ChatGPT 账号'
+  const bound = snapshot.endpoints.filter(endpoint => boundAccountId(endpoint.auth, snapshot.chatGptOAuth) === accountId)
   const error = state?.chatGptOAuthError ?? snapshot.chatGptOAuth?.error
   const request = oauth && state?.quotaRequests?.get(oauth.accountId)
   const quota = oauth?.quota
@@ -2519,17 +2492,23 @@ function oauthViewFor(
     quota?.credits !== undefined ? `积分余额 ${quota.credits}` : undefined,
     quota ? `${quotaTime(quota.observedAt)} 更新` : 'Codex 额度',
   ].filter(Boolean).join(' · ')
-  const detail = !draft.isNew && connected && bound.length
+  const accounts = snapshot.chatGptOAuth?.accounts ?? []
+  const available = connected || busy ? [] : accounts.filter(account =>
+    !snapshot.endpoints.some(endpoint => boundAccountId(endpoint.auth, snapshot.chatGptOAuth) === account.accountId))
+  const detail = connected && bound.length > 1
     ? `断开账号会立即影响 ${bound.length} 个服务商：${bound.map(endpoint => endpoint.name).join('、')}`
-    : '登录凭据由系统加密保存。保存服务商后，所选账号才会用于对话。'
+    : connected ? undefined : '每个服务商绑定一个账号。需要其他账号时，请另行添加服务商。'
   return {
     connected,
-    addingProvider: draft.isNew,
+    unbound: bound.length === 0,
+    available: available.map(account => ({
+      id: account.accountId,
+      label: accountLabel(account, accounts) + (account.needsLogin ? '（需重新登录）' : ''),
+    })),
     needsLogin: oauth?.needsLogin,
     ...(oauth && !oauth.needsLogin ? {
       quota: { accountId: oauth.accountId, loading: request === 'loading', caption, windows: quotaWindows(quota) },
     } : {}),
-    loginLabel: snapshot.chatGptOAuth?.accounts.length ? '添加账号' : '使用 ChatGPT 登录',
     ...(busy ? { busy } : {}),
     summary,
     detail,
@@ -2557,7 +2536,7 @@ function providerForm(
       ],
     },
     ...(isOAuth
-      ? snapshot.chatGptOAuth?.accounts.length ? [accountField(snapshot, draft.accountId)] : []
+      ? []
       : [
           {
             id: 'provider',
@@ -2640,24 +2619,8 @@ function modelRowView(row: ModelDraftRow, snapshot: WireSettingsSnapshot): Setti
       on: on(level),
       locked: on(level) && levels.length === 1,
     })),
-    pricesOpen: row.pricesOpen === true,
-    priceSummary: priceSummary(row),
-    inputPrice: row.inputPrice,
-    outputPrice: row.outputPrice,
-    cacheWritePrice: row.cacheWritePrice,
-    cacheReadPrice: row.cacheReadPrice,
-    currency: row.currency,
-    currencyChoices: [...new Set([...PRICE_CURRENCIES, row.currency])].map((value) => ({ value, label: value })),
     ...(saved && !saved.resolves ? { warning: '无法解析' } : {}),
   }
-}
-
-function priceSummary(row: ModelDraftRow): string {
-  const input = row.inputPrice.trim()
-  const output = row.outputPrice.trim()
-  if (!input && !output) return row.cacheWritePrice.trim() || row.cacheReadPrice.trim() ? '不完整' : '未设置'
-  const symbol = row.currency === 'USD' ? '$' : row.currency === 'CNY' ? '¥' : `${row.currency} `
-  return `${symbol}${input || '—'} / ${symbol}${output || '—'}`
 }
 
 /** 200000 → 200K, 1000000 → 1M. */
@@ -2807,6 +2770,10 @@ export function draftToChanges(
       return { error: `已经有一个叫 ${name} 的服务商。` }
     }
     const isOAuth = draft.authMode === 'chatgpt-oauth'
+    if (isOAuth && draft.accountId) {
+      const conflict = bindingConflict(snapshot, draft, draft.accountId)
+      if (conflict) return { error: conflict }
+    }
     if (isOAuth && selectedAccount(snapshot, draft.accountId)?.needsLogin) return { error: '请先重新登录 Codex。' }
     if (isOAuth && !selectedAccount(snapshot, draft.accountId)) {
       return { error: '请先选择已登录的 ChatGPT 账号。' }
@@ -2900,8 +2867,6 @@ function modelChange(
   if (contextWindow === 'invalid') return { error: `${key} 的上下文长度必须是正整数。` }
   const maxOutputTokens = parseCount(row.maxOutputTokens)
   if (maxOutputTokens === 'invalid') return { error: `${key} 的最大输出 Token 必须是正整数。` }
-  const pricing = modelPricing(row, key)
-  if ('error' in pricing) return pricing
   const supportedEfforts = normalizeSupportedEfforts(row.supportedEfforts)
   // Switches are written only when they differ from the default, so turning
   // one back removes the field instead of storing it.
@@ -2916,37 +2881,7 @@ function modelChange(
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
     ...(row.thinkingOff ? { thinkingOff: true } : {}),
-    ...(pricing.value ? { pricing: pricing.value } : {}),
   }
-}
-
-/** Absent when all four prices are empty; input and output are required once any is set. */
-function modelPricing(
-  row: ModelDraftRow,
-  key: string,
-): { value: NonNullable<Extract<SettingsChange, { kind: 'set-model' }>['pricing']> | undefined } | { error: string } {
-  const prices = {
-    inputPerMillionTokens: parsePrice(row.inputPrice),
-    outputPerMillionTokens: parsePrice(row.outputPrice),
-    cacheWriteInputPerMillionTokens: parsePrice(row.cacheWritePrice),
-    cacheReadInputPerMillionTokens: parsePrice(row.cacheReadPrice),
-  }
-  const values = Object.values(prices)
-  if (values.includes('invalid')) return { error: `${key} 的价格必须是不小于 0 的数字。` }
-  if (values.every((value) => value === undefined)) return { value: undefined }
-  if (prices.inputPerMillionTokens === undefined || prices.outputPerMillionTokens === undefined) {
-    return { error: `${key} 设置价格时需要填写输入和输出单价。` }
-  }
-  const value: Record<string, number | string> = { currency: row.currency }
-  for (const [name, price] of Object.entries(prices)) if (typeof price === 'number') value[name] = price
-  return { value }
-}
-
-function parsePrice(raw: string): number | undefined | 'invalid' {
-  const trimmed = raw.trim()
-  if (!trimmed) return undefined
-  if (!/^\d+(\.\d+)?$/.test(trimmed)) return 'invalid'
-  return Number(trimmed)
 }
 
 function seedModelRow(model: WireModelInfo, rowId: string): ModelDraftRow {
@@ -2959,11 +2894,6 @@ function seedModelRow(model: WireModelInfo, rowId: string): ModelDraftRow {
     maxOutputTokens: model.maxOutputTokens === undefined ? '' : String(model.maxOutputTokens),
     thinkingOff: model.thinkingOff === true,
     supportedEfforts: model.supportedEfforts ?? [],
-    inputPrice: priceText(model.pricing?.inputPerMillionTokens),
-    outputPrice: priceText(model.pricing?.outputPerMillionTokens),
-    cacheWritePrice: priceText(model.pricing?.cacheWriteInputPerMillionTokens),
-    cacheReadPrice: priceText(model.pricing?.cacheReadInputPerMillionTokens),
-    currency: model.pricing?.currency ?? 'USD',
     ...(model.provider ? { provider: model.provider } : {}),
     ...(model.endpoint ? { endpoint: model.endpoint } : {}),
   }
@@ -2990,16 +2920,7 @@ function newModelRow(seq: number, listed?: ProbedModel): ModelDraftRow {
     maxOutputTokens: listed?.maxOutputTokens ? String(listed.maxOutputTokens) : '',
     thinkingOff: false,
     supportedEfforts: [],
-    inputPrice: '',
-    outputPrice: '',
-    cacheWritePrice: '',
-    cacheReadPrice: '',
-    currency: 'USD',
   }
-}
-
-function priceText(price: number | undefined): string {
-  return price === undefined ? '' : String(price)
 }
 
 /** The dialog for an endpoint already saved, or for the models that name none. */
@@ -3240,7 +3161,7 @@ export type SettingsIntent =
   | { kind: 'refresh-codex-quota'; accountId: string }
   | { kind: 'chatgpt-oauth-login'; reconnect?: boolean }
   | { kind: 'chatgpt-oauth-cancel' }
-  | { kind: 'chatgpt-oauth-disconnect' }
+  | { kind: 'chatgpt-oauth-disconnect'; accountId?: string }
   | { kind: 'chatgpt-oauth-result'; action: 'login' | 'disconnect'; result: WireShellChatGptOAuthResult | { error: string } }
   /** 获取模型列表: the connection test, whose listing opens the picker. */
   | { kind: 'test-endpoint' }
@@ -3257,7 +3178,6 @@ export type SettingsIntent =
   | { kind: 'model-row-field'; rowId: string; field: ModelRowTextField; value: string }
   | { kind: 'model-row-thinking'; rowId: string; value: boolean }
   | { kind: 'toggle-row-efforts'; rowId: string }
-  | { kind: 'toggle-row-prices'; rowId: string }
   /** Switches one level; the last level still on stays on. */
   | { kind: 'model-row-effort'; rowId: string; level: EffortLevel }
   | { kind: 'new-mcp-server' }
@@ -3549,8 +3469,10 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
         state: { ...cleared, chatGptOAuthBusy: undefined, chatGptOAuthError: undefined },
         oauthAction: { kind: 'cancel' },
       }
-    case 'chatgpt-oauth-disconnect':
-      if (state.chatGptOAuthBusy !== undefined || state.draft?.kind !== 'endpoint' || !state.draft.accountId) return { state }
+    case 'chatgpt-oauth-disconnect': {
+      if (state.chatGptOAuthBusy !== undefined || state.draft?.kind !== 'endpoint') return { state }
+      const accountId = intent.accountId ?? state.draft.accountId
+      if (!accountId) return { state }
       return {
         state: {
           ...cleared,
@@ -3559,8 +3481,9 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
           probe: undefined,
           draft: { ...state.draft, listed: undefined, modelFilter: undefined },
         },
-        oauthAction: { kind: 'disconnect', accountId: state.draft.accountId },
+        oauthAction: { kind: 'disconnect', accountId },
       }
+    }
     case 'chatgpt-oauth-result': {
       if ('error' in intent.result) {
         return {
@@ -3579,7 +3502,12 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
         chatGptOAuthError: undefined,
       }
       const draft = state.draft
+      if (intent.action === 'disconnect' && draft?.kind === 'endpoint' && draft.authMode === 'chatgpt-oauth') {
+        return { state: { ...nextState, draft: { ...draft, accountId: undefined } } }
+      }
       if (!accountId || draft?.kind !== 'endpoint' || draft.authMode !== 'chatgpt-oauth') return { state: nextState }
+      const conflict = nextState.snapshot && bindingConflict(nextState.snapshot, draft, accountId)
+      if (conflict) return { state: { ...nextState, chatGptOAuthError: conflict } }
       const loggedIn = {
         ...nextState,
         draft: { ...draft, accountId, ...(draft.listed ? { listed: undefined, modelFilter: undefined } : {}) },
@@ -3653,8 +3581,6 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       return withModelRow(state, intent.rowId, (row) => ({ ...row, expanded: !row.expanded }), false)
     case 'toggle-row-efforts':
       return withModelRow(state, intent.rowId, (row) => ({ ...row, effortsOpen: !row.effortsOpen }), false)
-    case 'toggle-row-prices':
-      return withModelRow(state, intent.rowId, (row) => ({ ...row, pricesOpen: !row.pricesOpen }), false)
     case 'model-row-field': {
       // A field also commits its unchanged value on blur and Enter; that is not an edit.
       const row = state.draft?.kind === 'endpoint' ? state.draft.models.find((item) => item.rowId === intent.rowId) : undefined
@@ -3867,6 +3793,8 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       if (state.chatGptOAuthBusy && (intent.field === 'accountId' || intent.field === 'authMode')) return { state }
       // A field also commits its unchanged value on blur and Enter; that is not an edit.
       if ((state.draft as Record<string, unknown>)[intent.field] === intent.value) return { state }
+      if (intent.field === 'accountId' && state.draft.kind === 'endpoint' && state.snapshot
+        && bindingConflict(state.snapshot, state.draft, intent.value)) return { state }
       const draft = withField(state.draft, intent.field, intent.value, state.snapshot)
       // A test, and the models it listed, answer for the address and key it was run with.
       const stale = draft.kind === 'endpoint' && PROBED_FIELDS.has(intent.field)
@@ -3912,13 +3840,14 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
     case 'confirm-remove': {
       const target = state.confirmingRemove
       if (!target) return { state }
+      const account = target.kind === 'endpoint' ? lastBoundAccount(target.name, state.snapshot) : undefined
       return {
         // A removed skill takes its detail page with it; leaving the page up would
         // show a skill that is gone, and a failure is reported on the list.
         state: { ...cleared, busy: true, ...(target.kind === 'skill' ? { skillDetail: undefined } : {}) },
         changes: [
           target.kind === 'endpoint'
-            ? { scope: 'provider', kind: 'remove-endpoint', name: target.name }
+            ? { scope: 'provider', kind: 'remove-endpoint', name: target.name, ...(account ? { disconnectAccountId: account.accountId } : {}) }
             : target.kind === 'skill'
               ? { scope: 'extensions', kind: 'remove-skill', name: target.name }
               : { scope: 'extensions', kind: 'remove-mcp-server', name: target.name },
@@ -4139,11 +4068,11 @@ function withField(draft: SettingsDraft, field: string, value: string, snapshot?
       case 'authMode': {
         const nextMode = value === 'chatgpt-oauth' ? 'chatgpt-oauth' : 'api-key'
         if (nextMode === 'chatgpt-oauth') {
-          const accounts = snapshot?.chatGptOAuth?.accounts ?? []
+          const original = snapshot?.endpoints.find(endpoint => endpoint.name === draft.originalName)
           return {
             ...draft,
             authMode: 'chatgpt-oauth',
-            accountId: accounts.length === 1 ? accounts[0]?.accountId : undefined,
+            accountId: boundAccountId(original?.auth, snapshot?.chatGptOAuth),
             name: draft.isNew && draft.name.trim() === '' ? nextChatGptName(snapshot) : draft.name,
           }
         }

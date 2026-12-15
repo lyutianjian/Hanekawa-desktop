@@ -130,6 +130,7 @@ export type ShellCommand =
   | { type: 'usage-stats'; id: string }
   /** Detailed usage dashboard aggregates (per day/endpoint/model) and recent request logs. */
   | { type: 'usage-dashboard'; id: string }
+  | { type: 'usage-pricing'; id: string; action: PricingAction }
   | { type: 'task-catalog'; id: string }
   | { type: 'scheduled-tasks'; id: string; action: import('../runtime/protocol/scheduledTasks.js').TaskAction }
   /** Every configured model key with its API id, for drawing recorded ids by their display names. */
@@ -444,7 +445,6 @@ export interface WireModelInfo {
   supportedEfforts?: EffortLevel[]
   /** `thinking: { type: 'disabled' }` on the config entry; present only when true. */
   thinkingOff?: boolean
-  pricing?: ModelPricing
   /** Only when set inline on the model rather than inherited from an endpoint. */
   baseUrl?: string
   apiKeyMasked?: string
@@ -683,7 +683,7 @@ export interface WireSettingsSnapshot {
 export type SettingsChange =
   | { scope: 'provider'; kind: 'set-endpoint'; name: string; provider: string; baseUrl?: string; apiKey?: string; auth?: EndpointAuth }
   | { scope: 'provider'; kind: 'clear-endpoint-key'; name: string }
-  | { scope: 'provider'; kind: 'remove-endpoint'; name: string }
+  | { scope: 'provider'; kind: 'remove-endpoint'; name: string; disconnectAccountId?: string }
   | { scope: 'provider'; kind: 'rename-endpoint'; from: string; to: string }
   | {
       scope: 'provider'
@@ -698,8 +698,6 @@ export type SettingsChange =
       supportedEfforts?: EffortLevel[]
       /** Absent turns the model's thinking back on. */
       thinkingOff?: boolean
-      /** Form-owned: absent removes the model's pricing. */
-      pricing?: ModelPricing
     }
   | { scope: 'provider'; kind: 'rename-model'; from: string; to: string }
   | { scope: 'provider'; kind: 'remove-model'; key: string }
@@ -952,6 +950,34 @@ export interface WireUsageRequestLog {
   incomplete?: true
   durationMs?: number
   firstTokenMs?: number
+}
+
+export type PricingAction =
+  | { kind: 'read' }
+  | { kind: 'sync' }
+  | { kind: 'auto'; enabled: boolean }
+  | { kind: 'source'; key: string; source: string }
+  | { kind: 'manual'; key: string; pricing: ManualPricing }
+
+export type ManualPricing = ModelPricing & {
+  currency: string
+  inputPerMillionTokens: number
+  outputPerMillionTokens: number
+}
+
+export interface PricingReport {
+  auto: boolean
+  syncedAt?: number
+  error?: string
+  rows: {
+    key: string
+    model: string
+    manualPrice?: ModelPricing
+    price?: ModelPricing
+    source: string
+    matched?: string
+    choices: string[]
+  }[]
 }
 
 export interface WireShellUsageDashboardResult {

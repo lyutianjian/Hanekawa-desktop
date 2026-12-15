@@ -68,7 +68,7 @@ export const UNASSIGNED_ENDPOINT_FILTER = '__unassigned__'
 export function createDefaultDashboardQuery(currency?: Partial<CurrencyConfig>): DashboardQuery {
   const rate = currency?.usdToCny
   return {
-    range: '7d',
+    range: 'today',
     endpoint: '',
     model: '',
     metric: 'cost',

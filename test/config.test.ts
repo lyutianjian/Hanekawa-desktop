@@ -2294,3 +2294,21 @@ test('provider payload builders include at-mention context text', () => {
   assert.equal(anthropicMessages.some((message) => JSON.stringify(message).includes('src/a.py')), true)
   assert.equal(anthropicMessages.some((message) => JSON.stringify(message).includes('print(1)')), true)
 })
+
+test('pricing survives reload and an external edit cannot publish an unsaved rate', async () => {
+  const service = new ConfigService(tmpdir())
+  await service.load()
+  service.addModel('model', { provider: 'openai', model: 'm' })
+  const pricing = { currency: 'CNY', inputPerMillionTokens: 1, outputPerMillionTokens: 4 }
+  await service.saveModelPricing('model', pricing)
+  await service.saveModelPricing('model', 'auto')
+  await service.load()
+  assert.equal(service.getModel('model')?.pricingSource, 'auto')
+  assert.deepEqual(service.getModel('model')?.pricing, pricing)
+  await service.saveModelPricing('model', pricing)
+  await service.load()
+  assert.equal(service.getModel('model')?.pricingSource, undefined)
+  await writeFile(service.getSaveTarget(), '{}')
+  await assert.rejects(service.saveModelPricing('model', 'off'), /其他操作修改/)
+  assert.equal(service.getModel('model')?.pricingSource, undefined)
+})

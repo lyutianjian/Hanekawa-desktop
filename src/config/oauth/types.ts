@@ -67,6 +67,10 @@ export interface ChatGptOAuthStatus {
   legacyAccountId?: string
 }
 
+export function boundAccountId(auth: EndpointAuth | undefined, status?: ChatGptOAuthStatus): string | undefined {
+  return auth ? auth.accountId ?? status?.legacyAccountId : undefined
+}
+
 export type ChatGptOAuthErrorCode =
   | 'not_connected'
   | 'reauth_required'

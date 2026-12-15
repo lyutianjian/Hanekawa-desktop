@@ -62,6 +62,8 @@ export interface ModelConfig {
   /** Carried from the endpoint by `resolveModel`; see `Endpoint.thinkingFormat`. */
   thinkingFormat?: ChatThinkingFormat
   pricing?: ModelPricing
+  /** Absent uses the configured rates if present, otherwise automatic matching. */
+  pricingSource?: string
   maxOutputTokens?: number
   thinking?: ThinkingConfig
   /**
@@ -332,10 +334,29 @@ export class ConfigService {
     return this.configPath
   }
 
-  async save(): Promise<void> {
+  save(): Promise<void> {
+    return this.persist(this.config)
+  }
+
+  /** Publish a live rate only after the global config write succeeds. */
+  async saveModelPricing(key: string, choice: ModelPricing | string): Promise<void> {
+    const current = this.config.models[key]
+    if (!current) throw new Error('模型已删除，请刷新后重试')
+    const model = { ...current }
+    if (typeof choice === 'string') {
+      model.pricingSource = choice
+    } else {
+      model.pricing = choice
+      delete model.pricingSource
+    }
+    await this.persist({ ...this.config, models: { ...this.config.models, [key]: model } })
+    this.config.models[key] = model
+  }
+
+  private async persist(next: Config): Promise<void> {
     if (this.loadFailure !== undefined) throw this.loadFailure
     const expected = this.persistedConfig
-    const config = JSON.parse(JSON.stringify(this.config)) as Config
+    const config = JSON.parse(JSON.stringify(next)) as Config
     let saved: Partial<Config> | undefined
     try {
       await updateConfigurationFile<Partial<Config>>(this.getSaveTarget(), (current) => {

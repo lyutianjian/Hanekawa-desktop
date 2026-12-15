@@ -1,3 +1,4 @@
+import type { ChatGptOAuthController } from '../src/config/oauth/types.js'
 import { getGlobalHanekawaDir } from '../src/utils/paths.js'
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
@@ -199,6 +200,16 @@ class FakeConfig {
     const next = { ...this.config.endpoints }
     delete next[name]
     this.config.endpoints = next
+  }
+
+  async saveModelPricing(key: string, choice: NonNullable<ModelConfig['pricing']> | string): Promise<void> {
+    const model = this.config.models[key]!
+    if (typeof choice === 'string') model.pricingSource = choice
+    else {
+      model.pricing = choice
+      delete model.pricingSource
+    }
+    await this.save()
   }
 
   setModelConfig(name: string, model: ModelConfig): void {
@@ -506,6 +517,7 @@ interface Harness {
 
 function createHarness(
   options: {
+    chatGptOAuth?: ChatGptOAuthController
     withOpenProject?: boolean
     withOpenInEditor?: boolean
     /** A shell with no native chrome: no overlay, no taskbar or Dock to flash. */
@@ -571,6 +583,7 @@ function createHarness(
   const laneActiveModels = new Map<string, string>()
 
   const host = new ShellHost<FakeProject, FakePane, FakeWorkspace>({
+    chatGptOAuth: options.chatGptOAuth,
     mux: mainMux,
     directory,
     nextLaneKey: () => `${++nextKey}`,
@@ -725,6 +738,7 @@ const COMMAND_SAMPLES = {
   'scheduled-tasks': { type: 'scheduled-tasks', id: 'st', action: { kind: 'list' } },
   'task-catalog': { type: 'task-catalog', id: 'tc' },
   'usage-stats': { type: 'usage-stats', id: 'u' },
+  'usage-pricing': { type: 'usage-pricing', id: 'up', action: { kind: 'read' } },
   'usage-dashboard': { type: 'usage-dashboard', id: 'ud' },
   'model-names': { type: 'model-names', id: 'mn' },
   'delete-session': { type: 'delete-session', id: 'e', projectRoot: 'r', sessionId: 's1' },
@@ -949,6 +963,7 @@ test('every shell command variant round-trips through its schema', () => {
       'thread-stop',
       'thread-transcript',
       'usage-dashboard',
+      'usage-pricing',
       'usage-stats',
     ],
     'a variant added to ShellCommand must fail the satisfies table by name',
@@ -2182,6 +2197,30 @@ test('an endpoint whose model is mid-turn is refused as a whole', async () => {
   // removing the endpoint would have taken the running model with it.
   assert.ok(h.project.config.config.endpoints?.main, 'the endpoint survived the refusal')
   assert.ok(h.project.config.config.models.big)
+})
+
+test('OAuth bindings are exclusive and only the last confirmed removal disconnects a legacy shared login', async () => {
+  const disconnected: string[] = []
+  const h = createHarness({ chatGptOAuth: {
+    getStatus: async () => ({ accounts: [{ accountId: 'alice', expiresAt: 100 }], legacyAccountId: 'alice' }),
+    disconnect: async id => { disconnected.push(id) },
+    cancelLogin() {}, getActiveSecrets: () => [],
+    getAuthorization: async () => assert.fail(), startLogin: async () => assert.fail(), refreshQuota: async () => assert.fail(),
+  } })
+  const endpoints = h.project.config.config.endpoints = {
+    first: { provider: 'openai-responses', auth: { type: 'chatgpt-oauth' } },
+    second: { provider: 'openai-responses', auth: { type: 'chatgpt-oauth', accountId: 'alice' } },
+  } as const
+  await assert.rejects(h.client.changeSettings(h.entry.root, {
+    scope: 'provider', kind: 'set-endpoint', name: 'third', ...endpoints.second,
+  }), /已绑定/)
+  const remove = (name: string) => h.client.changeSettings(h.entry.root, {
+    scope: 'provider', kind: 'remove-endpoint', name, disconnectAccountId: 'alice',
+  })
+  await remove('second')
+  assert.deepEqual(disconnected, [])
+  await remove('first')
+  assert.deepEqual(disconnected, ['alice'])
 })
 
 test('OAuth endpoint changes replace any custom target and drop the previous API key', async () => {
@@ -3670,4 +3709,28 @@ test('set-session-title-routing persists sessionTitle independently under genera
   assert.equal(settings.routing.sessionTitle, 'small')
   assert.equal(settings.routing.compact, 'inherit')
   assert.equal(settings.routing.main, 'big')
+})
+
+test('usage pricing switches existing manual rates to auto and preserves them across model edits', async () => {
+  const h = createHarness()
+  seedConfig(h.project)
+  const pricing = { currency: 'CNY', inputPerMillionTokens: 1, outputPerMillionTokens: 4, cacheReadInputPerMillionTokens: 0.02 }
+  h.project.config.config.models.big = { model: 'claude-big', endpoint: 'main', pricing }
+  const initial = await h.client.usagePricing({ kind: 'read' })
+  assert.equal(initial.rows.find(row => row.key === 'big')?.source, 'manual')
+  const auto = await h.client.usagePricing({ kind: 'source', key: 'big', source: 'auto' })
+  const row = auto.rows.find(row => row.key === 'big')
+  assert.equal(row?.source, 'auto')
+  assert.deepEqual(row?.manualPrice, pricing)
+  assert.equal(row?.price, undefined)
+  await h.client.changeSettings(h.entry.root, {
+    scope: 'provider', kind: 'set-model', key: 'big', model: 'claude-big', endpoint: 'main', contextWindow: 123000,
+  })
+  assert.deepEqual(h.project.config.config.models.big.pricing, pricing)
+  assert.equal(h.project.config.config.models.big.pricingSource, 'auto')
+  await h.client.changeSettings(h.entry.root, { scope: 'provider', kind: 'rename-model', from: 'big', to: 'renamed' })
+  const updated = { ...pricing, inputPerMillionTokens: 0 }
+  const saved = await h.client.usagePricing({ kind: 'manual', key: 'renamed', pricing: updated })
+  assert.deepEqual(saved.rows.find(item => item.key === 'renamed')?.price, updated)
+  assert.equal(h.project.config.config.models.renamed?.contextWindow, 123000)
 })

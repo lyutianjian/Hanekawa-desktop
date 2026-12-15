@@ -1,5 +1,5 @@
 import { mkdir, readFile, readdir, rm, stat, writeFile, rename } from 'node:fs/promises'
-import { appendFileSync, readFileSync, existsSync } from 'node:fs'
+import { appendFileSync, readFileSync, existsSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { getSessionsDir } from '../utils/paths.js'
@@ -683,7 +683,7 @@ export class SessionStore {
   }
 
   /**
-   * Removes a session's three files and its index entry.
+   * Removes the transcript, metadata and index entry, retaining usage for global statistics.
    *
    * **Not** its file history — `~/.hanekawa/file-history/<id>` belongs to
    * `services/fileHistory/`, which sits above `sessions/` in the layering, so
@@ -705,9 +705,27 @@ export class SessionStore {
     await this.index.beginDelete(id)
     await rm(this.sessionPath(id), { force: true })
     await rm(this.sessionJsonlPath(id), { force: true })
-    await rm(this.sessionMetricsPath(id), { force: true })
+    this.retainUsageMetrics(id)
     this.cacheSummaries.delete(id)
     await this.index.finishDelete(id)
+  }
+
+  // The first dashboard scan may happen after deletion. Keep the same file id
+  // so a partial cached scan is replaced. Like appendSessionMetric, do this in
+  // one event-loop turn so a late auxiliary request cannot be overwritten.
+  private retainUsageMetrics(id: string): void {
+    const file = this.sessionMetricsPath(id)
+    if (!existsSync(file)) return
+    const metrics = parseJsonLines<SessionMetric>(readFileSync(file, 'utf8'))
+    const usage = metrics.filter(metric => metric.event === 'turn' || metricTokenUsage(metric))
+    if (!usage.length) {
+      rmSync(file)
+      return
+    }
+    if (usage.length === metrics.length) return
+    const temporary = file + '.tmp.' + randomUUID()
+    writeFileSync(temporary, usage.map(metric => JSON.stringify(metric)).join('\n') + '\n', { mode: 0o600 })
+    renameSync(temporary, file)
   }
 
   async rename(sessionIdOrPrefix: string, title: string): Promise<void> {

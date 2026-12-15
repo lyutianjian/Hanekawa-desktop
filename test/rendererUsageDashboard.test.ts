@@ -146,7 +146,7 @@ test('computeUsageDashboard filters by range/provider/model, computes hero/trend
 
   // 7d in CNY (rate 7.2): 0.5 USD = 3.6 CNY, plus 3.6 CNY = 7.2 CNY
   const baseQuery = createDefaultDashboardQuery({ currency: 'CNY', usdToCny: 7.2 })
-  const vm7d = computeUsageDashboard(data, baseQuery, now)
+  const vm7d = computeUsageDashboard(data, { ...baseQuery, range: '7d' }, now)
   assert.equal(vm7d.hero.requests, 3)
   assert.equal(vm7d.hero.costText, '¥7.20')
   assert.equal(vm7d.hero.totalTokens, 200 + 100 + 1700 + 500 + 1000 + 300)
@@ -165,7 +165,7 @@ test('computeUsageDashboard filters by range/provider/model, computes hero/trend
   assert.equal(vm7d.logs.rows[0]!.firstTokenText, '1.2 秒')
 
   // Today uses hourly granularity (24 points)
-  const vmToday = computeUsageDashboard(data, { ...baseQuery, range: 'today' }, now)
+  const vmToday = computeUsageDashboard(data, baseQuery, now)
   assert.equal(vmToday.trend.granularity, 'hour')
   assert.equal(vmToday.trend.points.length, 24)
   assert.equal(vmToday.trend.points[14]!.requests, 1)

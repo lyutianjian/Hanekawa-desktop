@@ -321,9 +321,7 @@ test('a row-level select is a closed pill, not a native control', (t) => {
   assert.equal(trigger.children.at(-1)?.tagName, 'svg')
 })
 
-test('the header project picker and the single-choice form fields stay native selects', (t) => {
-  // The deliberate scope limit of stage 5f: a native `<select>` is keyboard- and
-  // screen-reader-complete for free, and a form is a keyboard flow.
+test('the project picker and provider fields share the settings listbox', (t) => {
   const { view, apply } = mount(t)
   // The provider page is all global, so it offers no project to choose.
   assert.equal(findAll(findOne(region(view(), 'settings-body'), 'settings-header'), 'settings-project').length, 0)
@@ -334,15 +332,15 @@ test('the header project picker and the single-choice form fields stay native se
   apply({ kind: 'select-category', category: 'extensions' })
   apply({ kind: 'select-extensions-tab', tab: 'mcp' })
   const header = findOne(region(view(), 'settings-body'), 'settings-header')
-  assert.equal(findOne(header, 'settings-project').tagName, 'SELECT')
+  assert.equal(findOne(header, 'settings-pill').tagName, 'BUTTON')
   apply({ kind: 'select-category', category: 'provider' })
 
   apply({ kind: 'edit-endpoint', name: 'main' })
   const form = dialogOf(view())
-  const selects = findAll(form, 'settings-select')
+  const selects = findAll(form, 'settings-pill')
   assert.ok(selects.length > 0, 'the provider dialog has choice fields')
-  assert.deepEqual(new Set(selects.map((node) => node.tagName)), new Set(['SELECT']))
-  assert.equal(findAll(form, 'settings-pill').length, 0)
+  assert.deepEqual(new Set(selects.map((node) => node.tagName)), new Set(['BUTTON']))
+  assert.ok(selects.every(node => node.attributes.get('aria-haspopup') === 'listbox'))
 })
 
 test('the header keeps the project picker when there is only one project', (t) => {
@@ -357,7 +355,7 @@ test('the header keeps the project picker when there is only one project', (t) =
     }),
   )
   const picker = findOne(findOne(region(view(), 'settings-body'), 'settings-header'), 'settings-project')
-  assert.equal(picker.tagName, 'SELECT')
+  assert.equal(findOne(picker, 'settings-pill').tagName, 'BUTTON')
 })
 
 test('the permission scope picker shows personal and projects and sends the selected scope', (t) => {
@@ -366,16 +364,18 @@ test('the permission scope picker shows personal and projects and sends the sele
     { projectRoot: 'home', projectName: '最近', isGlobal: true }, ...state.projects,
   ] })
   const picker = () => findOne(findOne(region(view(), 'settings-body'), 'settings-header'), 'settings-project')
-  assert.equal(picker().attributes.get('aria-label'), '选择权限范围')
-  assert.deepEqual(picker().children.map((node) => node.text), ['个人', 'alpha', 'beta'])
-  ;(picker().node as { value: string }).value = ''
-  stub.dispatch(picker().node, 'change')
+  const trigger = () => findOne(picker(), 'settings-pill')
+  assert.equal(trigger().attributes.get('aria-label'), '选择权限范围')
+  stub.click(trigger().node)
+  const items = () => findAll(picker(), 'settings-menu-item')
+  assert.deepEqual(items().map(node => node.text), ['个人', 'alpha', 'beta'])
+  stub.click(items()[0]!.node)
   assert.deepEqual(intents.pop(), { kind: 'select-permission-project' })
-  ;(picker().node as { value: string }).value = state.projectRoot!
-  stub.dispatch(picker().node, 'change')
+  stub.click(trigger().node)
+  stub.click(items().find(item => item.text === 'alpha')!.node)
   assert.deepEqual(intents.pop(), { kind: 'select-permission-project', projectRoot: state.projectRoot })
   render({ ...state, permissionsScope: 'personal', snapshot: { ...state.snapshot!, permissionsScope: 'personal' } })
-  assert.equal((picker().node as { value: string }).value, '')
+  assert.equal(trigger().text, '个人')
   assert.ok(findAll(view(), 'settings-card-note').some((node) => node.text.includes('所有项目通用')))
 })
 
@@ -471,13 +471,8 @@ test('a model row opens to its switches, and the effort levels are one switch ea
   apply({ kind: 'model-row-thinking', rowId: 'saved-0', value: false })
   assert.equal(findAll(item(), 'settings-model-levels').length, 0)
 
-  // The prices fold the same way, with four boxes and a currency once open.
-  const prices = (): StubView => findOne(item(), 'settings-model-prices')
-  assert.match(prices().text, /价格未设置/)
-  assert.equal(findAll(prices(), 'settings-input').length, 0, 'closed means no boxes')
-  apply({ kind: 'toggle-row-prices', rowId: 'saved-0' })
-  assert.equal(findAll(prices(), 'settings-input').length, 4)
-  assert.equal(findAll(prices(), 'settings-select').length, 1)
+  assert.equal(findAll(item(), 'settings-model-prices').length, 0)
+  assert.doesNotMatch(item().text, /价格/)
 })
 
 test('clicking the trigger asks to toggle that row, keyed by its row id', (t) => {
@@ -1056,29 +1051,34 @@ test('ChatGPT shows the bound account, affected providers and locks the selectio
   assert.deepEqual(intents.at(-1), { kind: 'chatgpt-oauth-login', reconnect: true })
   apply(intents.at(-1)!)
   assert.ok(button('保存').disabled)
-  assert.ok(findAll(dialog(), 'settings-select').every(select => select.disabled))
+  assert.ok(findAll(dialog(), 'anchored-select').every(select => findOne(select, 'settings-pill').disabled))
   apply({ kind: 'submit-draft' })
   apply({ kind: 'chatgpt-oauth-cancel' })
   assert.ok(!button('保存').disabled)
-  apply({ kind: 'draft-field', field: 'accountId', value: 'alice' })
-  assert.match(findOne(dialog(), 'settings-oauth-summary').text, /alice@example.com/)
-  assert.doesNotMatch(findOne(dialog(), 'settings-oauth-detail').text, /one、two/)
-  assert.equal(findAll(dialog(), 'settings-quota-row').length, 0)
+  assert.doesNotMatch(dialog().text, /alice@example.com/)
 })
 
-test('adding a provider offers a new ChatGPT login without disconnecting the selected account', (t) => {
-  const snapshot = { ...snapshotOf(), chatGptOAuth: { accounts: [
-    { accountId: 'alice', email: 'alice@example.com', expiresAt: 123 },
-  ] } }
+test('adding a provider lists only unbound logins and allows removing them without saving', (t) => {
+  const snapshot: WireSettingsSnapshot = {
+    ...snapshotOf(),
+    endpoints: [{ name: 'existing', provider: 'openai-responses', auth: { type: 'chatgpt-oauth', accountId: 'bob' } }],
+    chatGptOAuth: { accounts: [
+      { accountId: 'alice', email: 'alice@example.com', expiresAt: 123, needsLogin: true },
+      { accountId: 'bob', email: 'bob@example.com', expiresAt: 456 },
+    ] },
+  }
   const { view, apply, stub, intents } = mount(t, stateOf({ category: 'provider', snapshot }))
   apply({ kind: 'new-endpoint' })
   apply({ kind: 'draft-field', field: 'authMode', value: 'chatgpt-oauth' })
   const dialog = dialogOf(view())
-  const actions = findAll(findOne(dialog, 'settings-oauth-actions'), 'settings-btn')
-  assert.deepEqual(actions.map(button => button.text), ['添加账号'])
-  assert.match(findOne(dialog, 'settings-oauth-summary').text, /alice@example.com/)
-  stub.click(actions[0]!.node)
-  assert.deepEqual(intents.at(-1), { kind: 'chatgpt-oauth-login' })
+  assert.doesNotMatch(dialog.text, /bob@example.com/)
+  assert.match(dialog.text, /alice@example.com/)
+  const remove = findAll(dialog, 'settings-btn').find(button => button.text === '移除账号')!
+  stub.click(remove.node)
+  assert.deepEqual(intents.at(-1), { kind: 'chatgpt-oauth-disconnect', accountId: 'alice' })
+  apply(intents.at(-1)!)
+  apply({ kind: 'chatgpt-oauth-result', action: 'disconnect', result: { status: { accounts: [snapshot.chatGptOAuth!.accounts[1]!] } } })
+  assert.doesNotMatch(dialogOf(view()).text, /alice@example.com|未绑定的账号/)
 })
 
 test('a new provider opens on one form with the model table', (t) => {
@@ -1598,4 +1598,91 @@ test('the title dropdown lives on the general page, shares routing model labels,
   apply({ kind: 'toggle-menu', menu: 'row:general:session-title' })
   stub.click(findAll(region(view(), 'settings-body'), 'settings-menu-item')[2]!.node)
   assert.deepEqual(intents, [{ kind: 'set-session-title-routing', value: 'big' }])
+})
+
+test('usage resets on entry, keeps the range on refresh and offers pricing actions and custom filters', async t => {
+  const { createUsageDashboardView } = await import('../src/desktop/renderer/dom/usageDashboardView.js')
+  const stub = installDomStub()
+  t.after(() => stub.uninstall())
+  const actions: string[] = []
+  const dashboard = createUsageDashboardView(
+    async () => ({ slices: [], logs: [], scannedAt: Date.now() }),
+    async action => {
+      actions.push(action.kind)
+      return { auto: true, rows: [{ key: 'm', model: 'm', source: 'auto', choices: ['p/m'], price: { inputPerMillionTokens: 2, outputPerMillionTokens: 10, cacheReadInputPerMillionTokens: 0.1 } }] }
+    },
+  )
+  stub.createContainer('dashboard').appendChild(dashboard.element)
+  const view = () => stub.inspect(dashboard.element)
+  const ranges = () => findAll(view(), 'ud-segment')
+  const active = () => ranges().find(item => item.attributes.get('aria-pressed') === 'true')?.text
+  await dashboard.enter()
+  assert.equal(active(), '今天')
+  stub.click(ranges()[1]!.node)
+  await dashboard.refresh()
+  assert.equal(active(), '近 7 天')
+  await dashboard.enter()
+  assert.equal(active(), '今天')
+  const currency = findAll(view(), 'ud-select')[2]!
+  stub.click(findOne(currency, 'settings-pill').node)
+  const choices = findAll(view(), 'settings-menu-item')
+  assert.deepEqual(choices.map(item => item.text), ['CNY ¥', 'USD $'])
+  stub.dispatch(currency.node, 'keydown', { key: 'Escape', target: choices[0]!.node })
+  assert.equal(findOne(findAll(view(), 'ud-select')[2]!, 'settings-pill').attributes.get('aria-expanded'), 'false')
+  stub.click(findAll(view(), 'settings-btn').find(item => item.text === '模型定价')!.node)
+  const amounts = () => findAll(findOne(view(), 'ud-prices'), 'ud-td').slice(2).map(cell => cell.text)
+  assert.deepEqual(amounts(), ['¥14.4', '¥72', '¥0.72', '¥14.4'])
+  const rate = findOne(view(), 'ud-rate-input').node as HTMLInputElement
+  rate.value = '7'
+  stub.dispatch(rate, 'change')
+  assert.deepEqual(amounts(), ['¥14', '¥70', '¥0.7', '¥14'])
+  stub.click(findOne(findAll(view(), 'ud-select')[2]!, 'settings-pill').node)
+  stub.click(findAll(view(), 'settings-menu-item').find(item => item.text === 'USD $')!.node)
+  assert.deepEqual(amounts(), ['$2', '$10', '$0.1', '$2'])
+  assert.deepEqual(actions, ['read', 'read', 'read'])
+  stub.click(findAll(view(), 'settings-btn').find(item => item.text === '立即同步')!.node)
+  assert.equal(actions.at(-1), 'sync')
+})
+
+test('manual pricing opens inline, validates, cancels, and saves through the source menu', async t => {
+  const { createUsagePricingView } = await import('../src/desktop/renderer/dom/usagePricingView.js')
+  const stub = installDomStub()
+  t.after(() => stub.uninstall())
+  const actions: unknown[] = []
+  const manualPrice = { currency: 'CNY', inputPerMillionTokens: 1, outputPerMillionTokens: 4, cacheReadInputPerMillionTokens: 0.02 }
+  const pricing = createUsagePricingView(async action => {
+    actions.push(action)
+    return { auto: true, rows: [{ key: 'deepseek', model: 'deepseek', manualPrice, price: manualPrice, source: 'manual', choices: [] }] }
+  }, { currency: 'USD', usdToCny: 7.2 })
+  stub.createContainer('pricing').appendChild(pricing.element)
+  const view = () => stub.inspect(pricing.element)
+  const click = (cls: string, label: string) => stub.click(findAll(view(), cls).find(item => item.text === label)!.node)
+  await pricing.refresh()
+  click('settings-btn', '模型定价')
+  const open = () => {
+    click('settings-pill', '手动设置')
+    click('settings-menu-item', '手动设置')
+  }
+  open()
+  const inputs = () => findAll(view(), 'settings-input').map(item => item.node as HTMLInputElement)
+  const firstPrice = () => findAll(view(), 'ud-td')[2]!.text
+  assert.equal(firstPrice(), '$0.138889')
+  const original = inputs()[0]!
+  pricing.setCurrency({ currency: 'CNY', usdToCny: 7.2 })
+  assert.equal(firstPrice(), '¥1')
+  assert.equal(inputs()[0], original)
+  assert.deepEqual(inputs().map(node => node.value), ['1', '4', '0.02', ''])
+  click('settings-btn', '取消')
+  assert.equal(inputs().length, 0)
+  open()
+  const input = inputs()[0]!
+  input.value = '-1'
+  stub.dispatch(input, 'input')
+  click('settings-btn', '保存')
+  assert.match(findOne(view(), 'ud-price-error').text, /非负数/)
+  assert.equal(actions.length, 1)
+  input.value = '0'
+  stub.dispatch(input, 'input')
+  click('settings-btn', '保存')
+  assert.deepEqual(actions.at(-1), { kind: 'manual', key: 'deepseek', pricing: { ...manualPrice, inputPerMillionTokens: 0 } })
 })

@@ -60,7 +60,7 @@ export function taskTimePicker(menus: TaskMenus, initial: string) {
   trigger.setAttribute('aria-haspopup', 'dialog')
   trigger.setAttribute('aria-expanded', 'false')
   trigger.setAttribute('aria-label', '执行时间 ' + initial)
-  const node = el('div', 'settings-menu-shell st-select st-time', trigger, panel)
+  const node = el('div', 'settings-menu-shell anchored-select st-select st-time', trigger, panel)
   const toggle = menus.bind(node, open => {
     const returning = !open && panel.contains(document.activeElement)
     trigger.classList.toggle('open', open)

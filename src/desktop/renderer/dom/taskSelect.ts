@@ -1,5 +1,4 @@
-import { pillSelect } from './controls.js'
-import { onPressOutside } from './dismiss.js'
+import { createMenuGroup, pillSelect } from './controls.js'
 import { el } from './dom.js'
 import { icon, type IconName } from './icons.js'
 
@@ -7,48 +6,11 @@ export type TaskMenus = ReturnType<typeof createTaskMenus>
 export type TaskSelect = TaskMenus['select']
 
 export function createTaskMenus() {
-  let active: (() => void) | undefined
-
-  function close() {
-    if (!active) return false
-    active()
-    return true
-  }
-
-  function bind(node: HTMLElement, paint: (open: boolean) => void) {
-    let stop: (() => void) | undefined
-
-    function collapse() {
-      stop?.()
-      stop = undefined
-      active = undefined
-      paint(false)
-    }
-
-    function toggle() {
-      if (stop) return collapse()
-      close()
-      active = collapse
-      stop = onPressOutside([node], close)
-      paint(true)
-    }
-
-    node.addEventListener('focusout', event => {
-      const next = event.relatedTarget
-      if (stop && next instanceof Node && !node.contains(next)) collapse()
-    })
-    node.addEventListener('keydown', event => {
-      if (!stop || event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      collapse()
-    })
-    return toggle
-  }
+  const { bind, close } = createMenuGroup()
 
   function select(ariaLabel: string, options: Record<string, string>, initial = '', symbol?: IconName, titles?: ReadonlyMap<string, string>) {
     const choices = Object.entries(options).map(([value, label]) => ({ value, label }))
-    const node = el('div', 'settings-menu-shell st-select')
+    const node = el('div', 'settings-menu-shell anchored-select st-select')
     let value = initial
     const toggle = bind(node, paint)
 

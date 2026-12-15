@@ -1732,7 +1732,7 @@ let modelSetupOpened = false
 // Seed the model with the persisted theme so the appearance picker shows it.
 settingsState = { ...settingsState, themePref: themePreference }
 
-const usageDashboardView = createUsageDashboardView(() => shellClient.usageDashboard())
+const usageDashboardView = createUsageDashboardView(() => shellClient.usageDashboard(), action => shellClient.usagePricing(action))
 
 const settingsView_ = createSettingsView(
   required('settings'),
@@ -1806,7 +1806,7 @@ function runSettingsIntent(intent: SettingsIntent): void {
   if (outcome.load) void loadSettingsNow()
   else if (intent.kind === 'select-category' || intent.kind === 'open') void refreshComputerPermissions()
   if (settingsState.open && settingsState.category === 'usage' && (!wasOpen || intent.kind === 'select-category' || intent.kind === 'open')) {
-    void usageDashboardView.refresh()
+    void usageDashboardView.enter()
   }
   if (outcome.probe) void runProbeNow(outcome.probe)
   if (outcome.refreshQuota) void refreshCodexQuota(outcome.refreshQuota)

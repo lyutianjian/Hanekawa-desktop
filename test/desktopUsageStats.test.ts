@@ -267,3 +267,28 @@ test('v2 migration backs up .v2.bak, preserves deleted sessions, and reparses su
     await a.cleanup()
   }
 })
+
+test('deleting before the first scan retains usage without diagnostics or a session', async () => {
+  const { SessionStore } = await import('../src/sessions/service.js')
+  const { root, dir, history, cleanup } = await scratchRoot()
+  try {
+    const store = new SessionStore(root)
+    await store.init()
+    const session = await store.create('deleted')
+    await store.appendMetric(session.id, {
+      event: 'request_usage', source: 'foreground', model: 'm',
+      usage: { input_tokens: 5, cache_read_tokens: 2, response_tokens: 3, cost: { amounts: { USD: 1 } } },
+    })
+    await store.appendMetric(session.id, { event: 'mcp_connect_failed', server: 's', error: 'diagnostic' })
+    await store.delete(session.id)
+    assert.deepEqual(await store.list(), [])
+    assert.doesNotMatch(await readFile(path.join(dir, session.id + '.metrics.jsonl'), 'utf8'), /diagnostic/)
+    for (let i = 0; i < 2; i++) {
+      const data = await new UsageScanner(history).scanDashboard([root])
+      assert.equal(data.logs.length, 1)
+      assert.equal(data.slices[0]?.costAmounts.USD, 1)
+    }
+  } finally {
+    await cleanup()
+  }
+})

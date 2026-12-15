@@ -2892,13 +2892,7 @@ test('no control is left in the platform’s own dress', () => {
     assert.ok(declares(button, 'cursor', 'pointer'), `${selector} reads as clickable`)
   }
   assert.ok(declares(blockFor('.lightbox-zoom-step'), 'border', '0'))
-  const select = blockFor('.settings-select')
-  assert.ok(declares(select, 'appearance', 'none'), 'the select is drawn by the sheet')
-  assert.ok(select.decls.some((d) => d.prop === 'background-image' && d.value.includes('var(--text-secondary)')), 'its chevron follows the theme')
-  // Anything that recolours a select must not use the shorthand, which would wipe the chevron.
-  for (const block of blocks.filter((b) => b.selector.includes('.settings-select'))) {
-    assert.ok(!block.decls.some((d) => d.prop === 'background'), `${block.selector} sets background-color, not background`)
-  }
+  assert.ok(declares(blockFor('.settings-pill'), 'background', 'transparent'))
 })
 
 test('hiding is the one global [hidden] rule, not a copy per element', () => {
@@ -2963,7 +2957,7 @@ test('an empty list says so in one voice', () => {
 test('a settings field is findable at rest', () => {
   // In light the field's fill is one rung off the page; with the subtle hairline
   // the edge was ~1.05:1 and the field all but vanished until focused.
-  assert.ok(declares(blockFor('.settings-input, .settings-select'), 'border', '1px solid var(--border-strong)'))
+  assert.ok(declares(blockFor('.settings-input'), 'border', '1px solid var(--border-strong)'))
 })
 
 test('a focused drag handle lights its sash in the focus colour', () => {

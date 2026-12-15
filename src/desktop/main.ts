@@ -104,6 +104,7 @@ import {
 import { SessionHost } from '../runtime/protocol/host.js'
 import { createLaneMux } from '../runtime/protocol/laneChannel.js'
 import type { RuntimeHost } from '../runtime/types.js'
+import { modelPrices } from '../config/modelPricing.js'
 import { ShellHost } from './shellHost.js'
 import { ChatGptOAuthService, type SecretCipher } from '../config/oauth/index.js'
 import { QuitCoordinator } from './quitCoordinator.js'
@@ -560,6 +561,12 @@ if (!app.requestSingleInstanceLock()) {
     }
 
     await startupEnv.ready()
+    try {
+      await modelPrices.load()
+      void modelPrices.sync()
+    } catch (error) {
+      console.warn('无法加载模型价格', error)
+    }
     // Windows ties notifications and the taskbar button to this id; without
     // one a toast can be dropped or credited to "electron.app". A dev run has
     // no installer to register a shortcut under a stable id, so it borrows the

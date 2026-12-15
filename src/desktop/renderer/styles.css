@@ -7341,8 +7341,7 @@ body.projects-open #browser-resizer,
 
 /* The field's edge is the firm hairline: on light paper a subtle edge around a
    fill one step off the page measured about 1.05:1 — a field you had to find. */
-.settings-input,
-.settings-select {
+.settings-input {
   box-sizing: border-box;
   height: 30px;
   min-width: 200px;
@@ -7353,24 +7352,7 @@ body.projects-open #browser-resizer,
   color: var(--text-primary);
   font: inherit;
 }
-/* Drawn by the sheet, not the platform: macOS draws a select as a stepper with
-   a double arrow, Windows as a flat box with a chevron, and neither matches the
-   inputs beside it. The chevron is two gradient triangles in the secondary text
-   colour, so it follows the theme like any glyph. */
-.settings-select {
-  padding-right: 28px;
-  appearance: none;
-  background-image:
-    linear-gradient(45deg, transparent 50%, var(--text-secondary) 50%),
-    linear-gradient(135deg, var(--text-secondary) 50%, transparent 50%);
-  background-position: calc(100% - 15px) 55%, calc(100% - 10px) 55%;
-  background-size: 5px 5px;
-  background-repeat: no-repeat;
-  cursor: pointer;
-}
-
-.settings-input:focus,
-.settings-select:focus {
+.settings-input:focus {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   border-radius: var(--radius-row);
@@ -7420,38 +7402,8 @@ body.projects-open #browser-resizer,
   gap: var(--space-2);
 }
 
-/* The header's project picker: at the far right of the title row, drawn as the
-   row dropdowns' ghost trigger — the value and a chevron, no box until the
-   pointer or the keyboard is on it. A native `<select>` underneath, so it keeps
-   the keyboard and screen-reader behaviour the rows' menu re-implements. */
-.settings-project {
-  height: 28px;
-  min-width: 0;
-  max-width: 260px;
-  margin-left: auto;
-  padding: 0 24px 0 var(--space-2);
-  border: 0;
-  background-color: transparent;
-  color: var(--text-secondary);
-  font-size: var(--type-dense);
-  /* Right-aligned so the value keeps the chevron's company: the box is as wide
-     as its widest project, and a left-aligned value would drift away from it. */
-  text-align: right;
-  text-overflow: ellipsis;
-}
-
-.settings-project:hover,
-.settings-project:focus {
-  background-color: var(--surface-hover);
-  color: var(--text-primary);
-}
-
-/* This ghost select has no border to carry focus. */
-.settings-project:focus {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-  border-radius: var(--radius-sm);
-}
+.settings-project { margin-left: auto; max-width: 260px; }
+.settings-project .settings-pill { color: var(--text-secondary); }
 
 /* The row dropdown: a ghost trigger — the value and a chevron, no box until it
    is pointed at. The menu is positioned against the shell rather than the row:
@@ -7980,11 +7932,9 @@ body.projects-open #browser-resizer,
 }
 
 .settings-field .settings-input,
-.settings-field .settings-select,
 .mcp-form-card > .settings-input {
   width: 100%;
   min-width: 0;
-  /* The colour only: a `background` shorthand would wipe the select's chevron. */
   background-color: var(--surface-canvas);
 }
 
@@ -7994,7 +7944,6 @@ body.projects-open #browser-resizer,
 .settings-field .settings-pill {
   flex: 1 1 auto;
   justify-content: space-between;
-  /* The chevron lines up with the native selects' beside it. */
   padding-right: var(--space-1);
   border: 1px solid var(--border-subtle);
   background: var(--surface-canvas);
@@ -8331,8 +8280,7 @@ body.projects-open #browser-resizer,
   font-size: var(--type-meta);
 }
 
-.settings-model-levels,
-.settings-model-prices {
+.settings-model-levels {
   display: flex;
   flex-direction: column;
   padding: 0 var(--space-3);
@@ -8358,9 +8306,6 @@ body.projects-open #browser-resizer,
 .settings-levels-trigger > svg { width: 14px; height: 14px; color: var(--text-tertiary); }
 .settings-levels-summary { margin-left: auto; color: var(--text-tertiary); }
 .settings-model-switch.level { padding-left: 18px; }
-/* The price boxes sit under the trigger's label, like the level switches. */
-.settings-model-numbers.prices { padding: var(--space-1) 0 var(--space-2) 18px; }
-.settings-model-switch.level > .settings-select { min-width: 96px; height: 28px; }
 
 .settings-model-picker {
   display: flex;
@@ -10060,23 +10005,22 @@ body.projects-open #browser-resizer,
 .st-input:focus { outline: 1px solid var(--focus-ring); }
 textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: auto; resize: none; }
 .st-env { flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
-.st-select { min-width: 0; max-width: 100%; anchor-scope: --task-picker; }
+.anchored-select { min-width: 0; anchor-scope: --field-picker; }
+.anchored-select .settings-pill { anchor-name: --field-picker; min-width: 0; max-width: 100%; }
+.st-select { max-width: 100%; }
 .st-select .settings-pill {
-  anchor-name: --task-picker;
-  min-width: 0;
-  max-width: 100%;
   background: var(--surface-base);
   font-size: var(--type-ui);
 }
-.st-select .settings-pill .btn-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.st-select .settings-pill .icon { flex: none; }
+.anchored-select .settings-pill .btn-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.anchored-select .settings-pill .icon { flex: none; }
 .st-env .st-select { max-width: 35%; }
 .st-env .st-select:first-child { margin-right: auto; max-width: 45%; }
 .st-env .settings-pill { background: transparent; color: var(--text-secondary); font-size: var(--type-dense); }
 .st-select .settings-pill.open { background: var(--surface-active); }
-.st-select .settings-menu {
+.anchored-select .settings-menu {
   position: fixed;
-  position-anchor: --task-picker;
+  position-anchor: --field-picker;
   inset: anchor(bottom) auto auto anchor(left);
   margin-block: var(--space-1);
   position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
@@ -10087,8 +10031,8 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   overscroll-behavior: contain;
 }
 .st-env .st-select:last-child .settings-menu { left: auto; right: anchor(right); }
-.st-select .settings-menu-item { flex: none; }
-.st-select .settings-menu-item .btn-label { white-space: normal; overflow-wrap: anywhere; }
+.anchored-select .settings-menu-item { flex: none; }
+.anchored-select .settings-menu-item .btn-label { white-space: normal; overflow-wrap: anywhere; }
 .st-schedule { flex-wrap: wrap; }
 .st-cron { width: 178px; font-family: var(--font-mono); }
 .st-actions { justify-content: flex-end; }
@@ -10182,9 +10126,22 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   gap: var(--space-2);
 }
 
-.ud-select {
+.ud-prices { padding: var(--space-2) var(--space-3); }
+.ud-price-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.ud-price-head [role="status"] { flex: 1; overflow-wrap: anywhere; }
+.ud-prices-detail { padding-top: var(--space-2); }
+.ud-prices .anchored-select { max-width: 16rem; }
+.ud-price-editor { padding: var(--space-3); background: var(--surface-base); border-radius: var(--radius-md); }
+.ud-price-fields { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-2); }
+.ud-price-field { display: grid; gap: var(--space-1); min-width: 0; color: var(--text-secondary); }
+.ud-price-field .settings-input,
+.ud-price-field .settings-pill { min-width: 0; width: 100%; background: var(--surface-card); }
+.ud-price-field .settings-pill { justify-content: space-between; border: 1px solid var(--border-strong); }
+.ud-price-actions { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-3); }
+.ud-price-error { margin-right: auto; color: var(--text-danger); }
+.ud-select { max-width: 170px; }
+.ud-select .settings-pill {
   height: var(--control-md);
-  max-width: 170px;
   padding: 0 var(--space-2);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
@@ -10195,9 +10152,7 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   cursor: pointer;
 }
 
-.ud-select-compact { max-width: 110px; }
-
-.ud-select:focus-visible {
+.ud-select .settings-pill:focus-visible {
   border-color: var(--border-strong);
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;

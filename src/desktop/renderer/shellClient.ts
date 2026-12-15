@@ -3,6 +3,8 @@ import type { SessionReferenceInfo, SessionSearchResult } from '../../runtime/pr
 import type { RuntimeChannel } from '../../runtime/protocol/channel.js'
 import { PendingRequests } from '../../runtime/protocol/pendingRequests.js'
 import type {
+  PricingAction,
+  PricingReport,
   ShellCommand,
   ShellEvent,
   WireLaneInfo,
@@ -206,6 +208,10 @@ export class ShellClient {
       type: 'usage-stats',
       id: crypto.randomUUID(),
     }) as Promise<WireShellUsageStatsResult>
+  }
+
+  async usagePricing(action: PricingAction): Promise<PricingReport> {
+    return this.send({ type: 'usage-pricing', id: crypto.randomUUID(), action }) as Promise<PricingReport>
   }
 
   async usageDashboard(): Promise<WireShellUsageDashboardResult> {

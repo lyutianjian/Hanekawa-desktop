@@ -282,11 +282,6 @@ export function createSettingsView(
     return made
   }
 
-  /**
-   * A kept native select. Keyed by its choices too, so a list that changes gets
-   * a new node, and one that does not keeps its focus across the paint its own
-   * `change` causes.
-   */
   function keptSelect(
     key: string,
     options: {
@@ -294,25 +289,15 @@ export function createSettingsView(
       ariaLabel: string
       choices: ReadonlyArray<{ value: string; label: string }>
       field: string
+      enabled?: boolean
       /** Overrides the default `draft-field` intent. */
       intentFor?: (value: string) => SettingsIntent
     },
-  ): HTMLSelectElement {
-    const id = `${key}:${JSON.stringify(options.choices)}`
-    claimed.add(id)
-    const existing = kept.get(id) as HTMLSelectElement | undefined
-    if (existing) {
-      if (existing.value !== options.value) existing.value = options.value
-      return existing
-    }
-    const made = selectField({
-      value: options.value,
-      ariaLabel: options.ariaLabel,
-      choices: options.choices,
+  ): HTMLElement {
+    return selectField({
+      ...options,
       onChange: (value) => onIntent(options.intentFor?.(value) ?? { kind: 'draft-field', field: options.field, value }),
-    })
-    kept.set(id, made)
-    return made
+    }, node(key, 'div', 'settings-menu-shell anchored-select'))
   }
 
   /** A retained button must read this paint's intent, not the first closure. */
@@ -441,21 +426,28 @@ export function createSettingsView(
     if (oauth.busy === 'login') {
       buttons.push(keptButton(`${key}:oauth-cancel`, 'settings-btn', '取消登录', { kind: 'chatgpt-oauth-cancel' }))
     } else {
-      if (oauth.addingProvider || !oauth.connected) {
-        buttons.push(keptButton(`${key}:oauth-login`, oauth.connected ? 'settings-btn' : 'settings-btn primary',
-          oauth.loginLabel, { kind: 'chatgpt-oauth-login' }))
-      }
-      if (oauth.connected && (!oauth.addingProvider || oauth.needsLogin)) {
+      if (!oauth.connected) {
+        buttons.push(keptButton(`${key}:oauth-login`, 'settings-btn primary', '使用 ChatGPT 登录',
+          { kind: 'chatgpt-oauth-login' }, { enabled: !oauth.busy }))
+      } else {
         buttons.push(keptButton(`${key}:oauth-relogin`, 'settings-btn', '重新登录',
           { kind: 'chatgpt-oauth-login', reconnect: true }, { enabled: !oauth.busy }))
-      }
-      if (oauth.connected && !oauth.addingProvider) {
         buttons.push(keptButton(`${key}:oauth-disconnect`, 'settings-btn danger',
-          oauth.busy === 'disconnect' ? '断开中…' : '断开连接', { kind: 'chatgpt-oauth-disconnect' }, { enabled: !oauth.busy }))
+          oauth.busy === 'disconnect' ? '断开中…' : oauth.unbound ? '移除账号' : '断开连接', { kind: 'chatgpt-oauth-disconnect' }, { enabled: !oauth.busy }))
       }
     }
     reconcile(actions, buttons)
     const children = [el('div', 'settings-oauth-info', statusLine, detailLine, errorLine), actions]
+    if (oauth.available.length) {
+      const rows = oauth.available.map(account => el('div', 'settings-quota-footer',
+        el('span', 'settings-oauth-detail', account.label),
+        el('div', 'settings-oauth-actions',
+          keptButton(`${key}:use:${account.id}`, 'settings-btn', '使用此账号',
+            { kind: 'draft-field', field: 'accountId', value: account.id }),
+          keptButton(`${key}:remove:${account.id}`, 'settings-btn danger', '移除账号',
+            { kind: 'chatgpt-oauth-disconnect', accountId: account.id }))))
+      children.push(el('div', 'settings-quota', el('span', undefined, '未绑定的账号'), ...rows))
+    }
     if (oauth.quota && !oauth.busy) {
       const quota = oauth.quota
       const rows = quota.windows.map(window => {
@@ -647,38 +639,6 @@ export function createSettingsView(
             : []),
         ])
       }
-      const prices = node(`${key}:prices`, 'div', 'settings-model-prices')
-      const pricesTrigger = node(`${key}:prices-trigger`, 'button', row.pricesOpen ? 'settings-levels-trigger open' : 'settings-levels-trigger', (made) => {
-        made.type = 'button'
-        made.addEventListener('click', () => onIntent({ kind: 'toggle-row-prices', rowId: row.rowId }))
-      })
-      pricesTrigger.setAttribute('aria-expanded', String(row.pricesOpen))
-      reconcile(pricesTrigger, [icon('chevron-right'), el('span', undefined, '价格'), el('span', 'settings-levels-summary', row.priceSummary)])
-      if (row.pricesOpen) {
-        const priceGrid = node(`${key}:price-grid`, 'div', 'settings-model-numbers prices')
-        const price = (name: 'inputPrice' | 'outputPrice' | 'cacheWritePrice' | 'cacheReadPrice', label: string, value: string, placeholder: string) =>
-          labelled(name, label, field(name, value, `${label}（每百万 Token）`, placeholder))
-        reconcile(priceGrid, [
-          price('inputPrice', '输入', row.inputPrice, '未设置'),
-          price('outputPrice', '输出', row.outputPrice, '未设置'),
-          price('cacheWritePrice', '缓存写入', row.cacheWritePrice, '同输入'),
-          price('cacheReadPrice', '缓存命中', row.cacheReadPrice, '同输入'),
-        ])
-        const currency = node(`${key}:currency-line`, 'div', 'settings-model-switch level')
-        reconcile(currency, [
-          el('span', undefined, '币种 · 单价按每百万 Token'),
-          keptSelect(`${key}:currency`, {
-            value: row.currency,
-            ariaLabel: '币种',
-            choices: row.currencyChoices,
-            field: 'currency',
-            intentFor: (value) => ({ kind: 'model-row-field', rowId: row.rowId, field: 'currency', value }),
-          }),
-        ])
-        reconcile(prices, [pricesTrigger, priceGrid, currency])
-      } else {
-        reconcile(prices, [pricesTrigger])
-      }
       let identity: HTMLElement | null = null
       if (row.model.trim()) {
         const fullId = node(`${key}:full-id`, 'code', 'settings-model-full-id')
@@ -703,7 +663,6 @@ export function createSettingsView(
         thinking,
         numbers,
         levels,
-        prices,
       ])
     }
     reconcile(item, [line, row.warning ? el('div', 'settings-row-warning', row.warning) : null, detail])
@@ -785,7 +744,7 @@ export function createSettingsView(
           ? (projectRoot) => ({ kind: 'select-permission-project', ...(projectRoot ? { projectRoot } : {}) })
           : (projectRoot) => ({ kind: 'select-project', projectRoot }),
       })
-      select.className = 'settings-select settings-project'
+      select.classList.add('settings-project')
       parts.push(select)
     }
     if (view.subtitle) parts.push(hinted(el('div', 'settings-subtitle', view.subtitle), view.subtitleHint))
@@ -1129,8 +1088,8 @@ type ToggleFactory = (key: string, options: ToggleOptions) => HTMLButtonElement
 
 type SelectFactory = (
   key: string,
-  options: { value: string; ariaLabel: string; choices: ReadonlyArray<{ value: string; label: string }>; field: string },
-) => HTMLSelectElement
+  options: { value: string; ariaLabel: string; choices: ReadonlyArray<{ value: string; label: string }>; field: string; enabled?: boolean },
+) => HTMLElement
 
 const CATEGORY_ICONS: Record<SettingsNavItem['category'], IconName> = {
   general: 'gear',
@@ -1542,8 +1501,8 @@ function fieldNodes(
         ariaLabel: field.label,
         choices: field.choices,
         field: field.id,
+        enabled: !form.oauth?.busy,
       })
-      select.disabled = !!form.oauth?.busy
       control = select
     } else {
       const input = context.keptInput(`${key}:${field.id}`, {

@@ -183,3 +183,21 @@ test('reopening a historical tool summary preserves its text and original spend 
     await rm(cwd, { recursive: true, force: true })
   }
 })
+
+test('an open provider uses new rates on the next request and keeps one rate through settlement', async () => {
+  let input = 1
+  const tokens = { inputTokens: 1_000_000, outputTokens: 0, cacheReadInputTokens: 0 }
+  const provider = withPricing({
+    name: 'live',
+    async createMessage(request) {
+      input++
+      request.onUsage?.(tokens)
+      return { content: 'done', toolCalls: [], usage: tokens }
+    },
+  }, () => ({ inputPerMillionTokens: input, outputPerMillionTokens: 0 }))
+  for (const expected of [1, 2]) {
+    const result = await requestModel(provider, { model: 'live', cacheSource: 'agent:prices', messages: [] }, () => {})
+    assert.equal(result.usage.cost?.amounts.USD, expected)
+    assert.equal(result.response.usage?.cost?.amounts.USD, expected)
+  }
+})

@@ -6,6 +6,7 @@ import { z } from 'zod/v3'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import { mkdir, readFile, rm } from 'node:fs/promises'
+import { modelPrices } from '../config/modelPricing.js'
 import { maskKey } from '../config/maskKey.js'
 import { VALID_EFFORT_LEVELS, normalizeSupportedEfforts } from '../config/effort.js'
 import { SUPPORTED_PROVIDER_NAMES } from '../config/providers/registry.js'
@@ -13,6 +14,7 @@ import { probeEndpoint } from '../config/providers/probe.js'
 import {
   CHATGPT_OAUTH_API_BASE_URL,
   CHATGPT_OAUTH_AUTH_TYPE,
+  boundAccountId,
   isChatGptOAuthAuth,
   type ChatGptOAuthController,
 } from '../config/oauth/types.js'
@@ -100,6 +102,8 @@ import {
   type WireShellPanesResult,
   type WireSessionSummary,
   type WireShellSessionsResult,
+  type PricingAction,
+  type PricingReport,
   type WireShellUsageDashboardResult,
   type WireShellUsageStatsResult,
   type WireShellModelNamesResult,
@@ -195,6 +199,7 @@ export interface ShellLaneProject extends DirectoryProject {
     /** The models that resolve through one endpoint — what removing it takes with it. */
     modelsForEndpoint(name: string): string[]
     setModelConfig(name: string, model: ModelConfig): void
+    saveModelPricing(key: string, choice: NonNullable<ModelConfig['pricing']> | string): Promise<void>
     removeModel(name: string): void
     renameModel(oldKey: string, newKey: string): void
     setDefaultModel(name: string): void
@@ -572,7 +577,7 @@ const SETTINGS_CHANGE_SCHEMAS = {
     .object({ scope: z.literal('provider'), kind: z.literal('clear-endpoint-key'), name: z.string() })
     .strict(),
   'remove-endpoint': z
-    .object({ scope: z.literal('provider'), kind: z.literal('remove-endpoint'), name: z.string() })
+    .object({ scope: z.literal('provider'), kind: z.literal('remove-endpoint'), name: z.string(), disconnectAccountId: z.string().min(1).optional() })
     .strict(),
   'rename-endpoint': z
     .object({
@@ -594,16 +599,6 @@ const SETTINGS_CHANGE_SCHEMAS = {
       maxOutputTokens: z.number().optional(),
       supportedEfforts: z.array(z.enum(VALID_EFFORT_LEVELS)).optional(),
       thinkingOff: z.boolean().optional(),
-      pricing: z
-        .object({
-          inputPerMillionTokens: z.number().nonnegative().optional(),
-          outputPerMillionTokens: z.number().nonnegative().optional(),
-          cacheWriteInputPerMillionTokens: z.number().nonnegative().optional(),
-          cacheReadInputPerMillionTokens: z.number().nonnegative().optional(),
-          currency: z.string().optional(),
-        })
-        .strict()
-        .optional(),
     })
     .strict(),
   'rename-model': z
@@ -806,6 +801,25 @@ const SHELL_COMMAND_SCHEMAS = {
   'task-catalog': z.object({ type: z.literal('task-catalog'), id: commandId }).strict(),
   'scheduled-tasks': z.object({ type: z.literal('scheduled-tasks'), id: commandId, action: taskActionSchema }).strict(),
   'usage-stats': z.object({ type: z.literal('usage-stats'), id: commandId }).strict(),
+  'usage-pricing': z.object({
+    type: z.literal('usage-pricing'), id: commandId,
+    action: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('read') }).strict(),
+      z.object({ kind: z.literal('sync') }).strict(),
+      z.object({ kind: z.literal('auto'), enabled: z.boolean() }).strict(),
+      z.object({ kind: z.literal('source'), key: z.string().min(1), source: z.string().min(1) }).strict(),
+      z.object({
+        kind: z.literal('manual'), key: z.string().min(1),
+        pricing: z.object({
+          currency: z.string().trim().min(1),
+          inputPerMillionTokens: z.number().finite().nonnegative(),
+          outputPerMillionTokens: z.number().finite().nonnegative(),
+          cacheReadInputPerMillionTokens: z.number().finite().nonnegative().optional(),
+          cacheWriteInputPerMillionTokens: z.number().finite().nonnegative().optional(),
+        }).strict(),
+      }).strict(),
+    ]),
+  }).strict(),
   'usage-dashboard': z.object({ type: z.literal('usage-dashboard'), id: commandId }).strict(),
   'model-names': z.object({ type: z.literal('model-names'), id: commandId }).strict(),
   'delete-session': z
@@ -1517,6 +1531,8 @@ export class ShellHost<
       }
       case 'usage-stats':
         return this.usageStats()
+      case 'usage-pricing':
+        return this.usagePricing(command.action)
       case 'usage-dashboard':
         return this.usageDashboard()
       case 'model-names':
@@ -1764,6 +1780,24 @@ export class ShellHost<
 
   private usageStats(): Promise<WireShellUsageStatsResult> {
     return this.knownRoots().then((roots) => this.usageScanner.scan(roots))
+  }
+
+  private async usagePricing(action: PricingAction): Promise<PricingReport> {
+    if (action.kind === 'sync') await modelPrices.sync(true)
+    if (action.kind === 'auto') await modelPrices.setAuto(action.enabled)
+    return this.withProjectEntry(await this.settingsRoot(), async entry => {
+      const config = entry.project.config
+      if (action.kind === 'source' || action.kind === 'manual') {
+        if (action.kind === 'source') {
+          const model = config.get().models[action.key]
+          if (!model) throw new Error('模型已删除，请刷新后重试')
+          modelPrices.validateSource(model, action.source)
+        }
+        await config.saveModelPricing(action.key, action.kind === 'manual' ? action.pricing : action.source)
+        for (const target of this.deps.directory.entries()) await target.project.reloadSettings()
+      }
+      return modelPrices.report(config.get().models)
+    })
   }
 
   private async usageDashboard(): Promise<WireShellUsageDashboardResult> {
@@ -2168,6 +2202,16 @@ export class ShellHost<
     // onto an existing key, a context number that cannot mean anything).
     // Letting it throw keeps them in one place — and nothing has been saved
     // yet, so a rejection leaves the config as it was.
+    if (change.kind === 'set-endpoint' && change.auth && this.deps.chatGptOAuth) {
+      const status = await this.deps.chatGptOAuth.getStatus()
+      const id = boundAccountId(change.auth, status)
+      const endpoints = entry.project.config.get().endpoints ?? {}
+      if (id && boundAccountId(endpoints[change.name]?.auth, status) !== id) {
+        const owner = Object.keys(endpoints).find(name => boundAccountId(endpoints[name]?.auth, status) === id)
+        if (owner) throw new Error(`该账号已绑定服务商「${owner}」，请使用其他账号。`)
+      }
+    }
+    const removedAuth = change.kind === 'remove-endpoint' ? entry.project.config.get().endpoints?.[change.name]?.auth : undefined
     const effect = await applySettingsEffect(entry, change, {
       ...(this.deps.onPickDirectory ? { pickDirectory: this.deps.onPickDirectory } : {}),
       ...(this.deps.onConfirmSkillImport ? { confirmSkillImport: this.deps.onConfirmSkillImport } : {}),
@@ -2197,6 +2241,17 @@ export class ShellHost<
           refreshEffort: effect.refreshEffort === true,
         })
         rebuiltLanes += 1
+      }
+    }
+    // Only remove the login named in the confirmation, after the save and
+    // reload succeeded. Another provider may have claimed it in the meantime.
+    const oauth = this.deps.chatGptOAuth
+    if (change.kind === 'remove-endpoint' && change.disconnectAccountId && removedAuth && oauth) {
+      const status = await oauth.getStatus()
+      const id = change.disconnectAccountId
+      const remaining = Object.values(entry.project.config.get().endpoints ?? {})
+      if (boundAccountId(removedAuth, status) === id && !remaining.some(endpoint => boundAccountId(endpoint.auth, status) === id)) {
+        await oauth.disconnect(id)
       }
     }
     return {
@@ -2380,7 +2435,6 @@ export class ShellHost<
       if (model.maxOutputTokens !== undefined) info.maxOutputTokens = model.maxOutputTokens
       if (model.supportedEfforts !== undefined) info.supportedEfforts = [...model.supportedEfforts]
       if (model.thinking?.type === 'disabled') info.thinkingOff = true
-      if (model.pricing !== undefined) info.pricing = { ...model.pricing }
       if (model.baseUrl !== undefined) info.baseUrl = model.baseUrl
       if (model.apiKey) info.apiKeyMasked = maskKey(model.apiKey)
       return info
@@ -3128,7 +3182,8 @@ function applyProviderChange(
       // Switching thinking back on keeps a hand-written budget.
       if (change.thinkingOff) model.thinking = { type: 'disabled' }
       else if (existing?.thinking !== undefined && existing.thinking.type !== 'disabled') model.thinking = existing.thinking
-      if (change.pricing !== undefined) model.pricing = change.pricing
+      if (existing?.pricing) model.pricing = existing.pricing
+      if (existing?.pricingSource) model.pricingSource = existing.pricingSource
       config.setModelConfig(change.key, carryJsonOnlyModelFields(model, existing))
       return 'models'
     }
