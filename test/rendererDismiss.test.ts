@@ -11,6 +11,7 @@ import {
 } from '../src/desktop/renderer/dom/dismiss.js'
 import { focusByKey, followPointer, heldFocusKey, rovingFocus, trapTab } from '../src/desktop/renderer/dom/focus.js'
 import { createImageViewerView } from '../src/desktop/renderer/dom/imageViewerView.js'
+import { taskTimePicker } from '../src/desktop/renderer/dom/taskTimePicker.js'
 import { createTaskMenus } from '../src/desktop/renderer/dom/taskSelect.js'
 import { openImageViewer } from '../src/desktop/renderer/model/imageViewer.js'
 
@@ -414,4 +415,24 @@ test('task menus focus the current option and consume Escape before the editor c
   stub.click(trigger)
   stub.dispatch(node, 'focusout', { relatedTarget: page })
   assert.equal(trigger.getAttribute('aria-expanded'), 'false')
+})
+
+test('task time opens at the saved hour and minute and closes without leaving the editor', (t) => {
+  const { stub } = mount(t)
+  const menus = createTaskMenus()
+  const time = taskTimePicker(menus, '23:59')
+  const trigger = time.node.querySelector('button')!
+  const panel = time.node.querySelector('.st-time-menu')!
+  const [hours, minutes] = panel.querySelectorAll('.st-time-list')
+  stub.click(trigger)
+  assert.equal(stub.activeElement(), hours.querySelectorAll('button')[23])
+  stub.dispatch(panel, 'keydown', { key: 'ArrowRight' })
+  assert.equal(stub.activeElement(), minutes.querySelectorAll('button')[59])
+  stub.dispatch(time.node, 'keydown', { key: 'Escape' })
+  assert.equal(stub.activeElement(), trigger)
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false')
+  assert.equal(time.value, '23:59')
+  stub.click(trigger)
+  stub.click(trigger)
+  assert.equal(menus.close(), false)
 })

@@ -143,7 +143,7 @@ export function createScheduledPage(root: HTMLElement, client: ShellClient, hand
   }
 
   function editor(task?: ScheduledTask) {
-    const form = taskForm(menus.select, catalog, handlers.activeRoot(), task, () => task ? modal?.close() : list(),
+    const form = taskForm(menus, catalog, handlers.activeRoot(), task, () => task ? modal?.close() : list(),
       input => change({ kind: 'save', taskId: task?.id, input }))
     if (task) dialog('编辑定时任务', form)
     else {

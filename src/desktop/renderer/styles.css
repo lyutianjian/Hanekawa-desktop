@@ -9999,3 +9999,31 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
 .st-schedule { flex-wrap: wrap; }
 .st-cron { width: 178px; font-family: var(--font-mono); }
 .st-actions { justify-content: flex-end; }
+
+.st-time .settings-pill, .st-time-menu { font-variant-numeric: tabular-nums; }
+.st-select .st-time-menu {
+  flex-direction: row;
+  gap: 0;
+  width: 156px;
+  padding: var(--space-2) 0 var(--space-1);
+  overflow: hidden;
+}
+.st-time-column {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  text-align: center;
+}
+.st-time-column + .st-time-column { border-left: 1px solid var(--border-subtle); }
+.st-time-column .st-muted { font-size: var(--type-meta); }
+.st-time-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-inline: var(--space-1);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.st-time-list .settings-menu-item { justify-content: center; }
+.st-time-list .settings-menu-item.active { font-weight: 600; }
