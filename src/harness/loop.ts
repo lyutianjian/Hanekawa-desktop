@@ -7,7 +7,7 @@ import { selectRequestTools } from '../utils/toolSearch.js'
 import type { ContextSources } from './contextBreakdown.js'
 import type { EnvironmentInfo } from './contextBuilder.js'
 import { ToolRunner } from './toolRunner.js'
-import { isConcurrentRead, MAX_CONCURRENT_TOOL_CALLS } from './toolConcurrency.js'
+import { planToolBatch } from './toolBatchPlan.js'
 import {
   EMPTY_TOKEN_USAGE,
   addTokenUsage,
@@ -1122,7 +1122,7 @@ export class AgentLoop {
         throw new DOMException('The operation was aborted.', 'AbortError')
       }
 
-      const toolResults = await this.runToolCallsInOrder(response.toolCalls, signal, turnId)
+      const toolResults = await this.runToolCallsInOrder(response.toolCalls, assistantMessage.id, signal, turnId)
       this.options.planModeManager?.noteToolUseTurn()
       usage = addTokenUsage(usage, this.drainSubagentTranscriptUsage())
 
@@ -1981,68 +1981,55 @@ export class AgentLoop {
     return records.map(consume)
   }
 
-  private async runToolCallsInOrder(calls: ToolCall[], signal?: AbortSignal, turnId?: string): Promise<ToolResultRecord[]> {
+  private async runToolCallsInOrder(calls: ToolCall[], responseId: string, signal?: AbortSignal, turnId?: string): Promise<ToolResultRecord[]> {
     const results: ToolResultRecord[] = []
     const available = this.currentTools
     this.options.toolContext.nativeToolSearch = this.activeModel.provider.supportsDynamicToolSearch?.() === true
     this.options.toolContext.providerName = this.activeModel.providerName
     this.options.toolContext._allTools = available
-    const prepared = calls.map(call => this.options.toolRunner.prepareModelCall(call, available))
-    const run = (item: typeof prepared[number]) => item.run(this.options.toolContext, signal, turnId, {
-      hooks: this.activeRunOverrides?.hooks,
-      onTextRead: (record, result) => this.reads.register(record, result),
-    })
-    let index = 0
+    const { toolRunner: runner, toolContext: context } = this.options
+    const pending = calls.map((call, index) => ({ ...runner.prepareModelCall(call, available), index }))
+    const hooks = this.activeRunOverrides?.hooks
+    const serial = runner.hasToolHooks(this.currentHooks)
+    if (new Set(calls.map(call => call.id)).size !== calls.length) {
+      throw new Error('Duplicate tool call ID in model response.')
+    }
 
-    while (index < prepared.length) {
-      if (signal?.aborted) {
-        throw new DOMException('The operation was aborted.', 'AbortError')
+    while (pending.length) {
+      if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError')
+      const guards = new Map<number, () => Promise<boolean>>()
+      const positions = serial || pending.length === 1 ? [0] : await planToolBatch(pending, context, runner, guards)
+      if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError')
+
+      // ToolRunner forks each execution context shallowly. Allocate shared maps
+      // before dispatch, not lazily in two siblings which then overwrite each other.
+      if (positions.length > 1) {
+        context.readFileState ??= new Map()
+        context.taskState ??= new Map()
+        context.invokedSkills ??= new Map()
       }
-
-      const item = prepared[index]
-      if (!item) break
-      if (!isConcurrentRead(item, this.options.toolRunner)) {
-        const result = await run(item)
-        results.push(result)
-        if (result.errorCode === 'aborted' || signal?.aborted) {
+      // Progress and the append-only log are live. In particular, never buffer
+      // approvals or result acknowledgements behind a slower sibling.
+      const settled = await Promise.allSettled(positions.map(position => {
+        const item = pending[position]!
+        return item.run(context, signal, turnId, {
+          hooks,
+          ...(calls.length > 1 ? { modelOrder: { responseId, index: item.index } } : {}),
+          checkBatchTarget: guards.get(position),
+          onTextRead: (record, result) => this.reads.register(record, result),
+        })
+      }))
+      // A rejected append is not a tool failure or a cancellation. Surface it
+      // even if another sibling aborted, without retrying an ambiguous write.
+      const failure = settled.find(outcome => outcome.status === 'rejected' && !isAbortError(outcome.reason))
+      if (failure?.status === 'rejected') throw failure.reason
+      for (const [i, outcome] of settled.entries()) {
+        if (signal?.aborted || outcome.status === 'rejected' || outcome.value.errorCode === 'aborted') {
           throw new DOMException('The operation was aborted.', 'AbortError')
         }
-        index += 1
-        continue
+        results[pending[positions[i]!]!.index] = outcome.value
       }
-
-      const safeBatch = [item]
-      index += 1
-      while (index < prepared.length && safeBatch.length < MAX_CONCURRENT_TOOL_CALLS) {
-        const candidate = prepared[index]
-        if (!candidate || !isConcurrentRead(candidate, this.options.toolRunner)) break
-        safeBatch.push(candidate)
-        index += 1
-      }
-
-      const settled = await Promise.allSettled(safeBatch.map(run))
-      let firstRejection: unknown
-      let sawAbort = false
-      for (const item of settled) {
-        if (item.status === 'fulfilled') {
-          results.push(item.value)
-          if (item.value.errorCode === 'aborted') {
-            sawAbort = true
-          }
-        } else {
-          firstRejection ??= item.reason
-          if (isAbortError(item.reason)) {
-            sawAbort = true
-          }
-        }
-      }
-
-      if (sawAbort || signal?.aborted) {
-        throw new DOMException('The operation was aborted.', 'AbortError')
-      }
-      if (firstRejection !== undefined) {
-        throw firstRejection
-      }
+      for (const position of positions.reverse()) pending.splice(position, 1)
     }
 
     return results

@@ -78,9 +78,8 @@ export class SessionPane {
    *
    * The order is load-bearing:
    *
-   * 1. `interrupt('exit')` first — `ToolRunner.run` does not pass its abort
-   *    signal into `PermissionGate.approve`, so a turn parked on a permission
-   *    prompt only unblocks once step 4 drains the bridge. `'exit'` rather than
+   * 1. `interrupt('exit')` first — this also withdraws the turn's pending
+   *    permission requests. Step 4 still drains unbound prompts. `'exit'` rather than
    *    `'user-cancel'` because closing is not an interruption the session should
    *    resume from: `isUserCancelAbort` is what decides whether a
    *    `turn_interruption` record gets written.

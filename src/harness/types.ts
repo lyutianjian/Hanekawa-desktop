@@ -105,6 +105,8 @@ export interface ChatMessage {
 }
 
 export interface ToolUseRecord {
+  /** Dispatch order may differ from the assistant's order. Never sent as tool input. */
+  modelOrder?: { responseId: string; index: number }
   id: string
   type: 'tool_use'
   tool: string
@@ -157,6 +159,7 @@ export interface ToolProgressEvent {
 }
 
 export interface ToolApprovalRecord {
+  toolUseId?: string
   id: string
   type: 'tool_approval'
   tool: string

@@ -120,9 +120,20 @@ export function createPromptProxy(): PermissionPromptProxy {
 
   return {
     prompt: (request: PermissionRequest) => {
+      const { signal } = request
+      if (signal?.aborted) return Promise.resolve(false)
       if (currentPrompt) return currentPrompt(request)
       return new Promise<boolean>((resolve) => {
-        parked.push({ request, resolve })
+        const entry = { request, resolve: (value: boolean | PromiseLike<boolean>) => {
+          signal?.removeEventListener('abort', cancel)
+          resolve(value)
+        } }
+        const cancel = () => {
+          parked = parked.filter(item => item !== entry)
+          entry.resolve(false)
+        }
+        parked.push(entry)
+        signal?.addEventListener('abort', cancel, { once: true })
       })
     },
     setPrompt: (fn: PermissionPrompt) => {

@@ -2869,3 +2869,28 @@ test('pending notification requests distinguish questions from plan permission d
   await Promise.all([enter, exit, question])
   assert.deepEqual(harness.host.pendingNotificationRequests(), [])
 })
+
+test('permission cancellation withdraws only its card and ignores late grants', async t => {
+  const harness = await createHarness()
+  t.after(() => harness.dispose())
+  const cancel = new AbortController()
+  let grants = 0
+  const first = harness.bridges.prompt.prompt(permissionRequest({ signal: cancel.signal, onAlwaysAllow: () => { grants++ } }))
+  const second = harness.bridges.prompt.prompt(permissionRequest())
+  await settle()
+  const requests = harness.received.filter(event => event.type === 'ui-request')
+  assert.equal(requests.length, 2)
+  const one = requests[0]!.request.requestId
+  const two = requests[1]!.request.requestId
+  cancel.abort()
+  assert.equal(await first, false)
+  assert.deepEqual(harness.host.pendingNotificationRequests(), [{ id: two, kind: 'permission' }])
+  for (const requestId of [one, two]) {
+    harness.send({ type: 'ui-response', requestId, response: { kind: 'permission', approved: true, alwaysAllow: true } })
+  }
+  assert.equal(await second, true)
+  assert.equal(grants, 0)
+  assert.deepEqual(harness.received.filter(event => event.type === 'ui-request-withdrawn'),
+    [{ type: 'ui-request-withdrawn', requestId: one }])
+  assert.equal(harness.host.state().pendingDialog, false)
+})

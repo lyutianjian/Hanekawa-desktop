@@ -97,7 +97,7 @@ export type HostEvent =
   | { type: 'command-effect'; effect: CommandEffect }
   /** The client must answer every blocking request unless withdrawn by the host. */
   | { type: 'ui-request'; request: UiRequest }
-  /** An ask-user-question was revoked and already settled by the host. */
+  /** A question or permission request was revoked and already settled by the host. */
   | { type: 'ui-request-withdrawn'; requestId: string }
   | { type: 'pane-list'; panes: WirePaneInfo[] }
   /**

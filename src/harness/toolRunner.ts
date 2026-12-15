@@ -23,6 +23,8 @@ export interface ToolRunEvents {
 type ToolRunRecordListener = (record: SessionRecord) => void
 
 export interface ToolRunOptions {
+  modelOrder?: ToolUseRecord['modelOrder']
+  checkBatchTarget?: () => Promise<boolean>
   onTextRead?: (record: ToolResultRecord, result: ToolResult) => void
   hooks?: ToolHooks
 }
@@ -58,6 +60,15 @@ export class ToolRunner {
     return new ToolRunner(this.tools, this.permissionGate, events, this.hooks, this.redact)
   }
 
+  hasToolHooks(extra?: ToolHooks): boolean {
+    return [this.hooks, extra].some(hooks => !!(hooks?.preToolUse?.length || hooks?.postToolUse?.length ||
+      hooks?.subagentStart?.length || hooks?.subagentStop?.length))
+  }
+
+  canBatchFileAccess(tool: Tool, call: ToolCall): boolean {
+    return this.permissionGate.canBatchFileAccess(tool, call.input)
+  }
+
   isReadonlyCall(tool: Tool, call: ToolCall): boolean {
     return this.permissionGate.riskLevel(tool, call.input) === 'readonly'
   }
@@ -76,18 +87,25 @@ export class ToolRunner {
         // a different implementation under an old classification.
         const registered = this.tools.find(candidate => candidate.name === call.name)
         if (!tool || registered !== tool || !available.includes(tool)) {
-          return this.rejectUnavailable(call, available, registered, turnId)
+          return this.rejectUnavailable(call, available, registered, turnId, options?.modelOrder)
         }
         return this.runCanonical(tool, call, context, signal, turnId, options)
       },
     }
   }
 
-  private async rejectUnavailable(call: ToolCall, available: readonly Tool[], registered?: Tool, turnId?: string): Promise<ToolResultRecord> {
+  private async rejectUnavailable(
+    call: ToolCall,
+    available: readonly Tool[],
+    registered?: Tool,
+    turnId?: string,
+    modelOrder?: ToolUseRecord['modelOrder'],
+  ): Promise<ToolResultRecord> {
     // No authorized implementation: record the pair without invoking any tool hooks.
     await this.emitRecord({
       type: 'tool_use', id: call.id, tool: call.name, input: call.inputError ? {} : call.input,
       riskLevel: registered?.riskLevel ?? 'confirm', ...(turnId ? { turnId } : {}),
+      ...(modelOrder ? { modelOrder } : {}),
       createdAt: new Date().toISOString(),
     })
     const reason = registered ? 'Tool not allowed for this run.' : 'Unknown tool.'
@@ -120,6 +138,7 @@ export class ToolRunner {
     const toolUse: ToolUseRecord = {
       id: call.id,
       type: 'tool_use',
+      ...(options?.modelOrder ? { modelOrder: options.modelOrder } : {}),
       tool: tool.name,
       input: call.input,
       riskLevel: tool.riskLevel,
@@ -135,6 +154,10 @@ export class ToolRunner {
       try { await this.emitRecord(record) }
       catch (error) { recordFailed = true; throw error }
     }
+    const recordApproval = (approved: boolean) => recordForRun({
+      ...this.permissionGate.createApprovalRecord(tool, call.input, approved, turnId),
+      toolUseId: call.id,
+    })
     const settleResult = async (record: ToolResultRecord): Promise<void> => {
       // Only resolved calls reach this point. rejectUnavailable can also emit
       // invalid_input but must never teach the model a future registration.
@@ -190,7 +213,7 @@ export class ToolRunner {
         return record
       }
 
-      const decision = await this.permissionGate.approveDetailed(tool, call.input, call.id)
+      const decision = await this.permissionGate.approveDetailed(tool, call.input, call.id, signal)
       const approved = decision.approved
       // Bind the call to the target resolved at classification time, so neither
       // the approval await nor a pre-tool hook can re-point it.
@@ -198,9 +221,9 @@ export class ToolRunner {
       if (decision.writeTarget !== undefined) {
         executionContext.approvedWriteTarget = decision.writeTarget
       }
-      await recordForRun(this.permissionGate.createApprovalRecord(tool, call.input, approved, turnId))
+      await recordApproval(approved)
       approvalRecorded = true
-      if (!approved) {
+      if (!approved && !signal?.aborted) {
         // A denial the user never saw must not claim they made it, or the model
         // retries the same call believing a human rejected it.
         const reason = decision.denialReason ?? `User denied permission for ${tool.name}.`
@@ -232,6 +255,17 @@ export class ToolRunner {
         )
         await settleResult(blocked)
         return blocked
+      }
+
+      // A path may have changed while we were recording or waiting for approval.
+      // A stale plan is not permission to race a sibling. Keep the tool's own
+      // freshness, backup and authorized-target checks as the last line of defence.
+      const targetChanged = options?.checkBatchTarget && !await options.checkBatchTarget()
+      if (targetChanged && !signal?.aborted) {
+        const stale = this.result(call, tool.name, false, 'File changed during scheduling. Read it again before retrying.',
+          'precondition_failed', undefined, turnId, tool.maxResultSizeChars)
+        await settleResult(stale)
+        return stale
       }
 
       // Check abort signal again after pre-tool hooks.
@@ -309,7 +343,7 @@ export class ToolRunner {
       if (resultStarted || recordFailed) throw error
       syncMutableToolContext(context, executionContext)
       if (!approvalRecorded) {
-        await recordForRun(this.permissionGate.createApprovalRecord(tool, call.input, false, turnId))
+        await recordApproval(false)
       }
       const aborted = signal?.aborted || isAbortError(error)
       const record = this.result(call, tool.name, false,

@@ -68,9 +68,10 @@ const EMPTY_QUEUE: readonly PersistedQueuedMessage[] = Object.freeze([])
 
 /** Answers the four blocking questions a host can ask. */
 export interface SessionClientHandlers {
-  permission?: (request: PermissionRequestDto) => Promise<{ approved: boolean; alwaysAllow?: boolean }>
+  permission?: (request: PermissionRequestDto, requestId: string) => Promise<{ approved: boolean; alwaysAllow?: boolean }>
   askUserQuestion?: (request: AskUserQuestionRequest, requestId: string) => Promise<AskUserQuestionResult>
-  /** Dismiss this question and settle its local handler; the host no longer needs an answer. */
+  /** Dismiss this request and settle its local handler; the host no longer needs an answer. */
+  withdrawPermission?: (requestId: string) => void
   withdrawQuestion?: (requestId: string) => void
   enterPlan?: () => Promise<boolean>
   exitPlan?: (input: ExitDialogInput) => Promise<ExitPlanDecision>
@@ -129,6 +130,7 @@ export class SessionClient {
   private readonly paneListeners = new Set<(panes: readonly WirePaneInfo[]) => void>()
   private readonly queueListeners = new Set<(messages: readonly PersistedQueuedMessage[]) => void>()
   private readonly listeners = new Set<() => void>()
+  private readonly openPermissions = new Set<string>()
   private readonly openQuestions = new Set<string>()
   private handlers: SessionClientHandlers = {}
 
@@ -809,6 +811,7 @@ export class SessionClient {
         void this.answer(event.request)
         return
       case 'ui-request-withdrawn':
+        if (this.openPermissions.delete(event.requestId)) this.handlers.withdrawPermission?.(event.requestId)
         if (this.openQuestions.delete(event.requestId)) this.handlers.withdrawQuestion?.(event.requestId)
         return
       case 'reply':
@@ -944,6 +947,7 @@ export class SessionClient {
    */
   private async answer(request: Extract<HostEvent, { type: 'ui-request' }>['request']): Promise<void> {
     const { requestId } = request
+    if (request.kind === 'permission') this.openPermissions.add(requestId)
     if (request.kind === 'ask-user-question') this.openQuestions.add(requestId)
     let response: UiResponse
     try {
@@ -952,6 +956,7 @@ export class SessionClient {
       response = UI_REQUEST_FALLBACKS[request.kind]()
     }
     // Withdrawal may have raced a click or a fallback; never reply twice.
+    if (request.kind === 'permission' && !this.openPermissions.delete(requestId)) return
     if (request.kind === 'ask-user-question' && !this.openQuestions.delete(requestId)) return
     this.channel.post({ type: 'ui-response', requestId, response } satisfies HostCommand)
   }
@@ -967,7 +972,7 @@ export class SessionClient {
     switch (request.kind) {
       case 'permission': {
         if (!this.handlers.permission) return { kind: 'permission', approved: false }
-        const answer = await this.handlers.permission(request.payload)
+        const answer = await this.handlers.permission(request.payload, request.requestId)
         return { kind: 'permission', approved: answer.approved, ...(answer.alwaysAllow ? { alwaysAllow: true } : {}) }
       }
       case 'ask-user-question': {

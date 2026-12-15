@@ -73,6 +73,7 @@ export function prepareRecordsForRequestWithDiagnostics(
     (record) => record.type !== 'subagent_transcript' && record.type !== 'tool_result_trim',
   )
   const recordsAfterCompact = getRecordsAfterLastCompact(requestVisibleRecords)
+  orderModelCalls(recordsAfterCompact)
   // The media-count cap runs after the capability projection in the loop
   // (design §11.1: projection before budget), on the model actually serving
   // the request — see `loadPreparedRecords` and `mediaStrip.ts`.
@@ -88,6 +89,47 @@ export function prepareRecordsForRequestWithDiagnostics(
   }
 
   return repairToolPairingForRequest(prepared)
+}
+
+/**
+ * Work on the request's private array, never the session cache or JSONL.
+ * ToolRunner commits each use before executing it, and each result as soon as
+ * it settles. Reconstruct the assistant's call block and ordered replies only
+ * for tagged calls. Keep older logs, messages (including hooks) and boundaries
+ * intact. Missing results are handled by normal protocol repair.
+ */
+function orderModelCalls(records: SessionRecord[]): void {
+  for (let i = 0; i < records.length;) {
+    const first = records[i]!
+    if (first.type !== 'tool_use' || typeof first.modelOrder?.responseId !== 'string') {
+      i++
+      continue
+    }
+    const order = new Map<string, number>()
+    const slots: number[] = []
+    const calls: SessionRecord[] = []
+    const results: ToolResultRecord[] = []
+    while (i < records.length) {
+      const record = records[i]!
+      if (record.type === 'tool_use' && record.modelOrder?.responseId === first.modelOrder.responseId) {
+        order.set(record.id, record.modelOrder.index)
+        calls.push(record)
+      } else if (record.type === 'tool_result' && order.has(record.toolUseId)) {
+        results.push(record)
+      } else if (record.type !== 'tool_use' && record.type !== 'tool_result' &&
+          record.type !== 'message' && record.type !== 'compact_boundary') {
+        // Background task/queue updates can arrive between two completions.
+        // Never move those records or consume any of their slots.
+        i++
+        continue
+      } else break
+      slots.push(i++)
+    }
+    calls.sort((a, b) => order.get(a.id)! - order.get(b.id)!)
+    results.sort((a, b) => order.get(a.toolUseId)! - order.get(b.toolUseId)!)
+    let next = 0
+    for (const record of [...calls, ...results]) records[slots[next++]!] = record
+  }
 }
 
 export function getRecordsAfterLastCompact(records: SessionRecord[]): SessionRecord[] {

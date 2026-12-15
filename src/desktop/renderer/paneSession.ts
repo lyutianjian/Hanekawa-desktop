@@ -1814,14 +1814,17 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   // Installed before `hello()`: the host may post a `ui-request` at any time,
   // and with no handler the client answers the way a missing UI would.
   client.setHandlers({
-    permission: (request: PermissionRequestDto) =>
+    permission: (request: PermissionRequestDto, requestId) =>
       enqueue<{ approved: boolean; alwaysAllow?: boolean }>({
         kind: 'permission',
-        requestId: crypto.randomUUID(),
+        requestId,
         payload: request,
       }),
     askUserQuestion: (request: AskUserQuestionRequest, requestId) =>
       enqueue<AskUserQuestionResult>({ kind: 'ask-user-question', requestId, payload: request }),
+    withdrawPermission: requestId => {
+      if (resolvers.has(requestId)) settle(requestId, { approved: false })
+    },
     withdrawQuestion: requestId => {
       if (resolvers.has(requestId)) settle(requestId, { kind: 'rejected' } satisfies AskUserQuestionResult)
     },

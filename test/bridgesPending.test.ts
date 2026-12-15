@@ -117,3 +117,16 @@ test('the four request bridges keep their asymmetric pre-mount answers', async (
   const answer = await createAskUserQuestionProxy().ask({ questions: [] })
   assert.equal(answer.kind, 'rejected', 'AskUserQuestion auto-rejects')
 })
+
+test('aborted parked permissions cannot surface when the UI mounts later', async () => {
+  const proxy = createPromptProxy()
+  const cancel = new AbortController()
+  const one = proxy.prompt(permissionRequest({ signal: cancel.signal }))
+  const two = proxy.prompt(permissionRequest())
+  cancel.abort()
+  assert.equal(await one, false)
+  let shown = 0
+  proxy.setPrompt(async () => { shown++; return true })
+  assert.equal(await two, true)
+  assert.equal(shown, 1)
+})

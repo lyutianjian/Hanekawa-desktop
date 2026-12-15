@@ -21,6 +21,8 @@ const picomatch = require('picomatch') as {
 export type PermissionMode = 'default' | 'plan' | 'auto' | 'bypass' | 'readonly'
 
 export interface PermissionRequest {
+  /** In-process only. The UI receives withdrawal by request ID, never this signal. */
+  signal?: AbortSignal
   tool: Tool
   input: unknown
   /** The call this prompt actually blocks; absent for callers outside ToolRunner. */
@@ -368,8 +370,8 @@ export class PermissionGate {
   }
 
   /** Spec §3.3: a fixed order over the classifier's verdict, the rules and the mode. */
-  async approveDetailed(tool: Tool, input: unknown, toolUseId?: string): Promise<PermissionDecision> {
-    const decision = await this.decide(tool, input, toolUseId)
+  async approveDetailed(tool: Tool, input: unknown, toolUseId?: string, signal?: AbortSignal): Promise<PermissionDecision> {
+    const decision = await this.decide(tool, input, toolUseId, signal)
     if (decision.approved || decision.source !== 'deny rule') this.lastDenial = undefined
     return decision
   }
@@ -378,7 +380,20 @@ export class PermissionGate {
     return classifyToolCall(tool, input, this.riskContextFor()).level
   }
 
-  private async decide(tool: Tool, input: unknown, toolUseId?: string): Promise<PermissionDecision> {
+  /** Scheduling hint only. The actual decision and write target still come from approveDetailed. */
+  canBatchFileAccess(tool: Tool, input: unknown): boolean {
+    try {
+      const risk = classifyToolCall(tool, input, this.riskContextFor())
+      if (this.matchingRule('ask', tool.name, input, risk) || this.matchingRule('deny', tool.name, input, risk)) return false
+      return risk.isFileWrite
+        ? (this.mode === 'auto' || this.mode === 'bypass') && risk.level === 'normal'
+        : risk.level === 'readonly'
+    } catch {
+      return false
+    }
+  }
+
+  private async decide(tool: Tool, input: unknown, toolUseId?: string, signal?: AbortSignal): Promise<PermissionDecision> {
     const risk = classifyToolCall(tool, input, this.riskContextFor())
     if (risk.bashDirectory === null) return deny('mode', 'Bash requires an existing directory and unambiguous paths.')
     if (risk.bashDirectory) {
@@ -389,15 +404,15 @@ export class PermissionGate {
       const unchanged = () => command === extractCommand(input)
         && isDeepStrictEqual(risk, classifyToolCall(tool, input, this.riskContextFor()))
       const { workdir: _alias, ...fields } = input as Record<string, unknown>
-      const decision = await this.decideWithRisk(tool, { ...fields, cwd }, risk, toolUseId)
+      const decision = await this.decideWithRisk(tool, { ...fields, cwd }, risk, toolUseId, signal)
       return { ...decision, bashDirectory: { cwd, unchanged } }
     }
-    const decision = await this.decideWithRisk(tool, input, risk, toolUseId)
+    const decision = await this.decideWithRisk(tool, input, risk, toolUseId, signal)
     // Bound from this classification, not re-resolved after any approval await.
     return risk.writeTarget === undefined ? decision : { ...decision, writeTarget: risk.writeTarget }
   }
 
-  private async decideWithRisk(tool: Tool, input: unknown, risk: RiskAssessment, toolUseId?: string): Promise<PermissionDecision> {
+  private async decideWithRisk(tool: Tool, input: unknown, risk: RiskAssessment, toolUseId?: string, signal?: AbortSignal): Promise<PermissionDecision> {
     const mode = this.mode
     const level = risk.level
 
@@ -414,7 +429,7 @@ export class PermissionGate {
       if (mode === 'readonly') {
         return deny('ask rule', `The user asked to confirm ${permissionRuleToEntry(askedByRule)} before it runs, and read-only mode cannot ask. ${this.lockMode ? 'Ask the user to run it themselves.' : 'Ask the user to run it themselves or to switch permission mode.'}`)
       }
-      return this.ask(tool, input, risk, 'ask rule', askedByRule, toolUseId)
+      return this.ask(tool, input, risk, 'ask rule', askedByRule, toolUseId, signal)
     }
 
     // 2. Plan mode writes nothing but this session's plan file.
@@ -437,11 +452,11 @@ export class PermissionGate {
       if (mode === 'readonly') {
         return deny('ask rule', `The user asked to confirm ${permissionRuleToEntry(askedBy)} before it runs, and read-only mode cannot ask. ${this.lockMode ? 'Ask the user to run it themselves.' : 'Ask the user to run it themselves or to switch permission mode.'}`)
       }
-      return this.ask(tool, input, risk, 'ask rule', askedBy, toolUseId)
+      return this.ask(tool, input, risk, 'ask rule', askedBy, toolUseId, signal)
     }
 
     // 5. Outside bypass, critical always reaches the user, and never as "always allow".
-    if (level === 'critical' && mode !== 'bypass') return this.ask(tool, input, risk, 'mode', undefined, toolUseId)
+    if (level === 'critical' && mode !== 'bypass') return this.ask(tool, input, risk, 'mode', undefined, toolUseId, signal)
 
     if (mode === 'readonly') {
       // A read-only call that starts something writable (an Agent of a writing type) still is not one.
@@ -459,16 +474,16 @@ export class PermissionGate {
     if (level === 'readonly') return allow('mode')
     switch (mode) {
       case 'auto':
-        return level === 'normal' ? allow('mode') : this.ask(tool, input, risk, 'mode', undefined, toolUseId)
+        return level === 'normal' ? allow('mode') : this.ask(tool, input, risk, 'mode', undefined, toolUseId, signal)
       case 'bypass':
         return allow('mode', level === 'risky' || level === 'critical'
           ? `This call ran in bypass mode although it was flagged as ${level === 'critical' ? 'plainly dangerous' : 'risky'}: ${reasonList(risk)} Check that this is the effect the user wanted.`
           : undefined)
       case 'plan':
-        return isOnlyOutsideRead(risk) ? allow('mode') : this.ask(tool, input, risk, 'mode', undefined, toolUseId)
+        return isOnlyOutsideRead(risk) ? allow('mode') : this.ask(tool, input, risk, 'mode', undefined, toolUseId, signal)
       default:
         if (level === 'normal' && this.sessionId && tool.hasDefaultApproval?.(input, this.sessionId)) return allow('mode')
-        return this.ask(tool, input, risk, 'mode', undefined, toolUseId)
+        return this.ask(tool, input, risk, 'mode', undefined, toolUseId, signal)
     }
   }
 
@@ -489,10 +504,12 @@ export class PermissionGate {
     source: PermissionDecisionSource,
     matchedRule?: PermissionRule,
     toolUseId?: string,
+    signal?: AbortSignal,
   ): Promise<PermissionDecision> {
     const memory = this.memoryRuleFor(tool, input, risk)
     let alwaysAllow = false
     const approved = await this.prompt({
+      ...(signal ? { signal } : {}),
       tool,
       input,
       ...(toolUseId === undefined ? {} : { toolUseId }),
@@ -504,6 +521,7 @@ export class PermissionGate {
       risk,
     })
 
+    if (signal?.aborted) return deny(source, 'Permission request cancelled.')
     if (approved && alwaysAllow && memory) {
       this.addSessionRule(memory)
       // Only an ordinary approval outlives the session (spec §5.3).

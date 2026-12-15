@@ -598,8 +598,8 @@ export class SessionHost implements CoordinationLaneControl {
           kind: 'permission',
           requestId,
           payload: toPermissionDto(request, { cwd: this.scope.workingDir }),
-        })
-        if (response.kind !== 'permission') return false
+        }, request.signal)
+        if (response.kind !== 'permission' || request.signal?.aborted) return false
         // Must run before we resolve: PermissionGate reads the captured
         // "always allow" flag on the statement right after this await returns.
         if (response.alwaysAllow) request.onAlwaysAllow?.()
@@ -610,27 +610,10 @@ export class SessionHost implements CoordinationLaneControl {
     })
 
     bridges.askUserQuestion.setOpen(async (payload, signal) => {
-      if (signal?.aborted) return { kind: 'rejected' }
-      const requestId = randomUUID()
-      const pending = this.askUi({ kind: 'ask-user-question', requestId, payload })
-      const withdraw = () => {
-        // Settle through the same ledger as an answer: only the winner may
-        // close the card. askUi's finally releases the notification and pump.
-        if (this.pendingUi.settle(requestId, { kind: 'ask-user-question', result: { kind: 'rejected' } })) {
-          this.post({ type: 'ui-request-withdrawn', requestId })
-        }
-      }
-      // Posting the question can synchronously notify a listener that revokes it.
-      if (signal?.aborted) withdraw()
-      else signal?.addEventListener('abort', withdraw, { once: true })
-      try {
-        const response = await pending
-        return response.kind === 'ask-user-question'
-          ? response.result
-          : { kind: 'rejected', feedback: 'The UI disconnected before answering.' }
-      } finally {
-        signal?.removeEventListener('abort', withdraw)
-      }
+      const response = await this.askUi({ kind: 'ask-user-question', requestId: randomUUID(), payload }, signal)
+      return response.kind === 'ask-user-question'
+        ? response.result
+        : { kind: 'rejected', feedback: 'The UI disconnected before answering.' }
     })
 
     bridges.enterPlan.setOpen(async () => {
@@ -663,13 +646,26 @@ export class SessionHost implements CoordinationLaneControl {
     bridges.exitPlan.setOpen(async () => ({ kind: 'reject', feedback: '' }))
   }
 
-  private askUi(request: UiRequest): Promise<UiResponse> {
+  private askUi(request: UiRequest, signal?: AbortSignal): Promise<UiResponse> {
+    const cancelled = (): UiResponse => request.kind === 'ask-user-question'
+      ? { kind: 'ask-user-question', result: { kind: 'rejected' } }
+      : UI_REQUEST_FALLBACKS[request.kind]()
+    if (signal?.aborted) return Promise.resolve(cancelled())
     if (this.disposed) return Promise.resolve(UI_REQUEST_FALLBACKS[request.kind]())
     const pending = this.pendingUi.create(request.requestId)
     this.pendingKinds.set(request.requestId, request.kind)
     this.notifyStateChange()
     this.post({ type: 'ui-request', request })
+    const withdraw = () => {
+      // Only the winner of the reply/abort race may close this card.
+      if (this.pendingUi.settle(request.requestId, cancelled())) {
+        this.post({ type: 'ui-request-withdrawn', requestId: request.requestId })
+      }
+    }
+    if (signal?.aborted) withdraw()
+    else signal?.addEventListener('abort', withdraw, { once: true })
     return pending.finally(() => {
+      signal?.removeEventListener('abort', withdraw)
       this.pendingKinds.delete(request.requestId)
       this.notifyStateChange()
       // A dialog closing can unblock the pump; nothing else notices that.

@@ -65,11 +65,14 @@ export async function planToolBatch(
   pending: readonly PreparedCall[],
   context: Pick<ToolContext, 'cwd'>,
   runner: ToolRunner,
+  // Execution additionally requires unambiguous approval and identity rechecks.
+  guards?: Map<number, () => Promise<boolean>>,
 ): Promise<number[]> {
   const candidates: { item: PreparedCall; write: boolean }[] = []
   for (const item of pending) {
     const write = !!item.tool && writers.has(item.tool)
     if (!write && !isConcurrentRead(item, runner)) break
+    if (guards && write && item.tool && !runner.canBatchFileAccess(item.tool, item.call)) break
     candidates.push({ item, write })
     if (candidates.length === MAX_CONCURRENT_TOOL_CALLS) break
   }
@@ -83,6 +86,21 @@ export async function planToolBatch(
     // Include blocked predecessors too: Read A, Edit A, Read A cannot
     // start the last Read alongside the first one.
     if (!accesses.slice(0, i).some(earlier => conflicts(earlier, access))) ready.push(i)
+  }
+  if (guards && ready.length > 1 && ready.some(i => accesses[i]!.write)) {
+    if (ready.some(i => {
+      const { item } = candidates[i]!
+      return !item.tool || !runner.canBatchFileAccess(item.tool, item.call)
+    })) return [0]
+    for (const i of ready) {
+      // A wave with a write and a sibling requires a proven file for both.
+      const { item, write } = candidates[i]!
+      const file = accesses[i]!.file!
+      guards.set(i, async () => {
+        const current = (await locate(item, context, write)).file
+        return current?.name === file.name && current.dev === file.dev && current.ino === file.ino
+      })
+    }
   }
   return ready
 }

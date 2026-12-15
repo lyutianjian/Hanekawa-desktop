@@ -1,0 +1,287 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, writeFile, rename } from 'node:fs/promises'
+import path from 'node:path'
+import os from 'node:os'
+import { z } from 'zod/v3'
+import { ContextBuilder } from '../src/harness/contextBuilder.js'
+import { AgentLoop } from '../src/harness/loop.js'
+import { PermissionGate } from '../src/harness/permissions.js'
+import { MemoryRecordStream, type RecordStream } from '../src/harness/recordStream.js'
+import { ToolRunner, type ToolRunEvents } from '../src/harness/toolRunner.js'
+import type { ModelRequest, Tool, ToolCall, ToolContext, SessionRecord } from '../src/harness/types.js'
+import { JsonlRecordStream } from '../src/sessions/recordStream.js'
+import { SessionStore } from '../src/sessions/service.js'
+import { FileHistoryService } from '../src/services/fileHistory/fileHistoryService.js'
+import { taskCreateTool } from '../src/tools/TaskCreateTool/TaskCreateTool.js'
+import { editFileTool } from '../src/tools/FileEditTool/FileEditTool.js'
+import { readFileTool } from '../src/tools/FileReadTool/FileReadTool.js'
+
+function latch() {
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+const scratch = () => mkdtemp(path.join(os.tmpdir(), 'tool-wave-'))
+const read = (id: string, filePath: string) => ({ id, name: 'Read', input: { filePath } })
+const edit = (id: string, filePath: string, oldString = 'old', newString = 'new') =>
+  ({ id, name: 'Edit', input: { filePath, oldString, newString } })
+
+function probe(execute: Tool['execute']): Tool {
+  return {
+    name: 'Probe', description: 'probe', inputSchema: z.object({}), isConcurrencySafe: true,
+    isReadOnly: true, riskLevel: 'safe', execute,
+  }
+}
+
+function fixture(cwd: string, calls: ToolCall[], options: {
+  tools?: Tool[]
+  gate?: PermissionGate
+  stream?: RecordStream
+  onRecord?: ToolRunEvents['onRecord']
+  onProgress?: ToolRunEvents['onProgress']
+} = {}) {
+  const context: ToolContext = { cwd, sessionId: 'test', readFiles: new Set() }
+  const tools = options.tools ?? [readFileTool, editFileTool]
+  const stream = options.stream ?? new MemoryRecordStream()
+  const gate = options.gate ?? new PermissionGate(async () => false, [], { cwd, mode: 'auto' })
+  const runner = new ToolRunner(tools, gate, {
+    onRecord: options.onRecord ?? (record => stream.append(record)),
+    onProgress: options.onProgress,
+  })
+  const requests: ModelRequest[] = []
+  const loop = new AgentLoop({
+    provider: { name: 'fake', async createMessage(request) {
+      requests.push(request)
+      return requests.length === 1 ? { content: 'start', toolCalls: calls } : { content: 'done', toolCalls: [] }
+    } },
+    model: 'fake', tools, contextBuilder: new ContextBuilder(), toolRunner: runner,
+    toolContext: context, recordStream: stream,
+  })
+  return { context, stream, loop, requests }
+}
+
+function checkReplay(request: ModelRequest, ids: string[]) {
+  const items = request.contextItems ?? []
+  assert.deepEqual(items.filter(i => i.kind === 'tool_use').map(i => i.id), ids)
+  assert.deepEqual(items.filter(i => i.kind === 'tool_result').map(i => i.toolUseId), ids)
+}
+
+const probes = ['slow', 'fast'].map(id => ({ id, name: 'Probe', input: {} }))
+
+test('progress and durable acknowledgements follow completion, provider replays in model order even after reopen', async () => {
+  const cwd = await scratch()
+  const store = new SessionStore(cwd)
+  await store.init()
+  const session = await store.create()
+  const stream = new JsonlRecordStream(store, session.id)
+  const release = latch()
+  const events: string[] = []
+  const tool = probe(async (_, context) => {
+    const id = context.currentToolUseId!
+    if (id === 'slow') await release.promise
+    context.afterResultRecorded?.(() => {
+      events.push('ack:' + id)
+      if (id === 'fast') release.resolve()
+    })
+    return { ok: true, content: id }
+  })
+  const { loop, requests } = fixture(cwd, probes, {
+    tools: [tool], stream,
+    onRecord: async record => {
+      await stream.append(record)
+      if (record.type === 'tool_result') events.push('persist:' + record.toolUseId)
+    },
+    onProgress: event => { events.push(event.phase + ':' + event.call.id) },
+  })
+  await loop.run({ text: 'go' })
+  assert.deepEqual(events.filter(e => !e.startsWith('started')), [
+    'persist:fast', 'ack:fast', 'finished:fast', 'persist:slow', 'ack:slow', 'finished:slow',
+  ])
+  checkReplay(requests[1]!, ['slow', 'fast'])
+  const reopened = new SessionStore(cwd)
+  await reopened.init()
+  const disk = new JsonlRecordStream(reopened, session.id)
+  const records = await disk.load()
+  const assistant = records.findIndex(r => r.type === 'message' && r.role === 'assistant')
+  const results = records.filter(r => r.type === 'tool_result')
+  assert.deepEqual(results.map(r => r.toolUseId), ['fast', 'slow'])
+  for (const result of results) {
+    const uses = records.filter(r => r.type === 'tool_use' && r.id === result.toolUseId)
+    assert.equal(uses.length, 1)
+    assert.ok(assistant >= 0 && assistant < records.indexOf(uses[0]!) && records.indexOf(uses[0]!) < records.indexOf(result))
+  }
+  const next = fixture(cwd, [], { tools: [tool], stream: disk })
+  await next.loop.run({ text: 'continue' })
+  checkReplay(next.requests[0]!, ['slow', 'fast'])
+})
+
+test('independent edits overlap, a blocked edit waits, both diffs and rewind survive', async () => {
+  const cwd = await scratch()
+  for (const file of ['a', 'b']) await writeFile(path.join(cwd, file), 'old')
+  const history = new FileHistoryService(cwd, 'wave-test')
+  await history.init()
+  await history.makeSnapshot('before')
+  const calls = [read('ra', 'a'), read('rb', 'b'), edit('a1', 'a'), edit('a2', 'a', 'new', 'last'), edit('b1', 'b')]
+  const { loop, context, stream, requests } = fixture(cwd, calls)
+  const backups: string[] = []
+  const approvals: string[] = []
+  const both = latch()
+  context.trackFileEdit = async file => {
+    const records = await stream.load()
+    const name = path.basename(file)
+    const id = name === 'b' ? 'b1' : backups.includes('a') ? 'a2' : 'a1'
+    if (records.some(r => r.type === 'tool_approval' && r.approved && r.toolUseId === id)) approvals.push(id)
+    backups.push(name)
+    if (backups.length === 2) both.resolve()
+    await both.promise
+    await history.trackEdit(file)
+  }
+  await loop.run({ text: 'edit' })
+  assert.deepEqual(approvals.sort(), ['a1', 'a2', 'b1'])
+  assert.deepEqual(backups.slice(0, 2).sort(), ['a', 'b'])
+  const records = await stream.load()
+  assert.deepEqual(records.filter(r => r.type === 'tool_use').map(r => r.id), ['ra', 'rb', 'a1', 'b1', 'a2'])
+  const results = records.filter(r => r.type === 'tool_result')
+  assert.ok(results.every(r => r.ok), JSON.stringify(results))
+  assert.equal(results.filter(r => r.tool === 'Edit' && r.display?.detail).length, 3)
+  checkReplay(requests[1]!, calls.map(call => call.id))
+  assert.equal(context.readFileState?.size, 2)
+  assert.equal(await readFile(path.join(cwd, 'a'), 'utf8'), 'last')
+  assert.equal(await readFile(path.join(cwd, 'b'), 'utf8'), 'new')
+  assert.ok((await history.rewindTo('before')).success)
+  for (const file of ['a', 'b']) assert.equal(await readFile(path.join(cwd, file), 'utf8'), 'old')
+})
+
+test('interactive writes stay serial and a denial cannot approve or cancel its sibling', async () => {
+  const cwd = await scratch()
+  for (const file of ['a', 'b']) await writeFile(path.join(cwd, file), 'old')
+  const events: string[] = []
+  const gate = new PermissionGate(async request => {
+    events.push('ask:' + request.toolUseId)
+    return request.toolUseId === 'b'
+  }, [], { cwd })
+  const { loop, stream } = fixture(cwd, [read('ra', 'a'), read('rb', 'b'), edit('a', 'a'), edit('b', 'b')], {
+    gate, onProgress: e => { if (e.call.name === 'Edit') events.push(e.phase + ':' + e.call.id) },
+  })
+  await loop.run({ text: 'edit' })
+  assert.deepEqual(events, ['started:a', 'ask:a', 'finished:a', 'started:b', 'ask:b', 'finished:b'])
+  const results = (await stream.load()).filter(r => r.type === 'tool_result').filter(r => r.tool === 'Edit')
+  assert.deepEqual(results.map(r => r.errorCode), ['permission_denied', undefined])
+  assert.equal(await readFile(path.join(cwd, 'a'), 'utf8'), 'old')
+  assert.equal(await readFile(path.join(cwd, 'b'), 'utf8'), 'new')
+})
+
+test('run hooks serialize even safe calls and settle each blocked call once', async () => {
+  const cwd = await scratch()
+  const events: string[] = []
+  const { loop, stream } = fixture(cwd, probes, {
+    tools: [probe(async () => assert.fail('blocked'))],
+    onProgress: e => { events.push(e.phase + ':' + e.call.id) },
+  })
+  await loop.run({ text: 'go' }, undefined, undefined, { hooks: {
+    preToolUse: [{ command: JSON.stringify(process.execPath) + ' -e "process.exit(2)"' }],
+  } })
+  assert.deepEqual(events, ['started:slow', 'finished:slow', 'started:fast', 'finished:fast'])
+  const results = (await stream.load()).filter(r => r.type === 'tool_result')
+  assert.deepEqual(results.map(r => r.errorCode), ['precondition_failed', 'precondition_failed'])
+})
+
+test('cancellation during async planning dispatches nothing', async () => {
+  const cwd = await scratch()
+  const abort = new AbortController()
+  const tool = probe(async () => assert.fail())
+  tool.isConcurrencySafeInput = () => { queueMicrotask(() => abort.abort()); return true }
+  const { loop, stream } = fixture(cwd, probes, { tools: [tool] })
+  await assert.rejects(loop.run({ text: 'go' }, abort.signal), { name: 'AbortError' })
+  assert.ok(!(await stream.load()).some(r => r.type === 'tool_use'))
+})
+
+test('abort drains started work, distinguishes execution failures and skips the next wave', async () => {
+  const cwd = await scratch()
+  const abort = new AbortController()
+  const release = latch()
+  const tool = probe(async (_, ctx) => {
+    if (ctx.currentToolUseId === 'slow') {
+      await release.promise
+      throw new DOMException('cancel', 'AbortError')
+    }
+    abort.abort()
+    release.resolve()
+    throw new Error('failed')
+  })
+  const { loop, stream } = fixture(cwd, [...probes, read('later', 'a')], { tools: [tool] })
+  await assert.rejects(loop.run({ text: 'go' }, abort.signal), { name: 'AbortError' })
+  const results = (await stream.load()).filter(r => r.type === 'tool_result')
+  assert.deepEqual(results.map(r => r.errorCode).sort(), ['aborted', 'execution_failed'])
+})
+
+test('failed result append wins over sibling cancellation with no retry or acknowledgement', async () => {
+  const records: SessionRecord[] = []
+  let ack = 0
+  const tools = [probe(async (_, ctx) => {
+    if (ctx.currentToolUseId === 'slow') throw new DOMException('cancel', 'AbortError')
+    ctx.afterResultRecorded?.(() => { ack++ })
+    return { ok: true, content: 'ok' }
+  })]
+  const { loop } = fixture(await scratch(), probes, { tools, onRecord: async r => {
+    records.push(r)
+    if (r.type === 'tool_result' && r.toolUseId === 'fast') throw new Error('disk failure')
+  } })
+  await assert.rejects(loop.run({ text: 'go' }), /disk failure/)
+  assert.equal(ack, 0)
+  assert.equal(records.filter(r => r.type === 'tool_result').length, 2)
+})
+
+test('a replaced file fails the batch identity check before the tool can write', async () => {
+  const cwd = await scratch()
+  for (const file of ['a', 'b', 'replacement']) await writeFile(path.join(cwd, file), 'old')
+  const stream = new MemoryRecordStream()
+  const { loop } = fixture(cwd, [read('ra', 'a'), read('rb', 'b'), edit('a', 'a'), edit('b', 'b')], {
+    stream, onRecord: async r => {
+      await stream.append(r)
+      if (r.type === 'tool_approval' && r.toolUseId === 'a') await rename(path.join(cwd, 'replacement'), path.join(cwd, 'a'))
+    },
+  })
+  await loop.run({ text: 'go' })
+  const results = (await stream.load()).filter(r => r.type === 'tool_result')
+  assert.match(results.find(r => r.toolUseId === 'a')!.content, /changed during scheduling/)
+  assert.equal(await readFile(path.join(cwd, 'a'), 'utf8'), 'old')
+  assert.equal(await readFile(path.join(cwd, 'b'), 'utf8'), 'new')
+})
+
+test('task mutations remain barriers and preserve shared read state across waves', async () => {
+  const cwd = await scratch()
+  for (const name of ['a', 'b']) await writeFile(path.join(cwd, name), 'old')
+  const task = (id: string) => ({ id, name: 'TaskCreate', input: { tasks: [{ subject: id, description: id }] } })
+  const calls = [task('one'), read('ra', 'a'), read('rb', 'b'), task('two'), edit('a', 'a'), read('b', 'b')]
+  const { loop, context, requests, stream } = fixture(cwd, calls, { tools: [readFileTool, editFileTool, taskCreateTool] })
+  await loop.run({ text: 'tasks' })
+  assert.deepEqual([...context.taskState!.values()].map(task => task.subject), ['one', 'two'])
+  assert.equal(context.readFileState?.size, 2)
+  assert.equal(await readFile(path.join(cwd, 'a'), 'utf8'), 'new')
+  const records = await stream.load()
+  const start = records.findIndex(r => r.type === 'tool_use' && r.id === 'b')
+  const finish = records.findIndex(r => r.type === 'tool_result' && r.toolUseId === 'a')
+  assert.ok(start >= 0 && start < finish, 'independent read and edit overlapped')
+  checkReplay(requests[1]!, calls.map(call => call.id))
+})
+
+test('cancelling while permission is pending settles as aborted and never starts the following write', async () => {
+  const cwd = await scratch()
+  const controller = new AbortController()
+  const shown = latch()
+  const gate = new PermissionGate(request => new Promise<boolean>(resolve => {
+    request.signal!.addEventListener('abort', () => resolve(false), { once: true })
+    shown.resolve()
+  }), [], { cwd })
+  const { loop, stream } = fixture(cwd, [edit('a', 'a'), edit('b', 'b')], { gate })
+  const pending = loop.run({ text: 'edit' }, controller.signal)
+  await shown.promise
+  controller.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  const records = await stream.load()
+  assert.deepEqual(records.filter(r => r.type === 'tool_use').map(r => r.id), ['a'])
+  assert.deepEqual(records.filter(r => r.type === 'tool_result').map(r => r.errorCode), ['aborted'])
+})
