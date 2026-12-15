@@ -10,6 +10,8 @@ import {
   MAX_BACKGROUND_OUTPUT_BYTES,
   MAX_BACKGROUND_OUTPUT_FILE_BYTES,
 } from '../src/services/backgroundTasks/registry.js'
+import { ApiKeyRedactor } from '../src/config/apiKeys.js'
+import { BashOutputTail } from '../src/tools/BashTool/outputTail.js'
 import { createBashTool, isDevServerCommand } from '../src/tools/BashTool/BashTool.js'
 import { createKillShellTool } from '../src/tools/KillShellTool/KillShellTool.js'
 import { readFileTool } from '../src/tools/FileReadTool/FileReadTool.js'
@@ -337,4 +339,40 @@ test('completion distinguishes unavailable safe preview from no output', () => {
   assert.match(withBytes!, /Output preview unavailable\.\n/)
   assert.doesNotMatch(withBytes!, /unclassified bytes/)
   assert.match(withoutBytes!, /No output\.\n/)
+})
+
+test('a promoted shell masks each pipe before publishing complete lines and flushing at close', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'shell-pipes-'))
+  const redactor = new ApiKeyRedactor()
+  redactor.rememberSecrets(['synthetic-local-fixture-text'])
+  const registry = new BackgroundTaskRegistry(undefined, redactor.redact)
+  const preview = new BashOutputTail()
+  const first = Buffer.from('start\nsynthetic-local-')
+  preview.append('stdout', first)
+  assert.equal(preview.livePreview(redactor.redact), 'start')
+  const task = registry.registerShell({
+    sessionId: 'test', command: 'fixture', proc: new EventEmitter() as ChildProcess,
+    outputDir: dir, outputPreview: preview,
+    captured: { stdout: { chunks: [first], truncated: false }, stderr: { chunks: [], truncated: false } },
+  })
+  const append = (stream: 'stdout' | 'stderr', text: string) => {
+    for (const byte of Buffer.from(text)) registry.appendOutput('test', task.id, Buffer.from([byte]), stream)
+  }
+  try {
+    append('stderr', 'progress 🌸\n')
+    assert.equal(await readFile(task.outputPath!, 'utf8'), 'start\nprogress 🌸\n')
+    assert.equal(registry.peekOutput('test', task.id), 'start\nprogress 🌸\n')
+    assert.doesNotMatch(preview.livePreview(redactor.redact), /synthetic-local-/)
+    append('stdout', '\x1b[32mfixture-text\x1b[0m\n')
+    append('stderr', '{"apiKey"\n :\n')
+    append('stdout', 'more\n')
+    append('stderr', ' "multiline-value"}')
+    registry.closeOutput('test', task.id)
+    const stored = await readFile(task.outputPath!, 'utf8')
+    assert.equal(stored, 'start\nprogress 🌸\n[REDACTED]\nmore\n{"apiKey"\n :\n "[REDACTED]"}')
+    assert.equal(registry.peekOutput('test', task.id), stored)
+  } finally {
+    registry.closeOutput('test', task.id)
+    await rm(dir, { recursive: true, force: true })
+  }
 })

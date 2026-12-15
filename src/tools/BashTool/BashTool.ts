@@ -545,15 +545,11 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
           proc,
           outputDir: getToolResultSpillDir(context.projectDir ?? context.cwd, context.sessionId),
           outputPreview: tail,
+          captured: {
+            stdout: { chunks: stdoutChunks, truncated: stdoutBytes > MAX_OUTPUT_BYTES },
+            stderr: { chunks: stderrChunks, truncated: stderrBytes > MAX_OUTPUT_BYTES },
+          },
         })
-
-        // The output file starts with what the foreground call already collected.
-        if (stdoutChunks.length > 0) {
-          backgroundTasks.appendOutput(context.sessionId, task.id, Buffer.concat(stdoutChunks))
-        }
-        if (stderrChunks.length > 0) {
-          backgroundTasks.appendOutput(context.sessionId, task.id, Buffer.concat(stderrChunks))
-        }
 
         // No kill timer on auto-bg — process may run until KillShell / session stop.
         attachBackgroundLifecycle({
@@ -563,7 +559,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
           taskId: task.id,
         })
 
-        const preview = kind === 'timeout' ? tail.preview(context.redactToolOutput) : ''
+        const preview = kind === 'timeout' ? tail.livePreview(context.redactToolOutput) : ''
         finish({
           ok: true,
           content: formatBackgroundStartMessage(task, kind, timeout) + (preview ? '\nRecent output:\n' + preview : ''),

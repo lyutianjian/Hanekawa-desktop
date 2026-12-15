@@ -7,6 +7,7 @@ import { ApiKeyRedactor, redactApiKeyFields } from '../src/config/apiKeys.js'
 import { PermissionGate } from '../src/harness/permissions.js'
 import { ToolRunner } from '../src/harness/toolRunner.js'
 import { BackgroundTaskRegistry } from '../src/services/backgroundTasks/registry.js'
+import { readFileTool } from '../src/tools/FileReadTool/FileReadTool.js'
 import { createBashTool } from '../src/tools/BashTool/BashTool.js'
 import { BashOutputTail, terminalTail } from '../src/tools/BashTool/outputTail.js'
 
@@ -107,7 +108,7 @@ for (const mode of ['explicit', 'promoted', 'ordinary'] as const) {
       'setTimeout(() => console.error("progress"), ' + delay + ')',
       'setTimeout(() => console.log(' + JSON.stringify(mode === 'ordinary' ? 'last 🦉' : ' "' + fixture + '"}') + '), ' + (delay + 90) + ')',
     ].join('\n'))
-    const runner = new ToolRunner([createBashTool(registry)], new PermissionGate(async () => true, [], { cwd }),
+    const runner = new ToolRunner([createBashTool(registry), readFileTool], new PermissionGate(async () => true, [], { cwd }),
       { onRecord: async () => {} })
     const sessionId = path.basename(cwd)
     const result = await runner.run({ id: 'notice', name: 'Bash', input: {
@@ -121,6 +122,19 @@ for (const mode of ['explicit', 'promoted', 'ordinary'] as const) {
     }
     const notes = registry.consumeParentNotifications(sessionId)
     assert.equal(notes.length, 1)
+    const filePath = registry.getTask(sessionId, 'bash_1')!.outputPath!
+    const stored = await readFile(filePath, 'utf8')
+    const read = await runner.run({ id: 'read', name: 'Read', input: { filePath } },
+      { cwd, sessionId, readFiles: new Set() })
+    assert.ok(read.ok, read.content)
+    for (const body of [stored, registry.peekOutput(sessionId, 'bash_1'), read.content]) {
+      assert.match(body, /progress/)
+      if (mode === 'ordinary') assert.match(body, /last 🦉/)
+      else {
+        assert.doesNotMatch(body, /synthetic-only-value/)
+        assert.match(body, /\[REDACTED\]/)
+      }
+    }
     const [notice] = notes
     assert.match(notice!, /Background shell bash_1 completed/)
     if (mode === 'ordinary') {

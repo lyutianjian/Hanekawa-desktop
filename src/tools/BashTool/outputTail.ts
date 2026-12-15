@@ -31,6 +31,16 @@ export class BashOutputTail {
     }
   }
 
+  // A running pipe may still be spelling a configured secret. A newline on
+  // the other pipe does not terminate that value.
+  livePreview(redact = redactApiKeyFields): string {
+    if (!this.interrupted) {
+      return terminalTail(this.text.slice(0, this.text.lastIndexOf('\n') + 1), this.clipped, redact, 30, 2_000)
+    }
+    if (Object.values(this.streams).some(text => text && !text.endsWith('\n'))) return REDACTED_API_KEY
+    return this.preview(redact)
+  }
+
   preview(redact = redactApiKeyFields, maxLines = 30, maxChars = 2_000): string {
     // stderr can interrupt a secret halfway through stdout (and vice versa).
     // The merged representation alone can no longer recognize that secret.
@@ -39,7 +49,7 @@ export class BashOutputTail {
         const plain = terminalText(stream)
         // Even a switch at a line boundary can split a pretty-printed field.
         if (this.clipped && possibleContinuation(plain)) return REDACTED_API_KEY
-        if (MULTILINE_API_KEY.test(plain) || (this.interrupted && mask(plain, redact) !== plain)) return REDACTED_API_KEY
+        if (MULTILINE_API_KEY.test(plain) || (this.interrupted && maskShellOutput(plain, redact) !== plain)) return REDACTED_API_KEY
       }
     }
     return terminalTail(this.text, this.clipped, redact, maxLines, maxChars)
@@ -50,7 +60,7 @@ function terminalText(raw: string): string {
   return stripVTControlCharacters(raw).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '')
 }
 
-function mask(plain: string, redact: (text: string) => string): string {
+export function maskShellOutput(plain: string, redact: (text: string) => string): string {
   // A still-running command can be halfway through printing a JSON field.
   return redactApiKeyFields(redact(plain)).replace(/("apiKey"\s*:\s*")(?:\\.|[^"\\])*\\?$/, '$1[REDACTED]')
 }
@@ -74,7 +84,7 @@ export function terminalTail(
   // The displayed text can interleave streams. Once another line splits
   // a field from its value, do not assume the rest of the preview is safe.
   if (MULTILINE_API_KEY.test(plain)) return REDACTED_API_KEY
-  const masked = mask(clipped ? plain.slice(newline + 1) : plain, redact)
+  const masked = maskShellOutput(clipped ? plain.slice(newline + 1) : plain, redact)
   const lines = masked.trimEnd().split('\n').slice(-maxLines).join('\n')
   return lines.slice(-maxChars).replace(/^[\uDC00-\uDFFF]/, '')
 }

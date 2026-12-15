@@ -12,6 +12,7 @@ import type {
 import { wrapInSystemReminder } from '../../harness/systemReminder.js'
 import { terminateProcessTree } from './processTree.js'
 import type { BashOutputStream, BashOutputTail } from '../../tools/BashTool/outputTail.js'
+import { OutputLines } from './outputLines.js'
 import { redactApiKeyFields } from '../../config/apiKeys.js'
 
 export const MAX_BACKGROUND_OUTPUT_BYTES = 1_000_000
@@ -84,6 +85,7 @@ interface InternalTask extends BackgroundTaskSnapshot {
   cwd?: string
   output: ByteRingBuffer
   outputPreview?: BashOutputTail
+  outputLines?: Record<BashOutputStream, OutputLines>
   outputFile?: OutputFile
   monitor?: MonitorEvents
   proc?: ChildProcess
@@ -137,6 +139,8 @@ export class BackgroundTaskRegistry {
     description?: string
     proc: ChildProcess
     outputDir?: string
+    /** Foreground bytes already counted in outputPreview, still needing file redaction. */
+    captured?: Record<BashOutputStream, { chunks: Buffer[]; truncated: boolean }>
     /** Live, stream-aware preview; on handoff it already contains foreground output. */
     outputPreview?: BashOutputTail
     monitor?: { description: string }
@@ -144,6 +148,7 @@ export class BackgroundTaskRegistry {
     const id = this.nextId(input.sessionId, 'shell')
     const output = new ByteRingBuffer(MAX_BACKGROUND_OUTPUT_BYTES)
     const outputFile = input.outputDir ? OutputFile.open(path.join(input.outputDir, `${id}.output`), output) : undefined
+    const outputLines = { stdout: new OutputLines(this.redact), stderr: new OutputLines(this.redact) }
     const task: InternalTask = {
       id,
       sessionId: input.sessionId,
@@ -158,9 +163,18 @@ export class BackgroundTaskRegistry {
       outputBytes: 0,
       output,
       outputPreview: input.outputPreview,
+      outputLines,
       ...(outputFile ? { outputFile, outputPath: outputFile.path } : {}),
       proc: input.proc,
       stop: () => terminateProcessTree(input.proc),
+    }
+    if (input.captured) {
+      for (const stream of ['stdout', 'stderr'] as const) {
+        const { chunks, truncated } = input.captured[stream]
+        const lines = outputLines[stream]
+        for (const chunk of chunks) this.storeOutput(task, lines.append(chunk))
+        if (truncated) this.storeOutput(task, lines.skipIncompleteLine())
+      }
     }
     this.addTask(task)
     return this.toSnapshot(task)
@@ -362,11 +376,19 @@ export class BackgroundTaskRegistry {
 
   appendOutput(sessionId: string, taskId: string, data: Buffer, stream?: BashOutputStream): void {
     const task = this.getInternal(sessionId, taskId)
-    if (!task || task.kind !== 'shell') return
+    if (!task?.outputLines) return
     if (stream) task.outputPreview?.append(stream, data)
+    const text = task.outputLines[stream ?? 'stdout'].append(data)
+    if (!text) return
+    this.storeOutput(task, text)
+    this.changed(task)
+  }
+
+  private storeOutput(task: InternalTask, text: string): void {
+    if (!text) return
+    const data = Buffer.from(text)
     task.output.append(data)
     task.outputFile?.append(data)
-    this.changed(task)
   }
 
   appendMonitorStdout(sessionId: string, taskId: string, data: Buffer): void {
@@ -379,7 +401,14 @@ export class BackgroundTaskRegistry {
 
   /** The shell's stdio closed: nothing more will reach its output file. */
   closeOutput(sessionId: string, taskId: string): void {
-    this.getInternal(sessionId, taskId)?.outputFile?.close()
+    const task = this.getInternal(sessionId, taskId)
+    if (!task?.outputLines) return
+    const { stdout, stderr } = task.outputLines
+    delete task.outputLines
+    this.storeOutput(task, stdout.end())
+    this.storeOutput(task, stderr.end())
+    task.outputFile?.close()
+    this.changed(task)
   }
 
   finishShell(sessionId: string, taskId: string, code: number | null, signal: NodeJS.Signals | null): void {
@@ -418,12 +447,13 @@ export class BackgroundTaskRegistry {
     const outcome = task.status === 'completed'
       ? 'completed'
       : `failed${task.reason ? ` (${task.reason})` : ''}`
-    // The raw file/ring is not a safe fallback: a write on stderr can
-    // interrupt a sensitive field being printed on stdout.
-    const tail = preview?.preview(this.redact, NOTIFY_TAIL_LINES, NOTIFY_TAIL_MAX_CHARS)
+    // Descendants can hold the pipes open past the exit grace period.
+    const hasPending = task.outputLines?.stdout.hasPending || task.outputLines?.stderr.hasPending
+    const tail = hasPending ? preview?.livePreview(this.redact)
+      : preview?.preview(this.redact, NOTIFY_TAIL_LINES, NOTIFY_TAIL_MAX_CHARS)
     const output = tail
       ? [`Last ${tail.split('\n').length} lines of output:`, tail]
-      : [task.output.totalBytes ? 'Output preview unavailable.' : 'No output.']
+      : [task.output.totalBytes || hasPending ? 'Output preview unavailable.' : 'No output.']
     this.notifyParent(task.sessionId, [
       `Background shell ${task.id} ${outcome}.`,
       `Command: ${command}`,
@@ -785,6 +815,9 @@ class OutputFile {
         this.written += data.length
         return
       }
+      // One newly completed line can cross the entire file budget at once.
+      const remaining = MAX_BACKGROUND_OUTPUT_FILE_BYTES - MAX_BACKGROUND_OUTPUT_BYTES - this.written
+      if (remaining > 0) this.written += writeSync(this.fd, data, 0, remaining)
       this.overflowing = true
       this.timer ??= setTimeout(() => this.rewriteTail(), 1_000).unref()
     } catch {
@@ -840,10 +873,10 @@ class ByteRingBuffer {
 
   append(data: Buffer): void {
     if (data.length === 0) return
-    const chunk = Buffer.from(data)
+    const chunk = Buffer.from(data.subarray(Math.max(0, data.length - this.capacity)))
     this.chunks.push(chunk)
     this.byteLength += chunk.length
-    this.totalBytes += chunk.length
+    this.totalBytes += data.length
     while (this.byteLength > this.capacity && this.chunks.length > 0) {
       const excess = this.byteLength - this.capacity
       const first = this.chunks[0]!
