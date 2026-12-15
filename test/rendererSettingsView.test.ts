@@ -1026,6 +1026,61 @@ test('the key field is a password box with a show switch', (t) => {
   assert.equal((keyOf()?.node as { type: string } | undefined)?.type, 'text')
 })
 
+test('ChatGPT shows the bound account, affected providers and locks the selection during login', (t) => {
+  const snapshot: WireSettingsSnapshot = {
+    ...snapshotOf(),
+    chatGptOAuth: { accounts: [
+      { accountId: 'alice', email: 'alice@example.com', expiresAt: 123 },
+      { accountId: 'bob', email: 'bob@example.com', expiresAt: 456, quota: {
+        observedAt: 123456, windows: [{ minutes: 300, usedPercent: 32 }, { minutes: 10080, usedPercent: 90 }],
+      } },
+    ] },
+    endpoints: ['one', 'two'].map(name => ({
+      name, provider: 'openai-responses', auth: { type: 'chatgpt-oauth', accountId: 'bob' },
+    })),
+  }
+  const { view, apply, stub, intents } = mount(t, stateOf({ category: 'provider', snapshot }))
+  assert.ok(findAll(view(), 'settings-btn').some(button => button.text === '添加服务商'))
+  assert.ok(!findAll(view(), 'settings-btn').some(button => button.text === '添加 ChatGPT 服务商'))
+  apply({ kind: 'edit-endpoint', name: 'one' })
+  const dialog = () => dialogOf(view())
+  const button = (text: string) => findAll(dialog(), 'settings-btn').find(button => button.text === text)!
+  assert.match(findOne(dialog(), 'settings-oauth-summary').text, /bob@example.com/)
+  assert.match(findOne(dialog(), 'settings-oauth-detail').text, /2 个服务商：one、two/)
+  assert.match(findOne(dialog(), 'settings-quota').text, /5 小时剩余 68%/)
+  assert.match(findOne(dialog(), 'settings-quota').text, /每周剩余 10%/)
+  stub.click(button('刷新额度').node)
+  assert.deepEqual(intents.at(-1), { kind: 'refresh-codex-quota', accountId: 'bob' })
+  assert.equal(button('添加账号'), undefined)
+  stub.click(button('重新登录').node)
+  assert.deepEqual(intents.at(-1), { kind: 'chatgpt-oauth-login', reconnect: true })
+  apply(intents.at(-1)!)
+  assert.ok(button('保存').disabled)
+  assert.ok(findAll(dialog(), 'settings-select').every(select => select.disabled))
+  apply({ kind: 'submit-draft' })
+  apply({ kind: 'chatgpt-oauth-cancel' })
+  assert.ok(!button('保存').disabled)
+  apply({ kind: 'draft-field', field: 'accountId', value: 'alice' })
+  assert.match(findOne(dialog(), 'settings-oauth-summary').text, /alice@example.com/)
+  assert.doesNotMatch(findOne(dialog(), 'settings-oauth-detail').text, /one、two/)
+  assert.equal(findAll(dialog(), 'settings-quota-row').length, 0)
+})
+
+test('adding a provider offers a new ChatGPT login without disconnecting the selected account', (t) => {
+  const snapshot = { ...snapshotOf(), chatGptOAuth: { accounts: [
+    { accountId: 'alice', email: 'alice@example.com', expiresAt: 123 },
+  ] } }
+  const { view, apply, stub, intents } = mount(t, stateOf({ category: 'provider', snapshot }))
+  apply({ kind: 'new-endpoint' })
+  apply({ kind: 'draft-field', field: 'authMode', value: 'chatgpt-oauth' })
+  const dialog = dialogOf(view())
+  const actions = findAll(findOne(dialog, 'settings-oauth-actions'), 'settings-btn')
+  assert.deepEqual(actions.map(button => button.text), ['添加账号'])
+  assert.match(findOne(dialog, 'settings-oauth-summary').text, /alice@example.com/)
+  stub.click(actions[0]!.node)
+  assert.deepEqual(intents.at(-1), { kind: 'chatgpt-oauth-login' })
+})
+
 test('a new provider opens on one form with the model table', (t) => {
   const { view, apply, stub } = mount(t)
   apply({ kind: 'new-endpoint' })

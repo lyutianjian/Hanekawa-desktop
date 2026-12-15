@@ -25,6 +25,8 @@ import type { SessionRecord, ToolErrorCode } from '../src/harness/types.js'
 import type { SessionEvent } from '../src/runtime/sessionController.js'
 import { wrapInSystemReminder } from '../src/harness/systemReminder.js'
 import { taskPhrase } from '../src/desktop/renderer/model/toolPhrases.js'
+import { summarizeRun } from '../src/desktop/renderer/model/thinking.js'
+import { subagentEntries } from '../src/desktop/renderer/model/subagentPanel.js'
 
 /**
  * The desktop transcript's fold over the controller's event stream.
@@ -1267,6 +1269,140 @@ test('a run record no call claims keeps a row of its own, without erroring', () 
   assert.equal(orphan.kind, 'tool')
   assert.equal(orphan.kind === 'tool' ? orphan.tool.subagent?.model : undefined, 'opus')
   assert.equal(orphan.kind === 'tool' ? orphan.tool.subagent?.summary : undefined, '22 个工具返回了 display.summary。')
+})
+
+function backgroundAgentTask(
+  id: string,
+  status: 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted',
+  parentToolUseId: string | undefined,
+  createdAt: string,
+  turnId = 't1',
+): SessionRecord {
+  return {
+    type: 'subagent_task',
+    id,
+    agentId: 'explore-1',
+    subagentType: 'explore',
+    status,
+    description: '抽查核心可靠性',
+    task: '找到 display 的所有用法',
+    ...(parentToolUseId === undefined ? {} : { parentToolUseId }),
+    ...(status === 'failed' ? { error: 'timeout' } : status === 'cancelled' ? { error: 'Background agent stopped' } : {}),
+    createdAt,
+    turnId,
+  }
+}
+
+test('background subagent_task running/completed records do not create extra rows or inflate run summary counts', () => {
+  const records: SessionRecord[] = [
+    stamped(message('u1', 'user', 'go'), 't1', '2026-01-01T00:00:00.000Z'),
+    agentCall('ag1', 't1', '2026-01-01T00:00:01.000Z'),
+    backgroundAgentTask('task-run', 'running', 'ag1', '2026-01-01T00:00:01.005Z'),
+    {
+      type: 'tool_result', id: 'ag1-r', toolUseId: 'ag1', tool: 'Agent', ok: true,
+      content: 'Started explore sub-agent "抽查核心可靠性" in the background.\n\nAgent ID: explore-1. Use SendMessage with this agent_id to continue the same sub-agent.',
+      createdAt: '2026-01-01T00:00:01.010Z', turnId: 't1',
+    },
+    agentTranscript('ag1', 'st1', '2026-01-01T00:00:41.000Z'),
+    backgroundAgentTask('task-done', 'completed', 'ag1', '2026-01-01T00:00:41.010Z'),
+  ]
+
+  const replayed = groupTranscript(createTranscriptState(records).items)
+  const run = runAt(replayed, 1)
+  assert.equal(run.steps.length, 1)
+  assert.equal(run.steps[0]?.kind, 'tool')
+  assert.equal(summarizeRun(run).text, '运行 1 个子代理')
+
+  let live = createTranscriptState()
+  for (const record of records) {
+    live = applySessionEvent(live, { type: 'record', record }).state
+  }
+  assert.deepEqual(
+    groupTranscript(live.items).map((entry) => entry.kind === 'run' ? entry.run : entry.item),
+    replayed.map((entry) => entry.kind === 'run' ? entry.run : entry.item),
+  )
+})
+
+test('background subagent_task failed/cancelled/interrupted patches the parent Agent row in place, live and on replay', () => {
+  const startNotice = 'Started explore sub-agent "抽查核心可靠性" in the background.\n\nAgent ID: explore-1. Use SendMessage with this agent_id to continue the same sub-agent.'
+  for (const [status, expectedStepStatus] of [
+    ['failed', 'failed'],
+    ['cancelled', 'interrupted'],
+    ['interrupted', 'interrupted'],
+  ] as const) {
+    const records: SessionRecord[] = [
+      stamped(message('u1', 'user', 'go'), 't1', '2026-01-01T00:00:00.000Z'),
+      agentCall('ag1', 't1', '2026-01-01T00:00:01.000Z'),
+      backgroundAgentTask('task-run', 'running', 'ag1', '2026-01-01T00:00:01.005Z'),
+      {
+        type: 'tool_result', id: 'ag1-r', toolUseId: 'ag1', tool: 'Agent', ok: true,
+        content: startNotice, createdAt: '2026-01-01T00:00:01.010Z', turnId: 't1',
+      },
+      backgroundAgentTask('task-end', status, 'ag1', '2026-01-01T00:00:05.000Z'),
+    ]
+
+    const replayedState = createTranscriptState(records)
+    const run = runAt(groupTranscript(replayedState.items), 1)
+    assert.equal(run.steps.length, 1, `${status}: no extra row`)
+    const step = run.steps[0]!
+    assert.equal(step.kind, 'tool')
+    assert.equal(step.status, expectedStepStatus, `${status} -> ${expectedStepStatus}`)
+    assert.equal(summarizeRun(run).text, '运行 1 个子代理')
+
+    const [entry] = subagentEntries(replayedState.items)
+    assert.equal(entry?.status, expectedStepStatus)
+    assert.equal(entry?.finished, true)
+    assert.equal(entry?.agentId, 'explore-1', 'parent Agent ID survives the terminal status patch')
+
+    let live = createTranscriptState()
+    for (const record of records) {
+      live = applySessionEvent(live, { type: 'record', record }).state
+    }
+    assert.deepEqual(
+      groupTranscript(live.items).map((e) => e.kind === 'run' ? e.run : e.item),
+      groupTranscript(replayedState.items).map((e) => e.kind === 'run' ? e.run : e.item),
+      `${status}: live and replay match field for field`,
+    )
+  }
+})
+
+test('a background subagent_task arriving before tool_result, from another turn, or without a parent stays safe', () => {
+  // Race: failure record lands before startup tool_result.
+  const raced: SessionRecord[] = [
+    stamped(message('u1', 'user', 'go'), 't1', '2026-01-01T00:00:00.000Z'),
+    agentCall('ag1', 't1', '2026-01-01T00:00:01.000Z'),
+    backgroundAgentTask('task-fail', 'failed', 'ag1', '2026-01-01T00:00:01.002Z'),
+    {
+      type: 'tool_result', id: 'ag1-r', toolUseId: 'ag1', tool: 'Agent', ok: true,
+      content: 'Started explore sub-agent in the background.', createdAt: '2026-01-01T00:00:01.010Z', turnId: 't1',
+    },
+  ]
+  let live = createTranscriptState()
+  for (const record of raced) live = applySessionEvent(live, { type: 'record', record }).state
+  const racedStep = runAt(groupTranscript(live.items), 1).steps[0]!
+  assert.equal(racedStep.kind === 'tool' ? racedStep.status : undefined, 'failed')
+  assert.deepEqual(live.items, createTranscriptState(raced).items)
+
+  // Earlier-turn subagent_task arriving during a newer turn does not overwrite active state.turnId.
+  const activeTurn = applySessionEvent(live, {
+    type: 'record',
+    record: stamped(message('u2', 'user', 'next'), 't2', '2026-01-01T00:00:10.000Z'),
+  }).state
+  assert.equal(activeTurn.turnId, 't2')
+  const afterLateTask = applySessionEvent(activeTurn, {
+    type: 'record',
+    record: backgroundAgentTask('task-late', 'completed', 'ag1', '2026-01-01T00:00:11.000Z', 't1'),
+  }).state
+  assert.equal(afterLateTask, activeTurn)
+  assert.equal(afterLateTask.turnId, 't2')
+
+  // Orphan subagent_task records with no matching parent call produce no rows.
+  const orphanRecords: SessionRecord[] = [
+    stamped(message('u1', 'user', 'go'), 't1', '2026-01-01T00:00:00.000Z'),
+    backgroundAgentTask('orphan-1', 'failed', undefined, '2026-01-01T00:00:01.000Z'),
+    backgroundAgentTask('orphan-2', 'cancelled', 'missing-call', '2026-01-01T00:00:02.000Z'),
+  ]
+  assert.equal(createTranscriptState(orphanRecords).items.length, 1)
 })
 
 test('groupTranscript is memoised on the item list it was handed', () => {

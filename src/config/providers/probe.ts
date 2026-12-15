@@ -1,8 +1,9 @@
 import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
+import { CODEX_MODELS_URL, codexHeaders } from '../oauth/codex.js'
 import { USER_AGENT } from '../../utils/userAgent.js'
 import {
-  CHATGPT_OAUTH_API_BASE_URL,
+  type CodexAuthorization,
   ChatGptOAuthError,
   isChatGptOAuthAuth,
   type ChatGptOAuthTokenProvider,
@@ -59,7 +60,7 @@ const MAX_MODELS = 2_000
  * and costs no tokens.
  */
 export async function probeEndpoint(input: EndpointProbeInput): Promise<EndpointProbeResult> {
-  if (isChatGptOAuthAuth(input.auth)) return attemptOAuth(input.oauthTokenProvider)
+  if (isChatGptOAuthAuth(input.auth)) return attemptOAuth(input.oauthTokenProvider, input.auth.accountId)
   const baseUrl = input.baseUrl?.trim() || undefined
   if (baseUrl !== undefined && !/^https?:\/\/[^/\s]+/i.test(baseUrl)) {
     return { ok: false, reason: 'bad-url', detail: baseUrl }
@@ -79,6 +80,7 @@ export async function probeEndpoint(input: EndpointProbeInput): Promise<Endpoint
 
 async function attemptOAuth(
   oauthTokenProvider: ChatGptOAuthTokenProvider | undefined,
+  accountId: string | undefined,
   forceRefresh = false,
 ): Promise<EndpointProbeResult> {
   if (!oauthTokenProvider) {
@@ -86,13 +88,13 @@ async function attemptOAuth(
   }
   const started = Date.now()
   try {
-    const token = await oauthTokenProvider.getAccessToken({ forceRefresh })
-    const models = await listChatGptOAuthModels(token)
+    const auth = await oauthTokenProvider.getAuthorization({ accountId, forceRefresh })
+    const models = await listChatGptOAuthModels(auth)
     return { ok: true, latencyMs: Date.now() - started, models }
   } catch (error) {
     const status = (error as { status?: unknown }).status
     if (!forceRefresh && status === 401) {
-      return attemptOAuth(oauthTokenProvider, true)
+      return attemptOAuth(oauthTokenProvider, accountId, true)
     }
     return classifyProbeError(error)
   }
@@ -104,7 +106,6 @@ interface RawOAuthModelEntry {
   display_name?: unknown
   name?: unknown
   visibility?: unknown
-  supported_in_api?: unknown
   context_window?: unknown
   context_length?: unknown
   max_input_tokens?: unknown
@@ -112,12 +113,12 @@ interface RawOAuthModelEntry {
   max_tokens?: unknown
 }
 
-async function listChatGptOAuthModels(accessToken: string): Promise<ProbedModel[]> {
-  const response = await fetch(`${CHATGPT_OAUTH_API_BASE_URL}/models`, {
+async function listChatGptOAuthModels(auth: CodexAuthorization): Promise<ProbedModel[]> {
+  const response = await fetch(CODEX_MODELS_URL, {
     method: 'GET',
     redirect: 'error',
     headers: {
-      Authorization: `Bearer ${accessToken}`,
+      ...codexHeaders(auth),
       Accept: 'application/json',
     },
     signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
@@ -136,8 +137,7 @@ async function listChatGptOAuthModels(accessToken: string): Promise<ProbedModel[
   assertJson(response)
   const payload = await response.json() as { models?: unknown; data?: unknown }
 
-  // Sign in with ChatGPT returns `{ models: [{ slug, display_name, visibility, supported_in_api, ... }] }`;
-  // fall back to standard `{ data: [{ id, ... }] }` if the endpoint serves the platform shape.
+  // Codex includes subscription-only models that are unavailable to API keys.
   const rawList: RawOAuthModelEntry[] = Array.isArray(payload.models)
     ? payload.models as RawOAuthModelEntry[]
     : Array.isArray(payload.data)
@@ -174,17 +174,7 @@ async function listChatGptOAuthModels(accessToken: string): Promise<ProbedModel[
     return result
   }
 
-  if (Array.isArray(payload.models)) {
-    const visible = rawList.filter((item) =>
-      item
-      && typeof item === 'object'
-      && (item.visibility === undefined || item.visibility === 'list')
-      && item.supported_in_api !== false,
-    )
-    const filtered = extract(visible)
-    if (filtered.length > 0) return filtered
-  }
-  return extract(rawList)
+  return extract(rawList.filter(item => item && (item.visibility === undefined || item.visibility === 'list')))
 }
 
 async function attempt(

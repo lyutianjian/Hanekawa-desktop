@@ -1,30 +1,25 @@
 import { createHash, randomBytes } from 'node:crypto'
 import http from 'node:http'
-import type { AddressInfo } from 'node:net'
-import { ChatGptSecretStore, type StoredChatGptCredentials } from './secretStore.js'
+import { CODEX_ORIGINATOR } from '../../utils/userAgent.js'
+import { codexHeaders, parseCodexQuota, quotaFromHeaders } from './codex.js'
+import { ChatGptSecretStore, type StoredChatGptAccounts, type StoredChatGptCredentials } from './secretStore.js'
 import {
-  CHATGPT_OAUTH_AGENT_NAME,
-  CHATGPT_OAUTH_API_BASE_URL,
-  CHATGPT_OAUTH_DYNAMIC_CLIENT_ID,
+  CODEX_CLIENT_ID,
   CHATGPT_OAUTH_ISSUER,
   CHATGPT_OAUTH_SCOPES,
   ChatGptOAuthError,
+  type ChatGptOAuthAccount,
   type ChatGptOAuthController,
   type ChatGptOAuthStatus,
+  type CodexQuota,
+  type CodexAuthorization,
   type SecretCipher,
 } from './types.js'
 
-const DEFAULT_AUTHORIZATION_ENDPOINT = `${CHATGPT_OAUTH_ISSUER}/api/accounts/authorize`
-const DEFAULT_TOKEN_ENDPOINT = `${CHATGPT_OAUTH_ISSUER}/api/accounts/oauth/token`
+const CALLBACK_PORT = 1455
 const REFRESH_SKEW_MS = 120_000
 const LOGIN_TIMEOUT_MS = 5 * 60_000
 const CALLBACK_PATH = '/auth/callback'
-
-interface OidcEndpoints {
-  issuer: string
-  authorizationEndpoint: string
-  tokenEndpoint: string
-}
 
 interface TokenResponseBody {
   access_token?: string
@@ -32,7 +27,6 @@ interface TokenResponseBody {
   id_token?: string
   expires_in?: number
   scope?: string
-  client_id?: string
   error?: string
   error_description?: string
 }
@@ -40,7 +34,6 @@ interface TokenResponseBody {
 interface DecodedIdTokenClaims {
   iss?: string
   sub?: string
-  aud?: string | string[]
   exp?: number
   nonce?: string
   email?: string
@@ -63,7 +56,7 @@ export interface ChatGptOAuthServiceOptions {
   openExternal: (url: string) => Promise<void> | void
   /** Override `~/.hanekawa/auth` (for tests). */
   authDir?: string
-  /** Override issuer / discovery origin (for tests). */
+  /** Override issuer (for tests). */
   issuer?: string
   /** Override `fetch` (for tests). */
   fetchImpl?: typeof fetch
@@ -100,36 +93,16 @@ function decodeJwtPayload(jwt: string): DecodedIdTokenClaims | undefined {
   }
 }
 
-function extractIssuedClientId(
-  callbackClientId: string | undefined,
-  tokenClientId: string | undefined,
-  previousClientId: string | undefined,
-  claims: DecodedIdTokenClaims | undefined,
-): string | undefined {
-  const candidates: Array<string | undefined> = [callbackClientId, tokenClientId]
-  if (typeof claims?.aud === 'string') candidates.push(claims.aud)
-  else if (Array.isArray(claims?.aud)) candidates.push(...claims.aud)
-  candidates.push(previousClientId)
-  const valid = candidates.filter(
-    (value): value is string =>
-      typeof value === 'string'
-      && value.trim() !== ''
-      && value !== CHATGPT_OAUTH_DYNAMIC_CLIENT_ID
-      && !/^https?:\/\//i.test(value.trim()),
-  )
-  return valid.find((value) => value.startsWith('oaiapp_')) ?? valid[0]
+// Two people can share a workspace, and one person can have several workspaces.
+function identityKey(claims?: DecodedIdTokenClaims): string | undefined {
+  const auth = claims?.['https://api.openai.com/auth']
+  const workspace = auth?.chatgpt_account_id
+  const user = claims?.sub ?? auth?.chatgpt_user_id
+  return workspace && user ? `${workspace}:${user}` : workspace ?? user
 }
 
-function toStatus(credentials: StoredChatGptCredentials | undefined): ChatGptOAuthStatus {
-  if (!credentials) return { connected: false }
-  return {
-    connected: true,
-    ...(credentials.email ? { email: credentials.email } : {}),
-    ...(credentials.name ? { name: credentials.name } : {}),
-    ...(credentials.planType ? { planType: credentials.planType } : {}),
-    ...(credentials.accountId ? { accountId: credentials.accountId } : {}),
-    expiresAt: credentials.expiresAt,
-  }
+function publicAccount({ accountId, email, name, planType, expiresAt, clientId }: StoredChatGptCredentials): ChatGptOAuthAccount {
+  return { accountId, email, name, planType, expiresAt, ...(clientId !== CODEX_CLIENT_ID ? { needsLogin: true } : {}) }
 }
 
 function escapeHtml(text: string): string {
@@ -166,8 +139,6 @@ function callbackHtmlPage(title: string, message: string, ok: boolean): string {
 </html>`
 }
 
-class InvalidRegistrationError extends ChatGptOAuthError {}
-
 /**
  * Manages Sign in with ChatGPT OAuth 2.0 + PKCE + OIDC login, OS-encrypted
  * credential storage, and single-flight access-token refresh.
@@ -182,13 +153,14 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
   private readonly loginTimeoutMs: number
   private readonly onCredentialsChanged?: () => void
 
-  private cached: StoredChatGptCredentials | undefined
-  private cacheLoaded = false
-  private discoveredEndpoints: OidcEndpoints | undefined
+  private cached?: StoredChatGptAccounts
   private credentialQueue = Promise.resolve()
   private pendingLogin: AbortController | undefined
-  private session = new AbortController()
-  private inFlightRefresh: Promise<StoredChatGptCredentials> | undefined
+  private readonly quotas = new WeakMap<StoredChatGptCredentials, CodexQuota>()
+  private readonly refreshes = new Map<string, {
+    controller: AbortController
+    result: Promise<StoredChatGptCredentials>
+  }>()
 
   constructor(options: ChatGptOAuthServiceOptions) {
     this.store = new ChatGptSecretStore({
@@ -205,11 +177,8 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
   }
 
   getActiveSecrets(): readonly string[] {
-    if (!this.cached) return []
-    return [
-      this.cached.accessToken,
-      ...(this.cached.refreshToken ? [this.cached.refreshToken] : []),
-    ]
+    return this.cached?.accounts.flatMap(({ accessToken, refreshToken, idToken }) =>
+      [accessToken, refreshToken, idToken].filter((token): token is string => !!token)) ?? []
   }
 
   // Only serialize disk and cache access. A slow network request must never hold up sign-out.
@@ -219,28 +188,74 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
     return result
   }
 
-  private loadCached(): Promise<StoredChatGptCredentials | undefined> {
-    return this.withCredentials(async () => {
-      if (!this.cacheLoaded) {
-        this.cached = await this.store.load()
-        this.cacheLoaded = true
-      }
-      return this.cached
-    })
+  // Called only inside withCredentials. All network calls run outside the queue.
+  private async loadCached(): Promise<StoredChatGptAccounts> {
+    if (this.cached) return this.cached
+    const stored = await this.store.load()
+    const legacy = stored.accounts.find(account => account.accountId === stored.legacyAccountId)
+    if (legacy?.idToken && !stored.legacyIdentity) {
+      const identity = identityKey(decodeJwtPayload(legacy.idToken))
+      if (identity && identity !== legacy.accountId) stored.legacyIdentity = identity
+    }
+    this.cached = stored
+    return stored
   }
 
-  private setCached(credentials: StoredChatGptCredentials | undefined): void {
-    this.cached = credentials
-    this.cacheLoaded = true
+  private async save(next: StoredChatGptAccounts, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    await this.store.save(next)
+    if (signal?.aborted) {
+      // Cancellation can race the atomic file replacement.
+      await this.store.save(this.cached!)
+      signal.throwIfAborted()
+    }
+    this.cached = next
     this.onCredentialsChanged?.()
+  }
+
+  observeQuota(accessToken: string, headers: Headers): void {
+    const account = this.cached?.accounts.find(entry => entry.accessToken === accessToken)
+    if (!account) return
+    const quota = quotaFromHeaders(headers, this.now(), this.quotas.get(account))
+    if (quota) this.quotas.set(account, quota)
+  }
+
+  async refreshQuota(accountId: string): Promise<CodexQuota> {
+    const signal = AbortSignal.timeout(15_000)
+    for (const forceRefresh of [false, true]) {
+      const auth = await this.getAuthorization({ accountId, forceRefresh, signal })
+      const account = this.cached?.accounts.find(entry => entry.accountId === accountId)
+      if (!account || account.accessToken !== auth.accessToken) break
+      const previous = this.quotas.get(account)
+      const response = await this.fetchImpl('https://chatgpt.com/backend-api/wham/usage', {
+        headers: codexHeaders(auth), redirect: 'error', signal,
+      })
+      if (response.status === 401 && !forceRefresh) continue
+      if (!response.ok) throw new Error(`Codex 额度查询失败（HTTP ${response.status}）`)
+      const quota = parseCodexQuota(await response.json(), this.now())
+      if (!this.cached?.accounts.includes(account)) break
+      // A model response may have supplied newer usage while the GET was pending.
+      const latest = this.quotas.get(account)
+      if (latest && latest !== previous) quota.windows = latest.windows
+      this.quotas.set(account, quota)
+      return quota
+    }
+    throw new ChatGptOAuthError('cancelled', 'ChatGPT 登录状态已更改。')
   }
 
   async getStatus(): Promise<ChatGptOAuthStatus> {
     try {
-      const credentials = await this.loadCached()
-      return toStatus(credentials)
-    } catch {
-      return { connected: false }
+      const { accounts, legacyAccountId } = await this.withCredentials(() => this.loadCached())
+      return {
+        accounts: accounts.map(account => {
+          const quota = this.quotas.get(account)
+          return quota ? { ...publicAccount(account), quota } : publicAccount(account)
+        }),
+        legacyAccountId,
+      }
+    } catch (error) {
+      // A locked keychain must not block unrelated settings.
+      return { accounts: [], error: error instanceof ChatGptOAuthError ? error.message : '无法读取本机 ChatGPT 账号。' }
     }
   }
 
@@ -248,76 +263,74 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
     this.pendingLogin?.abort(new ChatGptOAuthError('cancelled', '已取消 ChatGPT 登录。'))
   }
 
-  private endSession(): void {
-    this.session.abort(new ChatGptOAuthError('cancelled', 'ChatGPT 登录状态已更改。'))
-    this.session = new AbortController()
-    this.inFlightRefresh = undefined
+  private cancelRefresh(accountId: string): void {
+    const refresh = this.refreshes.get(accountId)
+    if (!refresh) return
+    this.refreshes.delete(accountId)
+    refresh.controller.abort(new ChatGptOAuthError('cancelled', 'ChatGPT 登录状态已更改。'))
   }
 
-  private clearCredentials(): Promise<void> {
-    this.endSession()
+  disconnect(accountId: string): Promise<void> {
+    this.cancelLogin()
+    this.cancelRefresh(accountId)
     return this.withCredentials(async () => {
-      await this.store.clear()
-      this.setCached(undefined)
+      const current = await this.loadCached()
+      const accounts = current.accounts.filter(account => account.accountId !== accountId)
+      if (accounts.length === current.accounts.length) return
+      await this.save({ ...current, accounts })
     })
   }
 
-  disconnect(): Promise<void> {
-    this.cancelLogin()
-    return this.clearCredentials()
-  }
-
-  async getAccessToken(options?: { forceRefresh?: boolean; signal?: AbortSignal }): Promise<string> {
+  async getAuthorization(options?: { accountId?: string; forceRefresh?: boolean; signal?: AbortSignal }): Promise<CodexAuthorization> {
     options?.signal?.throwIfAborted()
-    const session = this.session.signal
-    const credentials = await this.loadCached()
-    session.throwIfAborted()
+    const credentials = await this.withCredentials(async () => {
+      const current = await this.loadCached()
+      return current.accounts.find(account => account.accountId === (options?.accountId ?? current.legacyAccountId))
+    })
     options?.signal?.throwIfAborted()
     if (!credentials) {
-      throw new ChatGptOAuthError('not_connected', '尚未登录 ChatGPT 账号，请先在「模型与服务商」设置中登录。')
+      throw new ChatGptOAuthError('not_connected', '该服务商绑定的 ChatGPT 账号未登录，请在「模型与服务商」中重新登录或选择账号。')
     }
-    if (!options?.forceRefresh && credentials.expiresAt - this.now() > REFRESH_SKEW_MS) {
-      return credentials.accessToken
+    if (credentials.clientId !== CODEX_CLIENT_ID) {
+      throw new ChatGptOAuthError('reauth_required', '已切换到 Codex OAuth，请在「模型与服务商」中重新登录 ChatGPT。')
     }
-    const refreshed = await this.refreshSingleFlight(credentials, options?.signal)
-    session.throwIfAborted()
-    return refreshed.accessToken
+    const current = options?.forceRefresh || credentials.expiresAt - this.now() <= REFRESH_SKEW_MS
+      ? await this.refreshSingleFlight(credentials, options?.signal)
+      : credentials
+    const claims = current.idToken ? decodeJwtPayload(current.idToken) : undefined
+    const workspaceId = claims?.['https://api.openai.com/auth']?.chatgpt_account_id
+    return { accessToken: current.accessToken, workspaceId }
   }
 
-  async startLogin(options?: { signal?: AbortSignal }): Promise<ChatGptOAuthStatus> {
+  async startLogin(options?: { accountId?: string; signal?: AbortSignal }): Promise<ChatGptOAuthAccount> {
     options?.signal?.throwIfAborted()
     this.cancelLogin()
     const login = new AbortController()
     this.pendingLogin = login
     const signal = options?.signal ? AbortSignal.any([login.signal, options.signal]) : login.signal
     try {
-      return await this.login(signal)
+      return await this.login(signal, options?.accountId)
     } catch (error) {
       if (signal.aborted) throw new ChatGptOAuthError('cancelled', '已取消 ChatGPT 登录。')
-      if (error instanceof InvalidRegistrationError) await this.clearCredentials()
       throw error
     } finally {
       if (this.pendingLogin === login) this.pendingLogin = undefined
     }
   }
 
-  private async login(signal: AbortSignal): Promise<ChatGptOAuthStatus> {
-    const endpoints = await this.discoverEndpoints(signal)
-    signal.throwIfAborted()
-    const existing = await this.loadCached().catch(() => undefined)
-    const hostId = await this.store.getOrCreateHostId()
+  private async login(signal: AbortSignal, accountId?: string): Promise<ChatGptOAuthAccount> {
+    const { accounts } = await this.withCredentials(() => this.loadCached())
+    const existing = accounts.find(account => account.accountId === accountId)
+    if (accountId && !existing) {
+      throw new ChatGptOAuthError('not_connected', '所选 ChatGPT 账号已断开，请重新添加。')
+    }
     signal.throwIfAborted()
     const { verifier, challenge } = createPkcePair()
     const state = base64UrlEncode(randomBytes(24))
     const nonce = base64UrlEncode(randomBytes(24))
-    const useDynamic = !existing?.clientId || existing.clientId === CHATGPT_OAUTH_DYNAMIC_CLIENT_ID
-
     const callback = await this.waitForCallback(
-      endpoints,
       {
-        clientId: useDynamic ? CHATGPT_OAUTH_DYNAMIC_CLIENT_ID : existing!.clientId,
-        useDynamic,
-        hostId,
+        selectAccount: !existing && accounts.length > 0,
         challenge,
         state,
         nonce,
@@ -326,93 +339,43 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
     )
 
     signal.throwIfAborted()
-    const exchangeClientId = callback.clientId
-      ?? (useDynamic ? CHATGPT_OAUTH_DYNAMIC_CLIENT_ID : existing!.clientId)
-    const tokenBody = await this.exchangeAuthorizationCode(
-      endpoints.tokenEndpoint,
-      {
-        clientId: exchangeClientId,
-        code: callback.code,
-        verifier,
-        redirectUri: callback.redirectUri,
-      },
-      signal,
-    )
-
-    const credentials = this.buildStoredCredentials(tokenBody, {
-      expectedIssuer: endpoints.issuer,
-      expectedNonce: nonce,
-      callbackClientId: callback.clientId,
-      previousClientId: useDynamic ? undefined : existing?.clientId,
-    })
+    const tokenBody = await this.exchangeAuthorizationCode({ ...callback, verifier }, signal)
+    const credentials = this.buildStoredCredentials(tokenBody, nonce)
 
     return this.withCredentials(async () => {
-      signal.throwIfAborted()
-      await this.store.save(credentials)
-      // Atomic file replacement may have finished while the login was being cancelled.
-      if (signal.aborted) {
-        if (this.cached) await this.store.save(this.cached)
-        else await this.store.clear()
-        signal.throwIfAborted()
-      }
-      this.endSession()
-      this.setCached(credentials)
-      return toStatus(credentials)
-    })
-  }
-
-  private async discoverEndpoints(signal?: AbortSignal): Promise<OidcEndpoints> {
-    if (this.discoveredEndpoints) return this.discoveredEndpoints
-    const fallback: OidcEndpoints = {
-      issuer: this.issuer,
-      authorizationEndpoint: this.issuer === CHATGPT_OAUTH_ISSUER
-        ? DEFAULT_AUTHORIZATION_ENDPOINT
-        : `${this.issuer}/api/accounts/authorize`,
-      tokenEndpoint: this.issuer === CHATGPT_OAUTH_ISSUER
-        ? DEFAULT_TOKEN_ENDPOINT
-        : `${this.issuer}/api/accounts/oauth/token`,
-    }
-    try {
-      const response = await this.fetchImpl(`${this.issuer}/.well-known/openid-configuration`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        ...(signal ? { signal } : {}),
-      })
-      if (!response.ok) return fallback
-      const doc = await response.json() as {
-        issuer?: unknown
-        authorization_endpoint?: unknown
-        token_endpoint?: unknown
-      }
-      if (
-        typeof doc.authorization_endpoint === 'string'
-        && typeof doc.token_endpoint === 'string'
-      ) {
-        this.discoveredEndpoints = {
-          issuer: typeof doc.issuer === 'string' ? doc.issuer.replace(/\/+$/, '') : this.issuer,
-          authorizationEndpoint: doc.authorization_endpoint,
-          tokenEndpoint: doc.token_endpoint,
+      const current = await this.loadCached()
+      if (current.legacyIdentity && current.legacyAccountId) {
+        if (credentials.accountId === current.legacyAccountId) {
+          throw new ChatGptOAuthError('oauth_error', '授权响应缺少区分工作区成员所需的账号信息。')
         }
-        return this.discoveredEndpoints
+        if (credentials.accountId === current.legacyIdentity) credentials.accountId = current.legacyAccountId
       }
-    } catch {
-      // Discovery failure falls back to the known production endpoints.
-    }
-    return fallback
+      const previous = current.accounts.find(account => account.accountId === credentials.accountId)
+      if (existing && credentials.accountId !== existing.accountId) {
+        throw new ChatGptOAuthError('oauth_error', '登录的账号与所选账号不一致。要使用新账号，请从「添加服务商」进入。')
+      }
+      const accounts = previous
+        ? current.accounts.map(account => account === previous ? credentials : account)
+        : [...current.accounts, credentials]
+      await this.save({
+        ...current,
+        legacyAccountId: current.legacyAccountId ?? credentials.accountId,
+        accounts,
+      }, signal)
+      this.cancelRefresh(credentials.accountId)
+      return publicAccount(credentials)
+    })
   }
 
   private waitForCallback(
-    endpoints: OidcEndpoints,
     params: {
-      clientId: string
-      useDynamic: boolean
-      hostId: string
+      selectAccount: boolean
       challenge: string
       state: string
       nonce: string
     },
     signal: AbortSignal,
-  ): Promise<{ code: string; clientId?: string; redirectUri: string }> {
+  ): Promise<{ code: string; redirectUri: string }> {
     return new Promise((resolve, reject) => {
       let settled = false
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -426,7 +389,7 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
         closeServer = undefined
       }
 
-      const finishOk = (value: { code: string; clientId?: string; redirectUri: string }): void => {
+      const finishOk = (value: { code: string; redirectUri: string }): void => {
         if (settled) return
         settled = true
         cleanup()
@@ -461,10 +424,7 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
         if (returnedState === params.state && errorParam) {
           const message = errorDesc ? `${errorParam}: ${errorDesc}` : errorParam
           const detail = `ChatGPT 授权失败：${message}`
-          const revoked = !params.useDynamic && (errorParam === 'invalid_client' || errorParam === 'unauthorized_client')
-          finishError(revoked
-            ? new InvalidRegistrationError('oauth_error', detail)
-            : new ChatGptOAuthError(errorParam === 'access_denied' ? 'cancelled' : 'oauth_error', detail))
+          finishError(new ChatGptOAuthError(errorParam === 'access_denied' ? 'cancelled' : 'oauth_error', detail))
           return {
             status: 400,
             headers: { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' },
@@ -482,16 +442,11 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
           }
         }
 
-        const issuedClientId = url.searchParams.get('client_id') ?? undefined
-        finishOk({
-          code,
-          ...(issuedClientId ? { clientId: issuedClientId } : {}),
-          redirectUri,
-        })
+        finishOk({ code, redirectUri })
         return {
           status: 200,
           headers: { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' },
-          body: callbackHtmlPage('ChatGPT 登录成功', '可以关闭这个标签页，返回 Hanekawa 继续使用。', true),
+          body: callbackHtmlPage('已收到 ChatGPT 授权', '可以关闭这个标签页，返回 Hanekawa 查看登录结果。', true),
         }
       }
 
@@ -503,15 +458,14 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
         redirectUri = bound.redirectUri
         closeServer = bound.close
 
-        const authorizeUrl = new URL(endpoints.authorizationEndpoint)
-        authorizeUrl.searchParams.set('client_id', params.clientId)
-        if (params.useDynamic) {
-          authorizeUrl.searchParams.set('agent_name_hint', CHATGPT_OAUTH_AGENT_NAME)
-          authorizeUrl.searchParams.set('ext_agent_host_id', params.hostId)
-        }
+        const authorizeUrl = new URL(`${this.issuer}/oauth/authorize`)
+        authorizeUrl.searchParams.set('client_id', CODEX_CLIENT_ID)
+        authorizeUrl.searchParams.set('id_token_add_organizations', 'true')
+        authorizeUrl.searchParams.set('codex_cli_simplified_flow', 'true')
+        authorizeUrl.searchParams.set('originator', CODEX_ORIGINATOR)
+        if (params.selectAccount) authorizeUrl.searchParams.set('prompt', 'select_account')
         authorizeUrl.searchParams.set('response_type', 'code')
         authorizeUrl.searchParams.set('scope', CHATGPT_OAUTH_SCOPES.join(' '))
-        authorizeUrl.searchParams.set('resource', CHATGPT_OAUTH_API_BASE_URL)
         authorizeUrl.searchParams.set('redirect_uri', redirectUri)
         authorizeUrl.searchParams.set('code_challenge', params.challenge)
         authorizeUrl.searchParams.set('code_challenge_method', 'S256')
@@ -540,32 +494,35 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
   }
 
   private async exchangeAuthorizationCode(
-    tokenEndpoint: string,
-    params: { clientId: string; code: string; verifier: string; redirectUri: string },
+    params: { code: string; verifier: string; redirectUri: string },
     signal?: AbortSignal,
   ): Promise<TokenResponseBody> {
     const form = new URLSearchParams({
       grant_type: 'authorization_code',
-      client_id: params.clientId,
+      client_id: CODEX_CLIENT_ID,
       code: params.code,
       code_verifier: params.verifier,
       redirect_uri: params.redirectUri,
-      resource: CHATGPT_OAUTH_API_BASE_URL,
     })
-    return this.postTokenRequest(tokenEndpoint, form, '换取访问令牌失败', signal)
+    return this.postTokenRequest(form, '换取访问令牌失败', signal)
   }
 
   private async refreshSingleFlight(
     current: StoredChatGptCredentials,
     signal?: AbortSignal,
   ): Promise<StoredChatGptCredentials> {
-    if (!this.inFlightRefresh) {
-      const session = this.session.signal
-      this.inFlightRefresh = this.performRefresh(current, session).finally(() => {
-        if (!session.aborted) this.inFlightRefresh = undefined
+    const { accountId } = current
+    let refresh = this.refreshes.get(accountId)
+    if (!refresh) {
+      const controller = new AbortController()
+      const result = this.performRefresh(current, controller.signal).finally(() => {
+        if (!controller.signal.aborted) this.refreshes.delete(accountId)
       })
+      refresh = { controller, result }
+      this.refreshes.set(accountId, refresh)
     }
-    if (!signal) return this.inFlightRefresh
+    const { result } = refresh
+    if (!signal) return result
     return new Promise<StoredChatGptCredentials>((resolve, reject) => {
       const onAbort = (): void => reject(new DOMException('The operation was aborted.', 'AbortError'))
       if (signal.aborted) {
@@ -573,7 +530,7 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
         return
       }
       signal.addEventListener('abort', onAbort, { once: true })
-      this.inFlightRefresh!.then(
+      result.then(
         (result) => {
           signal.removeEventListener('abort', onAbort)
           resolve(result)
@@ -590,22 +547,28 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
     if (!current.refreshToken) {
       throw new ChatGptOAuthError('reauth_required', 'ChatGPT 登录已过期且缺少刷新令牌，请到设置页重新登录。')
     }
-    const endpoints = await this.discoverEndpoints(session)
     session.throwIfAborted()
     const form = new URLSearchParams({
       grant_type: 'refresh_token',
       client_id: current.clientId,
       refresh_token: current.refreshToken,
-      resource: CHATGPT_OAUTH_API_BASE_URL,
+      scope: 'openid profile email',
     })
-    const body = await this.postTokenRequest(endpoints.tokenEndpoint, form, '刷新 ChatGPT 令牌失败', session)
+    const body = await this.postTokenRequest(form, '刷新 ChatGPT 令牌失败', session)
 
     const claims = body.id_token ? decodeJwtPayload(body.id_token) : undefined
     const authClaim = claims?.['https://api.openai.com/auth']
     const expiresInSec = typeof body.expires_in === 'number' && body.expires_in > 0 ? body.expires_in : 3600
+    if (claims && current.idToken) {
+      const previous = decodeJwtPayload(current.idToken)
+      const workspace = previous?.['https://api.openai.com/auth']?.chatgpt_account_id
+      if ((previous?.sub && claims.sub && previous.sub !== claims.sub)
+        || (workspace && authClaim?.chatgpt_account_id && workspace !== authClaim.chatgpt_account_id)) {
+        throw new ChatGptOAuthError('reauth_required', '刷新返回了不同的 ChatGPT 账号，请重新登录。')
+      }
+    }
     const next: StoredChatGptCredentials = {
       ...current,
-      clientId: extractIssuedClientId(undefined, body.client_id, current.clientId, claims) ?? current.clientId,
       accessToken: body.access_token!,
       refreshToken: body.refresh_token ?? current.refreshToken,
       idToken: body.id_token ?? current.idToken,
@@ -614,27 +577,31 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
       email: claims?.email ?? current.email,
       name: claims?.name ?? current.name,
       planType: authClaim?.chatgpt_plan_type ?? current.planType,
-      accountId: authClaim?.chatgpt_account_id ?? claims?.sub ?? current.accountId,
       updatedAt: this.now(),
     }
     return this.withCredentials(async () => {
       session.throwIfAborted()
-      await this.store.save(next)
-      session.throwIfAborted()
-      this.setCached(next)
+      const stored = await this.loadCached()
+      if (!stored.accounts.includes(current)) throw new ChatGptOAuthError('cancelled', 'ChatGPT 登录状态已更改。')
+      await this.save({
+        ...stored,
+        accounts: stored.accounts.map(account => account === current ? next : account),
+      }, session)
+      const quota = this.quotas.get(current)
+      if (quota) this.quotas.set(next, quota)
       return next
     })
   }
 
   private async postTokenRequest(
-    tokenEndpoint: string,
     form: URLSearchParams,
     failurePrefix: string,
     signal?: AbortSignal,
   ): Promise<TokenResponseBody> {
     let response: Response
     try {
-      response = await this.fetchImpl(tokenEndpoint, {
+      response = await this.fetchImpl(`${this.issuer}/oauth/token`, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -685,19 +652,14 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
 
   private buildStoredCredentials(
     body: TokenResponseBody,
-    ctx: {
-      expectedIssuer: string
-      expectedNonce: string
-      callbackClientId?: string
-      previousClientId?: string
-    },
+    expectedNonce: string,
   ): StoredChatGptCredentials {
     const claims = body.id_token ? decodeJwtPayload(body.id_token) : undefined
     if (claims) {
-      if (claims.iss && claims.iss.replace(/\/+$/, '') !== ctx.expectedIssuer) {
+      if (claims.iss && claims.iss.replace(/\/+$/, '') !== this.issuer) {
         throw new ChatGptOAuthError('oauth_error', `ID Token 签发者不匹配：${claims.iss}`)
       }
-      if (claims.nonce && claims.nonce !== ctx.expectedNonce) {
+      if (claims.nonce && claims.nonce !== expectedNonce) {
         throw new ChatGptOAuthError('oauth_error', 'ID Token nonce 校验失败。')
       }
       if (typeof claims.exp === 'number' && claims.exp * 1000 <= this.now()) {
@@ -705,21 +667,13 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
       }
     }
 
-    const issuedClientId = extractIssuedClientId(
-      ctx.callbackClientId,
-      body.client_id,
-      ctx.previousClientId,
-      claims,
-    )
-    if (!issuedClientId) {
-      throw new ChatGptOAuthError('oauth_error', '未能从 OpenAI 授权响应中获取已签发的 client_id。')
-    }
-
+    const accountId = identityKey(claims)
+    if (!accountId) throw new ChatGptOAuthError('oauth_error', 'Codex 登录响应缺少账号信息。')
     const authClaim = claims?.['https://api.openai.com/auth']
     const expiresInSec = typeof body.expires_in === 'number' && body.expires_in > 0 ? body.expires_in : 3600
     return {
       version: 1,
-      clientId: issuedClientId,
+      clientId: CODEX_CLIENT_ID,
       accessToken: body.access_token!,
       ...(body.refresh_token ? { refreshToken: body.refresh_token } : {}),
       ...(body.id_token ? { idToken: body.id_token } : {}),
@@ -728,7 +682,7 @@ export class ChatGptOAuthService implements ChatGptOAuthController {
       ...(claims?.email ? { email: claims.email } : {}),
       ...(claims?.name ? { name: claims.name } : {}),
       ...(authClaim?.chatgpt_plan_type ? { planType: authClaim.chatgpt_plan_type } : {}),
-      ...(authClaim?.chatgpt_account_id ?? claims?.sub ? { accountId: authClaim?.chatgpt_account_id ?? claims?.sub } : {}),
+      accountId,
       updatedAt: this.now(),
     }
   }
@@ -746,17 +700,12 @@ function createLoopbackCallbackListener(): OAuthCallbackListener {
             if (closing) server.closeAllConnections?.()
           })
         })
-        server.once('error', reject)
-        server.listen(0, '127.0.0.1', () => {
-          server.removeListener('error', reject)
-          const address = server.address() as AddressInfo | null
-          if (!address || typeof address.port !== 'number') {
-            server.close()
-            reject(new Error('无法分配本地回调端口'))
-            return
-          }
+        server.once('error', (error: NodeJS.ErrnoException) => {
+          reject(error.code === 'EADDRINUSE' ? new Error('登录端口 1455 已被占用，请结束其他 Codex 登录后重试。') : error)
+        })
+        server.listen(CALLBACK_PORT, '127.0.0.1', () => {
           resolve({
-            redirectUri: `http://127.0.0.1:${address.port}${CALLBACK_PATH}`,
+            redirectUri: `http://localhost:${CALLBACK_PORT}${CALLBACK_PATH}`,
             close: () => {
               closing = true
               server.close()

@@ -1,32 +1,45 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { z } from 'zod/v3'
 import { withFileLock } from '../../sessions/fileLock.js'
 import { getGlobalHanekawaDir } from '../../utils/paths.js'
 import { ChatGptOAuthError, type SecretCipher } from './types.js'
 
 /** Encrypted payload stored on disk. Never written to `config.json`. */
-export interface StoredChatGptCredentials {
-  version: 1
-  /** Issued client_id (`oaiapp_...`), never `dynamic_agent_client`. */
-  clientId: string
-  accessToken: string
-  refreshToken?: string
-  idToken?: string
-  /** Epoch milliseconds when `accessToken` expires. */
-  expiresAt: number
-  scope?: string
-  email?: string
-  name?: string
-  planType?: string
-  accountId?: string
-  updatedAt: number
-}
+const credentialsSchema = z.object({
+  version: z.literal(1),
+  clientId: z.string().min(1),
+  accessToken: z.string().min(1),
+  refreshToken: z.string().optional(),
+  idToken: z.string().optional(),
+  expiresAt: z.number(),
+  scope: z.string().optional(),
+  email: z.string().optional(),
+  name: z.string().optional(),
+  planType: z.string().optional(),
+  accountId: z.string().min(1),
+  updatedAt: z.number(),
+})
 
-interface StoredHostIdentity {
-  version: 1
-  hostId: string
-}
+const accountsSchema = z.object({
+  version: z.literal(2),
+  legacyAccountId: z.string().optional(),
+  // A v1 workspace-only key must keep pointing at its original user after sign-out.
+  legacyIdentity: z.string().optional(),
+  accounts: z.array(credentialsSchema),
+})
+
+// The original single login could lack identity claims. Give it a stable
+// local key so opening the settings dialog never needs to rewrite the file.
+const storedSchema = z.union([
+  accountsSchema,
+  credentialsSchema.extend({ accountId: z.string().default('legacy') })
+    .transform(account => ({ version: 2 as const, legacyAccountId: account.accountId, accounts: [account] })),
+])
+
+export type StoredChatGptCredentials = z.infer<typeof credentialsSchema>
+export type StoredChatGptAccounts = z.infer<typeof accountsSchema>
 
 export interface ChatGptSecretStoreOptions {
   /** Override `~/.hanekawa/auth` directory (for tests). */
@@ -35,7 +48,6 @@ export interface ChatGptSecretStoreOptions {
 }
 
 const CREDENTIALS_FILE = 'chatgpt-oauth.enc'
-const HOST_FILE = 'chatgpt-host.json'
 
 function defaultAuthDir(): string {
   return path.join(getGlobalHanekawaDir(), 'auth')
@@ -51,8 +63,7 @@ async function atomicWrite(targetPath: string, data: Buffer | string): Promise<v
 
 /**
  * Persists ChatGPT OAuth credentials encrypted at rest through `SecretCipher`
- * (Electron `safeStorage` in desktop) and keeps a stable non-secret
- * `ext_agent_host_id` across restarts and logouts.
+ * (Electron `safeStorage` in desktop).
  */
 export class ChatGptSecretStore {
   private readonly resolveAuthDir: () => string
@@ -67,40 +78,13 @@ export class ChatGptSecretStore {
     return path.join(this.resolveAuthDir(), CREDENTIALS_FILE)
   }
 
-  private hostPath(): string {
-    return path.join(this.resolveAuthDir(), HOST_FILE)
-  }
-
-  /** Stable `urn:uuid:...` identifying this machine across restarts and sign-outs. */
-  async getOrCreateHostId(): Promise<string> {
-    const filePath = this.hostPath()
-    await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
-    return withFileLock(`${filePath}.lock`, async () => {
-      try {
-        const raw = await readFile(filePath, 'utf8')
-        const parsed = JSON.parse(raw) as Partial<StoredHostIdentity>
-        if (typeof parsed.hostId === 'string' && parsed.hostId.trim() !== '') {
-          return parsed.hostId
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-          // Corrupt host file: regenerate a fresh identifier below.
-        }
-      }
-      const hostId = `urn:uuid:${randomUUID()}`
-      const payload: StoredHostIdentity = { version: 1, hostId }
-      await atomicWrite(filePath, `${JSON.stringify(payload, null, 2)}\n`)
-      return hostId
-    }, { requireLock: true })
-  }
-
-  async load(): Promise<StoredChatGptCredentials | undefined> {
+  async load(): Promise<StoredChatGptAccounts> {
     const filePath = this.credentialsPath()
     let ciphertext: Buffer
     try {
       ciphertext = await readFile(filePath)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 2, accounts: [] }
       throw error
     }
     if (!this.cipher.isAvailable) {
@@ -111,25 +95,17 @@ export class ChatGptSecretStore {
     }
     try {
       const plaintext = this.cipher.decrypt(ciphertext)
-      const parsed = JSON.parse(plaintext) as Partial<StoredChatGptCredentials>
-      if (
-        parsed.version !== 1
-        || typeof parsed.clientId !== 'string'
-        || !parsed.clientId
-        || typeof parsed.accessToken !== 'string'
-        || !parsed.accessToken
-        || typeof parsed.expiresAt !== 'number'
-      ) {
-        return undefined
-      }
-      return parsed as StoredChatGptCredentials
-    } catch {
-      // Encrypted blob cannot be decrypted (e.g. keychain reset); treat as signed out.
-      return undefined
+      return storedSchema.parse(JSON.parse(plaintext))
+    } catch (error) {
+      throw new ChatGptOAuthError('storage_unavailable', '无法读取本机 ChatGPT 账号，已保留原有凭据。', error)
     }
   }
 
-  async save(credentials: StoredChatGptCredentials): Promise<void> {
+  async save(credentials: StoredChatGptAccounts): Promise<void> {
+    if (!credentials.accounts.length && !credentials.legacyAccountId) {
+      await rm(this.credentialsPath(), { force: true })
+      return
+    }
     if (!this.cipher.isAvailable) {
       throw new ChatGptOAuthError(
         'storage_unavailable',
@@ -142,10 +118,5 @@ export class ChatGptSecretStore {
     await withFileLock(`${filePath}.lock`, async () => {
       await atomicWrite(filePath, encrypted)
     }, { requireLock: true })
-  }
-
-  async clear(): Promise<void> {
-    const filePath = this.credentialsPath()
-    await rm(filePath, { force: true })
   }
 }

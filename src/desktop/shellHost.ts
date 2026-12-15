@@ -552,7 +552,7 @@ const mcpServerConfigSchema: z.ZodType<McpServerConfig> = z
 const endpointAuthSchema = z
   .object({
     type: z.literal(CHATGPT_OAUTH_AUTH_TYPE),
-    accountId: z.string().optional(),
+    accountId: z.string().min(1).optional(),
   })
   .strict()
 
@@ -845,9 +845,7 @@ const SHELL_COMMAND_SCHEMAS = {
     .object({
       type: z.literal('chatgpt-oauth-start'),
       id: commandId,
-      projectRoot: z.string().optional(),
-      skillsScope: z.literal('personal').optional(),
-      permissionsScope: z.literal('personal').optional(),
+      accountId: z.string().min(1).optional(),
     })
     .strict(),
   'chatgpt-oauth-cancel': z
@@ -856,13 +854,12 @@ const SHELL_COMMAND_SCHEMAS = {
       id: commandId,
     })
     .strict(),
+  'codex-quota': z.object({ type: z.literal('codex-quota'), id: commandId, accountId: z.string().min(1) }).strict(),
   'chatgpt-oauth-disconnect': z
     .object({
       type: z.literal('chatgpt-oauth-disconnect'),
       id: commandId,
-      projectRoot: z.string().optional(),
-      skillsScope: z.literal('personal').optional(),
-      permissionsScope: z.literal('personal').optional(),
+      accountId: z.string().min(1),
     })
     .strict(),
   'rename-session': z
@@ -1536,6 +1533,9 @@ export class ShellHost<
         return this.startChatGptOAuth(command)
       case 'chatgpt-oauth-cancel':
         return this.cancelChatGptOAuth()
+      case 'codex-quota':
+        if (!this.deps.chatGptOAuth) throw new Error('当前环境未启用 Codex OAuth。')
+        return this.deps.chatGptOAuth.refreshQuota(command.accountId)
       case 'chatgpt-oauth-disconnect':
         return this.disconnectChatGptOAuth(command)
       case 'rename-session':
@@ -2134,12 +2134,8 @@ export class ShellHost<
     if (!this.deps.chatGptOAuth) {
       throw new Error('当前桌面环境未启用 ChatGPT OAuth 登录。')
     }
-    const status = await this.deps.chatGptOAuth.startLogin()
-    const settings = command.projectRoot
-      ? await this.withProjectEntry(await this.settingsRoot(command.projectRoot), (entry) =>
-          this.describeSettings(entry, command.skillsScope, command.permissionsScope))
-      : undefined
-    return { status, ...(settings ? { settings } : {}) }
+    const { accountId } = await this.deps.chatGptOAuth.startLogin({ accountId: command.accountId })
+    return { accountId, status: await this.deps.chatGptOAuth.getStatus() }
   }
 
   private cancelChatGptOAuth(): WireShellChatGptOAuthCancelResult {
@@ -2150,15 +2146,9 @@ export class ShellHost<
   private async disconnectChatGptOAuth(
     command: Extract<ShellCommand, { type: 'chatgpt-oauth-disconnect' }>,
   ): Promise<WireShellChatGptOAuthResult> {
-    if (!this.deps.chatGptOAuth) {
-      return { status: { connected: false } }
-    }
-    await this.deps.chatGptOAuth.disconnect()
-    const settings = command.projectRoot
-      ? await this.withProjectEntry(await this.settingsRoot(command.projectRoot), (entry) =>
-          this.describeSettings(entry, command.skillsScope, command.permissionsScope))
-      : undefined
-    return { status: { connected: false }, ...(settings ? { settings } : {}) }
+    if (!this.deps.chatGptOAuth) return { status: { accounts: [] } }
+    await this.deps.chatGptOAuth.disconnect(command.accountId)
+    return { status: await this.deps.chatGptOAuth.getStatus() }
   }
 
   private async applySettingsChangeTo(
@@ -2466,7 +2456,7 @@ export class ShellHost<
       mcpServers,
       contextManagement,
       userInstructions: readUserInstructions(),
-      chatGptOAuth: this.deps.chatGptOAuth ? await this.deps.chatGptOAuth.getStatus() : { connected: false },
+      chatGptOAuth: this.deps.chatGptOAuth ? await this.deps.chatGptOAuth.getStatus() : { accounts: [] },
       coordination: describeCoordination(config, this.deps.coordinationMigrationFindings?.() ?? []),
       general: {
         settingsPath: path.join(getGlobalHanekawaDir(), 'settings.json'),

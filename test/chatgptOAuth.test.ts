@@ -1,18 +1,19 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
   CHATGPT_OAUTH_API_BASE_URL,
-  CHATGPT_OAUTH_DYNAMIC_CLIENT_ID,
+  CODEX_CLIENT_ID,
   ChatGptOAuthError,
   ChatGptOAuthService,
   type ChatGptOAuthTokenProvider,
   type OAuthCallbackListener,
   type SecretCipher,
 } from '../src/config/oauth/index.js'
+import { parseCodexQuota, quotaFromHeaders } from '../src/config/oauth/codex.js'
 import { ConfigService } from '../src/config/service.js'
 import { pingEndpoint } from '../src/config/endpointPing.js'
 import { ResponsesProvider } from '../src/config/providers/responsesProvider.js'
@@ -22,6 +23,8 @@ import { classifyError } from '../src/config/retry.js'
 import { classifyTurnFailure, turnFailureCard } from '../src/desktop/renderer/model/turnFailure.js'
 import {
   applySettingsIntent,
+  codexQuotaTargets,
+  withCodexQuota,
   createSettingsState,
   draftToChanges,
   settingsView,
@@ -85,6 +88,10 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   }
 }
 
+async function tokenFor(service: ChatGptOAuthService, options?: Parameters<ChatGptOAuthService['getAuthorization']>[0]) {
+  return (await service.getAuthorization(options)).accessToken
+}
+
 function barrier() {
   let release!: () => void
   const wait = new Promise<void>((resolve) => { release = resolve })
@@ -93,8 +100,10 @@ function barrier() {
 
 // A delayed response can already be buffered when abort fires. Deliver it anyway
 // so the test exercises the credential commit, independently of fetch cancellation.
-function loginFixture(authDir: string, cipher = createMemoryCipher()) {
+function loginFixture(authDir: string, cipher = createMemoryCipher(), usage?: (headers: Headers) => Response | Promise<Response>) {
   const callback = createInMemoryCallbackHarness()
+  let subject = 'alice'
+  let workspace: string | undefined
   let loginCount = 0
   let refreshCount = 0
   const pauses = new Map<string, ReturnType<typeof pause>>()
@@ -114,39 +123,170 @@ function loginFixture(authDir: string, cipher = createMemoryCipher()) {
       const cb = new URL(url.searchParams.get('redirect_uri')!)
       cb.searchParams.set('state', url.searchParams.get('state')!)
       cb.searchParams.set('code', 'code')
-      cb.searchParams.set('client_id', 'oaiapp_test')
       callback.deliver(cb)
     },
     fetchImpl: async (_input: unknown, init?: RequestInit) => {
-      const stage = new URLSearchParams(String(init?.body ?? '')).get('grant_type') ?? 'discovery'
+      if (init?.method !== 'POST') {
+        assert.equal(_input, 'https://chatgpt.com/backend-api/wham/usage')
+        assert.equal(init?.redirect, 'error')
+        assert.ok(usage)
+        return usage(new Headers(init.headers))
+      }
+      const stage = new URLSearchParams(String(init.body)).get('grant_type')!
+      assert.equal(new URLSearchParams(String(init.body)).get('client_id'), CODEX_CLIENT_ID)
       const gate = pauses.get(stage)
       if (gate) {
         pauses.delete(stage)
         gate.entered.release()
         await gate.resume.wait
       }
-      if (stage === 'discovery') return new Response(null, { status: 404 })
       const token = stage === 'refresh_token' ? `refresh-${++refreshCount}` : `login-${++loginCount}`
-      return Response.json({ access_token: token, refresh_token: 'refresh', expires_in: 3600 })
+      if (stage === 'refresh_token') return Response.json({ access_token: token, expires_in: 3600 })
+      return Response.json({
+        access_token: token, refresh_token: `refresh-${subject}`, expires_in: 3600,
+        id_token: makeFakeJwt({
+          sub: subject, email: `${subject}@example.com`,
+          'https://api.openai.com/auth': { chatgpt_account_id: workspace },
+        }),
+      })
     },
   }
   const reopen = () => new ChatGptOAuthService(options)
-  return { service: reopen(), reopen, pause }
+  function setSubject(value: string, workspaceId?: string): void {
+    subject = value
+    workspace = workspaceId
+  }
+  return { service: reopen(), reopen, pause, setSubject }
 }
 
+describe('Codex quota', () => {
+  it('uses actual window lengths, skips placeholder resets and merges partial headers', () => {
+    const quota = parseCodexQuota({
+      plan_type: 'plus', credits: { balance: '14.50' },
+      rate_limit: {
+        primary_window: { used_percent: 75, limit_window_seconds: 604800, reset_at: 9000 },
+        secondary_window: { used_percent: 0, limit_window_seconds: 18000, reset_at: 1000 },
+      },
+    }, 100)
+    assert.deepEqual(quota.windows, [
+      { minutes: 300, usedPercent: 0 }, { minutes: 10080, usedPercent: 75, resetsAt: 9000000 },
+    ])
+    assert.equal(quota.credits, 14.5)
+    const updated = quotaFromHeaders(new Headers({
+      'x-codex-primary-used-percent': '97.5', 'x-codex-primary-window-minutes': '300',
+      'x-codex-primary-reset-after-seconds': '400',
+    }), 200, quota)
+    assert.deepEqual(updated?.windows[0], { minutes: 300, usedPercent: 97.5, resetsAt: 400200 })
+    assert.deepEqual(updated?.windows[1], quota.windows[1])
+    assert.equal(quotaFromHeaders(new Headers(), 300, quota), undefined)
+    assert.throws(() => parseCodexQuota({}, 100))
+  })
+
+  it('queries the chosen workspace, retries a 401 once and isolates account snapshots', async () => {
+    await withTempDir(async dir => {
+      const tokens: string[] = []
+      const { service, setSubject } = loginFixture(dir, createMemoryCipher(), headers => {
+        tokens.push(headers.get('authorization')!)
+        assert.equal(headers.get('chatgpt-account-id'), 'workspace')
+        if (tokens.length === 1) return new Response(null, { status: 401 })
+        if (tokens.length > 2) return new Response(null, { status: 503 })
+        return Response.json({ rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18000 } } })
+      })
+      await service.startLogin()
+      setSubject('bob', 'workspace')
+      const bob = await service.startLogin()
+      const quota = await service.refreshQuota(bob.accountId)
+      assert.deepEqual(tokens, ['Bearer login-2', 'Bearer refresh-1'])
+      await assert.rejects(service.refreshQuota(bob.accountId), /503/)
+      const status = await service.getStatus()
+      assert.equal(status.accounts[0]?.quota, undefined)
+      assert.deepEqual(status.accounts[1]?.quota, quota)
+      assert.ok(!JSON.stringify(status).includes('refresh-1'))
+      await service.disconnect(bob.accountId)
+      service.observeQuota('refresh-1', new Headers({ 'x-codex-primary-used-percent': '99', 'x-codex-primary-window-minutes': '300' }))
+      assert.equal((await service.getStatus()).accounts[0]?.quota, undefined)
+    })
+  })
+})
+
 describe('ChatGptOAuthService', () => {
+  it('keeps accounts separate across refresh, re-login, sign-out and restart', async () => {
+    await withTempDir(async (dir) => {
+      const { service, reopen, pause, setSubject } = loginFixture(dir)
+      await service.startLogin()
+      setSubject('bob')
+      await service.startLogin()
+      const alice = { accountId: 'alice' }
+      const bob = { accountId: 'bob' }
+      assert.equal(await tokenFor(service, alice), 'login-1')
+      assert.equal(await tokenFor(service, bob), 'login-2')
+      assert.equal(await tokenFor(service), 'login-1')
+      const status = await service.getStatus()
+      assert.deepEqual(status.accounts.map(account => account.email), ['alice@example.com', 'bob@example.com'])
+      for (const secret of service.getActiveSecrets()) assert.ok(!JSON.stringify(status).includes(secret))
+      assert.ok(service.getActiveSecrets().includes('refresh-alice'))
+      assert.ok(service.getActiveSecrets().includes('refresh-bob'))
+      await assert.rejects(service.startLogin(alice), { code: 'oauth_error' })
+      assert.equal(await tokenFor(service, alice), 'login-1')
+      await service.startLogin(bob)
+      assert.equal((await service.getStatus()).accounts.length, 2)
+      const gate = pause('refresh_token')
+      const delayed = tokenFor(service, { ...alice, forceRefresh: true })
+      await gate.entered.wait
+      assert.equal(await tokenFor(service, { ...bob, forceRefresh: true }), 'refresh-1')
+      assert.equal(await tokenFor(reopen(), alice), 'login-1')
+      await service.disconnect(alice.accountId)
+      gate.resume.release()
+      await assert.rejects(delayed, { code: 'cancelled' })
+      const restored = reopen()
+      await assert.rejects(tokenFor(restored, alice), { code: 'not_connected' })
+      await assert.rejects(tokenFor(restored), { code: 'not_connected' })
+      assert.equal(await tokenFor(restored, bob), 'refresh-1')
+      assert.ok(!restored.getActiveSecrets().includes('refresh-alice'))
+    })
+  })
+
+  it('reads an encrypted single login and keeps its original endpoint key when adding a second account', async () => {
+    await withTempDir(async (dir) => {
+      const cipher = createMemoryCipher()
+      const file = path.join(dir, 'chatgpt-oauth.enc')
+      const old = cipher.encrypt(JSON.stringify({
+        version: 1, accountId: 'workspace', clientId: 'oaiapp_old', accessToken: 'original',
+        idToken: makeFakeJwt({ sub: 'alice', 'https://api.openai.com/auth': { chatgpt_account_id: 'workspace' } }),
+        updatedAt: Date.now(), expiresAt: Date.now() + 3600000,
+      }))
+      await writeFile(file, old)
+      const { service, reopen, setSubject } = loginFixture(dir, cipher)
+      assert.equal((await service.getStatus()).accounts[0]?.needsLogin, true)
+      await assert.rejects(service.getAuthorization(), { code: 'reauth_required' })
+      assert.deepEqual(await readFile(file), old)
+      setSubject('bob', 'workspace')
+      const bob = await service.startLogin()
+      const restored = reopen()
+      await assert.rejects(restored.getAuthorization({ accountId: 'workspace' }), { code: 'reauth_required' })
+      await assert.rejects(restored.getAuthorization(), { code: 'reauth_required' })
+      assert.equal(await tokenFor(restored, { accountId: bob.accountId }), 'login-1')
+      await restored.disconnect('workspace')
+      const reconnected = reopen()
+      setSubject('alice', 'workspace')
+      assert.equal((await reconnected.startLogin()).accountId, 'workspace')
+      assert.equal(await tokenFor(reconnected), 'login-2')
+      assert.equal(await tokenFor(reconnected, { accountId: bob.accountId }), 'login-1')
+    })
+  })
+
   it('does not restore credentials when a refresh finishes after disconnect', async () => {
     await withTempDir(async (dir) => {
       const { service, reopen, pause } = loginFixture(dir)
       await service.startLogin()
       const gate = pause('refresh_token')
-      const refresh = service.getAccessToken({ forceRefresh: true })
+      const refresh = tokenFor(service, { forceRefresh: true })
       await gate.entered.wait
-      await service.disconnect()
+      await service.disconnect('alice')
       gate.resume.release()
       await assert.rejects(refresh, { code: 'cancelled' })
       assert.deepEqual(service.getActiveSecrets(), [])
-      assert.equal((await reopen().getStatus()).connected, false)
+      assert.equal((await reopen().getStatus()).accounts.length, 0)
     })
   })
 
@@ -155,36 +295,34 @@ describe('ChatGptOAuthService', () => {
       const { service, reopen, pause } = loginFixture(dir)
       await service.startLogin()
       const old = pause('refresh_token')
-      const stale = service.getAccessToken({ forceRefresh: true })
+      const stale = tokenFor(service, { forceRefresh: true })
       await old.entered.wait
       await service.startLogin()
       const next = pause('refresh_token')
-      const first = service.getAccessToken({ forceRefresh: true })
+      const first = tokenFor(service, { forceRefresh: true })
       await next.entered.wait
       old.resume.release()
       await assert.rejects(stale, { code: 'cancelled' })
-      assert.equal(await reopen().getAccessToken(), 'login-2')
-      const second = service.getAccessToken({ forceRefresh: true })
+      assert.equal(await tokenFor(reopen()), 'login-2')
+      const second = tokenFor(service, { forceRefresh: true })
       await service.getStatus()
       next.resume.release()
       assert.deepEqual(await Promise.all([first, second]), ['refresh-2', 'refresh-2'])
     })
   })
 
-  for (const stage of ['discovery', 'authorization_code']) {
-    it(`cancels a login during ${stage} without persisting its late response`, async () => {
-      await withTempDir(async (dir) => {
-        const { service, reopen, pause } = loginFixture(dir)
-        const gate = pause(stage)
-        const login = service.startLogin()
-        await gate.entered.wait
-        service.cancelLogin()
-        gate.resume.release()
-        await assert.rejects(login, { code: 'cancelled' })
-        assert.equal((await reopen().getStatus()).connected, false)
-      })
+  it('cancels a login during exchange without persisting a late response', async () => {
+    await withTempDir(async (dir) => {
+      const { service, reopen, pause } = loginFixture(dir)
+      const gate = pause('authorization_code')
+      const login = service.startLogin()
+      await gate.entered.wait
+      service.cancelLogin()
+      gate.resume.release()
+      await assert.rejects(login, { code: 'cancelled' })
+      assert.equal((await reopen().getStatus()).accounts.length, 0)
     })
-  }
+  })
 
   it('orders disconnect after an already started credential write', async () => {
     await withTempDir(async (dir) => {
@@ -194,12 +332,12 @@ describe('ChatGptOAuthService', () => {
       const encrypt = cipher.encrypt
       let disconnected: Promise<void> | undefined
       cipher.encrypt = (plaintext) => {
-        disconnected = service.disconnect()
+        disconnected = service.disconnect('alice')
         return encrypt(plaintext)
       }
-      await assert.rejects(service.getAccessToken({ forceRefresh: true }), { code: 'cancelled' })
+      await assert.rejects(tokenFor(service, { forceRefresh: true }), { code: 'cancelled' })
       await disconnected
-      assert.equal((await reopen().getStatus()).connected, false)
+      assert.equal((await reopen().getStatus()).accounts.length, 0)
     })
   })
 
@@ -215,12 +353,12 @@ describe('ChatGptOAuthService', () => {
         return encrypt(plaintext)
       }
       await assert.rejects(service.startLogin(), { code: 'cancelled' })
-      assert.equal(await service.getAccessToken(), 'login-1')
-      assert.equal(await reopen().getAccessToken(), 'login-1')
+      assert.equal(await tokenFor(service), 'login-1')
+      assert.equal(await tokenFor(reopen()), 'login-1')
     })
   })
 
-  it('completes dynamic registration OAuth login, stores encrypted credentials, and reuses issued client_id', async () => {
+  it('uses Codex PKCE login and stores encrypted credentials', async () => {
     await withTempDir(async (authDir) => {
       let nowMs = 1_700_000_000_000
       const issuer = 'https://auth.example.test'
@@ -228,27 +366,19 @@ describe('ChatGptOAuthService', () => {
       const tokenForms: URLSearchParams[] = []
       let expectedChallenge = ''
       let lastNonce = ''
-      const issuedClientId = 'oaiapp_test_12345'
       const callback = createInMemoryCallbackHarness()
 
       const fetchImpl: typeof fetch = async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-        if (url === `${issuer}/.well-known/openid-configuration`) {
-          return new Response(JSON.stringify({
-            issuer,
-            authorization_endpoint: `${issuer}/api/accounts/authorize`,
-            token_endpoint: `${issuer}/api/accounts/oauth/token`,
-          }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-        }
-        if (url === `${issuer}/api/accounts/oauth/token` && init?.method === 'POST') {
+        if (url === `${issuer}/oauth/token` && init?.method === 'POST') {
           const form = new URLSearchParams(String(init.body ?? ''))
           tokenForms.push(form)
           if (form.get('grant_type') === 'authorization_code') {
             const verifier = form.get('code_verifier') ?? ''
             const actualChallenge = createHash('sha256').update(verifier).digest().toString('base64url')
             assert.equal(actualChallenge, expectedChallenge)
-            assert.equal(form.get('client_id'), issuedClientId)
-            assert.equal(form.get('resource'), CHATGPT_OAUTH_API_BASE_URL)
+            assert.equal(form.get('client_id'), CODEX_CLIENT_ID)
+            assert.equal(form.has('resource'), false)
             return new Response(JSON.stringify({
               access_token: 'oa_access_initial_secret',
               refresh_token: 'oa_refresh_initial_secret',
@@ -256,7 +386,7 @@ describe('ChatGptOAuthService', () => {
               id_token: makeFakeJwt({
                 iss: issuer,
                 sub: 'user-sub-1',
-                aud: [CHATGPT_OAUTH_API_BASE_URL, issuedClientId],
+                aud: [CHATGPT_OAUTH_API_BASE_URL, CODEX_CLIENT_ID],
                 nonce: lastNonce,
                 exp: Math.floor((nowMs + 3_600_000) / 1000),
                 email: 'alice@example.com',
@@ -287,45 +417,38 @@ describe('ChatGptOAuthService', () => {
           const redirectUri = new URL(url.searchParams.get('redirect_uri')!)
           redirectUri.searchParams.set('code', 'auth-code-1')
           redirectUri.searchParams.set('state', url.searchParams.get('state')!)
-          if (url.searchParams.get('client_id') === CHATGPT_OAUTH_DYNAMIC_CLIENT_ID) {
-            redirectUri.searchParams.set('client_id', issuedClientId)
-          }
           const cbRes = callback.deliver(redirectUri)
           assert.equal(cbRes.status, 200)
         },
       })
 
-      // First login uses dynamic_agent_client + hostId + agent_name_hint.
       const status = await service.startLogin()
-      assert.equal(status.connected, true)
       assert.equal(status.email, 'alice@example.com')
       assert.equal(status.planType, 'plus')
-      assert.equal(status.accountId, 'acct-1')
-      assert.equal(authorizeRequests[0]?.searchParams.get('client_id'), CHATGPT_OAUTH_DYNAMIC_CLIENT_ID)
-      assert.equal(authorizeRequests[0]?.searchParams.get('agent_name_hint'), 'Hanekawa')
-      const hostId1 = authorizeRequests[0]?.searchParams.get('ext_agent_host_id')
-      assert.ok(hostId1?.startsWith('urn:uuid:'))
+      assert.equal(status.accountId, 'acct-1:user-sub-1')
+      assert.equal(authorizeRequests[0]?.searchParams.get('client_id'), CODEX_CLIENT_ID)
+      assert.equal(authorizeRequests[0]?.pathname, '/oauth/authorize')
+      assert.equal(authorizeRequests[0]?.searchParams.get('codex_cli_simplified_flow'), 'true')
+      assert.equal(authorizeRequests[0]?.searchParams.get('scope'), 'openid profile email offline_access api.connectors.read api.connectors.invoke')
+      assert.equal((await service.getAuthorization()).workspaceId, 'acct-1')
 
       // Credentials on disk are encrypted (no plaintext access token).
       const onDisk = await readFile(path.join(authDir, 'chatgpt-oauth.enc'), 'utf8')
       assert.equal(onDisk.includes('oa_access_initial_secret'), false)
 
       // Active secrets are exposed for redaction.
-      assert.deepEqual(service.getActiveSecrets(), ['oa_access_initial_secret', 'oa_refresh_initial_secret'])
+      assert.deepEqual(service.getActiveSecrets().slice(0, 2), ['oa_access_initial_secret', 'oa_refresh_initial_secret'])
 
-      // Re-login reuses the issued client_id instead of dynamic_agent_client.
-      await service.startLogin()
-      assert.equal(authorizeRequests[1]?.searchParams.get('client_id'), issuedClientId)
+      await service.startLogin({ accountId: status.accountId })
+      assert.equal(authorizeRequests[1]?.searchParams.get('client_id'), CODEX_CLIENT_ID)
       assert.equal(authorizeRequests[1]?.searchParams.get('ext_agent_host_id'), null)
 
-      // Disconnect clears credentials but preserves persistent hostId.
-      await service.disconnect()
-      assert.equal((await service.getStatus()).connected, false)
+      await service.disconnect(status.accountId)
+      assert.equal((await service.getStatus()).accounts.length, 0)
       assert.deepEqual(service.getActiveSecrets(), [])
 
       await service.startLogin()
-      assert.equal(authorizeRequests[2]?.searchParams.get('client_id'), CHATGPT_OAUTH_DYNAMIC_CLIENT_ID)
-      assert.equal(authorizeRequests[2]?.searchParams.get('ext_agent_host_id'), hostId1)
+      assert.equal(authorizeRequests[2]?.searchParams.get('client_id'), CODEX_CLIENT_ID)
     })
   })
 
@@ -339,13 +462,6 @@ describe('ChatGptOAuthService', () => {
 
       const fetchImpl: typeof fetch = async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-        if (url === `${issuer}/.well-known/openid-configuration`) {
-          return new Response(JSON.stringify({
-            issuer,
-            authorization_endpoint: `${issuer}/authorize`,
-            token_endpoint: `${issuer}/oauth/token`,
-          }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-        }
         if (url === `${issuer}/oauth/token` && init?.method === 'POST') {
           const form = new URLSearchParams(String(init.body ?? ''))
           if (form.get('grant_type') === 'authorization_code') {
@@ -353,7 +469,7 @@ describe('ChatGptOAuthService', () => {
               access_token: 'tok-v1',
               refresh_token: 'ref-v1',
               expires_in: 300,
-              client_id: 'oaiapp_singleflight',
+              id_token: makeFakeJwt({ sub: 'alice' }),
             }), { status: 200, headers: { 'Content-Type': 'application/json' } })
           }
           if (form.get('grant_type') === 'refresh_token') {
@@ -387,22 +503,21 @@ describe('ChatGptOAuthService', () => {
           const cb = new URL(url.searchParams.get('redirect_uri')!)
           cb.searchParams.set('code', 'c1')
           cb.searchParams.set('state', url.searchParams.get('state')!)
-          cb.searchParams.set('client_id', 'oaiapp_singleflight')
           callback.deliver(cb)
         },
       })
 
       await service.startLogin()
-      assert.equal(await service.getAccessToken(), 'tok-v1')
+      assert.equal(await tokenFor(service), 'tok-v1')
 
       // Move within refresh skew window; 5 concurrent callers trigger 1 refresh.
       nowMs += 250_000
       const tokens = await Promise.all([
-        service.getAccessToken(),
-        service.getAccessToken(),
-        service.getAccessToken(),
-        service.getAccessToken(),
-        service.getAccessToken(),
+        tokenFor(service),
+        tokenFor(service),
+        tokenFor(service),
+        tokenFor(service),
+        tokenFor(service),
       ])
       assert.deepEqual(tokens, ['tok-v2', 'tok-v2', 'tok-v2', 'tok-v2', 'tok-v2'])
       assert.equal(refreshCount, 1)
@@ -410,7 +525,7 @@ describe('ChatGptOAuthService', () => {
       // Revoked refresh token yields reauth_required (classified as non-retryable auth).
       failRefresh = true
       await assert.rejects(
-        () => service.getAccessToken({ forceRefresh: true }),
+        () => tokenFor(service, { forceRefresh: true }),
         (error: unknown) => {
           assert.ok(error instanceof ChatGptOAuthError)
           assert.equal(error.code, 'reauth_required')
@@ -421,6 +536,20 @@ describe('ChatGptOAuthService', () => {
     })
   })
 
+  it('reports a locked credential store without losing accounts or blocking other settings', async () => {
+    await withTempDir(async dir => {
+      await loginFixture(dir).service.startLogin()
+      const file = path.join(dir, 'chatgpt-oauth.enc')
+      const before = await readFile(file)
+      const locked = loginFixture(dir, createMemoryCipher(false)).service
+      const status = await locked.getStatus()
+      assert.match(status.error ?? '', /加密存储/)
+      assert.deepEqual(status.accounts, [])
+      await assert.rejects(locked.startLogin(), { code: 'storage_unavailable' })
+      assert.deepEqual(await readFile(file), before)
+    })
+  })
+
   it('refuses plaintext credential persistence when OS encryption is unavailable', async () => {
     await withTempDir(async (authDir) => {
       const issuer = 'https://auth.example.test'
@@ -428,19 +557,12 @@ describe('ChatGptOAuthService', () => {
 
       const fetchImpl: typeof fetch = async (input) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-        if (url === `${issuer}/.well-known/openid-configuration`) {
-          return new Response(JSON.stringify({
-            issuer,
-            authorization_endpoint: `${issuer}/authorize`,
-            token_endpoint: `${issuer}/oauth/token`,
-          }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-        }
         if (url === `${issuer}/oauth/token`) {
           return new Response(JSON.stringify({
             access_token: 'tok-secret',
             refresh_token: 'ref-secret',
             expires_in: 3600,
-            client_id: 'oaiapp_enc',
+            id_token: makeFakeJwt({ sub: 'alice' }),
           }), { status: 200, headers: { 'Content-Type': 'application/json' } })
         }
         return new Response('not found', { status: 404 })
@@ -457,7 +579,6 @@ describe('ChatGptOAuthService', () => {
           const cb = new URL(url.searchParams.get('redirect_uri')!)
           cb.searchParams.set('code', 'c1')
           cb.searchParams.set('state', url.searchParams.get('state')!)
-          cb.searchParams.set('client_id', 'oaiapp_enc')
           callback.deliver(cb)
         },
       })
@@ -473,12 +594,17 @@ describe('ResponsesProvider & probeEndpoint with ChatGPT OAuth', () => {
   it('pins OAuth probe, ping and SDK traffic to OpenAI even with a custom URL in stored config', async (t) => {
     const endpoint = {
       provider: 'openai-responses',
-      auth: { type: 'chatgpt-oauth' },
+      auth: { type: 'chatgpt-oauth', accountId: 'bob' },
       baseUrl: 'https://custom.example.test/v1',
     } as const
-    const oauthTokenProvider = { getAccessToken: async () => 'test-bearer', getActiveSecrets: () => [] }
+    const oauthTokenProvider: ChatGptOAuthTokenProvider = {
+      getAuthorization: async options => ({ accessToken: options?.accountId === 'bob' ? 'test-bearer' : 'wrong-account', workspaceId: 'work' }),
+      getActiveSecrets: () => [],
+    }
     const requests: Array<[string, string | null, string | undefined]> = []
     t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
+      assert.equal(new Headers(init.headers).get('chatgpt-account-id'), 'work')
+      assert.equal(new Headers(init.headers).get('originator'), 'codex_cli_rs')
       requests.push([String(input), new Headers(init.headers).get('authorization'), init.redirect])
       if (init.method === 'POST') {
         const event = { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } }
@@ -494,21 +620,46 @@ describe('ResponsesProvider & probeEndpoint with ChatGPT OAuth', () => {
     await provider.createMessage({
       model: 'gpt-5', messages: [], cacheSource: 'agent:oauth-destination', retry: { maxRetries: 0 },
     })
-    assert.deepEqual(requests, ['models', 'models', 'responses'].map((route) =>
-      [`https://api.openai.com/v1/${route}`, 'Bearer test-bearer', 'error']))
+    assert.deepEqual(requests, ['models?client_version=0.177.3', 'models?client_version=0.177.3', 'responses'].map((route) =>
+      [`https://chatgpt.com/backend-api/codex/${route}`, 'Bearer test-bearer', 'error']))
   })
 
-  it('injects dynamic Bearer token, omits Codex spoofing headers, and refreshes once on 401', async () => {
+  it('records Codex limit headers and stops retrying when the plan is exhausted', async (t) => {
+    let calls = 0
+    let used: string | null = null
+    t.mock.method(globalThis, 'fetch', async () => {
+      calls++
+      return Response.json({ error: { type: 'usage_limit_reached', message: 'Plan limit' } }, {
+        status: 429, headers: { 'x-codex-primary-used-percent': '100' },
+      })
+    })
+    const provider = new ResponsesProvider({
+      provider: 'openai-responses', model: 'gpt-5', auth: { type: 'chatgpt-oauth' },
+    }, { oauthTokenProvider: {
+      getAuthorization: async () => ({ accessToken: 'token' }),
+      getActiveSecrets: () => [],
+      observeQuota: (_, headers) => { used = headers.get('x-codex-primary-used-percent') },
+    } })
+    await assert.rejects(provider.createMessage({
+      model: 'gpt-5', messages: [], cacheSource: 'agent:quota-error', retry: { maxRetries: 1 },
+    }), { code: 'usage_limit_reached', status: 429 })
+    assert.equal(used, '100')
+    assert.equal(calls, 1)
+    assert.equal(classifyTurnFailure({ code: 'usage_limit_reached', status: 429, error: 'Plan limit' }), 'quota')
+  })
+
+  it('sends Codex conversation headers and refreshes once on 401', async () => {
     const seenHeaders: Array<Record<string, string> | undefined> = []
     let tokenVersion = 1
     let forceRefreshCalls = 0
     const tokenProvider: ChatGptOAuthTokenProvider = {
-      getAccessToken: async (options) => {
+      getAuthorization: async (options) => {
+        assert.equal(options?.accountId, 'alice')
         if (options?.forceRefresh) {
           forceRefreshCalls += 1
           tokenVersion = 2
         }
-        return `oauth-token-v${tokenVersion}`
+        return { accessToken: `oauth-token-v${tokenVersion}`, workspaceId: 'alice-workspace' }
       },
       getActiveSecrets: () => [`oauth-token-v${tokenVersion}`],
     }
@@ -517,18 +668,10 @@ describe('ResponsesProvider & probeEndpoint with ChatGPT OAuth', () => {
       {
         provider: 'openai-responses',
         model: 'gpt-5',
-        auth: { type: 'chatgpt-oauth' },
+        auth: { type: 'chatgpt-oauth', accountId: 'alice' },
       },
       { oauthTokenProvider: tokenProvider },
     )
-
-    // Verify the underlying OpenAI client does NOT spoof Codex headers and targets official v1 URL.
-    const internalClient = (provider as unknown as {
-      client: { baseURL: string; _options?: { defaultHeaders?: Record<string, string> } }
-    }).client
-    assert.equal(internalClient.baseURL, CHATGPT_OAUTH_API_BASE_URL)
-    assert.equal(internalClient._options?.defaultHeaders?.originator, undefined)
-    assert.equal(internalClient._options?.defaultHeaders?.['User-Agent'], undefined)
 
     // Install stub responses.create that returns 401 on v1 token and succeeds on v2 token.
     ;(provider as unknown as { client: unknown }).client = {
@@ -579,8 +722,9 @@ describe('ResponsesProvider & probeEndpoint with ChatGPT OAuth', () => {
     assert.equal(forceRefreshCalls, 1)
     assert.equal(seenHeaders[0]?.Authorization, 'Bearer oauth-token-v1')
     assert.equal(seenHeaders[1]?.Authorization, 'Bearer oauth-token-v2')
-    assert.equal(seenHeaders[0]?.['session-id'], undefined)
-    assert.equal(seenHeaders[0]?.['thread-id'], undefined)
+    assert.ok(seenHeaders[0]?.['session-id'])
+    assert.equal(seenHeaders[0]?.['session-id'], seenHeaders[1]?.['thread-id'])
+    assert.equal(seenHeaders[1]?.['ChatGPT-Account-Id'], 'alice-workspace')
 
     // Probe timeout from AbortSignal.timeout is classified as timeout, not other.
     assert.equal(classifyProbeError(new DOMException('timed out', 'TimeoutError')).reason, 'timeout')
@@ -612,13 +756,14 @@ describe('ResponsesProvider & probeEndpoint with ChatGPT OAuth', () => {
       const probed = await probeEndpoint({
         provider: 'openai-responses',
         baseUrl: CHATGPT_OAUTH_API_BASE_URL,
-        auth: { type: 'chatgpt-oauth' },
+        auth: { type: 'chatgpt-oauth', accountId: 'alice' },
         oauthTokenProvider: tokenProvider,
       })
       assert.equal(probed.ok, true)
       if (probed.ok) {
         assert.deepEqual(probed.models, [
           { id: 'gpt-5.4', name: 'GPT-5.4', contextWindow: 272_000 },
+          { id: 'web-only-model', name: 'Web Only' },
         ])
       }
       assert.equal(forceRefreshCalls, 2)
@@ -681,6 +826,9 @@ describe('ResponsesProvider & probeEndpoint with ChatGPT OAuth', () => {
 })
 
 describe('Settings model ChatGPT OAuth flow', () => {
+  const alice = { accountId: 'alice', email: 'alice@example.com', expiresAt: 123 }
+  const bob = { accountId: 'acct-bob', email: 'bob@example.com', planType: 'pro', expiresAt: 456 }
+
   function snapshotWith(partial: Partial<WireSettingsSnapshot> = {}): WireSettingsSnapshot {
     return {
       projectRoot: '/tmp/p',
@@ -712,10 +860,77 @@ describe('Settings model ChatGPT OAuth flow', () => {
       general: { settingsPath: '/tmp/settings.json' },
       coordination: { quietDays: 7, autoResolveDays: 30 },
       userInstructions: '',
-      chatGptOAuth: { connected: false },
+      chatGptOAuth: { accounts: [] },
       ...partial,
     }
   }
+
+  it('refreshes only the active accounts, deduplicates bindings and preserves the last reading on failure', () => {
+    const state: SettingsState = {
+      ...createSettingsState(), open: true, category: 'provider',
+      snapshot: snapshotWith({
+        chatGptOAuth: { accounts: [alice, bob] },
+        endpoints: ['a', 'b'].map(name => ({ name, provider: 'openai-responses', auth: { type: 'chatgpt-oauth', accountId: 'alice' } })),
+      }),
+    }
+    assert.deepEqual(codexQuotaTargets(state, 100), ['alice'])
+    const updated = withCodexQuota(state, 'alice', { observedAt: 100, windows: [{ minutes: 300, usedPercent: 9 }] })
+    assert.deepEqual(codexQuotaTargets(updated, 200), [])
+    assert.deepEqual(codexQuotaTargets(updated, 300100), ['alice'])
+    const failed = withCodexQuota(updated, 'alice', 'failed')
+    assert.equal(failed.snapshot?.chatGptOAuth?.accounts[0]?.quota?.windows[0]?.usedPercent, 9)
+  })
+
+  it('binds each provider independently and discards late probe results after a switch', () => {
+    const base: SettingsState = {
+      ...createSettingsState(), open: true, category: 'provider',
+      snapshot: snapshotWith({
+        chatGptOAuth: { accounts: [alice, bob], legacyAccountId: alice.accountId },
+        endpoints: [
+          { name: 'chatgpt', provider: 'openai-responses', auth: { type: 'chatgpt-oauth' } },
+          { name: 'work', provider: 'openai-responses', auth: { type: 'chatgpt-oauth', accountId: bob.accountId } },
+        ],
+        models: [{ key: 'gpt-5', model: 'gpt-5', endpoint: 'chatgpt', resolves: true }],
+      }),
+    }
+    const edit = applySettingsIntent(base, { kind: 'edit-endpoint', name: 'work' })
+    const form = settingsView(edit.state).form
+    assert.ok(form?.kind === 'provider')
+    assert.equal(form.fields.find(field => field.id === 'accountId')?.value, bob.accountId)
+    assert.deepEqual(applySettingsIntent(edit.state, { kind: 'chatgpt-oauth-login', reconnect: true }).oauthAction,
+      { kind: 'start', accountId: bob.accountId })
+    const probe = applySettingsIntent(edit.state, { kind: 'test-endpoint' })
+    assert.equal(probe.probe?.auth?.accountId, bob.accountId)
+    const changed = applySettingsIntent(probe.state, { kind: 'draft-field', field: 'accountId', value: alice.accountId })
+    const late = applySettingsIntent(changed.state, {
+      kind: 'probe-result', seq: probe.probe!.seq, result: { ok: true, latencyMs: 1, models: [{ id: 'late' }] },
+    })
+    assert.equal(late.state, changed.state)
+    const changes = draftToChanges(changed.state.draft!, base.snapshot!)
+    assert.ok(Array.isArray(changes) && changes[0]?.kind === 'set-endpoint')
+    assert.equal(changes[0].auth?.accountId, alice.accountId)
+    const disconnect = applySettingsIntent(changed.state, { kind: 'chatgpt-oauth-disconnect' })
+    assert.deepEqual(disconnect.oauthAction, { kind: 'disconnect', accountId: 'alice' })
+    const disconnected = applySettingsIntent(disconnect.state, {
+      kind: 'chatgpt-oauth-result', action: 'disconnect', result: { status: { accounts: [bob], legacyAccountId: 'alice' } },
+    })
+    assert.ok('error' in draftToChanges(disconnected.state.draft!, disconnected.state.snapshot!))
+    assert.equal(applySettingsIntent(disconnected.state, { kind: 'test-endpoint' }).probe, undefined)
+
+    const adding = applySettingsIntent(base, { kind: 'new-endpoint' })
+    const added = applySettingsIntent(adding.state, { kind: 'draft-field', field: 'authMode', value: 'chatgpt-oauth' })
+    assert.equal(added.probe, undefined)
+    const selected = applySettingsIntent(added.state, { kind: 'draft-field', field: 'accountId', value: bob.accountId })
+    const started = applySettingsIntent(selected.state, { kind: 'test-endpoint' })
+    const listed = applySettingsIntent(started.state, {
+      kind: 'probe-result', seq: started.probe!.seq, result: { ok: true, latencyMs: 1, models: [{ id: 'gpt-5' }] },
+    })
+    const picked = applySettingsIntent(listed.state, { kind: 'toggle-picked-model', id: 'gpt-5' })
+    const saved = draftToChanges(picked.state.draft!, base.snapshot!)
+    assert.ok(Array.isArray(saved) && saved[1]?.kind === 'set-model')
+    assert.equal(saved[1].model, 'gpt-5')
+    assert.equal(saved[1].key, 'gpt-5 (chatgpt-2)')
+  })
 
   it('switches a custom endpoint to OAuth without offering or using its API key address', () => {
     const endpoint = { name: 'gateway', provider: 'openai', baseUrl: 'https://custom.example.test/v1', apiKey: 'key' }
@@ -725,7 +940,7 @@ describe('Settings model ChatGPT OAuth flow', () => {
     const oauth = applySettingsIntent(editing.state, { kind: 'draft-field', field: 'authMode', value: 'chatgpt-oauth' })
     const started = applySettingsIntent(oauth.state, { kind: 'chatgpt-oauth-login' })
     const connected = applySettingsIntent(started.state, {
-      kind: 'chatgpt-oauth-result', action: 'login', result: { status: { connected: true } },
+      kind: 'chatgpt-oauth-result', action: 'login', result: { accountId: 'alice', status: { accounts: [alice] } },
     })
     assert.equal(connected.probe?.baseUrl, CHATGPT_OAUTH_API_BASE_URL)
     assert.equal(connected.probe?.apiKey, undefined)
@@ -734,13 +949,13 @@ describe('Settings model ChatGPT OAuth flow', () => {
     assert.ok(!form.fields.some((field) => field.id === 'baseUrl' || field.id === 'apiKey'))
     assert.deepEqual(draftToChanges(connected.state.draft!, connected.state.snapshot!), [{
       scope: 'provider', kind: 'set-endpoint', name: endpoint.name, provider: 'openai-responses',
-      auth: { type: 'chatgpt-oauth' }, baseUrl: CHATGPT_OAUTH_API_BASE_URL,
+      auth: { type: 'chatgpt-oauth', accountId: 'alice' }, baseUrl: CHATGPT_OAUTH_API_BASE_URL,
     }])
     const back = applySettingsIntent(connected.state, { kind: 'draft-field', field: 'authMode', value: 'api-key' })
     assert.deepEqual(back.state.draft, editing.state.draft)
   })
 
-  it('starts browser login on new-chatgpt-oauth-endpoint, auto-probes on success, and saves OAuth endpoint', () => {
+  it('starts browser login from the provider form, auto-probes on success, and saves OAuth endpoint', () => {
     const base: SettingsState = {
       ...createSettingsState(),
       open: true,
@@ -749,13 +964,15 @@ describe('Settings model ChatGPT OAuth flow', () => {
       snapshot: snapshotWith(),
     }
 
-    const started = applySettingsIntent(base, { kind: 'new-chatgpt-oauth-endpoint' })
+    const adding = applySettingsIntent(base, { kind: 'new-endpoint' })
+    const oauth = applySettingsIntent(adding.state, { kind: 'draft-field', field: 'authMode', value: 'chatgpt-oauth' })
+    assert.equal(oauth.oauthAction, undefined)
+    const started = applySettingsIntent(oauth.state, { kind: 'chatgpt-oauth-login' })
     assert.deepEqual(started.oauthAction, { kind: 'start' })
     assert.equal(started.state.chatGptOAuthBusy, 'login')
     assert.equal(started.state.draft?.kind, 'endpoint')
     if (started.state.draft?.kind === 'endpoint') {
       assert.equal(started.state.draft.authMode, 'chatgpt-oauth')
-      assert.equal(started.state.draft.provider, 'openai-responses')
       // Cannot save before login completes.
       const blocked = draftToChanges(
         { ...started.state.draft, models: [{ rowId: 'r1', model: 'gpt-5', displayName: '', contextWindow: '', maxOutputTokens: '', supportedEfforts: [], thinkingOff: false, inputPrice: '', outputPrice: '', cacheWritePrice: '', cacheReadPrice: '', currency: 'USD' }] },
@@ -769,10 +986,8 @@ describe('Settings model ChatGPT OAuth flow', () => {
       kind: 'chatgpt-oauth-result',
       action: 'login',
       result: {
-        status: { connected: true, email: 'bob@example.com', planType: 'pro', accountId: 'acct-bob' },
-        settings: snapshotWith({
-          chatGptOAuth: { connected: true, email: 'bob@example.com', planType: 'pro', accountId: 'acct-bob' },
-        }),
+        accountId: bob.accountId,
+        status: { accounts: [bob] },
       },
     })
     assert.equal(loggedIn.state.chatGptOAuthBusy, undefined)
@@ -780,7 +995,7 @@ describe('Settings model ChatGPT OAuth flow', () => {
       seq: 1,
       provider: 'openai-responses',
       baseUrl: CHATGPT_OAUTH_API_BASE_URL,
-      auth: { type: 'chatgpt-oauth' },
+      auth: { type: 'chatgpt-oauth', accountId: bob.accountId },
     })
 
     const view = settingsView(loggedIn.state)

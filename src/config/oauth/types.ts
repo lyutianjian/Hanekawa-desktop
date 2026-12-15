@@ -7,23 +7,22 @@
  */
 
 export const CHATGPT_OAUTH_AUTH_TYPE = 'chatgpt-oauth' as const
-export const CHATGPT_OAUTH_API_BASE_URL = 'https://api.openai.com/v1'
+export const CHATGPT_OAUTH_API_BASE_URL = 'https://chatgpt.com/backend-api/codex'
 export const CHATGPT_OAUTH_DEFAULT_ENDPOINT = 'chatgpt'
 export const CHATGPT_OAUTH_ISSUER = 'https://auth.openai.com'
-export const CHATGPT_OAUTH_DYNAMIC_CLIENT_ID = 'dynamic_agent_client'
-export const CHATGPT_OAUTH_AGENT_NAME = 'Hanekawa'
+export const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
 export const CHATGPT_OAUTH_SCOPES = [
   'openid',
   'profile',
   'email',
   'offline_access',
-  'resource.invoke',
-  'chatgpt.tokens.use.direct',
+  'api.connectors.read',
+  'api.connectors.invoke',
 ] as const
 
 export interface ChatGptOAuthEndpointAuth {
   type: typeof CHATGPT_OAUTH_AUTH_TYPE
-  /** Reserved for future multi-account support; absent selects the active account. */
+  /** Older endpoints without an ID stay bound to the original login. */
   accountId?: string
 }
 
@@ -33,14 +32,39 @@ export function isChatGptOAuthAuth(auth: EndpointAuth | undefined): auth is Chat
   return auth?.type === CHATGPT_OAUTH_AUTH_TYPE
 }
 
+export interface CodexQuotaWindow {
+  minutes: number
+  usedPercent: number
+  resetsAt?: number
+}
+
+export interface CodexQuota {
+  observedAt: number
+  windows: CodexQuotaWindow[]
+  credits?: number
+  planType?: string
+}
+
+export interface CodexAuthorization {
+  accessToken: string
+  workspaceId?: string
+}
+
 /** Public status safe to cross IPC to the renderer (never carries raw tokens). */
-export interface ChatGptOAuthStatus {
-  connected: boolean
+export interface ChatGptOAuthAccount {
+  accountId: string
   email?: string
   name?: string
   planType?: string
-  accountId?: string
-  expiresAt?: number
+  expiresAt: number
+  needsLogin?: boolean
+  quota?: CodexQuota
+}
+
+export interface ChatGptOAuthStatus {
+  accounts: ChatGptOAuthAccount[]
+  error?: string
+  legacyAccountId?: string
 }
 
 export type ChatGptOAuthErrorCode =
@@ -72,14 +96,16 @@ export interface SecretCipher {
 
 /** Token provider consumed by `ResponsesProvider`, `probeEndpoint` and `ConfigService`. */
 export interface ChatGptOAuthTokenProvider {
-  getAccessToken(options?: { forceRefresh?: boolean; signal?: AbortSignal }): Promise<string>
+  getAuthorization(options?: { accountId?: string; forceRefresh?: boolean; signal?: AbortSignal }): Promise<CodexAuthorization>
+  observeQuota?(accessToken: string, headers: Headers): void
   getActiveSecrets(): readonly string[]
 }
 
 /** Full OAuth controller consumed by `ShellHost`. */
 export interface ChatGptOAuthController extends ChatGptOAuthTokenProvider {
+  refreshQuota(accountId: string): Promise<CodexQuota>
   getStatus(): Promise<ChatGptOAuthStatus>
-  startLogin(options?: { signal?: AbortSignal }): Promise<ChatGptOAuthStatus>
+  startLogin(options?: { accountId?: string; signal?: AbortSignal }): Promise<ChatGptOAuthAccount>
   cancelLogin(): void
-  disconnect(): Promise<void>
+  disconnect(accountId: string): Promise<void>
 }

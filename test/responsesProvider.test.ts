@@ -86,6 +86,27 @@ const reasoningItem = { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summar
 const messageItem = { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Reading.', annotations: [] }] }
 const callItem = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'Read', arguments: '{"file_path":"a.ts"}' }
 
+test('Codex keeps instructions at the front across turns and uses implicit caching', () => {
+  const first = request({
+    model: 'gpt-6.3-astra', promptCacheKey: 'session', maxOutputTokens: 1000, promptCacheRetention: '24h',
+  })
+  const options = { codex: true, cacheKey: true }
+  const payload = buildResponsesPayload(first, options)
+  const next = buildResponsesPayload({ ...first, messages: [
+    ...first.messages, { id: 'u2', role: 'user', content: 'continue', createdAt: at },
+  ] }, options)
+  assert.deepEqual(payload.input[0], { type: 'message', role: 'developer', content: [{ type: 'input_text', text: first.system }] })
+  assert.equal(payload.instructions, '')
+  assert.deepEqual(next.input.slice(0, payload.input.length), payload.input)
+  assert.equal(next.prompt_cache_key, 'session')
+  assert.deepEqual(payload.tools, [])
+  assert.deepEqual(payload.include, ['reasoning.encrypted_content'])
+  assert.equal(payload.prompt_cache_options, undefined)
+  assert.equal(payload.prompt_cache_retention, undefined)
+  assert.equal(payload.max_output_tokens, undefined)
+  assert.equal(JSON.stringify(payload).includes('prompt_cache_breakpoint'), false)
+})
+
 test('the payload uses instructions, non-strict tools, store: false and reasoning only when on', () => {
   const on = buildResponsesPayload(request({ tools: [readTool], maxOutputTokens: 500, effort: 'xhigh' }), { thinking: 'on', cacheKey: true })
   assert.equal(on.instructions, 'be brief')

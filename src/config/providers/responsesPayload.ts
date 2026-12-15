@@ -8,6 +8,7 @@ type InputItem = OpenAI.Responses.ResponseInputItem
 type InputContent = OpenAI.Responses.ResponseInputText | OpenAI.Responses.ResponseInputImage
 
 export interface ResponsesPayloadOptions {
+  codex?: boolean
   /** Absent sends no reasoning fields at all: the endpoint rejected them for this model. */
   thinking?: 'on' | 'off'
   /** `prompt_cache_key`; absent once the endpoint rejected it. */
@@ -134,25 +135,31 @@ export function buildResponsesPayload(request: ModelRequest, options: ResponsesP
     // our optional parameters do not survive.
     strict: false,
   }))
+  // Codex caches the input prefix. Keep the instructions in that prefix
+  // and let Codex select boundaries, including on turns with tool results.
+  const explicit = !options.codex && options.cacheBreakpoints
+  const input = buildResponsesInput(request, explicit && request.promptCaching !== false)
+  if (options.codex && request.system) {
+    input.unshift({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: request.system }] })
+  }
   return {
     model: request.model,
-    ...(request.system ? { instructions: request.system } : {}),
-    // The rebuilt tail is not a reusable prefix. Implicit caching on GPT-5.6+
-    // writes through it; explicit boundaries keep previous history writes usable.
-    input: buildResponsesInput(request, options.cacheBreakpoints && request.promptCaching !== false),
+    ...(request.system || options.codex ? { instructions: options.codex ? '' : request.system } : {}),
+    ...(options.codex ? { tool_choice: 'auto' as const, parallel_tool_calls: true } : {}),
+    input,
     stream: true as const,
     store: false,
-    ...(tools.length > 0 ? { tools } : {}),
-    ...(request.maxOutputTokens ? { max_output_tokens: request.maxOutputTokens } : {}),
+    ...(options.codex || tools.length > 0 ? { tools } : {}),
+    ...(!options.codex && request.maxOutputTokens ? { max_output_tokens: request.maxOutputTokens } : {}),
     ...(options.cacheKey ? { prompt_cache_key: responsesConversationId(request) } : {}),
-    ...(options.cacheBreakpoints ? { prompt_cache_options: { mode: 'explicit' as const } } : {}),
-    ...(request.promptCacheRetention ? { prompt_cache_retention: request.promptCacheRetention } : {}),
+    ...(explicit ? { prompt_cache_options: { mode: 'explicit' as const } } : {}),
+    ...(!options.codex && request.promptCacheRetention ? { prompt_cache_retention: request.promptCacheRetention } : {}),
     // Off sends nothing: `effort: 'none'` is refused outright by models that lack it.
     ...(options.thinking === 'on'
       ? {
           reasoning: { ...(request.effort ? { effort: request.effort } : {}), summary: 'auto' as const },
-          include: ['reasoning.encrypted_content' as const],
         }
       : {}),
+    ...(options.codex || options.thinking === 'on' ? { include: ['reasoning.encrypted_content' as const] } : {}),
   }
 }

@@ -17,6 +17,7 @@ import type {
   WireShellSetWindowThemeResult,
   WireShellProbeEndpointResult,
   WireShellChatGptOAuthResult,
+  CodexQuota,
   WireShellChatGptOAuthCancelResult,
   WireShellPickImagesResult,
   SettingsChange,
@@ -302,17 +303,15 @@ export class ShellClient {
     return this.send({ type: 'probe-endpoint', id: crypto.randomUUID(), ...request }) as Promise<WireShellProbeEndpointResult>
   }
 
-  async startChatGptOAuth(options?: {
-    projectRoot?: string
-    skillsScope?: 'personal'
-    permissionsScope?: 'personal'
-  }): Promise<WireShellChatGptOAuthResult> {
+  async refreshCodexQuota(accountId: string): Promise<CodexQuota> {
+    return this.send({ type: 'codex-quota', id: crypto.randomUUID(), accountId }) as Promise<CodexQuota>
+  }
+
+  async startChatGptOAuth(accountId?: string): Promise<WireShellChatGptOAuthResult> {
     return this.send({
       type: 'chatgpt-oauth-start',
       id: crypto.randomUUID(),
-      ...(options?.projectRoot ? { projectRoot: options.projectRoot } : {}),
-      ...(options?.skillsScope ? { skillsScope: options.skillsScope } : {}),
-      ...(options?.permissionsScope ? { permissionsScope: options.permissionsScope } : {}),
+      accountId,
     }) as Promise<WireShellChatGptOAuthResult>
   }
 
@@ -323,17 +322,11 @@ export class ShellClient {
     }) as Promise<WireShellChatGptOAuthCancelResult>
   }
 
-  async disconnectChatGptOAuth(options?: {
-    projectRoot?: string
-    skillsScope?: 'personal'
-    permissionsScope?: 'personal'
-  }): Promise<WireShellChatGptOAuthResult> {
+  async disconnectChatGptOAuth(accountId: string): Promise<WireShellChatGptOAuthResult> {
     return this.send({
       type: 'chatgpt-oauth-disconnect',
       id: crypto.randomUUID(),
-      ...(options?.projectRoot ? { projectRoot: options.projectRoot } : {}),
-      ...(options?.skillsScope ? { skillsScope: options.skillsScope } : {}),
-      ...(options?.permissionsScope ? { permissionsScope: options.permissionsScope } : {}),
+      accountId,
     }) as Promise<WireShellChatGptOAuthResult>
   }
 

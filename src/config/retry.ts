@@ -278,9 +278,10 @@ export function classifyError(error: unknown): RetryErrorCategory {
   const nestedErrorCode = typeof nestedError?.code === 'string'
     ? nestedError.code.toLowerCase()
     : undefined
-  // Subscription-sharing quota exhaustion arrives as HTTP 429; retrying cannot fix it.
+  // A Codex plan limit is not a transient HTTP 429.
   if (
-    errorCode === 'subscription_sharing_usage_limit_exceeded'
+    errorCode === 'usage_limit_reached'
+    || errorCode === 'subscription_sharing_usage_limit_exceeded'
     || nestedErrorCode === 'subscription_sharing_usage_limit_exceeded'
     || error.message.toLowerCase().includes('subscription_sharing_usage_limit_exceeded')
   ) {

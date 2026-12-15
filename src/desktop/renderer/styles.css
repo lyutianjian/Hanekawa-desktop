@@ -8389,6 +8389,7 @@ body.projects-open #browser-resizer,
 
 .settings-oauth-card {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
@@ -8398,8 +8399,49 @@ body.projects-open #browser-resizer,
   background: var(--surface-card);
 }
 
+.settings-quota {
+  flex: 1 0 100%;
+  display: grid;
+  gap: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-3);
+  font-size: var(--type-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-quota-row {
+  display: grid;
+  grid-template-columns: 8.5em minmax(32px, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.settings-quota-progress {
+  width: 100%;
+  height: 6px;
+  appearance: none;
+}
+
+.settings-quota-progress::-webkit-progress-bar {
+  background: var(--border-subtle);
+  border-radius: var(--radius-xs);
+}
+
+.settings-quota-progress::-webkit-progress-value {
+  background: var(--text-success);
+  border-radius: var(--radius-xs);
+}
+
+.settings-quota-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
 .settings-oauth-info {
   display: flex;
+  flex: 1 1 220px;
+  overflow-wrap: anywhere;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
@@ -8424,6 +8466,7 @@ body.projects-open #browser-resizer,
   color: var(--text-success);
 }
 
+.settings-quota-meta,
 .settings-oauth-detail {
   font-size: var(--type-meta);
   color: var(--text-secondary);
@@ -8436,6 +8479,7 @@ body.projects-open #browser-resizer,
 
 .settings-oauth-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   flex-shrink: 0;

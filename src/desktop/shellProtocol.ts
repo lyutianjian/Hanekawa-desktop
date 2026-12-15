@@ -9,7 +9,7 @@ import type { NotificationSettings, TurnCompletionNotification } from '../config
 import type { ChatGptOAuthStatus, EndpointAuth } from '../config/oauth/types.js'
 
 export type { EndpointProbeFailure, ProbedModel } from '../config/providers/probe.js'
-export type { ChatGptOAuthStatus, EndpointAuth } from '../config/oauth/types.js'
+export type { ChatGptOAuthStatus, CodexQuota, EndpointAuth } from '../config/oauth/types.js'
 
 export type { McpServerConfig }
 
@@ -185,9 +185,10 @@ export type ShellCommand =
       auth?: EndpointAuth
       endpointName?: string
     }
-  | { type: 'chatgpt-oauth-start'; id: string; projectRoot?: string; skillsScope?: 'personal'; permissionsScope?: 'personal' }
+  | { type: 'chatgpt-oauth-start'; id: string; accountId?: string }
   | { type: 'chatgpt-oauth-cancel'; id: string }
-  | { type: 'chatgpt-oauth-disconnect'; id: string; projectRoot?: string; skillsScope?: 'personal'; permissionsScope?: 'personal' }
+  | { type: 'codex-quota'; id: string; accountId: string }
+  | { type: 'chatgpt-oauth-disconnect'; id: string; accountId: string }
   /**
    * Retitles a session. `sessionId` may be a prefix — the host resolves it,
    * for the same reason `delete-session` does.
@@ -997,7 +998,7 @@ export type WireShellProbeEndpointResult = EndpointProbeResult
 
 export interface WireShellChatGptOAuthResult {
   status: ChatGptOAuthStatus
-  settings?: WireSettingsSnapshot
+  accountId?: string
 }
 
 export interface WireShellChatGptOAuthCancelResult {

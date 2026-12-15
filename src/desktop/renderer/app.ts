@@ -97,6 +97,8 @@ import {
   type PendingMutation,
   type SettingsIntent,
   type SettingsOAuthAction,
+  codexQuotaTargets,
+  withCodexQuota,
   type SettingsProbeRequest,
   type SkillFileAction,
 } from './model/settings.js'
@@ -1807,6 +1809,11 @@ function runSettingsIntent(intent: SettingsIntent): void {
     void usageDashboardView.refresh()
   }
   if (outcome.probe) void runProbeNow(outcome.probe)
+  if (outcome.refreshQuota) void refreshCodexQuota(outcome.refreshQuota)
+  if (intent.kind === 'select-category' || intent.kind === 'edit-endpoint' || intent.kind === 'chatgpt-oauth-result'
+    || (intent.kind === 'draft-field' && (intent.field === 'authMode' || intent.field === 'accountId'))) {
+    refreshVisibleQuotas()
+  }
   if (outcome.oauthAction) void runOAuthActionNow(outcome.oauthAction)
   if (outcome.skillAction) void runSkillAction(outcome.skillAction)
   // The pending batch, not the raw changes: the rows are already drawn as though
@@ -1834,20 +1841,15 @@ async function runOAuthActionNow(action: SettingsOAuthAction): Promise<void> {
     await shellClient.cancelChatGptOAuth().catch(error => reportError({ action: '取消 ChatGPT 登录' }, error))
     return
   }
-  const scope = {
-    ...(settingsState.projectRoot ? { projectRoot: settingsState.projectRoot } : {}),
-    ...(settingsState.skillsScope ? { skillsScope: settingsState.skillsScope } : {}),
-    ...(settingsState.permissionsScope ? { permissionsScope: settingsState.permissionsScope } : {}),
-  }
   const operation = action.kind === 'start' ? 'login' : 'disconnect'
   try {
-    const result = operation === 'login'
-      ? await shellClient.startChatGptOAuth(scope)
-      : await shellClient.disconnectChatGptOAuth(scope)
+    const result = action.kind === 'start'
+      ? await shellClient.startChatGptOAuth(action.accountId)
+      : await shellClient.disconnectChatGptOAuth(action.accountId)
     if (request !== oauthRequest) return
     runSettingsIntent({ kind: 'chatgpt-oauth-result', action: operation, result })
     if (operation === 'disconnect') {
-      toastHost.push('info', '已断开本机 ChatGPT 连接。如需彻底撤销授权，请前往 ChatGPT 设置移除。')
+      toastHost.push('info', '已在本机断开该 ChatGPT 账号。如需彻底撤销授权，请前往 ChatGPT 设置移除。')
     }
   } catch (error) {
     if (request !== oauthRequest) return
@@ -1859,8 +1861,26 @@ async function runOAuthActionNow(action: SettingsOAuthAction): Promise<void> {
   }
 }
 
+function refreshVisibleQuotas(): void {
+  for (const id of codexQuotaTargets(settingsState, Date.now())) void refreshCodexQuota(id)
+}
+
+async function refreshCodexQuota(accountId: string): Promise<void> {
+  if (settingsState.quotaRequests?.get(accountId) === 'loading') return
+  settingsState = withCodexQuota(settingsState, accountId, 'loading')
+  renderSettings()
+  try {
+    const quota = await shellClient.refreshCodexQuota(accountId)
+    settingsState = withCodexQuota(settingsState, accountId, quota)
+  } catch {
+    settingsState = withCodexQuota(settingsState, accountId, 'failed')
+  }
+  renderSettings()
+}
+
 async function loadSettingsNow(): Promise<void> {
   settingsState = await loadSettings(shellClient, settingsState, () => settingsState)
+  refreshVisibleQuotas()
   void refreshComputerPermissions()
   if (settingsState.snapshot) setModelNames(settingsState.snapshot.models)
   renderSettings()

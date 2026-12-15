@@ -1,4 +1,4 @@
-import type { ModelStreamEvent, PersistedQueuedMessage, SessionRecord, SubagentTaskStatus, TokenUsage, ToolErrorCode, ToolResultDisplay } from '../../../harness/types.js'
+import type { ModelStreamEvent, PersistedQueuedMessage, SessionRecord, TokenUsage, ToolErrorCode, ToolResultDisplay } from '../../../harness/types.js'
 import type { SessionEvent, SubagentActivity } from '../../../runtime/sessionController.js'
 import type { ImageAttachmentRef } from '../../../media/types.js'
 import type { PermissionRequestDto, ToolDisplayDto } from '../../../runtime/protocol/wire.js'
@@ -427,10 +427,14 @@ export function createTranscriptState(
   toolDisplays?: ToolDisplayLookup,
 ): TranscriptState {
   const retried = new Set(records.flatMap((record) => (record.type === 'turn_retry' ? [record.failureId] : [])))
+  let items: readonly TranscriptItem[] = collapseById(records
+    .filter((record) => !retried.has(record.id))
+    .flatMap((record) => recordItems(record, toolDisplays)))
+  for (const record of records) {
+    if (record.type === 'subagent_task') items = applySubagentTask(items, record)
+  }
   return {
-    items: mergeAdjacentThinking(collapseById(records
-      .filter((record) => !retried.has(record.id))
-      .flatMap((record) => recordItems(record, toolDisplays)))),
+    items: mergeAdjacentThinking(items),
     generation: 0,
     toolProgress: undefined,
     isThinking: false,
@@ -949,6 +953,11 @@ function applyRecord(
   record: SessionRecord,
   toolDisplays: ToolDisplayLookup | undefined,
 ): TranscriptState {
+  if (record.type === 'subagent_task') {
+    const items = applySubagentTask(state.items, record)
+    return items === state.items ? state : { ...state, items }
+  }
+
   // Live items inherit the turn from the records already seen, so a streaming
   // segment is inside its group before `turn-end` names the turn (§4.1).
   const turnId = recordStamp(record).turnId ?? state.turnId
@@ -1147,16 +1156,6 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
       }]
     }
 
-    case 'subagent_task':
-      return [{
-        id: record.id,
-        kind: 'subagent',
-        text: [`后台子代理 · ${record.subagentType}`, SUBAGENT_STATUS_LABELS[record.status], record.description]
-          .filter((part) => part !== undefined && part.length > 0)
-          .join(' · '),
-        ...stamp,
-      }]
-
     case 'subagent_transcript': {
       // The run's own transcript belongs to the call that started it (§6.2
       // Agent): keyed by `parentToolUseId` it merges into that step exactly as
@@ -1236,8 +1235,8 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
 
     default:
       // tool_approval, at_mention_context, memory_update, tool_use_summary, tool_result_trim,
-      // background_task, plan_mode_* and message_queue are bookkeeping, not
-      // transcript.
+      // background_task, subagent_task, plan_mode_* and message_queue are bookkeeping, not
+      // standalone transcript rows (terminal subagent_task failures patch their parent call).
       return []
   }
 }
@@ -1315,10 +1314,35 @@ function mergeToolItems(call: TranscriptItem, result: TranscriptItem): Transcrip
   }
   return {
     ...result,
+    ...(call.failed === true ? { failed: true } : {}),
     tool,
     ...(tool.computer ? { text: computerRowText(tool.computer, tool.computerResult) }
       : callTool.captioned === true ? { text: call.text } : {}),
   }
+}
+
+/**
+ * A background sub-agent's lifecycle record (`subagent_task`) never paints its
+ * own row: the parent `Agent` call already carries live state (`withDetachedRuns`)
+ * and completion facts (`subagent_transcript`). Only a failure, cancellation or
+ * interruption patches that parent call in place so the original row and task
+ * panel reflect that the run did not finish.
+ */
+function applySubagentTask(
+  items: readonly TranscriptItem[],
+  record: Extract<SessionRecord, { type: 'subagent_task' }>,
+): readonly TranscriptItem[] {
+  if (record.status === 'running' || record.status === 'completed') return items
+  if (record.parentToolUseId === undefined) return items
+  const index = items.findIndex((item) => item.id === record.parentToolUseId && item.kind === 'tool' && item.tool !== undefined)
+  if (index === -1) return items
+  const call = items[index]!
+  const { pending: _pending, ...rest } = call
+  const { errorCode: _errorCode, ...baseTool } = call.tool!
+  const tool: ToolStepDetail = record.status === 'failed' ? baseTool : { ...baseTool, errorCode: 'aborted' }
+  const next = [...items]
+  next[index] = { ...rest, failed: true, tool }
+  return next
 }
 
 function computerRowText(step: ComputerStep, result?: ComputerResult): string {
@@ -1756,14 +1780,6 @@ const ASK_TOOL = 'AskUserQuestion'
 const EXIT_PLAN_TOOL = 'ExitPlanMode'
 const AGENT_TOOL = 'Agent'
 const AGENT_LABEL = '子代理'
-
-const SUBAGENT_STATUS_LABELS: Readonly<Record<SubagentTaskStatus, string>> = {
-  running: '运行中',
-  completed: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
-  interrupted: '已中断',
-}
 
 /**
  * `input.task` — the prompt the parent handed the sub-agent (§6.2 Agent).

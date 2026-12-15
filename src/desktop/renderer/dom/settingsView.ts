@@ -405,7 +405,7 @@ export function createSettingsView(
               'settings-btn primary',
               form.submitting ? '保存中…' : form.submitLabel,
               { kind: 'submit-draft' },
-              { title: `${form.submitLabel}（Enter）`, enabled: !form.submitting },
+              { title: `${form.submitLabel}（Enter）`, enabled: !form.submitting && !(form.kind === 'provider' && form.oauth?.busy) },
             ),
           ],
     )
@@ -427,53 +427,51 @@ export function createSettingsView(
 
   /** ChatGPT OAuth status & login controls inside the provider dialog. */
   function oauthNode(oauth: SettingsOAuthView, key: string): HTMLElement {
-    const box = node(`${key}:oauth`, 'div', `settings-oauth-card${oauth.connected ? ' connected' : ''}`)
+    const box = node(`${key}:oauth`, 'div', `settings-oauth-card${oauth.connected && !oauth.needsLogin ? ' connected' : ''}`)
     const statusLine = el(
       'div',
       'settings-oauth-summary',
-      oauth.busy ? icon('spinner') : icon(oauth.connected ? 'check' : 'plug'),
+      oauth.busy ? icon('spinner') : icon(oauth.connected && !oauth.needsLogin ? 'check' : 'plug'),
       el('span', undefined, oauth.summary),
     )
     const detailLine = oauth.detail ? el('div', 'settings-oauth-detail', oauth.detail) : null
     const errorLine = oauth.error ? el('div', 'settings-oauth-error', oauth.error) : null
     const actions = node(`${key}:oauth-actions`, 'div', 'settings-oauth-actions')
-    reconcile(
-      actions,
-      oauth.busy === 'login'
-        ? [
-            keptButton(`${key}:oauth-cancel`, 'settings-btn', '取消登录', { kind: 'chatgpt-oauth-cancel' }),
-          ]
-        : oauth.connected
-          ? [
-              keptButton(
-                `${key}:oauth-relogin`,
-                'settings-btn',
-                '重新登录',
-                { kind: 'chatgpt-oauth-login' },
-                { enabled: oauth.busy === undefined },
-              ),
-              keptButton(
-                `${key}:oauth-disconnect`,
-                'settings-btn danger',
-                oauth.busy === 'disconnect' ? '断开中…' : '断开连接',
-                { kind: 'chatgpt-oauth-disconnect' },
-                { enabled: oauth.busy === undefined },
-              ),
-            ]
-          : [
-              keptButton(
-                `${key}:oauth-login`,
-                'settings-btn primary',
-                '使用 ChatGPT 登录',
-                { kind: 'chatgpt-oauth-login' },
-                { enabled: oauth.busy === undefined },
-              ),
-            ],
-    )
-    reconcile(box, [
-      el('div', 'settings-oauth-info', statusLine, detailLine, errorLine),
-      actions,
-    ])
+    const buttons: HTMLButtonElement[] = []
+    if (oauth.busy === 'login') {
+      buttons.push(keptButton(`${key}:oauth-cancel`, 'settings-btn', '取消登录', { kind: 'chatgpt-oauth-cancel' }))
+    } else {
+      if (oauth.addingProvider || !oauth.connected) {
+        buttons.push(keptButton(`${key}:oauth-login`, oauth.connected ? 'settings-btn' : 'settings-btn primary',
+          oauth.loginLabel, { kind: 'chatgpt-oauth-login' }))
+      }
+      if (oauth.connected && (!oauth.addingProvider || oauth.needsLogin)) {
+        buttons.push(keptButton(`${key}:oauth-relogin`, 'settings-btn', '重新登录',
+          { kind: 'chatgpt-oauth-login', reconnect: true }, { enabled: !oauth.busy }))
+      }
+      if (oauth.connected && !oauth.addingProvider) {
+        buttons.push(keptButton(`${key}:oauth-disconnect`, 'settings-btn danger',
+          oauth.busy === 'disconnect' ? '断开中…' : '断开连接', { kind: 'chatgpt-oauth-disconnect' }, { enabled: !oauth.busy }))
+      }
+    }
+    reconcile(actions, buttons)
+    const children = [el('div', 'settings-oauth-info', statusLine, detailLine, errorLine), actions]
+    if (oauth.quota && !oauth.busy) {
+      const quota = oauth.quota
+      const rows = quota.windows.map(window => {
+        const bar = el('progress', 'settings-quota-progress')
+        bar.max = 100
+        bar.value = window.remaining
+        bar.setAttribute('aria-label', window.label)
+        return el('div', 'settings-quota-row',
+          el('span', undefined, window.label), bar, el('span', 'settings-quota-meta', window.reset))
+      })
+      const refresh = keptButton(`${key}:quota-refresh`, 'settings-btn', quota.loading ? '刷新中…' : '刷新额度',
+        { kind: 'refresh-codex-quota', accountId: quota.accountId }, { enabled: !quota.loading })
+      children.push(el('div', 'settings-quota', ...rows,
+        el('div', 'settings-quota-footer', el('span', 'settings-quota-meta', quota.caption), refresh)))
+    }
+    reconcile(box, children)
     return box
   }
 
@@ -492,7 +490,7 @@ export function createSettingsView(
       el('div', 'settings-models-title', '模型'),
       el('span', 'settings-models-count', form.modelCount),
       form.probe
-        ? keptButton(`${key}:fetch`, 'settings-btn', running ? '获取中…' : '获取模型列表', { kind: 'test-endpoint' }, { enabled: !running })
+        ? keptButton(`${key}:fetch`, 'settings-btn', running ? '获取中…' : '获取模型列表', { kind: 'test-endpoint' }, { enabled: !running && !form.oauth?.busy })
         : null,
     ])
     const table = node(`${key}:table`, 'div', 'settings-model-table')
@@ -1494,7 +1492,7 @@ function docLinkNode(link: HTMLAnchorElement): HTMLAnchorElement {
  * character, since a form field commits `live`.
  */
 function fieldNodes(
-  form: { readonly fields: readonly SettingsFormField[] },
+  form: { readonly fields: readonly SettingsFormField[]; readonly oauth?: SettingsOAuthView },
   key: string,
   context: {
     node: NodeFactory
@@ -1539,12 +1537,14 @@ function fieldNodes(
         onToggleValue: (value) => onIntent(multi.intentOnToggle(value)),
       }, node(`${key}:menu:${field.id}`, 'div', 'settings-menu-shell'))
     } else if (field.choices) {
-      control = context.keptSelect(`${key}:select:${field.id}`, {
+      const select = context.keptSelect(`${key}:select:${field.id}`, {
         value: field.value,
         ariaLabel: field.label,
         choices: field.choices,
         field: field.id,
       })
+      select.disabled = !!form.oauth?.busy
+      control = select
     } else {
       const input = context.keptInput(`${key}:${field.id}`, {
         value: field.value,

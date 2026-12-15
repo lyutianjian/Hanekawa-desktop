@@ -53,7 +53,7 @@ export function classifyTurnFailure(input: { error: string; status?: number; cod
     return 'auth'
   }
   if (status === 402 || code === 'insufficient_quota' || code === 'billing_not_active'
-    || code === 'subscription_sharing_usage_limit_exceeded'
+    || code === 'usage_limit_reached' || code === 'subscription_sharing_usage_limit_exceeded'
     || /subscription_sharing_usage_limit_exceeded|insufficient[_ ](quota|balance|funds|credit)|exceeded your current quota|credit balance|billing|余额|欠费/.test(text)) {
     return 'quota'
   }
@@ -122,17 +122,19 @@ export function turnFailureCard(record: TurnFailureRecord): TurnFailureCard {
   const isChatGptReauth = lowerCode === 'reauth_required'
     || lowerCode === 'not_connected'
     || /chatgpt 登录已失效|尚未登录 chatgpt/.test(lowerText)
-  const copy = isSubscriptionSharingLimit
-    ? {
-        reason: 'ChatGPT 订阅共享额度已达上限',
-        hint: '请到 ChatGPT 网页端 Settings → Usage → App limits 检查第三方应用开关与配额比例，或等待周期重置后重试。',
-      }
-    : isChatGptReauth
+  const copy = lowerCode === 'usage_limit_reached'
+    ? { reason: 'Codex 额度已达上限', hint: '请在「模型与服务商」中查看额度重置时间，或切换账号。' }
+    : isSubscriptionSharingLimit
       ? {
-          reason: 'ChatGPT 登录已失效',
-          hint: '请打开「设置 → 模型与服务商」重新使用 ChatGPT 账号登录。',
+          reason: 'ChatGPT 订阅共享额度已达上限',
+          hint: '请到 ChatGPT 网页端 Settings → Usage → App limits 检查第三方应用开关与配额比例，或等待周期重置后重试。',
         }
-      : COPY[kind]
+      : isChatGptReauth
+        ? {
+            reason: 'ChatGPT 登录已失效',
+            hint: '请打开「设置 → 模型与服务商」重新使用 ChatGPT 账号登录。',
+          }
+        : COPY[kind]
   const endpoint = endpointLabel(record.baseUrl, record.providerName)
   const target = [
     record.model === undefined ? undefined : `模型 ${modelName(record.model)}`,

@@ -1,9 +1,11 @@
 import OpenAI from 'openai'
+import { codexHeaders } from '../oauth/codex.js'
 import {
   CHATGPT_OAUTH_API_BASE_URL,
   ChatGptOAuthError,
   isChatGptOAuthAuth,
   type ChatGptOAuthTokenProvider,
+  type CodexAuthorization,
 } from '../oauth/types.js'
 import type { ModelConfig } from '../service.js'
 import type { ModelProvider, ModelRequest, ModelResponse, ModelStreamEvent, TokenUsage } from '../../harness/types.js'
@@ -39,6 +41,7 @@ export class ResponsesProvider implements ModelProvider {
   name = 'openai-responses'
   private client: OpenAI
   private readonly oauthTokenProvider?: ChatGptOAuthTokenProvider
+  private readonly oauthAccountId?: string
   private readonly isChatGptOAuth: boolean
   private readonly imageInputEnabled: boolean | undefined
   private readonly thinkingOff: boolean
@@ -46,6 +49,7 @@ export class ResponsesProvider implements ModelProvider {
 
   constructor(config: ModelConfig, options?: ResponsesProviderOptions) {
     this.isChatGptOAuth = isChatGptOAuthAuth(config.auth)
+    this.oauthAccountId = config.auth?.accountId
     this.oauthTokenProvider = options?.oauthTokenProvider
     this.client = new OpenAI({
       // OpenAI SDK requires a non-empty apiKey at construction; OAuth requests
@@ -55,7 +59,7 @@ export class ResponsesProvider implements ModelProvider {
       // withRetry owns retries; SDK retries would multiply its budget.
       maxRetries: 0,
       ...(this.isChatGptOAuth
-        ? { fetchOptions: { redirect: 'error' } }
+        ? { organization: null, project: null, fetchOptions: { redirect: 'error' } }
         : { defaultHeaders: { 'User-Agent': CODEX_USER_AGENT, originator: CODEX_ORIGINATOR } }),
     })
     this.imageInputEnabled = config.supportsImageInput
@@ -73,12 +77,17 @@ export class ResponsesProvider implements ModelProvider {
     const thinking = wantsThinking(request, this.thinkingOff) ? 'on' as const : 'off' as const
     const key = `${this.client.baseURL}\0${request.model}`
     return withRetry(
-      (attempt) => sendWithCacheKeyFallback(key, request, (cacheKey) => sendWithCacheBreakpointsFallback(key, request, (cacheBreakpoints) => sendWithThinkingFallback(
-        key,
-        thinking === 'on' ? ['reasoning', 'include'] : [],
-        request,
-        (withThinking) => this.sendMessage(request, attempt, { cacheKey, cacheBreakpoints, ...(withThinking ? { thinking } : {}) }),
-      ))),
+      (attempt) => sendWithCacheKeyFallback(key, request, (cacheKey) => {
+        const send = (cacheBreakpoints: boolean) => sendWithThinkingFallback(
+          key,
+          thinking === 'on' ? ['reasoning', 'include'] : [],
+          request,
+          (withThinking) => this.sendMessage(request, attempt, {
+            cacheKey, cacheBreakpoints, codex: this.isChatGptOAuth, ...(withThinking ? { thinking } : {}),
+          }),
+        )
+        return this.isChatGptOAuth ? send(false) : sendWithCacheBreakpointsFallback(key, request, send)
+      }),
       {
         maxRetries: request.retry?.maxRetries,
         callerKind: request.retry?.callerKind ?? 'interactive',
@@ -90,13 +99,12 @@ export class ResponsesProvider implements ModelProvider {
     )
   }
 
-  private async resolveOAuthHeaders(forceRefresh: boolean, signal?: AbortSignal): Promise<Record<string, string>> {
-    if (!this.isChatGptOAuth) return {}
+  private async resolveAuthorization(forceRefresh: boolean, signal?: AbortSignal): Promise<CodexAuthorization | undefined> {
+    if (!this.isChatGptOAuth) return undefined
     if (!this.oauthTokenProvider) {
       throw new ChatGptOAuthError('not_connected', '当前环境未初始化 ChatGPT OAuth 凭据服务，请重新登录。')
     }
-    const token = await this.oauthTokenProvider.getAccessToken({ forceRefresh, ...(signal ? { signal } : {}) })
-    return { Authorization: `Bearer ${token}` }
+    return this.oauthTokenProvider.getAuthorization({ accountId: this.oauthAccountId, forceRefresh, signal })
   }
 
   private async sendMessage(
@@ -111,7 +119,7 @@ export class ResponsesProvider implements ModelProvider {
     assertFinalImageRequestLimits(payload, request, resolveImageRequestGuardLimits(this))
     const cacheSource = requireCacheSource(request.cacheSource)
     recordPromptState({
-      system: JSON.stringify(payload.instructions ?? ''),
+      system: JSON.stringify(request.system ?? ''),
       toolsJson: JSON.stringify(payload.tools ?? []),
       model: payload.model,
       cacheScope: getOpenAICacheScope(request),
@@ -123,7 +131,7 @@ export class ResponsesProvider implements ModelProvider {
     debugProviderPayload('openai-responses', payload, request)
 
     request.retry?.signal?.throwIfAborted()
-    const authHeaders = await this.resolveOAuthHeaders(refreshedAfter401, request.retry?.signal)
+    const auth = await this.resolveAuthorization(refreshedAfter401, request.retry?.signal)
     const startedAt = performance.now()
     let firstTokenMs: number | undefined
     const collector = new ResponsesStreamCollector(request, () => {
@@ -136,19 +144,16 @@ export class ResponsesProvider implements ModelProvider {
         payload as OpenAI.Responses.ResponseCreateParamsStreaming,
         {
           headers: {
-            ...authHeaders,
+            ...(auth ? codexHeaders(auth) : {}),
             'x-client-request-id': conversationId,
-            ...(this.isChatGptOAuth
-              ? {}
-              : {
-                  'session-id': conversationId,
-                  'thread-id': conversationId,
-                  ...(turnState && turnState.turnId === request.turnId ? { [TURN_STATE_HEADER]: turnState.state } : {}),
-                }),
+            'session-id': conversationId,
+            'thread-id': conversationId,
+            ...(turnState && turnState.turnId === request.turnId ? { [TURN_STATE_HEADER]: turnState.state } : {}),
           },
           ...(request.retry?.signal ? { signal: request.retry.signal } : {}),
         },
       ).withResponse()
+      if (auth) this.oauthTokenProvider?.observeQuota?.(auth.accessToken, httpResponse.headers)
       const nextTurnState = httpResponse.headers.get(TURN_STATE_HEADER)
       if (nextTurnState && request.turnId) this.turnStates.set(conversationId, { turnId: request.turnId, state: nextTurnState })
       await consumeWithIdleTimeout(stream, (event) => collector.add(event), request.onStreamEvent)
@@ -164,6 +169,13 @@ export class ResponsesProvider implements ModelProvider {
       if (this.isChatGptOAuth && !refreshedAfter401 && status === 401 && !request.retry?.signal?.aborted) {
         retryingAfter401 = true
         return this.sendMessage(request, attempt, options, true)
+      }
+      if (auth && error instanceof OpenAI.APIError) {
+        if (error.headers) this.oauthTokenProvider?.observeQuota?.(auth.accessToken, error.headers)
+        if (error.type === 'usage_limit_reached') {
+          failure = Object.assign(new Error(error.message, { cause: error }), { status: error.status, code: error.type })
+          throw failure
+        }
       }
       failure = error
       throw error

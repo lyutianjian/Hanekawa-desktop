@@ -1,3 +1,4 @@
+import { CODEX_MODELS_URL, codexHeaders } from './oauth/codex.js'
 import type { Endpoint } from './routing.js'
 import { CHATGPT_OAUTH_API_BASE_URL, isChatGptOAuthAuth, type ChatGptOAuthTokenProvider } from './oauth/types.js'
 import { USER_AGENT } from '../utils/userAgent.js'
@@ -56,10 +57,11 @@ export async function pingEndpoint(
     }
   }
 
-  let bearerToken = isOAuth ? undefined : endpoint.apiKey
+  const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': USER_AGENT }
   if (isOAuth && options?.oauthTokenProvider) {
     try {
-      bearerToken = await options.oauthTokenProvider.getAccessToken()
+      const auth = await options.oauthTokenProvider.getAuthorization({ accountId: endpoint.auth?.accountId })
+      Object.assign(headers, codexHeaders(auth))
     } catch (error) {
       return {
         ok: false,
@@ -67,10 +69,14 @@ export async function pingEndpoint(
         message: error instanceof Error ? error.message : String(error),
       }
     }
+  } else if (!isOAuth && endpoint.apiKey) {
+    headers.Authorization = `Bearer ${endpoint.apiKey}`
+    headers['x-api-key'] = endpoint.apiKey
+    headers['anthropic-version'] = '2023-06-01'
   }
 
   const trimmedPath = baseUrl.pathname.replace(/\/$/, '')
-  const candidates = [
+  const candidates = isOAuth ? [CODEX_MODELS_URL] : [
     new URL(`${trimmedPath}/models`, baseUrl).toString(),
     baseUrl.toString(),
   ]
@@ -80,16 +86,6 @@ export async function pingEndpoint(
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), PING_TIMEOUT_MS)
     try {
-      const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': USER_AGENT }
-      if (bearerToken) {
-        headers.Authorization = `Bearer ${bearerToken}`
-        if (!isOAuth) {
-          // Anthropic also uses x-api-key. Sending both is safe: servers ignore
-          // headers they don't recognize, and we don't reveal the key in logs.
-          headers['x-api-key'] = bearerToken
-          headers['anthropic-version'] = '2023-06-01'
-        }
-      }
       const response = await fetch(url, {
         method: 'GET', headers, signal: controller.signal,
         ...(isOAuth ? { redirect: 'error' } : {}),

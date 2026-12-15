@@ -773,9 +773,10 @@ const COMMAND_SAMPLES = {
   'thread-stop': { type: 'thread-stop', id: 'ac', projectRoot: 'r', threadId: 't1' },
   'thread-resolve': { type: 'thread-resolve', id: 'ad', projectRoot: 'r', threadId: 't1' },
   'thread-transcript': { type: 'thread-transcript', id: 'ae', projectRoot: 'r', threadId: 't1', since: '10:1' },
-  'chatgpt-oauth-start': { type: 'chatgpt-oauth-start', id: 'af', projectRoot: 'r' },
+  'chatgpt-oauth-start': { type: 'chatgpt-oauth-start', id: 'af', accountId: 'alice' },
   'chatgpt-oauth-cancel': { type: 'chatgpt-oauth-cancel', id: 'ag' },
-  'chatgpt-oauth-disconnect': { type: 'chatgpt-oauth-disconnect', id: 'ah', projectRoot: 'r' },
+  'codex-quota': { type: 'codex-quota', id: 'quota', accountId: 'alice' },
+  'chatgpt-oauth-disconnect': { type: 'chatgpt-oauth-disconnect', id: 'ah', accountId: 'alice' },
 } as const satisfies Record<ShellCommand['type'], ShellCommand>
 
 /**
@@ -905,6 +906,7 @@ test('every shell command variant round-trips through its schema', () => {
       'chatgpt-oauth-cancel',
       'chatgpt-oauth-disconnect',
       'chatgpt-oauth-start',
+      'codex-quota',
       'computer-open-permission',
       'computer-permissions',
       'computer-preview-surface',
@@ -2190,7 +2192,7 @@ test('OAuth endpoint changes replace any custom target and drop the previous API
     auth: { type: 'chatgpt-oauth' }, baseUrl: 'https://gateway.example.test/v1',
   })
   assert.deepEqual(h.project.config.config.endpoints?.main, {
-    provider: 'openai-responses', auth: { type: 'chatgpt-oauth' }, baseUrl: 'https://api.openai.com/v1',
+    provider: 'openai-responses', auth: { type: 'chatgpt-oauth' }, baseUrl: 'https://chatgpt.com/backend-api/codex',
   })
 })
 

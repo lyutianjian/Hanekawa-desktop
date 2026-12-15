@@ -32,7 +32,7 @@ import {
   type EffortLevel,
 } from '../../../config/effort.js'
 import { SESSION_TITLE_OFF, isSessionTitleOff } from '../../../config/routing.js'
-import { CHATGPT_OAUTH_API_BASE_URL } from '../../../config/oauth/types.js'
+import { CHATGPT_OAUTH_API_BASE_URL, CHATGPT_OAUTH_DEFAULT_ENDPOINT, type ChatGptOAuthAccount, type CodexQuota } from '../../../config/oauth/types.js'
 
 /**
  * The settings screen: pick a category, edit one thing at a time, save.
@@ -82,6 +82,7 @@ export type SettingsDraft =
       readonly originalName?: string
       readonly provider: string
       readonly authMode?: 'api-key' | 'chatgpt-oauth'
+      readonly accountId?: string
       readonly baseUrl: string
       readonly apiKey: string
       /**
@@ -189,9 +190,10 @@ export interface SettingsProbeRequest {
   readonly endpointName?: string
 }
 
-export interface SettingsOAuthAction {
-  readonly kind: 'start' | 'cancel' | 'disconnect'
-}
+export type SettingsOAuthAction =
+  | { kind: 'start'; accountId?: string }
+  | { kind: 'cancel' }
+  | { kind: 'disconnect'; accountId: string }
 
 export interface SettingsState {
   readonly macOSPermissions?: WireMacOSPermissions
@@ -210,6 +212,7 @@ export interface SettingsState {
   /** Active ChatGPT OAuth operation in the provider dialog. */
   readonly chatGptOAuthBusy?: 'login' | 'disconnect'
   readonly chatGptOAuthError?: string
+  readonly quotaRequests?: ReadonlyMap<string, 'loading' | 'failed'>
   /** First-run setup: once the snapshot shows no endpoint, the wizard opens by itself. */
   readonly setupWizard?: boolean
   readonly projectRoot?: string
@@ -566,7 +569,16 @@ export interface SettingsProbeView {
 }
 
 export interface SettingsOAuthView {
+  readonly quota?: {
+    accountId: string
+    loading: boolean
+    caption: string
+    windows: ReturnType<typeof quotaWindows>
+  }
+  readonly needsLogin?: boolean
   readonly connected: boolean
+  readonly addingProvider: boolean
+  readonly loginLabel: string
   readonly busy?: 'login' | 'disconnect'
   readonly summary: string
   readonly detail?: string
@@ -1475,24 +1487,24 @@ function isUnassigned(model: WireModelInfo, snapshot: WireSettingsSnapshot): boo
 
 function providersCard(snapshot: WireSettingsSnapshot): SettingsCard {
   const unassigned = snapshot.models.filter((model) => isUnassigned(model, snapshot))
-  const oauth = snapshot.chatGptOAuth
-  const hasOAuthEndpoint = snapshot.endpoints.some((endpoint) => endpoint.auth?.type === 'chatgpt-oauth')
   const rows: SettingsRow[] = snapshot.endpoints.map((endpoint) => {
     const models = snapshot.models.filter((model) => model.endpoint === endpoint.name)
     const isOAuth = endpoint.auth?.type === 'chatgpt-oauth'
+    const oauth = isOAuth ? selectedAccount(snapshot, endpoint.auth?.accountId ?? snapshot.chatGptOAuth?.legacyAccountId) : undefined
     const oauthTag = isOAuth
-      ? oauth?.connected
-        ? `ChatGPT OAuth${oauth.email ? `（${oauth.email}）` : ''}`
-        : 'ChatGPT OAuth（未登录）'
+      ? oauth
+        ? `Codex OAuth（${accountLabel(oauth, snapshot.chatGptOAuth?.accounts)}）`
+        : 'Codex OAuth（未登录）'
       : providerLabel(endpoint.provider)
     const baseWarning = unresolvedWarning(models)
-    const warning = isOAuth && !oauth?.connected
-      ? 'ChatGPT 尚未登录，点编辑重新登录'
-      : baseWarning.warning
+    const warning = isOAuth && !oauth
+      ? snapshot.chatGptOAuth?.error ?? '绑定的账号未连接，请编辑服务商并选择账号'
+      : oauth?.needsLogin ? '请编辑服务商，重新登录 Codex' : baseWarning.warning
+    const limits = quotaWindows(oauth?.quota).map(window => window.label)
     return {
       id: `endpoint:${endpoint.name}`,
       label: endpoint.name,
-      detail: `${oauthTag} · ${models.length} 个模型`,
+      detail: [oauthTag, `${models.length} 个模型`, ...limits].join(' · '),
       ...(warning ? { warning } : {}),
       control: {
         kind: 'buttons',
@@ -1524,17 +1536,10 @@ function providersCard(snapshot: WireSettingsSnapshot): SettingsCard {
   const footerButtons: SettingsButton[] = [
     { label: '添加服务商', title: '添加服务商', icon: 'plus', intent: { kind: 'new-endpoint' } },
   ]
-  if (!hasOAuthEndpoint) {
-    footerButtons.push({
-      label: oauth?.connected ? '添加 ChatGPT 服务商' : '使用 ChatGPT 登录',
-      title: '使用 ChatGPT 订阅账号 OAuth 登录并调用模型',
-      intent: { kind: 'new-chatgpt-oauth-endpoint' },
-    })
-  }
   return {
     id: 'providers',
     title: '服务商',
-    note: 'ChatGPT 登录仅使用 OpenAI 官方接口。自定义接口地址请使用 API Key。',
+    note: '添加服务商时可选择 API Key 或使用 ChatGPT 登录 Codex。',
     empty: '还没有服务商',
     rows,
     footerButtons,
@@ -2389,7 +2394,7 @@ function draftForm(
   draft: SettingsDraft,
   snapshot: WireSettingsSnapshot,
   probe: SettingsProbe | undefined,
-  state?: Pick<SettingsState, 'chatGptOAuthBusy' | 'chatGptOAuthError'>,
+  state?: Pick<SettingsState, 'chatGptOAuthBusy' | 'chatGptOAuthError' | 'quotaRequests'>,
 ): SettingsForm {
   if (draft.kind === 'mcp-server') {
     return {
@@ -2423,31 +2428,112 @@ function draftForm(
   return providerForm(draft, snapshot, probe, state)
 }
 
+export function codexQuotaTargets(state: SettingsState, now: number): string[] {
+  if (!state.open || state.category !== 'provider') return []
+  const status = state.snapshot?.chatGptOAuth
+  const ids = new Set(state.snapshot?.endpoints.flatMap(endpoint =>
+    endpoint.auth ? [endpoint.auth.accountId ?? status?.legacyAccountId] : []))
+  if (state.draft?.kind === 'endpoint' && state.draft.authMode === 'chatgpt-oauth') ids.add(state.draft.accountId)
+  return (status?.accounts ?? []).filter(account => ids.has(account.accountId) && !account.needsLogin
+    && (!account.quota || now - account.quota.observedAt >= 300_000
+      || account.quota.windows.some(window => window.resetsAt !== undefined && window.resetsAt <= now)))
+    .map(account => account.accountId)
+}
+
+export function withCodexQuota(state: SettingsState, accountId: string, result: 'loading' | 'failed' | CodexQuota): SettingsState {
+  const quotaRequests = new Map(state.quotaRequests)
+  if (typeof result === 'string') {
+    quotaRequests.set(accountId, result)
+    return { ...state, quotaRequests }
+  }
+  quotaRequests.delete(accountId)
+  const snapshot = state.snapshot
+  const status = snapshot?.chatGptOAuth
+  if (!snapshot || !status) return { ...state, quotaRequests }
+  const accounts = status.accounts.map(account => account.accountId === accountId && !account.needsLogin
+    && (!account.quota || result.observedAt >= account.quota.observedAt) ? { ...account, quota: result } : account)
+  return { ...state, quotaRequests, snapshot: { ...snapshot, chatGptOAuth: { ...status, accounts } } }
+}
+
+function selectedAccount(snapshot: WireSettingsSnapshot | undefined, accountId: string | undefined): ChatGptOAuthAccount | undefined {
+  return snapshot?.chatGptOAuth?.accounts.find(account => account.accountId === accountId)
+}
+
+function quotaTime(timestamp: number): string {
+  return new Date(timestamp).toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+  })
+}
+
+function quotaWindows(quota?: CodexQuota) {
+  return (quota?.windows ?? []).map(({ minutes, usedPercent, resetsAt }) => {
+    const duration = minutes === 10080 ? '每周' : minutes % 1440 === 0 ? `${minutes / 1440} 天`
+      : minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`
+    const remaining = Math.max(0, Math.round(100 - usedPercent))
+    return { remaining, label: `${duration}剩余 ${remaining}%`, reset: resetsAt ? `${quotaTime(resetsAt)} 重置` : '' }
+  })
+}
+
+function accountLabel(account: ChatGptOAuthAccount, accounts: ChatGptOAuthAccount[] = []): string {
+  const identity = account.email ?? account.name ?? `账号 ${account.accountId.slice(-8)}`
+  const plan = account.quota?.planType ?? account.planType
+  const label = plan ? `${identity} · ${plan}` : identity
+  const duplicate = accounts.some(other => other !== account && (other.email ?? other.name) === identity && (other.quota?.planType ?? other.planType) === plan)
+  return duplicate ? `${label} · ${account.accountId.slice(0, 8)}` : label
+}
+
+function accountField(snapshot: WireSettingsSnapshot, accountId?: string): SettingsFormField {
+  const accounts = snapshot.chatGptOAuth?.accounts ?? []
+  const choices = accounts.map(account => ({
+    value: account.accountId,
+    label: accountLabel(account, accounts) + (account.needsLogin ? '（需重新登录）' : ''),
+  }))
+  if (!selectedAccount(snapshot, accountId)) {
+    choices.unshift({ value: accountId ?? '', label: accountId ? '绑定的账号已断开' : '请选择账号' })
+  }
+  return { id: 'accountId', label: 'ChatGPT 账号', value: accountId ?? '', choices }
+}
+
 function oauthViewFor(
   snapshot: WireSettingsSnapshot,
-  state?: Pick<SettingsState, 'chatGptOAuthBusy' | 'chatGptOAuthError'>,
+  draft: EndpointDraft,
+  state?: Pick<SettingsState, 'chatGptOAuthBusy' | 'chatGptOAuthError' | 'quotaRequests'>,
 ): SettingsOAuthView {
-  const oauth = snapshot.chatGptOAuth
-  const connected = oauth?.connected === true
+  const { accountId } = draft
+  const oauth = selectedAccount(snapshot, accountId)
+  const connected = !!oauth
   const busy = state?.chatGptOAuthBusy
-  const identity = oauth?.email ?? oauth?.name
-  const plan = oauth?.planType ? ` · ${oauth.planType}` : ''
   const summary = busy === 'login'
     ? '正在浏览器中完成 ChatGPT 登录…'
     : busy === 'disconnect'
       ? '正在断开 ChatGPT 连接…'
-      : connected
-        ? `已登录 ChatGPT${identity ? `（${identity}）` : ''}${plan}`
-        : '尚未登录 ChatGPT 账号'
-  const detail = connected
-    ? '通过 ChatGPT Plus / Pro / Business 订阅额度调用官方 Responses API，凭据已使用系统加密存储。'
-    : '使用现有 ChatGPT 订阅额度调用模型，无需手动申请 OpenAI API Key。'
+      : oauth?.needsLogin ? '请重新登录以切换到 Codex OAuth'
+      : oauth ? `已登录 ${accountLabel(oauth, snapshot.chatGptOAuth?.accounts)}` : accountId ? '绑定的账号已断开' : '请选择或登录 ChatGPT 账号'
+  const bound = snapshot.endpoints.filter(endpoint => endpoint.auth?.type === 'chatgpt-oauth'
+    && (endpoint.auth.accountId ?? snapshot.chatGptOAuth?.legacyAccountId) === accountId)
+  const error = state?.chatGptOAuthError ?? snapshot.chatGptOAuth?.error
+  const request = oauth && state?.quotaRequests?.get(oauth.accountId)
+  const quota = oauth?.quota
+  const caption = [
+    request === 'failed' ? '额度刷新失败' : undefined,
+    quota?.credits !== undefined ? `积分余额 ${quota.credits}` : undefined,
+    quota ? `${quotaTime(quota.observedAt)} 更新` : 'Codex 额度',
+  ].filter(Boolean).join(' · ')
+  const detail = !draft.isNew && connected && bound.length
+    ? `断开账号会立即影响 ${bound.length} 个服务商：${bound.map(endpoint => endpoint.name).join('、')}`
+    : '登录凭据由系统加密保存。保存服务商后，所选账号才会用于对话。'
   return {
     connected,
+    addingProvider: draft.isNew,
+    needsLogin: oauth?.needsLogin,
+    ...(oauth && !oauth.needsLogin ? {
+      quota: { accountId: oauth.accountId, loading: request === 'loading', caption, windows: quotaWindows(quota) },
+    } : {}),
+    loginLabel: snapshot.chatGptOAuth?.accounts.length ? '添加账号' : '使用 ChatGPT 登录',
     ...(busy ? { busy } : {}),
     summary,
     detail,
-    ...(state?.chatGptOAuthError ? { error: state.chatGptOAuthError } : {}),
+    ...(error ? { error } : {}),
   }
 }
 
@@ -2455,7 +2541,7 @@ function providerForm(
   draft: EndpointDraft,
   snapshot: WireSettingsSnapshot,
   probe: SettingsProbe | undefined,
-  state?: Pick<SettingsState, 'chatGptOAuthBusy' | 'chatGptOAuthError'>,
+  state?: Pick<SettingsState, 'chatGptOAuthBusy' | 'chatGptOAuthError' | 'quotaRequests'>,
 ): SettingsForm {
   const name = draft.unassigned ? '未归属服务商的模型' : draft.name.trim() || '新服务商'
   const isOAuth = !draft.unassigned && draft.authMode === 'chatgpt-oauth'
@@ -2467,18 +2553,11 @@ function providerForm(
       value: draft.authMode ?? 'api-key',
       choices: [
         { value: 'api-key', label: 'API Key' },
-        { value: 'chatgpt-oauth', label: 'ChatGPT 账号登录（OAuth）' },
+        { value: 'chatgpt-oauth', label: 'ChatGPT 登录（Codex OAuth）' },
       ],
     },
     ...(isOAuth
-      ? [
-          {
-            id: 'provider',
-            label: 'API 协议',
-            value: 'openai-responses',
-            choices: [{ value: 'openai-responses', label: providerLabel('openai-responses') }],
-          },
-        ]
+      ? snapshot.chatGptOAuth?.accounts.length ? [accountField(snapshot, draft.accountId)] : []
       : [
           {
             id: 'provider',
@@ -2522,13 +2601,13 @@ function providerForm(
       ...(draft.unassigned
         ? {}
         : isOAuth
-          ? { protocol: 'ChatGPT OAuth' }
+          ? { protocol: 'Codex OAuth' }
           : draft.provider
             ? { protocol: providerLabel(draft.provider) }
             : {}),
     },
     fields,
-    ...(isOAuth ? { oauth: oauthViewFor(snapshot, state) } : {}),
+    ...(isOAuth ? { oauth: oauthViewFor(snapshot, draft, state) } : {}),
     ...(draft.unassigned ? {} : { probe: probeView(probe, isOAuth) }),
     ...(draft.listed ? { picker: modelPicker(draft) } : {}),
     models: draft.models.map((row) => modelRowView(row, snapshot)),
@@ -2728,8 +2807,9 @@ export function draftToChanges(
       return { error: `已经有一个叫 ${name} 的服务商。` }
     }
     const isOAuth = draft.authMode === 'chatgpt-oauth'
-    if (isOAuth && !snapshot.chatGptOAuth?.connected) {
-      return { error: '请先点击「使用 ChatGPT 登录」完成账号授权。' }
+    if (isOAuth && selectedAccount(snapshot, draft.accountId)?.needsLogin) return { error: '请先重新登录 Codex。' }
+    if (isOAuth && !selectedAccount(snapshot, draft.accountId)) {
+      return { error: '请先选择已登录的 ChatGPT 账号。' }
     }
     const effectiveProvider = isOAuth ? 'openai-responses' : draft.provider
     if (!effectiveProvider) return { error: '请选择 API 协议。' }
@@ -2741,7 +2821,7 @@ export function draftToChanges(
     const nextAuth: EndpointAuth | undefined = isOAuth
       ? {
           type: 'chatgpt-oauth',
-          ...(snapshot.chatGptOAuth?.accountId ? { accountId: snapshot.chatGptOAuth.accountId } : {}),
+          accountId: draft.accountId,
         }
       : undefined
     const saved = snapshot.endpoints.find((endpoint) => endpoint.name === draft.originalName)
@@ -2889,6 +2969,18 @@ function seedModelRow(model: WireModelInfo, rowId: string): ModelDraftRow {
   }
 }
 
+function pickedModelRow(draft: EndpointDraft, listed: ProbedModel, snapshot?: WireSettingsSnapshot): ModelDraftRow {
+  const row = newModelRow(draft.rowSeq, listed)
+  if (draft.authMode !== 'chatgpt-oauth') return row
+  const taken = new Set(snapshot?.models.filter(model => draft.isNew || model.endpoint !== draft.originalName).map(model => model.key))
+  for (const model of draft.models) taken.add(model.displayName.trim() || model.model.trim())
+  if (!taken.has(listed.id)) return row
+  const base = `${listed.id} (${draft.name.trim() || 'ChatGPT'})`
+  let displayName = base
+  for (let suffix = 2; taken.has(displayName); suffix++) displayName = `${base} ${suffix}`
+  return { ...row, displayName }
+}
+
 function newModelRow(seq: number, listed?: ProbedModel): ModelDraftRow {
   return {
     rowId: `new-${seq}`,
@@ -2924,6 +3016,7 @@ function editProviderDraft(snapshot: WireSettingsSnapshot, name: string | undefi
     ...(endpoint ? { originalName: endpoint.name } : { unassigned: true }),
     provider: endpoint?.provider ?? '',
     authMode: endpoint?.auth?.type === 'chatgpt-oauth' ? 'chatgpt-oauth' : 'api-key',
+    ...(endpoint?.auth ? { accountId: endpoint.auth.accountId ?? snapshot.chatGptOAuth?.legacyAccountId } : {}),
     baseUrl: endpoint?.auth?.type === 'chatgpt-oauth' ? CHATGPT_OAUTH_API_BASE_URL : endpoint?.baseUrl ?? '',
     // `keyTouched` still decides whether it is sent: an untouched field leaves the key alone.
     apiKey: endpoint?.apiKey ?? '',
@@ -2948,28 +3041,14 @@ const NEW_ENDPOINT_DRAFT: SettingsDraft = {
   rowSeq: 0,
 }
 
-function newChatGptOAuthDraft(snapshot: WireSettingsSnapshot | undefined): EndpointDraft {
-  const existingNames = new Set((snapshot?.endpoints ?? []).map((endpoint) => endpoint.name))
-  let name = 'chatgpt'
-  for (let suffix = 2; existingNames.has(name); suffix += 1) {
-    name = `chatgpt-${suffix}`
-  }
-  return {
-    kind: 'endpoint',
-    name,
-    isNew: true,
-    provider: 'openai-responses',
-    authMode: 'chatgpt-oauth',
-    baseUrl: CHATGPT_OAUTH_API_BASE_URL,
-    apiKey: '',
-    keyTouched: false,
-    models: [],
-    removedKeys: [],
-    rowSeq: 0,
-  }
+function nextChatGptName(snapshot?: WireSettingsSnapshot): string {
+  const names = new Set(snapshot?.endpoints.map(endpoint => endpoint.name))
+  let name: string = CHATGPT_OAUTH_DEFAULT_ENDPOINT
+  for (let suffix = 2; names.has(name); suffix += 1) name = `${CHATGPT_OAUTH_DEFAULT_ENDPOINT}-${suffix}`
+  return name
 }
 
-const PROBED_FIELDS: ReadonlySet<string> = new Set(['provider', 'authMode', 'baseUrl', 'apiKey'])
+const PROBED_FIELDS: ReadonlySet<string> = new Set(['provider', 'authMode', 'accountId', 'baseUrl', 'apiKey'])
 
 /**
  * A provider batch that failed part-way: the endpoint may already exist, and
@@ -3013,10 +3092,13 @@ function typedKey(draft: EndpointDraft): string | undefined {
 
 function startProbe(state: SettingsState, cleared: SettingsState): SettingsOutcome {
   const draft = state.draft
-  if (draft?.kind !== 'endpoint' || draft.unassigned || state.probe?.status === 'running') return { state }
+  if (draft?.kind !== 'endpoint' || draft.unassigned || state.probe?.status === 'running' || state.chatGptOAuthBusy) return { state }
   const isOAuth = draft.authMode === 'chatgpt-oauth'
-  if (isOAuth && !state.snapshot?.chatGptOAuth?.connected) {
-    return { state: { ...state, error: '请先登录 ChatGPT 账号，再获取模型列表。', openMenu: undefined } }
+  if (isOAuth && selectedAccount(state.snapshot, draft.accountId)?.needsLogin) {
+    return { state: { ...state, error: '请先重新登录 Codex。' } }
+  }
+  if (isOAuth && !selectedAccount(state.snapshot, draft.accountId)) {
+    return { state: { ...state, error: '请先选择已登录的 ChatGPT 账号，再获取模型列表。', openMenu: undefined } }
   }
   const provider = isOAuth ? 'openai-responses' : draft.provider
   if (provider !== 'anthropic' && provider !== 'openai' && provider !== 'openai-responses') {
@@ -3032,7 +3114,7 @@ function startProbe(state: SettingsState, cleared: SettingsState): SettingsOutco
       provider,
       ...(baseUrl ? { baseUrl } : {}),
       ...(isOAuth
-        ? { auth: { type: 'chatgpt-oauth' as const } }
+        ? { auth: { type: 'chatgpt-oauth' as const, accountId: draft.accountId } }
         : apiKey !== undefined
           ? { apiKey }
           : !draft.isNew && draft.originalName !== undefined
@@ -3070,7 +3152,7 @@ function probeView(probe: SettingsProbe | undefined, isOAuth = false): SettingsP
     return { status: 'failed', message: result.detail || `ChatGPT 登录已失效，请重新登录。${status}` }
   }
   if (isOAuth && result.reason === 'forbidden') {
-    return { status: 'failed', message: `当前 ChatGPT 账号没有访问权限（需要 Plus / Pro / Business 订阅）。${status}` }
+    return { status: 'failed', message: `当前账号或工作区无法使用 Codex，请检查访问权限。${status}` }
   }
   const detail = result.reason === 'other' && result.detail ? ` ${result.detail}` : ''
   return { status: 'failed', message: `${PROBE_FAILURES[result.reason]}${status}${detail}` }
@@ -3155,8 +3237,8 @@ export type SettingsIntent =
   | { kind: 'select-skill-project'; projectRoot?: string }
   | { kind: 'select-permission-project'; projectRoot?: string }
   | { kind: 'new-endpoint' }
-  | { kind: 'new-chatgpt-oauth-endpoint' }
-  | { kind: 'chatgpt-oauth-login' }
+  | { kind: 'refresh-codex-quota'; accountId: string }
+  | { kind: 'chatgpt-oauth-login'; reconnect?: boolean }
   | { kind: 'chatgpt-oauth-cancel' }
   | { kind: 'chatgpt-oauth-disconnect' }
   | { kind: 'chatgpt-oauth-result'; action: 'login' | 'disconnect'; result: WireShellChatGptOAuthResult | { error: string } }
@@ -3252,6 +3334,7 @@ export interface SettingsOutcome {
   readonly load?: boolean
   readonly probe?: SettingsProbeRequest
   readonly oauthAction?: SettingsOAuthAction
+  readonly refreshQuota?: string
   /**
    * A renderer-local theme write. Never a `SettingsChange`: the theme has no host
    * config. `app.ts` persists it to `localStorage` and applies it to the document.
@@ -3452,46 +3535,31 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
 
     case 'new-endpoint':
       return { state: { ...cleared, ...NO_DRAFT, chatGptOAuthError: undefined, draft: NEW_ENDPOINT_DRAFT } }
-    case 'new-chatgpt-oauth-endpoint': {
-      const draft = newChatGptOAuthDraft(state.snapshot)
-      const nextState: SettingsState = {
-        ...cleared,
-        ...NO_DRAFT,
-        chatGptOAuthError: undefined,
-        draft,
-      }
-      if (state.snapshot?.chatGptOAuth?.connected) {
-        return startProbe(nextState, nextState)
-      }
-      return {
-        state: { ...nextState, chatGptOAuthBusy: 'login' },
-        oauthAction: { kind: 'start' },
-      }
-    }
-    case 'chatgpt-oauth-login':
-      if (state.chatGptOAuthBusy !== undefined) return { state }
+    case 'refresh-codex-quota':
+      return { state, refreshQuota: intent.accountId }
+    case 'chatgpt-oauth-login': {
+      if (state.chatGptOAuthBusy !== undefined || state.draft?.kind !== 'endpoint') return { state }
       return {
         state: { ...cleared, chatGptOAuthBusy: 'login', chatGptOAuthError: undefined },
-        oauthAction: { kind: 'start' },
+        oauthAction: intent.reconnect ? { kind: 'start', accountId: state.draft.accountId } : { kind: 'start' },
       }
+    }
     case 'chatgpt-oauth-cancel':
       return {
         state: { ...cleared, chatGptOAuthBusy: undefined, chatGptOAuthError: undefined },
         oauthAction: { kind: 'cancel' },
       }
     case 'chatgpt-oauth-disconnect':
-      if (state.chatGptOAuthBusy !== undefined) return { state }
+      if (state.chatGptOAuthBusy !== undefined || state.draft?.kind !== 'endpoint' || !state.draft.accountId) return { state }
       return {
         state: {
           ...cleared,
           chatGptOAuthBusy: 'disconnect',
           chatGptOAuthError: undefined,
           probe: undefined,
-          draft: state.draft?.kind === 'endpoint' && state.draft.authMode === 'chatgpt-oauth'
-            ? { ...state.draft, listed: undefined, modelFilter: undefined }
-            : state.draft,
+          draft: { ...state.draft, listed: undefined, modelFilter: undefined },
         },
-        oauthAction: { kind: 'disconnect' },
+        oauthAction: { kind: 'disconnect', accountId: state.draft.accountId },
       }
     case 'chatgpt-oauth-result': {
       if ('error' in intent.result) {
@@ -3503,23 +3571,22 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
           },
         }
       }
-      const snapshot = intent.result.settings
-        ?? (state.snapshot ? { ...state.snapshot, chatGptOAuth: intent.result.status } : undefined)
+      const { status, accountId } = intent.result
       const nextState: SettingsState = {
         ...state,
-        ...(snapshot ? { snapshot } : {}),
+        ...(state.snapshot ? { snapshot: { ...state.snapshot, chatGptOAuth: status } } : {}),
         chatGptOAuthBusy: undefined,
         chatGptOAuthError: undefined,
       }
-      if (
-        intent.action === 'login'
-        && intent.result.status.connected
-        && nextState.draft?.kind === 'endpoint'
-        && nextState.draft.authMode === 'chatgpt-oauth'
-      ) {
-        return startProbe(nextState, nextState)
+      const draft = state.draft
+      if (!accountId || draft?.kind !== 'endpoint' || draft.authMode !== 'chatgpt-oauth') return { state: nextState }
+      const loggedIn = {
+        ...nextState,
+        draft: { ...draft, accountId, ...(draft.listed ? { listed: undefined, modelFilter: undefined } : {}) },
+        draftEdited: state.draftEdited || draft.accountId !== accountId,
+        probe: undefined,
       }
-      return { state: nextState }
+      return startProbe(loggedIn, loggedIn)
     }
     case 'test-endpoint':
       return startProbe(state, cleared)
@@ -3546,7 +3613,7 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       const present = draft.models.filter((row) => row.model.trim() === intent.id)
       const next = present.length > 0
         ? withoutRows(draft, new Set(present.map((row) => row.rowId)))
-        : { ...draft, models: [...draft.models, newModelRow(draft.rowSeq, listed)], rowSeq: draft.rowSeq + 1 }
+        : { ...draft, models: [...draft.models, pickedModelRow(draft, listed, state.snapshot)], rowSeq: draft.rowSeq + 1 }
       return { state: { ...cleared, draftEdited: true, draft: next } }
     }
     case 'close-model-picker': {
@@ -3797,9 +3864,10 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
     }
     case 'draft-field': {
       if (!state.draft) return { state }
+      if (state.chatGptOAuthBusy && (intent.field === 'accountId' || intent.field === 'authMode')) return { state }
       // A field also commits its unchanged value on blur and Enter; that is not an edit.
       if ((state.draft as Record<string, unknown>)[intent.field] === intent.value) return { state }
-      const draft = withField(state.draft, intent.field, intent.value)
+      const draft = withField(state.draft, intent.field, intent.value, state.snapshot)
       // A test, and the models it listed, answer for the address and key it was run with.
       const stale = draft.kind === 'endpoint' && PROBED_FIELDS.has(intent.field)
       return {
@@ -3808,7 +3876,7 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
           draft: stale && draft.listed ? { ...draft, listed: undefined, modelFilter: undefined } : draft,
           // Filtering the picker is not an edit.
           draftEdited: state.draftEdited || intent.field !== 'modelFilter',
-          ...(stale ? { probe: undefined } : {}),
+          ...(stale ? { probe: undefined, chatGptOAuthError: undefined } : {}),
         },
       }
     }
@@ -3828,7 +3896,7 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
     case 'keep-editing':
       return { state: { ...state, discardArmed: undefined } }
     case 'submit-draft': {
-      if (!state.draft || !state.snapshot || state.draftSubmit !== undefined) return { state }
+      if (!state.draft || !state.snapshot || state.draftSubmit !== undefined || state.chatGptOAuthBusy) return { state }
       const changes = draftToChanges(state.draft, state.snapshot)
       if ('error' in changes) return { state: { ...state, error: changes.error, openMenu: undefined } }
       if (changes.length === 0) return { state: { ...cleared, ...NO_DRAFT } }
@@ -4037,7 +4105,7 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
   }
 }
 
-function withField(draft: SettingsDraft, field: string, value: string): SettingsDraft {
+function withField(draft: SettingsDraft, field: string, value: string, snapshot?: WireSettingsSnapshot): SettingsDraft {
   if (draft.kind === 'mcp-server') {
     switch (field) {
       case 'name':
@@ -4066,16 +4134,21 @@ function withField(draft: SettingsDraft, field: string, value: string): Settings
     switch (field) {
       case 'name':
         return { ...draft, name: value }
+      case 'accountId':
+        return { ...draft, accountId: value }
       case 'authMode': {
         const nextMode = value === 'chatgpt-oauth' ? 'chatgpt-oauth' : 'api-key'
         if (nextMode === 'chatgpt-oauth') {
+          const accounts = snapshot?.chatGptOAuth?.accounts ?? []
           return {
             ...draft,
             authMode: 'chatgpt-oauth',
-            name: draft.isNew && draft.name.trim() === '' ? 'chatgpt' : draft.name,
+            accountId: accounts.length === 1 ? accounts[0]?.accountId : undefined,
+            name: draft.isNew && draft.name.trim() === '' ? nextChatGptName(snapshot) : draft.name,
           }
         }
-        return { ...draft, authMode: 'api-key' }
+        const { accountId: _accountId, ...rest } = draft
+        return { ...rest, authMode: 'api-key' }
       }
       case 'provider':
         return { ...draft, provider: value }
