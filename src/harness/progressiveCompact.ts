@@ -176,7 +176,7 @@ function applyTimeBasedMicrocompact(
     const hasImages = record.images !== undefined && record.images.length > 0
     if (record.content.startsWith(CLEARED_TOOL_RESULT_CONTENT) && !hasImages) return record
     changed = true
-    trimState?.recordTrim(record.toolUseId, CLEARED_TOOL_RESULT_CONTENT, turnId)
+    trimState?.recordTrim(record, CLEARED_TOOL_RESULT_CONTENT, turnId)
     // Clearing the text but keeping `images` would go on uploading the pixels
     // this pass exists to reclaim (design §11.3) — the shared projection drops
     // them and leaves a placeholder naming what was there.

@@ -33,26 +33,31 @@ export class ToolResultTrimState {
    */
   static fromRecords(records: SessionRecord[]): ToolResultTrimState {
     const state = new ToolResultTrimState()
+    // Legacy trims can only refer to preceding results. If several already
+    // share a call ID, keep their original text rather than guessing the owner.
+    const legacyIds = new Map<string, string | null>()
     for (const record of records) {
-      if (record.type === 'tool_result') state.seen.add(record.toolUseId)
-      if (record.type === 'tool_result_trim') {
-        state.seen.add(record.toolUseId)
-        state.trimmed.set(record.toolUseId, record)
+      if (record.type === 'tool_result') {
+        state.seen.add(record.id)
+        legacyIds.set(record.toolUseId, legacyIds.has(record.toolUseId) ? null : record.id)
+      } else if (record.type === 'tool_result_trim') {
+        const resultId = record.resultId ?? legacyIds.get(record.toolUseId)
+        if (resultId) state.trimmed.set(resultId, record)
       }
     }
     return state
   }
 
-  isSeen(toolUseId: string): boolean {
-    return this.seen.has(toolUseId)
+  isSeen(resultId: string): boolean {
+    return this.seen.has(resultId)
   }
 
-  replacementFor(toolUseId: string): string | undefined {
-    return this.trimmed.get(toolUseId)?.content
+  replacementFor(resultId: string): string | undefined {
+    return this.trimmed.get(resultId)?.content
   }
 
   replay(record: ToolResultRecord): ToolResultRecord {
-    const trim = this.trimmed.get(record.toolUseId)
+    const trim = this.trimmed.get(record.id)
     if (!trim) return record
     const previous = this.projected.get(record)
     if (previous?.trim === trim) return previous.result
@@ -63,23 +68,24 @@ export class ToolResultTrimState {
     return result
   }
 
-  markSeen(toolUseId: string): void {
-    this.seen.add(toolUseId)
+  markSeen(resultId: string): void {
+    this.seen.add(resultId)
   }
 
   /** Freeze a decision and queue the record that makes it survive a restart. */
-  recordTrim(toolUseId: string, content: string, turnId?: string, keepImages = false): void {
-    this.seen.add(toolUseId)
+  recordTrim(result: ToolResultRecord, content: string, turnId?: string, keepImages = false): void {
+    this.seen.add(result.id)
     const record: ToolResultTrimRecord = {
       ...(keepImages ? { keepImages: true } : {}),
       id: randomUUID(),
       type: 'tool_result_trim',
-      toolUseId,
+      resultId: result.id,
+      toolUseId: result.toolUseId,
       content,
       createdAt: new Date().toISOString(),
       ...(turnId ? { turnId } : {}),
     }
-    this.trimmed.set(toolUseId, record)
+    this.trimmed.set(result.id, record)
     this.pending.push(record)
   }
 

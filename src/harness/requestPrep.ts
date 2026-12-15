@@ -95,8 +95,8 @@ export function prepareRecordsForRequestWithDiagnostics(
  * Work on the request's private array, never the session cache or JSONL.
  * ToolRunner commits each use before executing it, and each result as soon as
  * it settles. Reconstruct the assistant's call block and ordered replies only
- * for tagged calls. Keep older logs, messages (including hooks) and boundaries
- * intact. Missing results are handled by normal protocol repair.
+ * for tagged calls. Tool-generated assistant notes follow the whole batch.
+ * Real conversation messages, hooks and compaction boundaries end the group.
  */
 function orderModelCalls(records: SessionRecord[]): void {
   for (let i = 0; i < records.length;) {
@@ -109,6 +109,7 @@ function orderModelCalls(records: SessionRecord[]): void {
     const slots: number[] = []
     const calls: SessionRecord[] = []
     const results: ToolResultRecord[] = []
+    const notes: Array<SessionRecord & { type: 'message' }> = []
     while (i < records.length) {
       const record = records[i]!
       if (record.type === 'tool_use' && record.modelOrder?.responseId === first.modelOrder.responseId) {
@@ -116,6 +117,8 @@ function orderModelCalls(records: SessionRecord[]): void {
         calls.push(record)
       } else if (record.type === 'tool_result' && order.has(record.toolUseId)) {
         results.push(record)
+      } else if (record.type === 'message' && record.modelOrder?.responseId === first.modelOrder.responseId) {
+        notes.push(record)
       } else if (record.type !== 'tool_use' && record.type !== 'tool_result' &&
           record.type !== 'message' && record.type !== 'compact_boundary') {
         // Background task/queue updates can arrive between two completions.
@@ -127,8 +130,9 @@ function orderModelCalls(records: SessionRecord[]): void {
     }
     calls.sort((a, b) => order.get(a.id)! - order.get(b.id)!)
     results.sort((a, b) => order.get(a.toolUseId)! - order.get(b.toolUseId)!)
+    notes.sort((a, b) => a.modelOrder!.index - b.modelOrder!.index)
     let next = 0
-    for (const record of [...calls, ...results]) records[slots[next++]!] = record
+    for (const record of [...calls, ...results, ...notes]) records[slots[next++]!] = record
   }
 }
 
@@ -165,7 +169,7 @@ function applyToolResultTrims(
 ): SessionRecord[] {
   const unseen: Array<{ record: ToolResultRecord; tokens: number }> = []
   for (const record of records) {
-    if (record.type !== 'tool_result' || trimState.isSeen(record.toolUseId)) continue
+    if (record.type !== 'tool_result' || trimState.isSeen(record.id)) continue
     unseen.push({ record, tokens: getToolResultTokens(record, options.imageTokenStrategy) })
   }
 
@@ -175,7 +179,7 @@ function applyToolResultTrims(
     // rather than the record's total (which folds in image cost).
     if (countTextTokens(candidate.record.content) > TOOL_RESULT_MAX_TOKENS) {
       const replacement = buildOversizeReplacement(candidate.record, options.spillDir)
-      trimState.recordTrim(candidate.record.toolUseId, replacement, options.turnId, !!candidate.record.images?.length)
+      trimState.recordTrim(candidate.record, replacement, options.turnId, !!candidate.record.images?.length)
       total += getToolResultTokens({ ...candidate.record, content: replacement, _tokens: undefined }, options.imageTokenStrategy)
       continue
     }
@@ -186,17 +190,17 @@ function applyToolResultTrims(
   for (const candidate of unseen) {
     if (total <= toolResultLimit) break
     const { record } = candidate
-    if (record.outputPreview || trimState.replacementFor(record.toolUseId) !== undefined) continue
+    if (record.outputPreview || trimState.replacementFor(record.id) !== undefined) continue
     const sessionPage = record.tool === 'ReadSession' && record.ok
     if (sessionPage && record.content.length <= 4000) continue
     const replacement = sessionPage || (options.spillDir && record.tool !== 'Read' && record.content.length > 4000)
       ? buildOversizeReplacement(record, options.spillDir, { pathOnly: true })
       : summarizedToolResultText(record, candidate.tokens)
-    trimState.recordTrim(candidate.record.toolUseId, replacement, options.turnId)
+    trimState.recordTrim(candidate.record, replacement, options.turnId)
     total += countTextTokens(replacement) - candidate.tokens
   }
 
-  for (const candidate of unseen) trimState.markSeen(candidate.record.toolUseId)
+  for (const candidate of unseen) trimState.markSeen(candidate.record.id)
 
   return records.map((record) => record.type === 'tool_result' ? trimState.replay(record) : record)
 }

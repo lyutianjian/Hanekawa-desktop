@@ -239,14 +239,17 @@ export class ChatStreamCollector {
 
     for (const toolDelta of delta.tool_calls ?? []) {
       this.closeThinking()
-      const index = typeof toolDelta.index === 'number' ? toolDelta.index : this.toolCalls.length
-      let call = this.toolCallsByIndex.get(index)
-        ?? (toolDelta.id ? this.toolCalls.find((existing) => existing.id === toolDelta.id) : undefined)
+      // Distinct wire indices are distinct calls. Preserve duplicate IDs for
+      // AgentLoop to reject before committing or dispatching the response.
+      const indexed = typeof toolDelta.index === 'number'
+      const index = indexed ? toolDelta.index : this.toolCalls.length
+      let call = indexed ? this.toolCallsByIndex.get(index)
+        : toolDelta.id ? this.toolCalls.find(existing => existing.id === toolDelta.id) : undefined
       if (!call) {
         call = { id: toolDelta.id ?? '', name: '', arguments: '' }
         this.toolCalls.push(call)
       }
-      this.toolCallsByIndex.set(index, call)
+      if (indexed) this.toolCallsByIndex.set(index, call)
       if (!call.id && toolDelta.id) call.id = toolDelta.id
       if (!call.name && toolDelta.function?.name) {
         call.name = toolDelta.function.name

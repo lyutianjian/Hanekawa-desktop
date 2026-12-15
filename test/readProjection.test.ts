@@ -59,6 +59,16 @@ const payloads = [
   (r: ModelRequest) => buildAnthropicPayload(r),
 ]
 
+// The log reflects completion order. The model must see the requested order.
+function contentsByCall(records: Awaited<ReturnType<MemoryRecordStream['load']>>) {
+  const results = new Map(records.filter(r => r.type === 'tool_result').map(r => [r.toolUseId, r.content]))
+  return (id: string) => {
+    const content = results.get(id)
+    assert.ok(content, `missing Read ${id}`)
+    return content
+  }
+}
+
 function wire(request: ModelRequest, expected: string[]) {
   for (const build of payloads) {
     const body = JSON.stringify(build(request))
@@ -98,9 +108,8 @@ test('all wire formats: previous complete rows, stable replay, retry delivers fu
 test('same batch stays full; a later contained range can reference one page, partial overlap cannot', async () => {
   const f = await fixture()
   const req = await f.run([read('a', 10, 30)], [read('b', 13, 10), read('c', 35, 10), read('d', 35, 10)])
-  const results = (await f.stream.load()).filter(r => r.type === 'tool_result')
-  wire(req, [results[0]!.content, '[Unchanged: lines 13-22 of 400 are in Read a above.]',
-    results[2]!.content, results[3]!.content])
+  const content = contentsByCall(await f.stream.load())
+  wire(req, [content('a'), '[Unchanged: lines 13-22 of 400 are in Read a above.]', content('c'), content('d')])
 })
 
 test('long lines and pages cut at the token ceiling are never evidence', async () => {
@@ -169,8 +178,13 @@ test('replacing the original during microcompaction expands an existing referenc
   }
   f.loop.invalidateRecordsCache()
   const request = await f.run()
-  const results = records.filter(r => r.type === 'tool_result')
-  wire(request, ['[Old tool result content cleared]', ...results.slice(1).map(r => r.content)])
+  const expected = ['[Old tool result content cleared]', ...['b', 'c', 'd', 'e', 'f'].map(contentsByCall(records))]
+  wire(request, expected)
+
+  // A provider can start numbering calls over in the next response.
+  await writeFile(f.file, 'fresh text')
+  const next = await f.run([read('a')])
+  wire(next, [...expected, '     1\tfresh text'])
 })
 
 test('final budget drops the original: keep the remaining result in full', async () => {

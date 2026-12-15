@@ -264,6 +264,8 @@ export interface ToolResultTrimRecord {
   keepImages?: true
   id: string
   type: 'tool_result_trim'
+  /** Older logs only recorded the provider's response-local toolUseId. */
+  resultId?: string
   toolUseId: string
   content: string
   createdAt: string
@@ -512,7 +514,7 @@ export type MessageQueueRecord =
     }
 
 export type SessionRecord =
-  | ({ type: 'message' } & ChatMessage)
+  | ({ type: 'message'; modelOrder?: ToolUseRecord['modelOrder'] } & ChatMessage)
   | AtMentionContextRecord
   | SessionReferenceContextRecord
   | ToolUseRecord

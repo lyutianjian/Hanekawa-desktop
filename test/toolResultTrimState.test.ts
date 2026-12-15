@@ -120,3 +120,20 @@ test('an unwritable spill directory degrades to preview only', () => {
   assert.equal(result?.type, 'tool_result')
   assert.match(result.content, /could not be saved/)
 })
+
+test('a reused call ID never inherits a trim, including on resume from old logs', () => {
+  const first = toolPair('a', 'x'.repeat(100_000))
+  const second = toolPair('a', 'fresh')
+  second[1]!.id = 'next-result'
+  const state = new ToolResultTrimState()
+  prepare(first, state)
+  const [trim] = state.takePendingRecords()
+  assert.equal(trim?.resultId, 'a-result')
+  const { resultId: _id, ...legacy } = trim!
+  const results = (records: SessionRecord[], ledger = ToolResultTrimState.fromRecords(records)) =>
+    prepare(records, ledger).filter(r => r.type === 'tool_result').map(r => r.content)
+  assert.deepEqual(results([...first, ...second], state), [trim!.content, 'fresh'])
+  assert.deepEqual(results([...first, ...second, trim!]), [trim!.content, 'fresh'])
+  assert.deepEqual(results([...first, legacy, ...second]), [trim!.content, 'fresh'])
+  assert.deepEqual(results([...first, ...second, legacy]), ['x'.repeat(100_000), 'fresh'])
+})

@@ -130,3 +130,13 @@ test('Chat waits for finish_reason even with interleaved calls and parseable arg
   collector.add({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] } as never)
   assert.deepEqual(collector.finish().toolCalls, ['a', 'b'].map(id => ({ id, name: 'Read', input: { filePath: id } })))
 })
+
+test('Chat leaves duplicate IDs on distinct indices visible to the dispatch guard', () => {
+  const collector = new ChatStreamCollector({})
+  for (const index of [0, 1]) {
+    const call = { index, id: 'same', function: { name: 'Read', arguments: JSON.stringify({ filePath: String(index) }) } }
+    collector.add({ choices: [{ delta: { tool_calls: [call] } }] } as never)
+  }
+  collector.add({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] } as never)
+  assert.deepEqual(collector.finish().toolCalls, ['0', '1'].map(filePath => ({ id: 'same', name: 'Read', input: { filePath } })))
+})

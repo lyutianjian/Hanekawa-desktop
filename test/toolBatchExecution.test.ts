@@ -4,6 +4,9 @@ import { mkdtemp, readFile, writeFile, rename } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import { z } from 'zod/v3'
+import { createAgentTool } from '../src/tools/AgentTool/AgentTool.js'
+import { buildOpenAIMessages } from '../src/config/providers/openaiPayload.js'
+import { buildAnthropicMessages } from '../src/config/providers/anthropicPayload.js'
 import { ResponsesProvider } from '../src/config/providers/responsesProvider.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import { AgentLoop } from '../src/harness/loop.js'
@@ -395,5 +398,43 @@ test('duplicate terminal IDs cannot persist reasoning or dispatch even on max_to
     await assert.rejects(loop.run({ text: 'start' }), /Duplicate tool call ID/)
     const records = await stream.load()
     assert.ok(!records.some(r => r.type.startsWith('tool_') || (r.type === 'message' && r.role === 'assistant')))
+  }
+})
+
+test('concurrent general agents replay both results before either assistant summary, including after reopen', async () => {
+  const cwd = await scratch()
+  const stream = new MemoryRecordStream()
+  const release = latch()
+  const agent = createAgentTool({
+    cwd, model: 'fake', tools: () => [], permissionPrompt: async () => false,
+    provider: { name: 'fake', async createMessage(request) {
+      const slow = request.messages.some(m => m.content === 'slow')
+      if (slow) await release.promise
+      return { content: slow ? 'slow' : 'fast', toolCalls: [] }
+    } },
+  })
+  const ids = ['slow', 'fast']
+  const calls = ids.map(id => ({ id, name: 'Agent', input: { subagent_type: 'general', task: id } }))
+  const first = fixture(cwd, calls, {
+    tools: [agent], stream,
+    async onRecord(record) {
+      await stream.append(record)
+      if (record.type === 'message' && record.content.startsWith('<subagent-summary')) release.resolve()
+    },
+  })
+  await first.loop.run({ text: 'start' })
+  const records = await stream.load()
+  assert.deepEqual(records.filter(r => r.type === 'tool_result').map(r => r.toolUseId), ['fast', 'slow'])
+  const next = fixture(cwd, [], { tools: [agent], stream })
+  await next.loop.run({ text: 'continue' })
+  for (const request of [first.requests[1]!, next.requests[0]!]) {
+    checkReplay(request, ids)
+    const chat = buildOpenAIMessages(request)
+    const start = chat.findIndex(m => m.role === 'assistant' && m.tool_calls?.length)
+    assert.deepEqual(chat.slice(start + 1, start + 3).map(m => m.role === 'tool' && m.tool_call_id), ids)
+    assert.ok(chat.slice(start + 3, start + 5).every(m => m.role === 'assistant' && String(m.content).startsWith('<subagent-summary')))
+    const messages = buildAnthropicMessages(request)
+    const replies = messages.find(m => Array.isArray(m.content) && m.content.some(b => b.type === 'tool_result'))
+    assert.deepEqual((replies?.content as { tool_use_id: string }[]).map(b => b.tool_use_id), ids)
   }
 })

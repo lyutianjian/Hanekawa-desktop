@@ -337,7 +337,7 @@ export class ToolRunner {
           options?.onTextRead?.(record, raw)
         }
         if (record.ok && !preview && record.content === content && !executionContext.abortSignal?.aborted) acknowledgeResult?.()
-        if (!omitCopies) await this.emitAssistantMessageFromMetadata(result.metadata, turnId)
+        if (!omitCopies) await this.emitAssistantMessageFromMetadata(result.metadata, turnId, options?.modelOrder)
         return record
       } catch (error) {
         if (resultStarted || recordFailed) throw error
@@ -482,13 +482,18 @@ export class ToolRunner {
     }
   }
 
-  private async emitAssistantMessageFromMetadata(metadata: ToolResultMetadata | undefined, turnId?: string): Promise<void> {
+  private async emitAssistantMessageFromMetadata(
+    metadata: ToolResultMetadata | undefined,
+    turnId?: string,
+    modelOrder?: ToolUseRecord['modelOrder'],
+  ): Promise<void> {
     const content = metadata?.assistantMessageContent
     if (typeof content === 'string' && content.trim().length > 0) {
       await this.emitRecord({
         id: randomUUID(),
         type: 'message',
         role: 'assistant',
+        ...(modelOrder ? { modelOrder } : {}),
         content,
         ...(turnId ? { turnId } : {}),
         createdAt: new Date().toISOString(),
@@ -501,6 +506,7 @@ export class ToolRunner {
       id: randomUUID(),
       type: 'message',
       role: 'assistant',
+      ...(modelOrder ? { modelOrder } : {}),
       content: subagentSummary,
       ...(turnId ? { turnId } : {}),
       createdAt: new Date().toISOString(),

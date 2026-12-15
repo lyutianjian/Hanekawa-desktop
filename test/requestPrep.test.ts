@@ -651,11 +651,13 @@ test('trimmed fragments survive ordinary appends but follow later progressive co
   const records = toolPair('old', 'Read', 'original', 0)
   const trimState = new ToolResultTrimState()
   const replay = () => prepareRecordsForRequestWithDiagnostics(records, {}, new Date(), { trimState }).records
-  trimState.recordTrim('old-call', 'preview')
+  const result = records[1]!
+  assert.equal(result.type, 'tool_result')
+  trimState.recordTrim(result, 'preview')
   const first = replay()
   records.push(...toolPair('new', 'Read', 'next', 1))
   assert.equal(replay()[1], first[1])
-  trimState.recordTrim('old-call', 'cleared')
+  trimState.recordTrim(result, 'cleared')
   assert.equal(toolResultContent(replay(), 'old'), 'cleared')
   assert.equal(toolResultContent(first, 'old'), 'preview')
 })
