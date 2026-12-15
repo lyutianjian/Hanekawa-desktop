@@ -679,7 +679,9 @@ export function createSidebarView(
    * A row whose inputs did not change is the same node, so the one under the
    * pointer is only replaced when it is itself what changed.
    */
+  type TitleSource = 'session' | 'project'
   const keptRows = new Map<string, {
+    titleSource: TitleSource
     signature: string
     title: string
     titlePending: boolean
@@ -700,12 +702,13 @@ export function createSidebarView(
   const rowNode = (
     row: SidebarRow,
     selected: boolean,
+    titleSource: TitleSource,
     trailing?: HTMLElement,
     deleteTarget?: string,
   ): HTMLElement => {
     const signature = [
       row.projectRoot, row.sessionId, row.lane ?? '', row.badge, row.active, row.confirmingDelete, row.opening,
-      row.title, row.titlePending, row.messageCount, row.roleMarker ?? '', selected, deleteTarget ?? '', trailing?.textContent ?? '',
+      titleSource, row.title, row.titlePending, row.messageCount, row.roleMarker ?? '', selected, deleteTarget ?? '', trailing?.textContent ?? '',
     ].join('\u0000')
     rowsDrawn.add(row.sessionId)
     const kept = keptRows.get(row.sessionId)
@@ -719,12 +722,16 @@ export function createSidebarView(
       animatedRows.push(kept.node)
       return kept.node
     }
-    if (kept !== undefined && !row.titlePending && (kept.titlePending || kept.title !== row.title)) {
+    // A late thread table replaces the session title with the pinned project
+    // name. Treat that as a first appearance, even if the old title was animating.
+    if (kept?.titleSource !== titleSource) {
+      reveals.delete(row.sessionId)
+    } else if (!row.titlePending && (kept.titlePending || kept.title !== row.title)) {
       if (motionPolicy().settleImmediately) reveals.delete(row.sessionId)
       else reveals.set(row.sessionId, performance.now())
     }
     const built = buildRow(row, selected, trailing, deleteTarget)
-    keptRows.set(row.sessionId, { signature, title: row.title, titlePending: row.titlePending, ...built })
+    keptRows.set(row.sessionId, { signature, titleSource, title: row.title, titlePending: row.titlePending, ...built })
     if (selected) cursorRow = built.node
     animatedRows.push(built.node)
     return built.node
@@ -741,8 +748,9 @@ export function createSidebarView(
     if (entry.coordinator) {
       const index = indexOf(entry.coordinator)
       return rowNode(
-        { ...entry.coordinator, title: entry.projectName },
+        { ...entry.coordinator, title: entry.projectName, titlePending: false },
         index >= 0 && index === selectedIndex,
+        'project',
         trailing,
         `项目「${entry.projectName}」的协调会话及其全部线程`,
       )
@@ -935,7 +943,7 @@ export function createSidebarView(
     const children = group.rows.map((row) => slotInto(
       entry,
       `s:${row.sessionId}`,
-      rowNode(row, isCursor(row)),
+      rowNode(row, isCursor(row), 'session'),
       group.collapsed && !row.active,
     ))
     // A project kept for its own sake rather than for its sessions has to say

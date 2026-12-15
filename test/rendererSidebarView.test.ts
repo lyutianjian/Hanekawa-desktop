@@ -134,6 +134,33 @@ function tieredState(): Partial<SidebarState> {
   }
 }
 
+test('late coordination data shows the project name without a title reveal at startup', (t) => {
+  const { render, root } = mount(t)
+  const projectRoot = '/w/app'
+  const summary = { updatedAt: '2026-01-01T00:00:00.000Z', messageCount: 1 }
+  const projects = [{
+    projectRoot, projectName: 'app',
+    sessions: [
+      { ...summary, id: 'c1', title: '调度历史', coordinationRole: 'coordinator' as const },
+      { ...summary, id: 'o1', title: '普通会话' },
+    ],
+  }]
+  const titles = () => sessionRows(root()).map(row => find(row, 'session-title-run')!)
+  render(viewOf({ projects }))
+  assert.ok(titles().some(title => title.text === '调度历史'))
+  assert.ok(titles().every(title => !title.classes.includes('revealing')))
+
+  const coordination = new Map([[projectRoot, { projectRoot, coordinatorSessionId: 'c1', threads: [] }]])
+  render(viewOf({ projects, coordination }))
+  assert.deepEqual(titles().map(title => title.text), ['app', '普通会话'])
+  assert.ok(titles().every(title => !title.classes.includes('revealing')))
+
+  render(viewOf({ projects, coordination, lanes: [{
+    lane: 'l1', paneId: 'o1', sessionId: 'o1', projectRoot, projectName: 'app', sessionTitle: '改名后',
+  }] }))
+  assert.deepEqual(titles().map(title => title.classes.includes('revealing')), [false, true])
+})
+
 test('the sidebar reveals the unchanged fallback when title generation times out', (t) => {
   const { render, root } = mount(t)
   const state = tieredState()
