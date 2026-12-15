@@ -40,7 +40,7 @@
     "@codemirror/view": "6.43.15",
     "@lezer/highlight": "1.2.5",
     "@mixmark-io/domino": "^2.2.0",
-    "@modelcontextprotocol/sdk": "latest",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@pierre/trees": "1.0.0-beta.6",
     "@shikijs/core": "^4.5.0",
     "@shikijs/engine-javascript": "^4.5.0",
@@ -54,10 +54,10 @@
     "pdfjs-dist": "6.5.438",
     "picomatch": "^2.3.2",
     "react": "^19.2.6",
-    "sharp": "^0.35.4",
+    "sharp": "^0.35.6",
     "turndown": "^7.2.0",
     "yaml": "latest",
-    "zod": "latest",
+    "zod": "^4.6.7",
     "zod-to-json-schema": "^3.25.2"
   },
   "devDependencies": {
@@ -74,6 +74,10 @@
     "fast-check": "^3.23.2",
     "tsx": "latest",
     "typescript": "7.0.2"
+  },
+  "overrides": {
+    "tar@7": "8.1.8",
+    "minimatch@9 || 10": "11.0.13"
   },
   "description": "Self-hosted coding agent with an Electron desktop app",
   "author": "lyutianjian"
