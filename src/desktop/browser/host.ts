@@ -35,6 +35,7 @@ import type {
   BrowserSelectRequest,
   BrowserSetCheckedRequest,
   BrowserSnapshot,
+  BrowserSnapshotRead,
   BrowserTabState,
   BrowserTextRequest,
   BrowserTypeRequest,
@@ -269,10 +270,10 @@ export class DesktopBrowserHost implements BrowserHost {
     return this.reading(tabId, snapshot)
   }
 
-  async readSnapshot(caller: BrowserCaller, tabId: string, cursor: string, maxChars?: number): Promise<BrowserSnapshot> {
+  async readSnapshot(caller: BrowserCaller, tabId: string, request: BrowserSnapshotRead): Promise<BrowserSnapshot> {
     this.enter(caller)
     const page = this.requirePage(caller, tabId)
-    return this.projection.read(ownerOf(page), cursor, maxChars)
+    return this.projection.read(ownerOf(page), request)
   }
 
   async screenshot(caller: BrowserCaller, tabId: string, request: BrowserScreenshotRequest = {}): Promise<BrowserScreenshot> {

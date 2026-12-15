@@ -51,7 +51,7 @@ test('a long scan comes back paged, and the cursor walks it without rescanning',
   assert.ok(first.cursor !== undefined)
   assert.ok(first.text.includes('e1\tlink'))
 
-  const second = projection.read(owner, first.cursor as string)
+  const second = projection.read(owner, { kind: 'elements', cursor: first.cursor! })
   assert.equal(calls, 1, 'paging must not ask the page again')
   assert.equal(second.snapshotId, first.snapshotId)
   assert.ok(!second.text.includes('\ne1\t'))
@@ -72,12 +72,50 @@ test('limit is a page size: the scan is not cut at it, and the cursor pages on b
   assert.doesNotMatch(first.text, /\ne11\t/)
   assert.match(first.text, /# more: 15 remaining/)
 
-  const second = projection.read(owner, first.cursor as string)
+  const second = projection.read(owner, { kind: 'elements', cursor: first.cursor! })
   assert.match(second.text, /\ne11\t/)
   assert.doesNotMatch(second.text, /\ne21\t/)
-  const third = projection.read(owner, second.cursor as string)
+  const third = projection.read(owner, { kind: 'elements', cursor: second.cursor! })
   assert.match(third.text, /\ne25\t/)
   assert.equal(third.cursor, undefined)
+})
+
+test('element paging accepts repeated settings and inherits omitted ones from the exact cursor', async () => {
+  const projection = new BrowserProjection()
+  const first = await projection.elements(owner, evaluator(elementScan(6)), {
+    scope: 'main', role: 'Link', text: 'ROW', interactiveOnly: false, includeBounds: true, limit: 2,
+  })
+  const next = { kind: 'elements' as const, cursor: first.cursor! }
+  const second = projection.read(owner, { ...next, interactiveOnly: false, includeBounds: true })
+  assert.equal(second.snapshotId, first.snapshotId)
+  assert.match(second.text, /bounds/)
+  assert.match(second.text, /\ne3\t/)
+  assert.doesNotMatch(second.text, /\ne5\t/)
+  assert.deepEqual(projection.read(owner, {
+    ...next, scope: 'main', role: 'link', text: 'row', visibleOnly: true, limit: 2, maxChars: 4096,
+  }), second)
+
+  for (const change of [
+    { scope: 'MAIN' }, { role: 'button' }, { text: 'other' }, { interactiveOnly: true },
+    { visibleOnly: false }, { includeBounds: false }, { limit: 3 },
+  ]) {
+    assert.throws(() => projection.read(owner, { ...next, ...change }), (error: unknown) =>
+      error instanceof BrowserHostError && error.code === 'INVALID_REQUEST'
+      && error.message.includes(Object.keys(change)[0]!) && error.message.includes('drop "cursor"'))
+  }
+  assert.throws(() => projection.read(owner, { ...next, kind: 'text' }), /page\.elements\.snapshot/)
+  assert.deepEqual(projection.read(owner, next), second, 'a rejected read leaves the cursor usable')
+})
+
+test('cursor comparisons use effective defaults and stay local to each snapshot in a tab', async () => {
+  const projection = new BrowserProjection()
+  const first = await projection.elements(owner, evaluator(elementScan(101)), {})
+  const other = await projection.elements(owner, evaluator(elementScan(101)), { includeBounds: true })
+  const defaults = { kind: 'elements' as const, interactiveOnly: true, includeBounds: false, visibleOnly: true, limit: 100 }
+  assert.equal(projection.read(owner, { ...defaults, cursor: first.cursor! }).snapshotId, first.snapshotId)
+  assert.throws(() => projection.read(owner, { ...defaults, cursor: other.cursor! }), /includeBounds/)
+  assert.throws(() => projection.read({ ...owner, generation: 3 }, { ...defaults, cursor: other.cursor! }),
+    (error: unknown) => error instanceof BrowserHostError && error.code === 'SNAPSHOT_EXPIRED')
 })
 
 test('a short scan is one page with no cursor', async () => {
@@ -89,17 +127,18 @@ test('a short scan is one page with no cursor', async () => {
 
 test('a truncated scan says so where the model will read it', async () => {
   const projection = new BrowserProjection()
-  const result = await projection.elements(owner, evaluator(elementScan(2, true)), {})
+  const result = await projection.elements(owner, evaluator(elementScan(2, true)), { limit: 1 })
   assert.equal(result.scanTruncated, true)
   assert.match(result.text, /scanTruncated=true/)
   assert.match(result.text, /paging cannot reach it/)
+  assert.equal(projection.read(owner, { kind: 'elements', cursor: result.cursor! }).scanTruncated, true)
 })
 
 test('a cursor does not survive a navigation', async () => {
   const projection = new BrowserProjection()
   const first = await projection.elements(owner, evaluator(elementScan(400)), {})
   assert.throws(
-    () => projection.read({ ...owner, generation: owner.generation + 1 }, first.cursor as string),
+    () => projection.read({ ...owner, generation: owner.generation + 1 }, { kind: 'elements', cursor: first.cursor! }),
     (error: unknown) => error instanceof BrowserHostError && error.code === 'SNAPSHOT_EXPIRED',
   )
 })
@@ -109,7 +148,7 @@ test('a closing tab drops its snapshots', async () => {
   const first = await projection.elements(owner, evaluator(elementScan(400)), {})
   projection.dropTab(owner.tabId)
   assert.throws(
-    () => projection.read(owner, first.cursor as string),
+    () => projection.read(owner, { kind: 'elements', cursor: first.cursor! }),
     (error: unknown) => error instanceof BrowserHostError && error.code === 'SNAPSHOT_EXPIRED',
   )
 })
@@ -129,8 +168,14 @@ test('text blocks page the same way, one kind-and-text row each', async () => {
   const first = await projection.text(owner, evaluator(scan), {})
   assert.ok(first.cursor !== undefined)
   assert.match(first.text, /^# text {2}url=https:\/\/x\.test\/.*\nkind\ttext\ntext\tParagraph 1 word/)
-  const second = projection.read(owner, first.cursor as string)
+  const second = projection.read(owner, { kind: 'text', cursor: first.cursor! })
   assert.ok(second.text.includes('Paragraph '))
+  const next = { kind: 'text' as const, cursor: first.cursor! }
+  const shorter = projection.read(owner, { ...next, visibleOnly: true, maxChars: 2048 })
+  assert.ok(shorter.text.length < second.text.length)
+  assert.throws(() => projection.read(owner, { ...next, scope: 'article', visibleOnly: false }), /"scope".*"visibleOnly"/)
+  assert.throws(() => projection.read(owner, { ...next, limit: 5 }), /"limit"/)
+  assert.throws(() => projection.read(owner, { ...next, kind: 'elements' }), /page\.text\.snapshot/)
 })
 
 test('the page reporting a coded failure keeps the code', async () => {

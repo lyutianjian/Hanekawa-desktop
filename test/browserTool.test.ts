@@ -395,13 +395,20 @@ test('the flat API schema covers every branch and requires only the discriminato
   assert.equal(browserInputSchema.safeParse({ operation: 'browser.get_state', url: 'x' }).success, false)
 })
 
-test('a cursor read refuses the filters it would silently ignore', () => {
-  const paged = validateBrowserInput({ operation: 'page.elements.snapshot', tabId: 't', cursor: 'c1', maxChars: 4096 })
-  assert.equal(paged.ok, true)
-  const filtered = validateBrowserInput({ operation: 'page.elements.snapshot', tabId: 't', cursor: 'c1', role: 'button', scope: 'main' })
-  assert.equal(filtered.ok, false)
-  assert.match(filtered.errors[0]?.message ?? '', /"role", "scope" would be ignored.*drop "cursor"/)
-  assert.equal(validateBrowserInput({ operation: 'page.text.snapshot', tabId: 't', cursor: 'c1', limit: 5 }).ok, false)
+test('snapshot continuations forward explicit filters to the host for comparison, including in a batch', async () => {
+  const { host, calls } = stubHost()
+  const tool = createBrowserTool(host)
+  const elements = { cursor: 'c1', interactiveOnly: false, includeBounds: true, role: 'button', maxChars: 4096 }
+  const text = { cursor: 'c2', scope: 'main', visibleOnly: false, limit: 5 }
+  const input = { operation: 'page.elements.snapshot', tabId: 't', ...elements }
+  assert.equal(validateBrowserInput(input).ok, true)
+  assert.ok((await run(tool, input)).ok)
+  assert.ok((await run(tool, { operation: 'batch', tabId: 't', steps: [{ operation: 'page.text.snapshot', ...text }] })).ok)
+  assert.deepEqual(calls.map(call => call.method), ['readSnapshot', 'readSnapshot'])
+  assert.deepEqual(calls[0]?.args[2], { kind: 'elements', ...elements })
+  assert.deepEqual(calls[1]?.args[2], { kind: 'text', ...text })
+  assert.equal(validateBrowserInput({ ...input, includeBounds: 1 }).ok, false)
+  assert.equal(validateBrowserInput({ ...input, operation: 'page.text.snapshot' }).ok, false)
 })
 
 test('only the read-only operations are concurrency safe', () => {
@@ -488,8 +495,6 @@ test('click_at reaches the host with its point, and includeBounds reaches the sc
 
   assert.equal(validateBrowserInput({ operation: 'page.click_at', tabId: 't', x: 5 }).ok, false)
   assert.equal(validateBrowserInput({ operation: 'page.click_at', tabId: 't', x: -1, y: 5 }).ok, false)
-  const paged = validateBrowserInput({ operation: 'page.elements.snapshot', tabId: 't', cursor: 's:1', includeBounds: true })
-  assert.equal(paged.ok, false)
   assert.deepEqual(normalizeToolInput('Browser', { operation: 'click_at', tab_id: 't', x: '3', y: '4' }), {
     operation: 'page.click_at',
     tabId: 't',

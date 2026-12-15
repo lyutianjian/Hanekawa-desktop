@@ -22,6 +22,7 @@
 
 import { randomUUID } from 'node:crypto'
 
+import type { BrowserElementsRequest } from '../../runtime/protocol/browserHost.js'
 import { BrowserHostError } from './errors.js'
 import { SNAPSHOT_CACHE_MAX_BYTES, SNAPSHOT_CACHE_MAX_ENTRIES, SNAPSHOT_CACHE_TTL_MS } from './limits.js'
 
@@ -35,8 +36,9 @@ export interface Snapshot {
   kind: 'elements' | 'text'
   header: string
   lines: string[]
-  /** The caller's `limit`: rows per page, the first one and every cursor read after it. */
-  pageRows?: number
+  scanTruncated: boolean
+  /** Effective scan settings and row budget. Only the character budget varies between pages. */
+  options: Omit<BrowserElementsRequest, 'maxChars' | 'limit'> & { limit: number }
 }
 
 export function ownerKey(owner: SnapshotOwner): string {
@@ -78,6 +80,9 @@ export class SnapshotCache {
   put(owner: SnapshotOwner, snapshot: Snapshot): string {
     const id = randomUUID()
     let bytes = snapshot.header.length
+    for (const value of Object.values(snapshot.options)) {
+      if (typeof value === 'string') bytes += value.length
+    }
     for (const line of snapshot.lines) bytes += line.length + 1
     this.entries.set(id, { owner: ownerKey(owner), snapshot, bytes, createdAt: this.now() })
     this.bytes += bytes

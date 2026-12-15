@@ -75,24 +75,25 @@ export interface BrowserScreenshotRequest {
   signal?: AbortSignal
 }
 
-export interface BrowserElementsRequest {
-  scope?: string
-  role?: string
-  text?: string
-  interactiveOnly?: boolean
-  visibleOnly?: boolean
-  /** Add a `bounds` column: each visible row's viewport box, `x,y,w,h` in CSS pixels. */
-  includeBounds?: boolean
-  limit?: number
-  maxChars?: number
-}
-
 export interface BrowserTextRequest {
   scope?: string
   visibleOnly?: boolean
   limit?: number
   maxChars?: number
 }
+
+export interface BrowserElementsRequest extends BrowserTextRequest {
+  role?: string
+  text?: string
+  interactiveOnly?: boolean
+  /** Add a `bounds` column: each visible row's viewport box, `x,y,w,h` in CSS pixels. */
+  includeBounds?: boolean
+}
+
+/** Repeated scan options must match the cursor's snapshot. Only maxChars can change. */
+export type BrowserSnapshotRead =
+  | ({ kind: 'elements'; cursor: string } & BrowserElementsRequest)
+  | ({ kind: 'text'; cursor: string } & BrowserTextRequest)
 
 /**
  * What an action points at: a `ref` from the latest element snapshot, or a CSS
@@ -273,7 +274,7 @@ export interface BrowserHost {
   elements(caller: BrowserCaller, tabId: string, request: BrowserElementsRequest): Promise<BrowserSnapshot>
   text(caller: BrowserCaller, tabId: string, request: BrowserTextRequest): Promise<BrowserSnapshot>
   /** Reads the next page of a snapshot already taken. Never touches the page. */
-  readSnapshot(caller: BrowserCaller, tabId: string, cursor: string, maxChars?: number): Promise<BrowserSnapshot>
+  readSnapshot(caller: BrowserCaller, tabId: string, request: BrowserSnapshotRead): Promise<BrowserSnapshot>
   /** Waits for the page to settle first unless told not to, and says whether it did. */
   screenshot(caller: BrowserCaller, tabId: string, request?: BrowserScreenshotRequest): Promise<BrowserScreenshot>
   click(caller: BrowserCaller, tabId: string, request: BrowserClickRequest): Promise<BrowserActionResult>

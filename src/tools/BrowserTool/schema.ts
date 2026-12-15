@@ -44,7 +44,7 @@ const localPath = z
 const cursor = z
   .string()
   .min(1)
-  .describe('Cursor from a previous snapshot’s "# more:" line. Reads the next page without re-scanning.')
+  .describe('Cursor from a previous snapshot’s "# more:" line. Use the same operation and tabId. Omit filters and limit or repeat their original values. Only maxChars may change.')
 const maxChars = z.number().int().describe('Character budget for this page of output (2048–24000).')
 const limit = z.number().int().describe('Rows per page (elements default 100; text defaults to as many as maxChars allows). The rest stay reachable through the cursor.')
 const scope = z.string().min(1).describe('CSS selector to restrict the scan to one subtree.')

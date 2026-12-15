@@ -21,9 +21,6 @@ const TAB_ID_REMEDY = 'Get tabId from browser.get_state or browser.create_tab.'
 
 const OPERATION_LIST = BROWSER_OPERATIONS.join(', ')
 
-/** What a cursor read honours; every other snapshot field was fixed when the snapshot was taken. */
-const CURSOR_FIELDS = new Set(['operation', 'tabId', 'cursor', 'maxChars'])
-
 /** `page.wait_for` states about one element's own state, which text cannot answer. */
 const ELEMENT_STATES = new Set(['enabled', 'disabled', 'checked', 'unchecked'])
 
@@ -57,8 +54,7 @@ function describeFields(operation: string): string {
 }
 
 /**
- * The rules a discriminated union cannot hold: "one of these two fields", and
- * "a cursor read takes no filters".
+ * The rules a discriminated union cannot hold, such as "one of these two fields".
  *
  * They are checked after the schema rather than inside it because a `refine`
  * turns a branch into a `ZodEffects`, which `discriminatedUnion` will not take —
@@ -72,15 +68,6 @@ function crossFieldRules(operation: string, input: Record<string, unknown>): Too
     }
     if (operation === 'tab.navigate' && !has('url') && !has('path')) {
       return fail('tab.navigate needs a "url" (http or https) or a "path" (a page on disk).', 'url')
-    }
-  }
-  if (has('cursor')) {
-    const ignored = Object.keys(input).filter((key) => input[key] !== undefined && !CURSOR_FIELDS.has(key))
-    if (ignored.length > 0) {
-      return fail(
-        `${operation} with "cursor" reads the snapshot already taken, so ${ignored.map((key) => `"${key}"`).join(', ')} would be ignored. To change the filters, drop "cursor" and scan again; to keep paging, pass only tabId, cursor and maxChars.`,
-        ignored[0],
-      )
     }
   }
   if (OPERATIONS_NEEDING_TARGET.has(operation) && !has('ref') && !has('selector')) {

@@ -12,6 +12,10 @@
  * would be a different page than the first half described.
  */
 
+import { randomUUID } from 'node:crypto'
+
+import type { BrowserElementsRequest, BrowserSnapshot, BrowserSnapshotRead, BrowserTextRequest } from '../../runtime/protocol/browserHost.js'
+import { BrowserHostError } from './errors.js'
 import { clampMaxChars, elementsHeader, paginateLines, renderElementRow, renderTextBlock, textHeader } from './encode.js'
 import type { ElementScanOptions, ElementScanResult, TextScanOptions, TextScanResult } from './inject/bundle.js'
 import { elementsScript, textScript, unwrap } from './inject/bundle.js'
@@ -27,47 +31,62 @@ import {
   SCAN_MAX_RESULTS,
   SENSITIVE_AUTOCOMPLETE,
 } from './limits.js'
-import { SnapshotCache, type SnapshotOwner } from './snapshotCache.js'
-import { randomUUID } from 'node:crypto'
+import { SnapshotCache, type Snapshot, type SnapshotOwner } from './snapshotCache.js'
 
 export type PageEvaluator = (script: string) => Promise<unknown>
 
-export interface ElementsRequest {
-  scope?: string
-  role?: string
-  text?: string
-  interactiveOnly?: boolean
-  visibleOnly?: boolean
-  includeBounds?: boolean
-  limit?: number
-  maxChars?: number
+function commonOptions(request: BrowserTextRequest, defaultLimit = SCAN_MAX_RESULTS) {
+  return {
+    scope: request.scope,
+    visibleOnly: request.visibleOnly ?? true,
+    limit: clampLimit(request.limit, defaultLimit),
+  }
 }
 
-export interface TextRequest {
-  scope?: string
-  visibleOnly?: boolean
-  limit?: number
-  maxChars?: number
+function elementOptions(request: BrowserElementsRequest) {
+  return {
+    ...commonOptions(request, DEFAULT_LIMIT),
+    role: request.role?.toLowerCase(),
+    text: request.text?.toLowerCase(),
+    interactiveOnly: request.interactiveOnly ?? true,
+    includeBounds: request.includeBounds ?? false,
+  }
 }
 
-export interface ProjectionPage {
-  text: string
-  snapshotId: string
-  /** Present only while there is more to read. Feed it back verbatim. */
-  cursor?: string
-  /** A page budget cut the scan short. Paging cannot recover what it dropped. */
-  scanTruncated: boolean
-  total: number
+function checkContinuation(snapshot: Snapshot, request: BrowserSnapshotRead): void {
+  if (request.kind !== snapshot.kind) {
+    throw new BrowserHostError(
+      'INVALID_REQUEST',
+      `This cursor belongs to page.${snapshot.kind}.snapshot. Use that operation or drop "cursor" and scan again.`,
+    )
+  }
+
+  // Omitted fields inherit the original scan. Compare only explicit choices,
+  // using the same defaults and normalization as the first page.
+  const supplied: BrowserElementsRequest = request
+  const effective: Snapshot['options'] = request.kind === 'elements'
+    ? elementOptions(request)
+    : commonOptions(request)
+  const keys = Object.keys(effective) as (keyof Snapshot['options'])[]
+  const changed = keys.filter(key => supplied[key] !== undefined && effective[key] !== snapshot.options[key])
+  if (changed.length === 0) return
+
+  const fields = changed.map(key => `"${key}"`).join(', ')
+  throw new BrowserHostError(
+    'INVALID_REQUEST',
+    `page.${request.kind}.snapshot: conflicting snapshot settings: ${fields}. ` +
+    'To change them, drop "cursor" and scan again. To continue, pass only tabId, cursor and optional maxChars.',
+  )
 }
 
 export class BrowserProjection {
   constructor(private readonly cache = new SnapshotCache()) {}
 
-  async elements(owner: SnapshotOwner, evaluate: PageEvaluator, request: ElementsRequest): Promise<ProjectionPage> {
+  async elements(owner: SnapshotOwner, evaluate: PageEvaluator, request: BrowserElementsRequest): Promise<BrowserSnapshot> {
+    const { limit, ...filters } = elementOptions(request)
     const options: ElementScanOptions = {
+      ...filters,
       snapshotId: randomUUID(),
-      interactiveOnly: request.interactiveOnly ?? true,
-      visibleOnly: request.visibleOnly ?? true,
       // `limit` is a page size, not a scan bound: a scan cut at it would claim
       // the page was not read to the end, and the rows past it could never be
       // paged to. Only the hard cap truncates.
@@ -79,35 +98,35 @@ export class BrowserProjection {
       sensitiveWords: SENSITIVE_AUTOCOMPLETE,
       interactiveSelector: INTERACTIVE_SELECTOR,
     }
-    if (request.scope !== undefined) options.scope = request.scope
-    if (request.role !== undefined) options.role = request.role.toLowerCase()
-    if (request.text !== undefined) options.text = request.text
-    const includeBounds = request.includeBounds === true
-    if (includeBounds) options.includeBounds = true
-
+    const { includeBounds } = filters
     const scan = unwrap<ElementScanResult>(await evaluate(elementsScript(options)))
     const head = { url: scan.url, title: scan.title, scanTruncated: scan.truncated }
     const lines = scan.rows.map((row) => renderElementRow(row, includeBounds))
     const header = elementsHeader(head, lines.length, includeBounds)
-    return this.store(owner, 'elements', header, lines, scan.truncated, request.maxChars, clampLimit(request.limit))
+    return this.store(owner, {
+      kind: 'elements', header, lines, scanTruncated: scan.truncated,
+      options: { ...filters, limit },
+    }, request.maxChars)
   }
 
-  async text(owner: SnapshotOwner, evaluate: PageEvaluator, request: TextRequest): Promise<ProjectionPage> {
+  async text(owner: SnapshotOwner, evaluate: PageEvaluator, request: BrowserTextRequest): Promise<BrowserSnapshot> {
+    const { limit, ...filters } = commonOptions(request)
     const options: TextScanOptions = {
-      visibleOnly: request.visibleOnly ?? true,
+      ...filters,
       maxResults: SCAN_MAX_RESULTS,
       maxNodes: SCAN_MAX_NODES,
       budgetMs: SCAN_BUDGET_MS,
       segmentMax: FIELD_MAX_TEXT,
       sensitiveWords: SENSITIVE_AUTOCOMPLETE,
     }
-    if (request.scope !== undefined) options.scope = request.scope
 
     const scan = unwrap<TextScanResult>(await evaluate(textScript(options)))
     const head = { url: scan.url, title: scan.title, scanTruncated: scan.truncated }
     const lines = scan.blocks.map(renderTextBlock)
-    const pageRows = clampLimit(request.limit, SCAN_MAX_RESULTS)
-    return this.store(owner, 'text', textHeader(head, lines.length), lines, scan.truncated, request.maxChars, pageRows)
+    return this.store(owner, {
+      kind: 'text', header: textHeader(head, lines.length), lines, scanTruncated: scan.truncated,
+      options: { ...filters, limit },
+    }, request.maxChars)
   }
 
   /**
@@ -115,52 +134,32 @@ export class BrowserProjection {
    * way to reach a document other than the one the cursor was issued against —
    * the owner triple is re-checked here, not at issue time.
    */
-  read(owner: SnapshotOwner, cursor: string, maxChars?: number): ProjectionPage {
-    const { snapshotId, snapshot, offset } = this.cache.read(owner, cursor)
-    const budget = clampMaxChars(maxChars, snapshot.kind === 'text' ? MAX_CHARS_TEXT : MAX_CHARS_ELEMENTS)
-    const slice = paginateLines(
-      snapshot.header,
-      snapshot.lines,
-      offset,
-      budget,
-      (next) => `${snapshotId}:${next}`,
-      snapshot.pageRows,
-    )
-    return page(snapshotId, slice, snapshot.lines.length, false)
+  read(owner: SnapshotOwner, request: BrowserSnapshotRead): BrowserSnapshot {
+    const { snapshotId, snapshot, offset } = this.cache.read(owner, request.cursor)
+    checkContinuation(snapshot, request)
+    return page(snapshotId, snapshot, offset, request.maxChars)
   }
 
   dropTab(tabId: string): void {
     this.cache.dropTab(tabId)
   }
 
-  private store(
-    owner: SnapshotOwner,
-    kind: 'elements' | 'text',
-    header: string,
-    lines: string[],
-    scanTruncated: boolean,
-    maxChars: number | undefined,
-    pageRows: number,
-  ): ProjectionPage {
-    const snapshotId = this.cache.put(owner, { kind, header, lines, pageRows })
-    const budget = clampMaxChars(maxChars, kind === 'text' ? MAX_CHARS_TEXT : MAX_CHARS_ELEMENTS)
-    const slice = paginateLines(header, lines, 0, budget, (next) => `${snapshotId}:${next}`, pageRows)
-    return page(snapshotId, slice, lines.length, scanTruncated)
+  private store(owner: SnapshotOwner, snapshot: Snapshot, maxChars?: number): BrowserSnapshot {
+    const snapshotId = this.cache.put(owner, snapshot)
+    return page(snapshotId, snapshot, 0, maxChars)
   }
 }
 
-function page(
-  snapshotId: string,
-  slice: { text: string; nextOffset?: number },
-  total: number,
-  scanTruncated: boolean,
-): ProjectionPage {
-  const result: ProjectionPage = { text: slice.text, snapshotId, scanTruncated, total }
+function page(snapshotId: string, snapshot: Snapshot, offset: number, maxChars?: number): BrowserSnapshot {
+  const { kind, header, lines, options, scanTruncated } = snapshot
+  const budget = clampMaxChars(maxChars, kind === 'text' ? MAX_CHARS_TEXT : MAX_CHARS_ELEMENTS)
+  const slice = paginateLines(header, lines, offset, budget, next => `${snapshotId}:${next}`, options.limit)
+  const result: BrowserSnapshot = { text: slice.text, snapshotId, scanTruncated, total: lines.length }
   if (slice.nextOffset !== undefined) result.cursor = `${snapshotId}:${slice.nextOffset}`
   return result
 }
 
-function clampLimit(limit: number | undefined, fallback = DEFAULT_LIMIT): number {
+function clampLimit(limit: number | undefined, fallback: number): number {
   if (limit === undefined || !Number.isFinite(limit)) return fallback
   return Math.min(SCAN_MAX_RESULTS, Math.max(1, Math.floor(limit)))
 }

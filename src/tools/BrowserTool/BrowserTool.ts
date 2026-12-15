@@ -421,31 +421,18 @@ async function run(host: BrowserHost, input: StepInput, context: ToolContext, im
       }, context))
       return actionResult(result, input.reset === true ? 'Cleared emulation' : `Emulating ${input.preset ?? `${input.width}x${input.height}`}`)
     }
-    case 'page.elements.snapshot': {
-      const snapshot = input.cursor === undefined
-        ? await host.elements(session, input.tabId, stripUndefined({
-          scope: input.scope,
-          role: input.role,
-          text: input.text,
-          interactiveOnly: input.interactiveOnly,
-          visibleOnly: input.visibleOnly,
-          includeBounds: input.includeBounds,
-          limit: input.limit,
-          maxChars: input.maxChars,
-        }))
-        : await host.readSnapshot(session, input.tabId, input.cursor, input.maxChars)
-      return snapshotResult(input.operation, snapshot)
-    }
+    case 'page.elements.snapshot':
     case 'page.text.snapshot': {
-      const snapshot = input.cursor === undefined
-        ? await host.text(session, input.tabId, stripUndefined({
-          scope: input.scope,
-          visibleOnly: input.visibleOnly,
-          limit: input.limit,
-          maxChars: input.maxChars,
-        }))
-        : await host.readSnapshot(session, input.tabId, input.cursor, input.maxChars)
-      return snapshotResult(input.operation, snapshot)
+      const { operation, tabId, cursor, ...fields } = input
+      const request = stripUndefined(fields)
+      if (cursor !== undefined) {
+        const kind = operation === 'page.elements.snapshot' ? 'elements' : 'text'
+        return snapshotResult(operation, await host.readSnapshot(session, tabId, { kind, cursor, ...request }))
+      }
+      const snapshot = operation === 'page.elements.snapshot'
+        ? await host.elements(session, tabId, request)
+        : await host.text(session, tabId, request)
+      return snapshotResult(operation, snapshot)
     }
     case 'page.screenshot':
       return screenshot(host, session, input.tabId, context, input.settle !== false, imageIndex)

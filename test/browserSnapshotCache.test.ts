@@ -19,7 +19,7 @@ function cache(now: () => number = Date.now, options: { maxEntries?: number; ttl
 }
 
 function snapshot(lines: string[] = ['a', 'b', 'c']) {
-  return { kind: 'elements' as const, header: '# head', lines }
+  return { kind: 'elements' as const, header: '# head', lines, scanTruncated: false, options: { limit: 100 } }
 }
 
 function expired(error: unknown): boolean {
