@@ -66,7 +66,8 @@ export interface BuildContextInput {
   permissionMode?: PermissionMode
   transientUserContext?: string[]
   enabledSections?: SectionKey[]
-  dynamicToolSearchEnabled?: boolean
+  /** Count the provider-injected list without duplicating it in the system prompt. */
+  deferredAnnouncement?: string
   /**
    * What the provider said the request it accepted last was worth, together
    * with the local estimate that number was paired with at the time. The plan
@@ -268,10 +269,8 @@ export class ContextBuilder {
       input.memoryPrompt,
       input.criticalSystemReminder,
       input.enabledSections,
-      input.tools,
       input.skills ?? [],
       input.env,
-      input.dynamicToolSearchEnabled ?? false,
       input.rolePrompt,
     )
     const system = systemBlocks
@@ -306,7 +305,7 @@ export class ContextBuilder {
     // Instruction files are prepended after the cut, so they are counted through
     // the system string and never trimmed away; the tool schemas are declared
     // beside the system in every payload and hold the same kind of budget.
-    const countedSystem = instructions ? `${system}\n\n${instructions.message.content}` : system
+    const countedSystem = [system, instructions?.message.content, input.deferredAnnouncement].filter(Boolean).join('\n\n')
     const toolSchemas = toolSchemaCosts(input.tools)
     const overhead = requestOverhead({ system: countedSystem, tools: toolSchemas })
     const inputTokens = costs.reduce((sum, cost) => sum + cost, overhead.total)
@@ -434,10 +433,8 @@ export class ContextBuilder {
     memoryPrompt?: string,
     criticalSystemReminder?: string,
     enabledSections?: readonly SectionKey[],
-    tools: readonly Tool[] = [],
     skills: readonly SkillDefinition[] = [],
     env?: EnvironmentInfo,
-    dynamicToolSearchEnabled = false,
     rolePrompt?: string,
   ): string[] {
     const staticSections = [
@@ -600,10 +597,10 @@ export class ContextBuilder {
       totalBudget: Math.min(RESTORE_SKILL_TOKENS, fileBudget),
     })
 
-    // Restore discovered tool names from ToolSearch
+    // Restore only names that are still available at the boundary.
     const discoveredNames = toolContext?.discoveredToolNames
     const discoveredBlock = discoveredNames && discoveredNames.size > 0
-      ? `Previously discovered tools via ToolSearch (available for immediate use): ${[...discoveredNames].join(', ')}`
+      ? `Previously discovered tools (available for immediate use): ${[...discoveredNames].join(', ')}`
       : undefined
 
     const fileBlocks = [

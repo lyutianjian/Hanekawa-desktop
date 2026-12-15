@@ -23,6 +23,7 @@ export interface ContextSources {
   readonly system: string
   /** The `# Available skills` part of `system`. */
   readonly skillsSection?: string
+  readonly deferredAnnouncement?: string
   readonly loadedTools: readonly Tool[]
   readonly deferredTools: readonly Tool[]
   /** The opening reminder: instruction files and the memory index. */
@@ -36,7 +37,7 @@ function fixedParts(sources: ContextSources) {
   const skills = countTextTokens(sources.skillsSection ?? '')
   return {
     system: Math.max(0, countTextTokens(sources.system) - skills),
-    tools: sumTools(sources.loadedTools.filter((tool) => !tool.isMcp)),
+    tools: countTextTokens(sources.deferredAnnouncement ?? '') + sumTools(sources.loadedTools.filter((tool) => !tool.isMcp)),
     mcpTools: sumTools(sources.loadedTools.filter((tool) => tool.isMcp)),
     skills,
     memory: countTextTokens(sources.instructions ?? ''),

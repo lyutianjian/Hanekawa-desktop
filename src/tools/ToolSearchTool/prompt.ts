@@ -1,5 +1,4 @@
 import type { Tool } from '../../harness/types.js'
-import { TOOL_SEARCH_TOOL_NAME } from './constants.js'
 
 export { TOOL_SEARCH_TOOL_NAME } from './constants.js'
 
@@ -18,13 +17,7 @@ Query forms:
 /**
  * Check if a tool should be deferred (requires ToolSearch to load).
  */
-export function isDeferredTool(tool: Tool): boolean {
-  if (tool.alwaysLoad === true) return false
-  if (tool.name === TOOL_SEARCH_TOOL_NAME) return false
-  if (tool.isMcp === true) return true
-  if (tool.shouldDefer === true) return true
-  return false
-}
+export { isDeferredTool } from '../../utils/toolSearch.js'
 
 /**
  * Format one deferred-tool line for the available-deferred-tools announcement.

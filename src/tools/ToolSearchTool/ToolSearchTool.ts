@@ -1,6 +1,7 @@
 import { z } from 'zod/v3'
 import type { Tool, ToolContext, ToolResult, ToolResultBlockParam } from '../../harness/types.js'
 import { toolToAPISchema } from '../../harness/toolApiSchema.js'
+import { toolSearchMatches } from '../../utils/toolSearch.js'
 import { isDeferredTool, getPrompt, TOOL_SEARCH_TOOL_NAME } from './prompt.js'
 
 /**
@@ -209,17 +210,7 @@ export const toolSearchTool: Tool = {
    * The optional `context` provides _allTools for schema lookup (OpenAI path).
    */
   mapToolResultToToolResultBlockParam(result: unknown, toolUseID: string, context?: ToolContext): ToolResultBlockParam {
-    // result is ToolResult {ok, content: string} — parse the JSON content
-    const toolResult = result as { ok: boolean; content: string }
-    let matches: string[] = []
-    try {
-      const parsed = JSON.parse(toolResult.content)
-      if (Array.isArray(parsed.matches)) {
-        matches = parsed.matches
-      }
-    } catch {
-      // Not JSON — shouldn't happen
-    }
+    const matches = toolSearchMatches((result as ToolResult).content)
 
     if (matches.length === 0) {
       return {
@@ -284,7 +275,7 @@ export const toolSearchTool: Tool = {
         }
       }
 
-      // Always return JSON so trackDiscoveredTools can parse matches for both providers.
+      // Always return JSON so the session can recover matches for both providers.
       // mapToolResultToToolResultBlockParam handles Anthropic tool_reference;
       // OpenAI gets schemas as text via buildSchemasText in the tool_result content.
       const output: ToolSearchOutput = { matches: found, query, totalDeferredTools: deferredTools.length }

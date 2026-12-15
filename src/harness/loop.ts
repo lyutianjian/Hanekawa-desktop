@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import { ContextBuilder, INSTRUCTIONS_MESSAGE_ID } from './contextBuilder.js'
-import { extractDiscoveredToolNames, filterToolsForRequest, resolveToolSearchState, TOOL_SEARCH_TOOL_NAME, type ToolSearchState } from '../utils/toolSearch.js'
+import { nativeReferenceNames, selectRequestTools } from '../utils/toolSearch.js'
 import type { ContextSources } from './contextBreakdown.js'
 import type { EnvironmentInfo } from './contextBuilder.js'
 import { ToolRunner } from './toolRunner.js'
@@ -36,7 +36,7 @@ import type { EffortLevel } from '../config/effort.js'
 import {
   countMessageTokens,
   countTextTokens,
-  getAvailableContextTokens,
+  getAvailableTokensForOverhead,
   getAutoCompactThreshold,
   getContextWindowForModel,
   getEffectiveContextWindowSize,
@@ -150,7 +150,7 @@ export interface AgentRunOverrides {
 
 interface ActiveRunOverrides {
   compactBeforeSend?: boolean
-  tools?: Tool[]
+  allowedTools?: ReadonlySet<string>
   model?: ActiveModelRuntime
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
   hooks?: Hooks
@@ -327,6 +327,7 @@ export class AgentLoop {
   private responseBaseline: {
     tokens: number
     localEstimate: number
+    fixedOverhead: number
     recordCount: number
     recordId: string | undefined
   } | undefined
@@ -512,7 +513,6 @@ export class AgentLoop {
       const cacheSource = this.options.cacheSource ?? agentCacheSource(this.options.toolContext.sessionId, this.dataRoot())
       return this.runCompaction(compactNow, records, turnId, userMessageId, cacheSource, {
         ...(instructions ? { compactInstructions: instructions } : {}),
-        fixedOverheadTokens: await this.fixedRequestOverheadTokens(),
       }, signal)
     })
   }
@@ -545,7 +545,7 @@ export class AgentLoop {
       if (unknown.length > 0) {
         throw new Error(`Unknown allowed tool${unknown.length === 1 ? '' : 's'} for skill command: ${unknown.join(', ')}`)
       }
-      normalized.tools = this.options.tools.filter((tool) => allowed.has(tool.name))
+      normalized.allowedTools = allowed
     }
     if (overrides.model) normalized.model = overrides.model
     if (overrides.effort) normalized.effort = overrides.effort
@@ -835,9 +835,6 @@ export class AgentLoop {
         if (this.syncRoleModel(cacheSource)) {
           resetModelRequestState()
         }
-        // Measured once per iteration and handed to every compaction attempt
-        // below: the same number the request builder will subtract from the window.
-        const fixedOverheadTokens = await this.fixedRequestOverheadTokens()
         const preparedRecords = await this.loadPreparedRecords(turnId, userMessage.id)
         if (this.consumeImageRequestStateChanged()) resetModelRequestState(false)
         const imageTokenStrategy = resolveImageTokenStrategy(this.activeModel.providerName)
@@ -857,7 +854,6 @@ export class AgentLoop {
         await this.appendPendingTrimRecords()
         let recordsBeforeCompact = progressive.records
         const compactResult = await this.runCompaction(autoCompactIfNeeded, recordsBeforeCompact, turnId, userMessage.id, cacheSource, {
-          fixedOverheadTokens,
           lastResponseTokenCount: progressive.lastResponseTokenCount,
           lastResponseRecordCount: this.responseBaseline?.recordCount,
           lastResponseRecordId: this.responseBaseline?.recordId,
@@ -908,7 +904,7 @@ export class AgentLoop {
         || (this.responseBaseline === undefined && built.inputTokens >= getAutoCompactThreshold(this.activeContextManagement))
       if (needsFullRequestCompact && !compactedThisStep && !compactResult.attempted) {
         const overflowCompact = await this.runCompaction(autoCompactIfNeeded, recordsBeforeCompact, turnId, userMessage.id, cacheSource, {
-          fixedOverheadTokens,
+          fixedOverheadTokens: built.overhead.total,
           lastResponseTokenCount: progressive.lastResponseTokenCount,
           lastResponseRecordCount: this.responseBaseline?.recordCount,
           lastResponseRecordId: this.responseBaseline?.recordId,
@@ -1005,6 +1001,7 @@ export class AgentLoop {
             // local estimate of the same pair has to sit beside it, or the next
             // plan cannot tell how much of its estimate is drift.
             localEstimate: built.inputTokens + countMessageTokens(assistantMessage, imageTokenStrategy),
+            fixedOverhead: built.overhead.total,
             recordCount: requestRecordCount,
             recordId: records.at(-1)?.id,
           }
@@ -1125,9 +1122,6 @@ export class AgentLoop {
       const toolResults = await this.runToolCallsInOrder(response.toolCalls, signal, turnId)
       this.options.planModeManager?.noteToolUseTurn()
       usage = addTokenUsage(usage, this.drainSubagentTranscriptUsage())
-
-      // Track discovered tool names from ToolSearch results
-      this.trackDiscoveredTools(toolResults)
 
       if (toolResults.length > 0 && toolResults.every((r) => !r.ok)) {
         await this.appendRecord({
@@ -1567,10 +1561,11 @@ export class AgentLoop {
       return { records, omittedImages: [], keptImageBytes: 0, maxImageRequestBytes: 0, signature: 'no-images' }
     }
     const maxRequestBodyBytes = resolveMaxRequestBodyBytes(this.activeModel.provider.maxRequestBodyBytes?.())
+    const selection = this.toolsForRequest(records)
     const textBytes = estimateRequestTextBytes(records, {
       system: this.options.system,
-      tools: this.currentTools,
-    })
+      tools: selection.declared,
+    }) + Buffer.byteLength(selection.announcement ?? '')
     return stripExcessImageBytes(records, {
       ...(turnId ? { currentTurnId: turnId } : {}),
       ...(userMessageId ? { currentUserMessageId: userMessageId } : {}),
@@ -1634,20 +1629,15 @@ export class AgentLoop {
   }
 
   /** The tools a request would declare now, and whether deferred ones are searched for. */
-  private toolsForRequest(): { toolSearchState: ToolSearchState; toolsForContext: Tool[] } {
-    const toolSearchState = resolveToolSearchState({
+  private toolsForRequest(records: readonly SessionRecord[]) {
+    return selectRequestTools({
       tools: this.currentTools,
       contextWindowSize: getContextWindowForModel(this.activeContextManagement),
       providerSupportsDynamicToolSearch: this.activeModel.provider.supportsDynamicToolSearch?.() ?? false,
-    })
-    const toolsForContext = toolSearchState.enabled
-      ? this.currentTools
-      : this.currentTools.filter((tool) => tool.name !== TOOL_SEARCH_TOOL_NAME)
-    return { toolSearchState, toolsForContext }
+    }, records)
   }
 
-  /** The context-builder input that does not depend on the history. */
-  private fixedContextInput(tools: Tool[], dynamicToolSearchEnabled: boolean) {
+  private fixedContextInput(selection: ReturnType<typeof selectRequestTools>) {
     const env: EnvironmentInfo = {
       cwd: this.options.toolContext.cwd,
       platform: process.platform,
@@ -1660,7 +1650,7 @@ export class AgentLoop {
       model: this.activeModel.model,
     }
     return {
-      tools,
+      tools: selection.declared,
       system: this.options.system,
       projectContext: this.options.projectContext,
       memoryIndex: this.options.memoryIndex,
@@ -1671,7 +1661,7 @@ export class AgentLoop {
       contextManagement: this.activeContextManagement,
       toolContext: this.options.toolContext,
       env,
-      dynamicToolSearchEnabled,
+      deferredAnnouncement: selection.announcement,
       imageTokenStrategy: resolveImageTokenStrategy(this.activeModel.providerName),
     }
   }
@@ -1684,11 +1674,10 @@ export class AgentLoop {
    * bare system prompt and a long AGENTS.md or a wide toolset silently trims
    * history the compaction threshold never saw.
    */
-  private async fixedRequestOverheadTokens(): Promise<number> {
-    const { toolSearchState, toolsForContext } = this.toolsForRequest()
+  private async fixedRequestOverheadTokens(selection: ReturnType<typeof selectRequestTools>): Promise<number> {
     const built = await this.options.contextBuilder.build({
       records: [],
-      ...this.fixedContextInput(toolsForContext, toolSearchState.enabled),
+      ...this.fixedContextInput(selection),
       includeUserContext: false,
     })
     return built.overhead.total
@@ -1696,20 +1685,18 @@ export class AgentLoop {
 
   /** The fixed parts of the request this loop would send after `records`, for the context breakdown. */
   async describeContextSources(records: readonly SessionRecord[]): Promise<ContextSources> {
-    const { toolSearchState, toolsForContext } = this.toolsForRequest()
+    const selection = this.toolsForRequest(records)
     const built = await this.options.contextBuilder.build({
       records: [],
-      ...this.fixedContextInput(toolsForContext, toolSearchState.enabled),
+      ...this.fixedContextInput(selection),
       includeUserContext: false,
     })
-    const loadedTools = toolSearchState.enabled
-      ? filterToolsForRequest(this.currentTools, extractDiscoveredToolNames([...records]))
-      : toolsForContext
     return {
       system: built.system ?? '',
       skillsSection: this.options.contextBuilder.skillsSystemSection(this.options.skills ?? []),
-      loadedTools,
-      deferredTools: toolSearchState.enabled ? this.currentTools.filter((tool) => !loadedTools.includes(tool)) : [],
+      loadedTools: selection.declared,
+      deferredTools: selection.deferred,
+      deferredAnnouncement: selection.announcement,
       instructions: built.messages.find((message) => message.id === INSTRUCTIONS_MESSAGE_ID)?.content,
     }
   }
@@ -1732,11 +1719,11 @@ export class AgentLoop {
     // request will actually carry. Current-turn files that cannot be loaded
     // stop the request; unloadable history degrades to placeholders here.
     const imageSend = await this.prepareRequestImages(records, turnId, userMessageId)
-    const { toolSearchState, toolsForContext } = this.toolsForRequest()
+    const selection = this.toolsForRequest(records)
 
     const built = await this.options.contextBuilder.build({
       records: imageSend.records,
-      ...this.fixedContextInput(toolsForContext, toolSearchState.enabled),
+      ...this.fixedContextInput(selection),
       includeUserContext: tail.includeUserContext,
       permissionMode: tail.permissionMode,
       transientUserContext: tail.transientUserContext?.() ?? [],
@@ -1751,53 +1738,12 @@ export class AgentLoop {
     })
     this.logContextBudget(built.selection)
 
-    // Set provider name on tool context for ToolSearchTool dual-provider support
-    this.options.toolContext.providerName = this.activeModel.providerName
-    // Inject full tool list for ToolSearchTool scoring
-    this.options.toolContext._allTools = this.currentTools
-
-    const hasDeferred = toolSearchState.enabled
-    const allDeferredToolNames = toolSearchState.allDeferredToolNames
-
-    // Filter tools: only include deferred tools that have been discovered
-    // via tool_reference blocks in message history. Non-deferred tools and
-    // ToolSearch itself are always included.
-    const discoveredNames = extractDiscoveredToolNames(records)
-
-    // Separate pre-compact vs post-compact discovered tools.
-    // After compaction, tool_reference blocks from pre-compact messages are lost.
-    // Tools discovered before compaction should NOT have defer_loading; their
-    // schema was already loaded and the tool_reference is no longer in history.
-    const preCompactDiscoveredNames = new Set<string>()
-    for (const record of records) {
-      if (record.type === 'compact_boundary' && record.preCompactDiscoveredTools) {
-        for (const name of record.preCompactDiscoveredTools) preCompactDiscoveredNames.add(name)
-      }
-    }
-    // Post-compact discovered = all discovered minus pre-compact
-    const postCompactDiscoveredNames = new Set<string>()
-    for (const name of discoveredNames) {
-      if (!preCompactDiscoveredNames.has(name)) postCompactDiscoveredNames.add(name)
-    }
-    // Store for the payload builder to use as defer_loading candidates
-    this.options.toolContext._postCompactDiscoveredNames = postCompactDiscoveredNames
-    // Sync back to toolContext for post-compact restore
-    if (discoveredNames.size > 0) {
-      this.options.toolContext.discoveredToolNames ??= new Set()
-      for (const name of discoveredNames) {
-        this.options.toolContext.discoveredToolNames.add(name)
-      }
-    }
-    const filteredTools = hasDeferred
-      ? filterToolsForRequest(this.currentTools, discoveredNames)
-      : toolsForContext
-
     const request: ModelRequest = {
       system: built.system,
       systemBlocks: built.systemBlocks,
       messages: built.messages,
       contextItems: built.contextItems,
-      tools: filteredTools,
+      tools: selection.declared,
       model: this.activeModel.model,
       promptCacheRetention: this.activeModel.promptCacheRetention,
       thinking: this.options.thinking,
@@ -1806,9 +1752,9 @@ export class AgentLoop {
       cacheRuntime: this.options.cacheRuntime,
       promptCacheKey: this.options.toolContext.sessionId,
       turnId,
-      hasDeferredTools: hasDeferred,
-      allDeferredToolNames,
-      postCompactDiscoveredNames: this.options.toolContext._postCompactDiscoveredNames,
+      hasDeferredTools: selection.enabled,
+      allDeferredToolNames: selection.allDeferredToolNames,
+      postCompactDiscoveredNames: selection.enabled ? nativeReferenceNames(built.contextItems, selection.discovered) : undefined,
       ...(imageSend.imageBytes ? { imageBytes: imageSend.imageBytes } : {}),
     }
     return {
@@ -1857,17 +1803,24 @@ export class AgentLoop {
     signal?: AbortSignal,
   ): Promise<CompactCheckResult> {
     let compacting = false
+    const selection = this.toolsForRequest(records)
+    const fixedOverheadTokens = extra.fixedOverheadTokens ?? await this.fixedRequestOverheadTokens(selection)
+    // Provider counts already include the old schemas. Only charge the delta
+    // after discovery, a Skill change, or an MCP registry refresh.
+    const lastResponseTokenCount = extra.lastResponseTokenCount === undefined || !this.responseBaseline
+      ? undefined
+      : Math.max(0, extra.lastResponseTokenCount + fixedOverheadTokens - this.responseBaseline.fixedOverhead)
     const result = await compact({
       records,
       provider: this.activeModel.provider,
       model: this.activeModel.model,
       compactRuntime: this.options.compactModel,
       onUsage: (usage, model, meta) => this.recordRequestUsage('compact', usage, model, undefined, meta),
-      tools: this.currentTools,
+      tools: selection.declared,
       system: this.options.system,
       contextManagement: this.activeContextManagement,
       imageTokenStrategy: resolveImageTokenStrategy(this.activeModel.providerName),
-      discoveredToolNames: this.options.toolContext.discoveredToolNames,
+      discoveredToolNames: selection.discovered,
       promptCacheRetention: this.activeModel.promptCacheRetention,
       turnId,
       circuitKey: this.options.toolContext.sessionId,
@@ -1891,6 +1844,8 @@ export class AgentLoop {
       },
       onAfterCompact: (event) => this.runCompactHooks('postCompact', event, turnId, signal),
       ...extra,
+      fixedOverheadTokens,
+      lastResponseTokenCount,
     }).finally(() => {
       if (compacting) this.options.onStreamEvent?.({ type: 'compact', phase: 'end' })
     })
@@ -1982,10 +1937,12 @@ export class AgentLoop {
     // file bodies are built against what is left of the window, not a fixed cap.
     const summaryTokens = pending.reduce((sum, record) => sum
       + countTextTokens(compactBoundaryToMessage(record).content), 0)
+    const selection = this.toolsForRequest(records)
+    const overhead = await this.fixedRequestOverheadTokens(selection)
     const restored = await this.options.contextBuilder.buildPostCompactRestore(
-      this.options.toolContext,
+      { ...this.options.toolContext, discoveredToolNames: selection.discovered },
       leading || undefined,
-      { availableTokens: Math.max(0, getAvailableContextTokens(this.activeContextManagement) - summaryTokens) },
+      { availableTokens: Math.max(0, getAvailableTokensForOverhead(this.activeContextManagement, overhead) - summaryTokens) },
     )
     const consume = (record: SessionRecord): SessionRecord => {
       if (!pendingIds.has(record.id) || record.type !== 'compact_boundary' || record.postCompactRestore !== 'pending') return record
@@ -2013,7 +1970,10 @@ export class AgentLoop {
 
   private async runToolCallsInOrder(calls: ToolCall[], signal?: AbortSignal, turnId?: string): Promise<ToolResultRecord[]> {
     const results: ToolResultRecord[] = []
-    const prepared = calls.map(call => this.options.toolRunner.prepareModelCall(call, this.currentTools))
+    const available = this.currentTools
+    this.options.toolContext.providerName = this.activeModel.providerName
+    this.options.toolContext._allTools = available
+    const prepared = calls.map(call => this.options.toolRunner.prepareModelCall(call, available))
     const run = (item: typeof prepared[number]) => item.run(this.options.toolContext, signal, turnId, {
       hooks: this.activeRunOverrides?.hooks,
     })
@@ -2105,30 +2065,6 @@ export class AgentLoop {
       this.options.onRequestUsage?.(usage, anchorRecordId)
     } else {
       this.reportAuxUsage(usage)
-    }
-  }
-
-  /**
-   * Extract discovered tool names from ToolSearch results and add them to
-   * toolContext.discoveredToolNames. This set survives compaction via the
-   * post-compact restore mechanism.
-   */
-  private trackDiscoveredTools(toolResults: ToolResultRecord[]): void {
-    for (const result of toolResults) {
-      if (result.tool !== 'ToolSearch' || !result.ok) continue
-      // For Anthropic: content is JSON.stringify({matches, query, totalDeferredTools})
-      // For OpenAI: content is plain text with schemas — skip
-      try {
-        const parsed = JSON.parse(result.content)
-        if (Array.isArray(parsed.matches)) {
-          this.options.toolContext.discoveredToolNames ??= new Set()
-          for (const name of parsed.matches) {
-            this.options.toolContext.discoveredToolNames.add(name)
-          }
-        }
-      } catch {
-        // Not JSON (OpenAI text format) — skip
-      }
     }
   }
 
@@ -2304,7 +2240,8 @@ export class AgentLoop {
   }
 
   private get currentTools(): Tool[] {
-    return this.activeRunOverrides?.tools ?? this.options.tools
+    const allowed = this.activeRunOverrides?.allowedTools
+    return allowed ? this.options.tools.filter(tool => allowed.has(tool.name)) : this.options.tools
   }
 
   private get currentEffort(): 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined {

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isDeferredTool, TOOL_SEARCH_TOOL_NAME, toolSearchMatches } from '../utils/toolSearch.js'
 import { getToolResultSpillDir } from '../utils/paths.js'
 import { buildOversizeReplacement } from './toolResultTrimState.js'
 import { PermissionGate } from './permissions.js'
@@ -133,6 +134,11 @@ export class ToolRunner {
       catch (error) { recordFailed = true; throw error }
     }
     const settleResult = async (record: ToolResultRecord): Promise<void> => {
+      // Only resolved calls reach this point. rejectUnavailable can also emit
+      // invalid_input but must never teach the model a future registration.
+      if (!executionContext.abortSignal?.aborted && isDeferredTool(tool) && (record.ok || record.errorCode === 'invalid_input')) {
+        record.discoveredTools = [tool.name]
+      }
       resultStarted = true
       await this.emitToolResultAndPostHooks(record, tool, call.input, executionContext, signal, activeHooks)
     }
@@ -233,6 +239,12 @@ export class ToolRunner {
       }
 
       try {
+        // A Skill's filtered array is a snapshot. An earlier call or approval
+        // wait may have let MCP remove or replace an entry before this search.
+        if (tool.name === TOOL_SEARCH_TOOL_NAME && executionContext._allTools) {
+          const registered = new Set(this.tools)
+          executionContext._allTools = executionContext._allTools.filter(candidate => registered.has(candidate))
+        }
         const result = redactOutput(await tool.execute(call.input, executionContext), this.redact)
         syncMutableToolContext(context, executionContext)
         // Keep only the preview in the transcript. Spill the redacted output
@@ -248,6 +260,11 @@ export class ToolRunner {
         const content = decision.reminder ? `${output}\n\n${wrapInSystemReminder(decision.reminder)}` : output
         const record = this.result(call, tool.name, result.ok, content, result.errorCode, result.errorDetails, turnId, tool.maxResultSizeChars, result.metadata?.display, result.images)
         if (preview) record.outputPreview = true
+        if (tool.name === TOOL_SEARCH_TOOL_NAME && result.ok) {
+          // Explicitly empty on late cancellation: do not recover matches from
+          // replay text as if this were an older record without metadata.
+          record.discoveredTools = executionContext.abortSignal?.aborted ? [] : toolSearchMatches(result.content)
+        }
         // Map tool result to API format (e.g. tool_reference blocks for ToolSearch)
         if (tool.mapToolResultToToolResultBlockParam) {
           try {

@@ -22,7 +22,7 @@
  */
 
 import { toolToAPISchema } from '../harness/toolApiSchema.js'
-import type { Tool, SessionRecord } from '../harness/types.js'
+import type { Tool, SessionRecord, ModelContextItem, ToolResultRecord, ContextToolResult } from '../harness/types.js'
 
 /** Tool search mode. */
 export type ToolSearchMode = 'always' | 'auto' | 'off'
@@ -175,11 +175,13 @@ export interface ToolSearchState {
   allDeferredToolNames?: Set<string>
 }
 
-export function resolveToolSearchState(input: {
+export interface ToolSearchInput {
   tools: Tool[]
   contextWindowSize: number
   providerSupportsDynamicToolSearch: boolean
-}): ToolSearchState {
+}
+
+export function resolveToolSearchState(input: ToolSearchInput): ToolSearchState {
   const deferredTools = input.tools.filter(isDeferredTool)
   const disabled: ToolSearchState = { enabled: false, deferredTools }
   if (deferredTools.length === 0) return disabled
@@ -213,82 +215,87 @@ function getAutoPercentage(): number {
   return Math.max(0, Math.min(100, parsed))
 }
 
-// Tool discovery tracking
-
-/**
- * Check if an object is a tool_reference block.
- * tool_reference is a beta feature not in the SDK types.
- */
-function isToolReferenceBlock(obj: unknown): obj is { type: 'tool_reference'; tool_name: string } {
-  return (
-    typeof obj === 'object' &&
-    obj !== null &&
-    'type' in obj &&
-    (obj as { type: unknown }).type === 'tool_reference' &&
-    'tool_name' in obj &&
-    typeof (obj as { tool_name: unknown }).tool_name === 'string'
-  )
+/** Only a successful ToolSearch result has this format. Never inspect arbitrary tool output. */
+export function toolSearchMatches(content: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(content)
+    if (parsed && typeof parsed === 'object' && 'matches' in parsed && Array.isArray(parsed.matches)) {
+      return parsed.matches.filter((name): name is string => typeof name === 'string' && name.length > 0)
+    }
+  } catch {
+    // A historical text-only or truncated result contains no structured matches.
+  }
+  return []
 }
 
-/**
- * Extract tool names from tool_reference blocks in session records.
- *
- * When tool search is enabled, deferred tools are discovered via ToolSearch
- * which returns tool_reference blocks. This function scans the session history
- * to find all tool names that have been referenced, so we can include only
- * those tools in subsequent API requests.
- *
- * Also reads from compact_boundary records' preCompactDiscoveredTools metadata
- * to survive compaction.
- *
- * @param records Session records that may contain tool_result blocks with tool_reference content
- * @returns Set of tool names that have been discovered via tool_reference blocks
- */
-export function extractDiscoveredToolNames(records: SessionRecord[]): Set<string> {
-  const discoveredTools = new Set<string>()
+function referenceNames(result: ToolResultRecord | ContextToolResult): string[] {
+  const block = result.apiResultBlock
+  if (!result.ok || result.tool !== TOOL_SEARCH_TOOL_NAME) return []
+  if (block?.type !== 'tool_result' || block.tool_use_id !== result.toolUseId || !Array.isArray(block.content)) return []
+  return block.content.flatMap(item => item?.type === 'tool_reference' && typeof item.tool_name === 'string'
+    ? [item.tool_name] : [])
+}
 
-  for (const record of records) {
-    // Compact boundary carries the pre-compact discovered set
+/** Discovery survives history cuts, but only the latest compact boundary is authoritative. */
+export function extractDiscoveredToolNames(records: readonly SessionRecord[]): Set<string> {
+  const names = new Set<string>()
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i]!
     if (record.type === 'compact_boundary') {
-      const carried = record.preCompactDiscoveredTools
-      if (carried) {
-        for (const name of carried) discoveredTools.add(name)
+      if (Array.isArray(record.preCompactDiscoveredTools)) {
+        for (const name of record.preCompactDiscoveredTools) names.add(name)
       }
-      continue
-    }
-
-    // Only tool_result records can contain tool_reference blocks
-    if (record.type !== 'tool_result') continue
-
-    // tool_reference blocks are in the apiResultBlock.content
-    if (!record.apiResultBlock) continue
-    const content = record.apiResultBlock.content
-    if (!Array.isArray(content)) continue
-
-    for (const item of content) {
-      if (isToolReferenceBlock(item)) {
-        discoveredTools.add(item.tool_name)
+      break
+    } else if (record.type === 'tool_result') {
+      const confirmed = Array.isArray(record.discoveredTools) ? record.discoveredTools : undefined
+      if (record.ok && record.tool === TOOL_SEARCH_TOOL_NAME) {
+        const matches = confirmed ?? [...toolSearchMatches(record.content), ...referenceNames(record)]
+        for (const name of matches) names.add(name)
+      } else if ((record.ok || record.errorCode === 'invalid_input') && confirmed?.includes(record.tool)) {
+        // Unknown calls can also be invalid_input. Only the runner can attest to a real dispatch.
+        names.add(record.tool)
       }
     }
   }
+  return names
+}
 
-  return discoveredTools
+/** A direct call, JSON match, or boundary alone cannot authorize a native defer_loading overlay. */
+export function nativeReferenceNames(items: readonly ModelContextItem[], discovered: ReadonlySet<string>): Set<string> {
+  const names = new Set<string>()
+  for (const item of items) {
+    if (item.kind !== 'tool_result') continue
+    for (const name of referenceNames(item)) if (discovered.has(name)) names.add(name)
+  }
+  return names
+}
+
+export function deferredAnnouncement(names?: ReadonlySet<string>): string | undefined {
+  if (!names?.size) return undefined
+  return `<available-deferred-tools>\n${[...names].sort().join('\n')}\n</available-deferred-tools>`
+}
+
+export function filterToolsForRequest(allTools: Tool[], discoveredToolNames: Set<string>): Tool[] {
+  return allTools.filter(tool => !isDeferredTool(tool) || discoveredToolNames.has(tool.name))
 }
 
 /**
- * Filter tools for the API request: only include deferred tools that have
- * been discovered via tool_reference blocks. Non-deferred tools and
- * ToolSearch itself are always included.
- *
- * Mirrors ClaudeCode's filteredTools logic in claude.ts.
+ * Snapshot the live role/skill allowlist, never extend it from history. The full
+ * catalog serves lookup; only declared tools and the list consume fixed budget.
+ * Discovery remains meaningful even while the current model inlines all tools.
  */
-export function filterToolsForRequest(allTools: Tool[], discoveredToolNames: Set<string>): Tool[] {
-  return allTools.filter(tool => {
-    // Always include non-deferred tools
-    if (!isDeferredTool(tool)) return true
-    // Always include ToolSearch itself
-    if (tool.name === TOOL_SEARCH_TOOL_NAME) return true
-    // Only include deferred tools that have been discovered
-    return discoveredToolNames.has(tool.name)
-  })
+export function selectRequestTools(input: ToolSearchInput, records: readonly SessionRecord[]) {
+  const state = resolveToolSearchState(input)
+  const history = extractDiscoveredToolNames(records)
+  const discovered = new Set(state.deferredTools.filter(tool => history.has(tool.name)).map(tool => tool.name))
+  return {
+    enabled: state.enabled,
+    discovered,
+    declared: state.enabled
+      ? filterToolsForRequest(input.tools, discovered)
+      : input.tools.filter(tool => tool.name !== TOOL_SEARCH_TOOL_NAME),
+    deferred: state.enabled ? state.deferredTools.filter(tool => !discovered.has(tool.name)) : [],
+    allDeferredToolNames: state.allDeferredToolNames,
+    announcement: deferredAnnouncement(state.allDeferredToolNames),
+  }
 }

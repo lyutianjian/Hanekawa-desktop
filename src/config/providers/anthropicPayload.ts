@@ -1,4 +1,5 @@
 import type Anthropic from '@anthropic-ai/sdk'
+import { deferredAnnouncement } from '../../utils/toolSearch.js'
 import type { ImageAttachmentRef } from '../../media/types.js'
 import type { ChatMessage, ModelContextItem, ModelRequest, RequestImageBytes, ThinkingBlock, Tool } from '../../harness/types.js'
 import { getCachedToolSchema } from '../../harness/toolApiSchema.js'
@@ -296,14 +297,13 @@ export interface AnthropicPayloadOptions {
 export function buildAnthropicPayload(request: ModelRequest, maxOutputTokens?: number, options: AnthropicPayloadOptions = {}) {
   const enableCaching = options.promptCaching !== false && getPromptCachingEnabled()
   const dynamicToolSearch = options.dynamicToolSearch === true && request.hasDeferredTools === true
-  // Only tools discovered AFTER the last compaction should have defer_loading.
-  // Pre-compact discovered tools have lost their tool_reference blocks in the
-  // message history, so the API can't expand them; send them as regular tools.
+  // The loop supplies only names referenced in the selected history; direct
+  // calls, JSON-only discoveries and compacted names need regular definitions.
   const deferLoadingNames = dynamicToolSearch
     ? (request.postCompactDiscoveredNames ?? new Set<string>())
     : undefined
   // ALL deferred tool names from the full (unfiltered) tool list for <available-deferred-tools>.
-  const allDeferredNames = request.allDeferredToolNames
+  const announcement = dynamicToolSearch ? deferredAnnouncement(request.allDeferredToolNames) : undefined
   const tools = buildAnthropicTools(request.tools, enableCaching, request.cacheRuntime, deferLoadingNames)
   let messages: Array<Record<string, unknown>> = buildAnthropicMessages(request)
   const systemBlocks = request.systemBlocks ?? (request.system ? [request.system] : [])
@@ -312,13 +312,12 @@ export function buildAnthropicPayload(request: ModelRequest, maxOutputTokens?: n
   // knows the full set reachable via ToolSearch. The list moves whenever an
   // MCP server connects or drops, so it rides the per-request tail: as the
   // first message, every such change would void the whole cached history.
-  if (dynamicToolSearch && allDeferredNames && allDeferredNames.size > 0) {
-    const deferredList = [...allDeferredNames].sort().join('\n')
+  if (announcement) {
     messages = [
       ...messages,
       {
         role: 'user',
-        content: anthropicContent(`<available-deferred-tools>\n${deferredList}\n</available-deferred-tools>`),
+        content: anthropicContent(announcement),
         [TRANSIENT_MESSAGE_KEY]: true,
       },
     ]

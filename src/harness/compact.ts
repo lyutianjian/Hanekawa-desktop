@@ -51,7 +51,7 @@ export interface CompactCheckInput {
   circuitKey?: string
   /** Project root, for the compaction request's cache source. Defaults to `process.cwd()`. */
   cwd?: string
-  /** Tool names discovered via ToolSearch — preserved in compact boundary. */
+  /** Available deferred names discovered by search or direct calls. */
   discoveredToolNames?: Set<string>
   /** Custom instructions to append to the compact prompt (from CLI args or hook output). */
   compactInstructions?: string

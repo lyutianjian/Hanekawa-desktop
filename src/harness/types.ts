@@ -115,6 +115,8 @@ export interface ToolUseRecord {
 }
 
 export interface ToolResultRecord {
+  /** Runner-confirmed direct call or search matches, independent of result text trimming. */
+  discoveredTools?: string[]
   /** Already reduced before recording, including the path to recover the output. */
   outputPreview?: true
   id: string
@@ -192,7 +194,7 @@ export interface CompactBoundaryRecord {
   continuation?: { lastInstruction?: { text: string; recordId: string } }
   createdAt: string
   turnId?: string
-  /** Tool names discovered via ToolSearch before compaction — survives compaction. */
+  /** Deferred names discovered by search or direct call before compaction. */
   preCompactDiscoveredTools?: string[]
 }
 
@@ -724,10 +726,8 @@ export interface ToolContext {
   providerName?: string
   /** Full unfiltered tool list for ToolSearchTool scoring. */
   _allTools?: Tool[]
-  /** Tool names already discovered via ToolSearch — survives compaction. */
+  /** Available discoveries for the post-compaction restore. */
   discoveredToolNames?: Set<string>
-  /** Tool names discovered AFTER the last compaction — these still have tool_reference blocks in history. */
-  _postCompactDiscoveredNames?: Set<string>
   /** Current skill slash command invocation metadata, attached only for the active turn. */
   skillInvocation?: {
     skillName: string
@@ -1074,7 +1074,7 @@ export interface ModelRequest {
   hasDeferredTools?: boolean
   /** All deferred tool names from the FULL (unfiltered) tool list. Used for <available-deferred-tools>. */
   allDeferredToolNames?: Set<string>
-  /** Tool names discovered after the last compaction — only these should have defer_loading. */
+  /** Deferred names with actual native references in this selected request. */
   postCompactDiscoveredNames?: Set<string>
   /**
    * Send-version bytes for the image refs this request still carries, keyed
