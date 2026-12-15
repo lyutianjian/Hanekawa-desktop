@@ -13,7 +13,7 @@ import { wrapInSystemReminder } from './systemReminder.js'
 import { redactApiKeyFields, redactOutput } from '../config/apiKeys.js'
 import type { ImageAttachmentRef } from '../media/types.js'
 import type { ToolHooks } from './hooks.js'
-import type { SessionRecord, TaskDisplayCounts, TaskDisplayItem, TaskDisplaySnapshot, TaskItem, Tool, ToolCall, ToolContext, ToolErrorCode, ToolProgressEvent, ToolResultDisplay, ToolResultMetadata, ToolResultRecord, ToolUseRecord } from './types.js'
+import type { SessionRecord, TaskDisplayCounts, TaskDisplayItem, TaskDisplaySnapshot, TaskItem, Tool, ToolCall, ToolContext, ToolErrorCode, ToolProgressEvent, ToolResult, ToolResultDisplay, ToolResultMetadata, ToolResultRecord, ToolUseRecord } from './types.js'
 
 export interface ToolRunEvents {
   onRecord(record: SessionRecord): Promise<void>
@@ -23,6 +23,7 @@ export interface ToolRunEvents {
 type ToolRunRecordListener = (record: SessionRecord) => void
 
 export interface ToolRunOptions {
+  onTextRead?: (record: ToolResultRecord, result: ToolResult) => void
   hooks?: ToolHooks
 }
 
@@ -247,7 +248,8 @@ export class ToolRunner {
           const registered = new Set(this.tools)
           executionContext._allTools = executionContext._allTools.filter(candidate => registered.has(candidate))
         }
-        const result = redactOutput(await tool.execute(call.input, executionContext), this.redact)
+        const raw = await tool.execute(call.input, executionContext)
+        const result = redactOutput(raw, this.redact)
         syncMutableToolContext(context, executionContext)
         // Keep only the preview in the transcript. Spill the redacted output
         // before the tool's character cap, without mixing in gate reminders.
@@ -285,6 +287,10 @@ export class ToolRunner {
           }
         }
         await settleResult(record)
+        if (tool.name === 'Read' && record.ok && !preview && !record.apiResultBlock &&
+            !record.images && record.content === raw.content && !executionContext.abortSignal?.aborted) {
+          options?.onTextRead?.(record, raw)
+        }
         if (record.ok && !preview && record.content === content && !executionContext.abortSignal?.aborted) acknowledgeResult?.()
         if (!omitCopies) await this.emitAssistantMessageFromMetadata(result.metadata, turnId)
         return record

@@ -91,6 +91,7 @@ import {
   resolveImageTokenStrategy,
   type ImageTokenStrategy,
 } from '../media/imageTokens.js'
+import { ReadProjection } from './readProjection.js'
 import { ToolResultTrimState } from './toolResultTrimState.js'
 import { getToolResultSpillDir } from '../utils/paths.js'
 import { isSystemReminderBlock, wrapInSystemReminder } from './systemReminder.js'
@@ -315,6 +316,7 @@ export class AgentLoop {
   }
   private recordsCache: SessionRecord[] | undefined
   private recordsCacheHasCleanToolProtocol = false
+  private readonly reads = new ReadProjection()
   /** Frozen tool-result trim decisions; see `ToolResultTrimState`. */
   private trimState: ToolResultTrimState | undefined
   /**
@@ -964,6 +966,7 @@ export class AgentLoop {
           usage = addTokenUsage(usage, spend)
           this.recordRequestUsage('foreground', spend, model, records.at(-1)?.id, meta)
         })).response
+        built.reads.confirm()
         pendingAssistantStreamContent = ''
       } catch (error) {
         if (error instanceof FallbackTriggeredError && this.activateFallback(cacheSource)) {
@@ -996,7 +999,8 @@ export class AgentLoop {
       this.responseBaseline = responseTokens === undefined
         ? undefined
         : {
-            tokens: responseTokens,
+            // Plan against full Read results in case a later cut removes an anchor.
+            tokens: responseTokens + built.reads.savings,
             // The provider counts this request plus the answer it produced; the
             // local estimate of the same pair has to sit beside it, or the next
             // plan cannot tell how much of its estimate is drift.
@@ -1714,7 +1718,13 @@ export class AgentLoop {
     userMessageId: string,
     cacheSource: CacheBreakSource,
     tail: { includeUserContext: boolean; permissionMode?: PermissionMode; transientUserContext?: () => string[] },
-  ): Promise<{ request: ModelRequest; selection: ContextSelectionPlan; overhead: RequestOverhead; inputTokens: number }> {
+  ): Promise<{
+    request: ModelRequest
+    reads: ReturnType<ReadProjection['project']>
+    selection: ContextSelectionPlan
+    overhead: RequestOverhead
+    inputTokens: number
+  }> {
     // Final image-byte loading (design §11.1 step 5): after every projection,
     // cap, and compaction decision above, load the send-version bytes the
     // request will actually carry. Current-turn files that cannot be loaded
@@ -1738,12 +1748,13 @@ export class AgentLoop {
         : {}),
     })
     this.logContextBudget(built.selection)
+    const reads = this.reads.project(built.contextItems, this.activeModel, this.options.toolContext.sessionId)
 
     const request: ModelRequest = {
       system: built.system,
       systemBlocks: built.systemBlocks,
       messages: built.messages,
-      contextItems: built.contextItems,
+      contextItems: reads.contextItems,
       tools: selection.declared,
       model: this.activeModel.model,
       promptCacheRetention: this.activeModel.promptCacheRetention,
@@ -1760,6 +1771,7 @@ export class AgentLoop {
     }
     return {
       request,
+      reads,
       selection: built.selection,
       overhead: built.overhead,
       inputTokens: built.inputTokens,
@@ -1911,6 +1923,7 @@ export class AgentLoop {
       contextItems: [...(base.contextItems ?? []), { kind: 'message', message }],
       retry: { callerKind: 'interactive', signal },
     }, onUsage)
+    built.reads.confirm()
     return { ...response, usage }
   }
 
@@ -1978,6 +1991,7 @@ export class AgentLoop {
     const prepared = calls.map(call => this.options.toolRunner.prepareModelCall(call, available))
     const run = (item: typeof prepared[number]) => item.run(this.options.toolContext, signal, turnId, {
       hooks: this.activeRunOverrides?.hooks,
+      onTextRead: (record, result) => this.reads.register(record, result),
     })
     let index = 0
 

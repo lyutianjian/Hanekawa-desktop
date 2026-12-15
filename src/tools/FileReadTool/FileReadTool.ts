@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod/v3'
-import type { Tool, ToolContext, ToolResult } from '../../harness/types.js'
+import type { ReadFileState, Tool, ToolContext, ToolResult } from '../../harness/types.js'
 import { countTextTokens } from '../../prompts/budget.js'
 import { resolveToolPath } from '../../utils/paths.js'
 import { readPageState } from '../fileState.js'
@@ -22,6 +22,23 @@ const BLOCKED_DEVICE_PATHS = new Set([
   '/dev/stdout', '/dev/stderr',
   '/dev/fd/0', '/dev/fd/1', '/dev/fd/2',
 ])
+
+export interface ReadPage {
+  session: string
+  file: string
+  version: WeakRef<ReadFileState>
+  start: number
+  end: number
+  total: number
+}
+
+// Keep proof off the public tool output, hooks and persisted records.
+// readPageState reuses an object only after verifying the disk signature.
+const pages = new WeakMap<ToolResult, ReadPage>()
+
+export function completeReadPage(result: ToolResult): ReadPage | undefined {
+  return pages.get(result)
+}
 
 const DEFAULT_LINE_LIMIT = 2000
 const MAX_LINE_CHARS = 2000
@@ -102,7 +119,7 @@ export const readFileTool: Tool = {
       ? `\n\n[Showing lines ${window.start}-${window.end} of ${totalLines}. Use offset/limit to read another range.]`
       : ''
 
-    return {
+    const result: ToolResult = {
       ok: true,
       content: body + notice,
       metadata: {
@@ -114,6 +131,13 @@ export const readFileTool: Tool = {
         },
       },
     }
+    if (window.complete && window.lines.length && text === state.content) {
+      pages.set(result, {
+        session: context.sessionId, file: absolute, version: new WeakRef(state),
+        start: window.start, end: window.end, total: totalLines,
+      })
+    }
+    return result
   },
 }
 
@@ -205,17 +229,20 @@ async function tryReadImage(
 function sliceLines(content: string, starts: Uint32Array, offset: number, limit = DEFAULT_LINE_LIMIT) {
   const start = starts.length ? Math.max(1, offset) : 1
   const lines: string[] = []
+  let complete = true
   let tokens = 0
   const stop = Math.min(starts.length, start - 1 + limit)
   for (let index = start - 1; index < stop; index++) {
     const next = starts[index + 1] ?? content.length
     const raw = content.slice(starts[index], content[next - 1] === '\n' ? next - 1 : next)
+    if (raw.length > MAX_LINE_CHARS) complete = false
     const line = raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)}... [line truncated]` : raw
     tokens += countTextTokens(line) + 3
     if (tokens > MAX_READ_TOKENS && lines.length > 0) break
     lines.push(line)
   }
-  return { lines, start, end: start + lines.length - 1 }
+  const end = start + lines.length - 1
+  return { lines, start, end, complete: complete && end === stop }
 }
 
 const LINE_NUMBER_WIDTH = 6

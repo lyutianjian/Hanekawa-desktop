@@ -1018,6 +1018,7 @@ export interface ContextToolUse {
 }
 
 export interface ContextToolResult {
+  recordId?: string
   kind: 'tool_result'
   toolUseId: string
   tool: string

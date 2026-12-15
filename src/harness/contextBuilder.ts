@@ -809,6 +809,7 @@ function recordItem(record: SessionRecord): ModelContextItem | undefined {
   if (record.type === 'tool_result') {
     return {
       kind: 'tool_result',
+      ...(record.tool === 'Read' && !record.outputPreview ? { recordId: record.id } : {}),
       toolUseId: record.toolUseId,
       tool: record.tool,
       ok: record.ok,
