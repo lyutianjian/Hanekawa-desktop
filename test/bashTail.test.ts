@@ -3,12 +3,12 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { ApiKeyRedactor } from '../src/config/apiKeys.js'
+import { ApiKeyRedactor, redactApiKeyFields } from '../src/config/apiKeys.js'
 import { PermissionGate } from '../src/harness/permissions.js'
 import { ToolRunner } from '../src/harness/toolRunner.js'
 import { BackgroundTaskRegistry } from '../src/services/backgroundTasks/registry.js'
 import { createBashTool } from '../src/tools/BashTool/BashTool.js'
-import { BashOutputTail } from '../src/tools/BashTool/outputTail.js'
+import { BashOutputTail, terminalTail } from '../src/tools/BashTool/outputTail.js'
 
 test('timeout tail preserves split UTF-8, ordered streams and masks before bounding', () => {
   const tail = new BashOutputTail()
@@ -72,4 +72,22 @@ test('new output survives the foreground capture cap; an interrupted key does no
   tail.append('stderr', Buffer.from('log\n'))
   tail.append('stdout', Buffer.from('secret\n'))
   assert.equal(tail.preview(redactor.redact), '[REDACTED]')
+})
+
+test('multiline JSON values stay masked across stream changes and clipped key prefixes', () => {
+  const field = '{"apiKey"\n :\n  "fixture-value"}\n'
+  for (const split of [field.indexOf('\n') + 1, field.lastIndexOf(':') + 2]) {
+    const tail = new BashOutputTail()
+    tail.append('stdout', Buffer.from(field.slice(0, split)))
+    tail.append('stderr', Buffer.from('progress\n'))
+    tail.append('stdout', Buffer.from(field.slice(split)))
+    assert.doesNotMatch(tail.preview(), /fixture-value/)
+    const merged = field.slice(0, split) + 'progress\n' + field.slice(split)
+    assert.doesNotMatch(terminalTail(merged, false, redactApiKeyFields, 30, 2000), /fixture-value/)
+  }
+  const clipped = new BashOutputTail()
+  clipped.append('stdout', Buffer.from(' '.repeat(131073 - 6) + field.slice(0, 6)))
+  clipped.append('stdout', Buffer.from(field.slice(6)))
+  assert.doesNotMatch(clipped.preview(), /fixture-value/)
+  assert.doesNotMatch(terminalTail(field.slice(4), true, redactApiKeyFields, 30, 2000), /fixture-value/)
 })

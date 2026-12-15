@@ -158,10 +158,12 @@ export class ToolRunner {
       ...this.permissionGate.createApprovalRecord(tool, call.input, approved, turnId),
       toolUseId: call.id,
     })
+    const stillRegistered = () => this.tools.find(candidate => candidate.name === call.name) === tool
     const settleResult = async (record: ToolResultRecord): Promise<void> => {
       // Only resolved calls reach this point. rejectUnavailable can also emit
       // invalid_input but must never teach the model a future registration.
-      if (!executionContext.abortSignal?.aborted && isDeferredTool(tool) && (record.ok || record.errorCode === 'invalid_input')) {
+      if (!executionContext.abortSignal?.aborted && isDeferredTool(tool) && stillRegistered()
+          && (record.ok || record.errorCode === 'invalid_input')) {
         record.discoveredTools = [tool.name]
       }
       resultStarted = true
@@ -273,6 +275,15 @@ export class ToolRunner {
         const aborted = this.result(call, tool.name, false, abortedToolResultContent(signal), 'aborted', undefined, turnId, tool.maxResultSizeChars)
         await settleResult(aborted)
         return aborted
+      }
+
+      // Approval, hooks and batch guards all yield to catalog refreshes.
+      // The original approval cannot authorize a replaced or removed wrapper.
+      if (!stillRegistered()) {
+        const stale = this.result(call, tool.name, false, 'Tool registration changed. Check available tools before retrying.',
+          'precondition_failed', undefined, turnId, tool.maxResultSizeChars)
+        await settleResult(stale)
+        return stale
       }
 
       try {

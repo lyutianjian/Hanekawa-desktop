@@ -42,12 +42,12 @@ function isFunctionCall(item: unknown): item is { type: 'function_call'; call_id
  */
 export function buildResponsesInput(request: ModelRequest, cacheBreakpoints = false): InputItem[] {
   const { contextItems } = projectToolSearch(request)
-  const toolUseIds = new Set(contextItems.flatMap((item) => item.kind === 'tool_use' ? [item.id] : []))
   const replayedCalls = new Set<string>()
   const input: InputItem[] = []
 
-  for (const item of contextItems) {
+  for (const [index, item] of contextItems.entries()) {
     if (item.kind === 'message') {
+      replayedCalls.clear()
       const { message } = item
       if (message.role === 'user') {
         const urls = imageDataUrls(message.images, request.imageBytes)
@@ -71,7 +71,15 @@ export function buildResponsesInput(request: ModelRequest, cacheBreakpoints = fa
       }
       const kept = message.model === request.model ? message.responseItems ?? [] : []
       const calls = kept.filter(isFunctionCall)
-      if (kept.length > 0 && calls.every((call) => toolUseIds.has(call.call_id))) {
+      // Call IDs are local to a response. A previous or later turn cannot
+      // supply a missing use for a repaired or malformed reasoning block.
+      const toolUseIds = new Set<string>()
+      for (let i = index + 1; calls.length > 0 && i < contextItems.length; i++) {
+        const next = contextItems[i]!
+        if (next.kind === 'message') break
+        if (next.kind === 'tool_use') toolUseIds.add(next.id)
+      }
+      if (kept.length > 0 && calls.every(call => toolUseIds.delete(call.call_id))) {
         input.push(...(kept as InputItem[]))
         for (const call of calls) replayedCalls.add(call.call_id)
       } else if (message.content !== '') {
@@ -81,7 +89,7 @@ export function buildResponsesInput(request: ModelRequest, cacheBreakpoints = fa
     }
 
     if (item.kind === 'tool_use') {
-      if (replayedCalls.has(item.id)) continue
+      if (replayedCalls.delete(item.id)) continue
       input.push({ type: 'function_call', call_id: item.id, name: item.tool, arguments: JSON.stringify(item.input ?? {}) })
       continue
     }

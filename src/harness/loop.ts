@@ -978,6 +978,11 @@ export class AgentLoop {
 
       lastForegroundResponseUsage = response.usage
       await this.emitTurnMetric(modelStartedAt, response.usage ?? EMPTY_TOKEN_USAGE, response.toolCalls.length)
+      // Reject the entire response before either normal or max_tokens history
+      // can retain reasoning tied to ambiguous calls.
+      if (new Set(response.toolCalls.map(call => call.id)).size !== response.toolCalls.length) {
+        throw new Error('Duplicate tool call ID in model response.')
+      }
       const assistantMessage: ChatMessage & { type: 'message' } = {
         type: 'message',
         id: randomUUID(),
@@ -1991,9 +1996,6 @@ export class AgentLoop {
     const pending = calls.map((call, index) => ({ ...runner.prepareModelCall(call, available), index }))
     const hooks = this.activeRunOverrides?.hooks
     const serial = runner.hasToolHooks(this.currentHooks)
-    if (new Set(calls.map(call => call.id)).size !== calls.length) {
-      throw new Error('Duplicate tool call ID in model response.')
-    }
 
     while (pending.length) {
       if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError')

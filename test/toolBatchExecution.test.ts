@@ -377,3 +377,23 @@ for (const outcome of ['retry', 'abort'] as const) {
     assert.equal(await readFile(file, 'utf8'), 'replacement')
   })
 }
+
+test('duplicate terminal IDs cannot persist reasoning or dispatch even on max_tokens recovery', async () => {
+  for (const stopReason of ['tool_calls', 'max_tokens']) {
+    let attempts = 0
+    const { loop, stream } = fixture(await scratch(), [], {
+      provider: { name: 'fake', async createMessage() {
+        attempts++
+        if (stopReason === 'max_tokens' && attempts === 1) return { content: '', toolCalls: [], stopReason }
+        if (attempts > 2) return { content: 'done', toolCalls: [] }
+        return {
+          content: 'ambiguous', stopReason, toolCalls: [read('same', 'a'), edit('same', 'a')],
+          responseItems: [{ type: 'reasoning', summary: [] }], reasoningContent: 'do not replay',
+        }
+      } },
+    })
+    await assert.rejects(loop.run({ text: 'start' }), /Duplicate tool call ID/)
+    const records = await stream.load()
+    assert.ok(!records.some(r => r.type.startsWith('tool_') || (r.type === 'message' && r.role === 'assistant')))
+  }
+})

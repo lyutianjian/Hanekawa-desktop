@@ -618,3 +618,35 @@ test('malformed arguments cannot reach a permissive validator; unavailable resul
   assert.equal(records.length, 2)
   await assert.rejects(unavailable.run(context), /disk failed/)
 })
+
+test('removal during approval or replacement at the last batch guard settles once without discovery', async () => {
+  for (const stage of ['approval', 'guard']) {
+    let executed = false
+    const tool: Tool = {
+      name: 'mcp__mock__lookup', description: 'original', riskLevel: 'confirm', isMcp: true,
+      inputSchema: z.object({}), execute: async () => { executed = true; return { ok: true, content: 'old' } },
+    }
+    const tools = [tool]
+    const records: SessionRecord[] = []
+    const progress: string[] = []
+    const runner = new ToolRunner(tools, new PermissionGate(async () => {
+      if (stage === 'approval') tools.pop()
+      return true
+    }), {
+      onRecord: async record => { records.push(record) },
+      onProgress: event => { progress.push(event.phase) },
+    })
+    const prepared = runner.prepareModelCall({ id: 'lookup', name: tool.name, input: {} }, [...tools])
+    const result = await prepared.run({ cwd: process.cwd(), sessionId: 's', readFiles: new Set() }, undefined, undefined, {
+      checkBatchTarget: async () => {
+        if (stage === 'guard') tools[0] = { ...tool, description: 'replacement' }
+        return true
+      },
+    })
+    assert.equal(executed, false)
+    assert.equal(result.errorCode, 'precondition_failed')
+    assert.equal(result.discoveredTools, undefined)
+    assert.deepEqual(records.map(r => r.type), ['tool_use', 'tool_approval', 'tool_result'])
+    assert.deepEqual(progress, ['started', 'finished'])
+  }
+})

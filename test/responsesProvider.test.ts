@@ -409,3 +409,22 @@ test('Responses replaces only invalid arguments in reasoning replay, retaining c
   assert.deepEqual(result.responseItems, [reasoningItem, { ...bad, arguments: '{}' }, good])
   resetCacheBreakDetection(SOURCE)
 })
+
+test('reasoning replay never borrows a reused ID from another response or suppresses a later use', () => {
+  const assistant = (id: string, responseItems: unknown[]): ModelContextItem => ({
+    kind: 'message', message: { id, role: 'assistant', content: '', model: 'gpt-x', createdAt: at, responseItems },
+  })
+  const pair: ModelContextItem[] = [
+    { kind: 'tool_use', id: 'call_1', tool: 'Read', input: { file_path: 'a.ts' } },
+    { kind: 'tool_result', toolUseId: 'call_1', tool: 'Read', ok: true, content: 'x' },
+  ]
+  const output = { type: 'function_call_output', call_id: 'call_1', output: 'x' }
+  const rebuilt = { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: callItem.arguments }
+  const result = buildResponsesPayload(request({ contextItems: [
+    assistant('valid', [reasoningItem, callItem]), ...pair,
+    assistant('orphan', [reasoningItem, callItem]),
+    assistant('duplicate', [reasoningItem, callItem, { ...callItem, id: 'fc_other' }]), ...pair,
+    assistant('plain', []), ...pair,
+  ] }))
+  assert.deepEqual(result.input, [reasoningItem, callItem, output, rebuilt, output, rebuilt, output])
+})
