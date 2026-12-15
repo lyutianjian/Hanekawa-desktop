@@ -18,6 +18,8 @@ export interface RiskReason {
 }
 
 export interface RiskAssessment {
+  /** Explicit Bash working directory; null means it could not be bound safely. */
+  bashDirectory?: import('../../tools/BashTool/directory.js').BashDirectory | null
   level: RiskTier
   /** Every finding above `readonly`, highest first. */
   reasons: RiskReason[]

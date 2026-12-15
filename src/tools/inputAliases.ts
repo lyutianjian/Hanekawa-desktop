@@ -308,6 +308,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * nothing needed changing — callers compare by identity to skip a write.
  */
 export function normalizeToolInput(toolName: string, input: unknown): unknown {
+  // Keep conflicting spellings for strict validation instead of silently
+  // choosing which directory a shell should run in.
+  if (toolName === 'Bash' && isPlainObject(input) && Object.hasOwn(input, 'workdir')) {
+    if (Object.hasOwn(input, 'cwd') && input.cwd !== input.workdir) return input
+    const { workdir, ...rest } = input
+    return { ...rest, cwd: workdir }
+  }
   const spec = SPECS[toolName]
   if (!spec || !isPlainObject(input)) return input
   const normalized = applySpec(input, spec)

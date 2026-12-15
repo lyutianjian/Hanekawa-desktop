@@ -678,6 +678,8 @@ export interface ToolContext {
    * refuse.
    */
   approvedWriteTarget?: string | null
+  /** Recheck an explicit shell directory and its classified paths just before spawn. */
+  approvedBashDirectory?: { cwd: string; unchanged: () => boolean }
   noteMemoryFile?: (path: string, op: 'read' | 'write' | 'delete') => void
   readFileState?: Map<string, ReadFileState>
   invokedSkills?: Map<string, { content: string; timestamp: number }>

@@ -193,6 +193,7 @@ export class ToolRunner {
       const approved = decision.approved
       // Bind the call to the target resolved at classification time, so neither
       // the approval await nor a pre-tool hook can re-point it.
+      if (decision.bashDirectory) executionContext.approvedBashDirectory = decision.bashDirectory
       if (decision.writeTarget !== undefined) {
         executionContext.approvedWriteTarget = decision.writeTarget
       }

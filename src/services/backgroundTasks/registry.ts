@@ -11,6 +11,7 @@ import type {
 } from '../../harness/types.js'
 import { wrapInSystemReminder } from '../../harness/systemReminder.js'
 import { terminateProcessTree } from './processTree.js'
+import { terminalTail } from '../../tools/BashTool/outputTail.js'
 import { redactApiKeyFields } from '../../config/apiKeys.js'
 
 export const MAX_BACKGROUND_OUTPUT_BYTES = 1_000_000
@@ -80,6 +81,7 @@ interface MonitorEvents {
 }
 
 interface InternalTask extends BackgroundTaskSnapshot {
+  cwd?: string
   output: ByteRingBuffer
   outputFile?: OutputFile
   monitor?: MonitorEvents
@@ -130,6 +132,7 @@ export class BackgroundTaskRegistry {
   registerShell(input: {
     sessionId: string
     command: string
+    cwd?: string
     description?: string
     proc: ChildProcess
     outputDir?: string
@@ -144,6 +147,7 @@ export class BackgroundTaskRegistry {
       kind: 'shell',
       status: 'running',
       command: input.command,
+      ...(input.cwd ? { cwd: input.cwd } : {}),
       ...(input.description ? { description: input.description } : {}),
       ...(input.monitor ? { description: input.monitor.description, monitor: { lines: [], chars: 0, omitted: 0, partial: '' } } : {}),
       ...(input.proc.pid ? { pid: input.proc.pid } : {}),
@@ -407,14 +411,14 @@ export class BackgroundTaskRegistry {
     const outcome = task.status === 'completed'
       ? 'completed'
       : `failed${task.reason ? ` (${task.reason})` : ''}`
-    const lines = this.redact(task.output.tail(NOTIFY_TAIL_MAX_CHARS * 4).toString('utf8')).trimEnd().split(/\r?\n/)
-    let tail = lines.slice(-NOTIFY_TAIL_LINES).join('\n')
-    if (tail.length > NOTIFY_TAIL_MAX_CHARS) tail = `…${tail.slice(-NOTIFY_TAIL_MAX_CHARS)}`
+    const bytes = task.output.tail(NOTIFY_TAIL_MAX_CHARS * 4)
+    const tail = terminalTail(bytes.toString('utf8'), task.output.totalBytes > bytes.length,
+      this.redact, NOTIFY_TAIL_LINES, NOTIFY_TAIL_MAX_CHARS)
     this.notifyParent(task.sessionId, [
       `Background shell ${task.id} ${outcome}.`,
       `Command: ${command}`,
       ...(task.outputPath ? [`Full output: ${task.outputPath}`] : []),
-      ...(tail ? [`Last ${Math.min(lines.length, NOTIFY_TAIL_LINES)} lines of output:`, tail] : ['No output.']),
+      ...(tail ? [`Last ${tail.split('\n').length} lines of output:`, tail] : ['No output.']),
     ].join('\n'))
   }
 
@@ -466,10 +470,11 @@ export class BackgroundTaskRegistry {
     return this.toSnapshot(task)
   }
 
-  /** Stop this session's running shells started from an identical command string. */
-  async killShellsByCommand(sessionId: string, command: string, reason = 'Restarted by a newer run'): Promise<void> {
+  /** A dev-server restart must match both the command and its physical working directory. */
+  async killShellsByCommand(sessionId: string, command: string, reason = 'Restarted by a newer run', cwd?: string): Promise<void> {
     const stale = [...this.tasks.values()].filter(
-      (task) => task.kind === 'shell' && task.status === 'running' && task.sessionId === sessionId && task.command === command,
+      (task) => task.kind === 'shell' && task.status === 'running' && task.sessionId === sessionId && task.command === command
+        && (cwd === undefined || cwd === task.cwd),
     )
     await Promise.allSettled(stale.map((task) => this.killShell(sessionId, task.id, reason)))
   }

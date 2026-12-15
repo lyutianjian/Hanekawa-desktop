@@ -1,8 +1,11 @@
 import path from 'node:path'
+import { lstatSync, realpathSync, statSync } from 'node:fs'
+import { bashDirectory } from '../../tools/BashTool/directory.js'
+import { extractBashWritePaths } from '../../tools/BashTool/writeTargets.js'
 import type { Tool } from '../types.js'
 import { isPreapprovedUrl, urlHostname } from '../../utils/permissions/webFetchDomains.js'
 import { classifyBash } from './bash.js'
-import { classifyPath, resolveWriteTarget } from './paths.js'
+import { classifyPath, resolveWriteTarget, workspaceRootOf } from './paths.js'
 import { maxTier, tierRank, type RiskAssessment, type RiskContext, type RiskReason, type RiskTier } from './types.js'
 
 export { createRiskContext } from './paths.js'
@@ -24,7 +27,37 @@ export function classifyToolCall(tool: ClassifiableTool, input: unknown, ctx: Ri
 
   if (SHELL_TOOLS.has(tool.name)) {
     const command = typeof fields.command === 'string' ? fields.command : ''
-    const bash = classifyBash(command, ctx)
+    const directory = tool.name === 'Bash' ? bashDirectory(ctx.cwd, fields) : undefined
+    if (directory === null) return invalidDirectory()
+    const bash = classifyBash(command, ctx, directory?.cwd)
+    if (directory) {
+      const { requested, cwd } = directory
+      bash.reasons.push(...classifyPath({ raw: cwd, abs: cwd }, 'read', ctx))
+      // A command with implicit outputs (build scripts, git, etc.) may act
+      // on an entirely different project, even without any file operands.
+      if (!workspaceRootOf(cwd, ctx)) {
+        bash.reasons.push({ level: 'risky', code: 'outside_cwd', message: 'Runs outside the workspace.' })
+      }
+      try {
+        const reads = boundPaths([...bash.readPaths, cwd], cwd, requested)
+        // Do not back up a path different from the one approved. In particular,
+        // cd and a symlink followed by '..' can defeat lexical extraction.
+        for (const target of extractBashWritePaths(command, cwd)) {
+          if (bash.writePaths.includes(target)) continue
+          // cp/mv also extract a speculative destination/basename when the
+          // destination might be a directory. Only include real directories.
+          const parent = path.dirname(target)
+          if (!bash.writePaths.includes(parent)) return invalidDirectory()
+          if (!statSync(parent, { throwIfNoEntry: false })?.isDirectory()) continue
+          bash.writePaths.push(target)
+          bash.reasons.push(...classifyPath({ raw: target, abs: target }, 'write', ctx))
+        }
+        const writes = boundPaths(bash.writePaths, cwd, requested)
+        return { ...assessment(bash.reasons, false, reads, writes, bash.commands), bashDirectory: directory }
+      } catch {
+        return invalidDirectory()
+      }
+    }
     return assessment(bash.reasons, false, bash.readPaths, bash.writePaths, bash.commands)
   }
 
@@ -52,6 +85,24 @@ export function classifyToolCall(tool: ClassifiableTool, input: unknown, ctx: Ri
     ? []
     : [{ level, code: 'tool', message: level === 'risky' ? `${tool.name} is marked dangerous.` : `Uses ${tool.name}.` }]
   return assessment(reasons, false, [], [])
+}
+
+function invalidDirectory(): RiskAssessment {
+  const reason = { level: 'critical' as const, code: 'invalid_cwd', message: 'Invalid Bash directory or unresolved path.' }
+  return { ...assessment([reason], false, [], []), bashDirectory: null }
+}
+
+// Match deny rules on both the caller's spelling and the physical path.
+// A new file can be absent, but a dangling link is not an absent file.
+function boundPaths(paths: string[], cwd: string, requested: string): string[] {
+  const result = new Set(paths)
+  for (const file of paths) {
+    if (!path.isAbsolute(file)) continue
+    if (requested !== cwd) result.add(path.resolve(requested, path.relative(cwd, file)))
+    const entry = lstatSync(file, { throwIfNoEntry: false })
+    result.add(entry ? realpathSync(file) : resolveWriteTarget(file))
+  }
+  return [...result]
 }
 
 function metadataTier(tool: ClassifiableTool, input: unknown): RiskTier {

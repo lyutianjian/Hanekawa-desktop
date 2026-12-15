@@ -210,3 +210,12 @@ test('bashTool execution propagates custom env variables to subprocess', async (
   assert.equal(result.ok, true)
   assert.match(result.content, /hanekawa_works/)
 })
+
+test('non-interactive defaults preserve inherited and explicit pager/prompt choices', () => {
+  const vars = ['GIT_TERMINAL_PROMPT', 'PAGER', 'GIT_PAGER', 'GH_PAGER']
+  const defaults = buildSubprocessEnv(undefined, {})
+  assert.deepEqual(vars.map(v => defaults[v]), ['0', 'cat', 'cat', 'cat'])
+  const env = buildSubprocessEnv({ GIT_TERMINAL_PROMPT: 1, GH_PAGER: 'custom' },
+    { GIT_TERMINAL_PROMPT: '0', PAGER: '', GIT_PAGER: 'less', GH_PAGER: 'inherited' })
+  assert.deepEqual(vars.map(v => env[v]), ['1', '', 'less', 'custom'])
+})

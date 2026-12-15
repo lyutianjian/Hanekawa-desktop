@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { Buffer } from 'node:buffer'
 import { z } from 'zod/v3'
 import type { Tool, ToolResult } from '../../harness/types.js'
@@ -14,6 +14,8 @@ import {
   SLEEP_BLOCK_THRESHOLD_SECONDS,
   resolveBashTimeoutMs,
 } from './constants.js'
+import { bashDirectory } from './directory.js'
+import { BashOutputTail } from './outputTail.js'
 import { buildBashDescription } from './prompt.js'
 import { extractBashWritePaths } from './writeTargets.js'
 import { trackFileEdit } from '../trackFileEdit.js'
@@ -29,6 +31,8 @@ export {
 
 interface BashInput {
   command: string
+  cwd?: string
+  workdir?: string
   timeout?: number
   run_in_background?: boolean
   env?: Record<string, string | number | boolean>
@@ -73,6 +77,10 @@ export function buildSubprocessEnv(
   }
 
   // Prevent git from launching an interactive editor (which hangs on closed stdin)
+  env.GIT_TERMINAL_PROMPT ??= '0'
+  env.PAGER ??= 'cat'
+  env.GIT_PAGER ??= 'cat'
+  env.GH_PAGER ??= 'cat'
   env.GIT_EDITOR = 'true'
   env.GIT_SEQUENCE_EDITOR = 'true'
 
@@ -324,6 +332,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
   searchHint: 'run shell commands terminal',
   inputSchema: z.object({
     command: z.string().min(1).describe('The shell command to execute. Chain dependent steps with && rather than newlines.'),
+    cwd: z.string().min(1).optional().describe('Existing working directory for this call only, relative to the session or absolute.'),
     timeout: z.number().min(1).optional()
       .describe(`Optional timeout in milliseconds (default ${DEFAULT_BASH_TIMEOUT_MS}, no maximum). On timeout, non-sleep commands are moved to the background.`),
     run_in_background: z.boolean().optional()
@@ -369,20 +378,38 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
 
     const { shell, args: shellArgs } = getShell()
     const spawnEnv = buildSubprocessEnv(options.env)
+    const approved = context.approvedBashDirectory
+    const directory = approved ?? bashDirectory(context.cwd, options)
+    if (directory === null) return { ok: false, content: 'Invalid Bash working directory.', errorCode: 'invalid_input' }
+    const cwd = directory?.cwd ?? context.cwd
+    const serviceDirectory = directory?.cwd ?? realpathSync.native(context.cwd)
+    const changed = (): ToolResult => ({
+      ok: false, content: 'Bash directory or paths changed after approval. Retry the call.', errorCode: 'precondition_failed',
+    })
+    const unchanged = () => {
+      if (!directory) return true
+      if ('unchanged' in directory) return directory.unchanged()
+      const current = bashDirectory(context.cwd, options)
+      return current?.cwd === cwd && current.identity === directory.identity
+    }
 
     // Back up the files this command is about to overwrite, before it runs.
     // Parsing is best effort and never gates execution: an unrecognised
     // command runs exactly as before, only without file-history coverage.
-    for (const target of extractBashWritePaths(options.command, context.cwd)) {
+    const targets = extractBashWritePaths(options.command, cwd)
+    if (targets.length && !unchanged()) return changed()
+    for (const target of targets) {
       await trackFileEdit(context, target)
     }
 
+    if (!unchanged()) return changed()
     if (options.run_in_background) {
       if (isDevServerCommand(options.command)) {
-        await backgroundTasks.killShellsByCommand(context.sessionId, options.command, 'Restarted by a newer dev server run')
+        await backgroundTasks.killShellsByCommand(context.sessionId, options.command, 'Restarted by a newer dev server run', serviceDirectory)
+        if (!unchanged()) return changed()
       }
       const proc = spawn(shell, shellArgs(options.command), {
-        cwd: context.cwd,
+        cwd,
         detached: process.platform !== 'win32',
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -390,6 +417,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
       })
       const task = backgroundTasks.registerShell({
         sessionId: context.sessionId,
+        cwd: serviceDirectory,
         command: options.command,
         ...(options.description === undefined ? {} : { description: options.description }),
         proc,
@@ -420,7 +448,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
       // keep the process alive when the tool call is aborted/settled. We handle
       // abort manually while still in foreground mode.
       const proc = spawn(shell, shellArgs(options.command), {
-        cwd: context.cwd,
+        cwd,
         // detached: true creates a new process group so we can kill all
         // child processes on timeout, not just the direct child.
         detached: process.platform !== 'win32',
@@ -432,6 +460,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
       })
 
       const MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+      const tail = new BashOutputTail()
       const stdoutChunks: Buffer[] = []
       const stderrChunks: Buffer[] = []
       let stdoutBytes = 0
@@ -484,6 +513,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
 
       const onStdout = (data: Buffer) => {
         if (mode !== 'foreground') return
+        tail.append('stdout', data)
         if (stdoutBytes < MAX_OUTPUT_BYTES) stdoutChunks.push(data)
         stdoutBytes += data.length
         if (stdoutBytes > MAX_OUTPUT_BYTES) truncated = true
@@ -491,6 +521,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
 
       const onStderr = (data: Buffer) => {
         if (mode !== 'foreground') return
+        tail.append('stderr', data)
         if (stderrBytes < MAX_OUTPUT_BYTES) stderrChunks.push(data)
         stderrBytes += data.length
         if (stderrBytes > MAX_OUTPUT_BYTES) truncated = true
@@ -508,6 +539,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
 
         const task = backgroundTasks.registerShell({
           sessionId: context.sessionId,
+          cwd: serviceDirectory,
           command: options.command,
           ...(options.description === undefined ? {} : { description: options.description }),
           proc,
@@ -530,9 +562,10 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
           taskId: task.id,
         })
 
+        const preview = kind === 'timeout' ? tail.preview(context.redactToolOutput) : ''
         finish({
           ok: true,
-          content: formatBackgroundStartMessage(task, kind, timeout),
+          content: formatBackgroundStartMessage(task, kind, timeout) + (preview ? '\nRecent output:\n' + preview : ''),
           metadata: {
             display: {
               summary: `background shell ${task.id} (${kind === 'user' ? 'moved by user' : 'timeout'})`,

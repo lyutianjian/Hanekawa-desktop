@@ -380,7 +380,8 @@ export function formatPermissionInputBlock(
     const command = isRecord(request.input) && typeof request.input.command === 'string'
       ? request.input.command
       : stringifyInput(request.input, 500)
-    const description = commandDescription(request.input)
+    const cwd = isRecord(request.input) && typeof request.input.cwd === 'string' ? request.input.cwd : undefined
+    const description = [cwd && `cwd: ${cwd}`, commandDescription(request.input)].filter(Boolean).join(' · ')
     return { kind: 'bash', label: labels.command, content: command, ...(description ? { description } : {}) }
   }
 

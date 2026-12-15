@@ -55,12 +55,12 @@ export interface BashRisk {
   commands: string[]
 }
 
-export function classifyBash(command: string, ctx: RiskContext): BashRisk {
+export function classifyBash(command: string, ctx: RiskContext, startDirectory = ctx.cwd): BashRisk {
   const analyzer = new BashAnalyzer(ctx)
   for (const issue of analyzeBashSafety(command).issues) {
     if (issue.severity === 'deny') analyzer.add('risky', `shell_${issue.code}`, `The command ${issue.message}.`)
   }
-  analyzer.source(command, ctx.cwd, 0)
+  analyzer.source(command, startDirectory, 0)
   return analyzer.result()
 }
 

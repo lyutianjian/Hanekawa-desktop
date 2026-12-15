@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { matchBashRule, bashCommandSegments, parseShellRule, suggestBashPrefix } from './shellRuleMatching.js'
 import { classifyToolCall, createRiskContext, SHELL_TOOLS, type RiskAssessment, type RiskContext, type RiskTier } from './risk/index.js'
 import { classifyBash } from './risk/bash.js'
@@ -70,6 +71,7 @@ export interface PermissionDecision {
    * another path. `null` means it could not be resolved.
    */
   writeTarget?: string | null
+  bashDirectory?: { cwd: string; unchanged: () => boolean }
 }
 
 export interface PermissionRule {
@@ -378,6 +380,18 @@ export class PermissionGate {
 
   private async decide(tool: Tool, input: unknown, toolUseId?: string): Promise<PermissionDecision> {
     const risk = classifyToolCall(tool, input, this.riskContextFor())
+    if (risk.bashDirectory === null) return deny('mode', 'Bash requires an existing directory and unambiguous paths.')
+    if (risk.bashDirectory) {
+      const { cwd } = risk.bashDirectory
+      // Re-check the same classification after prompts/hooks and file-history
+      // awaits. A directory can be swapped without changing the command text.
+      const command = extractCommand(input)
+      const unchanged = () => command === extractCommand(input)
+        && isDeepStrictEqual(risk, classifyToolCall(tool, input, this.riskContextFor()))
+      const { workdir: _alias, ...fields } = input as Record<string, unknown>
+      const decision = await this.decideWithRisk(tool, { ...fields, cwd }, risk, toolUseId)
+      return { ...decision, bashDirectory: { cwd, unchanged } }
+    }
     const decision = await this.decideWithRisk(tool, input, risk, toolUseId)
     // Bound from this classification, not re-resolved after any approval await.
     return risk.writeTarget === undefined ? decision : { ...decision, writeTarget: risk.writeTarget }
@@ -520,7 +534,8 @@ export class PermissionGate {
    * a critical one nothing.
    */
   private memoryRuleFor(tool: Tool, input: unknown, risk: RiskAssessment): PermissionRule | undefined {
-    if (risk.level === 'critical') return undefined
+    // A command-only rule cannot remember a directory-specific approval.
+    if (risk.level === 'critical' || risk.bashDirectory) return undefined
     const rule = (contentPattern?: string): PermissionRule => ({
       // A remembered command is a Bash rule, so it covers that command under every shell tool.
       toolName: SHELL_TOOLS.has(tool.name) ? 'Bash' : tool.name,
@@ -733,7 +748,10 @@ export class PermissionGate {
     if (!flat) return false
 
     const ctx = this.riskContextFor()
-    const parts = segments.map((segment) => ({ input: { command: segment }, risk: classifyToolCall(tool, { command: segment }, ctx) }))
+    const parts = segments.map(command => {
+      const part = { command, ...(risk.bashDirectory ? { cwd: risk.bashDirectory.cwd } : {}) }
+      return { input: part, risk: classifyToolCall(tool, part, ctx) }
+    })
     const highest = parts.reduce<RiskTier>((tier, part) => maxTier(tier, part.risk.level), 'readonly')
     if (tierRank(highest) < tierRank(risk.level)) return false
     return parts.every((part) => (
