@@ -4,12 +4,13 @@ import { mkdtemp, readFile, writeFile, rename } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import { z } from 'zod/v3'
+import { ResponsesProvider } from '../src/config/providers/responsesProvider.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import { AgentLoop } from '../src/harness/loop.js'
 import { PermissionGate } from '../src/harness/permissions.js'
 import { MemoryRecordStream, type RecordStream } from '../src/harness/recordStream.js'
 import { ToolRunner, type ToolRunEvents } from '../src/harness/toolRunner.js'
-import type { ModelRequest, Tool, ToolCall, ToolContext, SessionRecord } from '../src/harness/types.js'
+import type { ModelProvider, ModelRequest, TokenUsage, Tool, ToolCall, ToolContext, SessionRecord } from '../src/harness/types.js'
 import { JsonlRecordStream } from '../src/sessions/recordStream.js'
 import { SessionStore } from '../src/sessions/service.js'
 import { FileHistoryService } from '../src/services/fileHistory/fileHistoryService.js'
@@ -36,6 +37,7 @@ function probe(execute: Tool['execute']): Tool {
 }
 
 function fixture(cwd: string, calls: ToolCall[], options: {
+  provider?: ModelProvider
   tools?: Tool[]
   gate?: PermissionGate
   stream?: RecordStream
@@ -51,15 +53,18 @@ function fixture(cwd: string, calls: ToolCall[], options: {
     onProgress: options.onProgress,
   })
   const requests: ModelRequest[] = []
+  const usage: TokenUsage[] = []
   const loop = new AgentLoop({
-    provider: { name: 'fake', async createMessage(request) {
+    onUsage: event => usage.push(event.usage),
+    provider: { name: options.provider?.name ?? 'fake', async createMessage(request) {
       requests.push(request)
+      if (options.provider) return options.provider.createMessage(request)
       return requests.length === 1 ? { content: 'start', toolCalls: calls } : { content: 'done', toolCalls: [] }
     } },
     model: 'fake', tools, contextBuilder: new ContextBuilder(), toolRunner: runner,
     toolContext: context, recordStream: stream,
   })
-  return { context, stream, loop, requests }
+  return { context, stream, loop, requests, usage }
 }
 
 function checkReplay(request: ModelRequest, ids: string[]) {
@@ -285,3 +290,90 @@ test('cancelling while permission is pending settles as aborted and never starts
   assert.deepEqual(records.filter(r => r.type === 'tool_use').map(r => r.id), ['a'])
   assert.deepEqual(records.filter(r => r.type === 'tool_result').map(r => r.errorCode), ['aborted'])
 })
+
+// A completed item is only a candidate. Even a long tail cannot pay back more
+// than the isolated I/O, and Read publishes proofs and memory notifications.
+// Keep the stream-end barrier until a cancellable, measured alternative exists.
+for (const outcome of ['retry', 'abort'] as const) {
+  test(`Responses: ${outcome} after output_item.done leaves no speculative tool state`, async () => {
+    const cwd = await scratch()
+    const file = path.join(cwd, 'a')
+    await writeFile(file, 'old')
+    const controller = new AbortController()
+    const provider = new ResponsesProvider({ provider: 'openai-responses', model: 'fake', apiKey: 'test' })
+    const started: string[] = []
+    const notifications: string[] = []
+    const { loop, context, stream, requests, usage } = fixture(cwd, [], {
+      provider, onProgress: event => { if (event.phase === 'started') started.push(event.call.id) },
+    })
+    context.noteMemoryFile = (_, op) => notifications.push(op)
+    async function assertUncommitted() {
+      assert.deepEqual(started, [])
+      assert.deepEqual(notifications, [])
+      assert.equal(context.readFiles.size, 0)
+      assert.equal(context.readFileState?.size ?? 0, 0)
+      assert.equal(await readFile(file, 'utf8'), 'old')
+      const records = await stream.load()
+      assert.ok(!records.some(r => r.type.startsWith('tool_') || (r.type === 'message' && r.role === 'assistant')))
+    }
+
+    // Reuse the same call IDs across attempts. A failed attempt must neither
+    // suppress the retry nor furnish a stale proof for its Edit.
+    const calls = [read('before', 'a'), edit('change', 'a', 'updated', 'replacement'), read('after', 'a')]
+    let attempts = 0
+    async function* events() {
+      const attempt = ++attempts
+      if (attempt === 2) await assertUncommitted()
+      const output = attempt <= 2 ? calls.map(call => ({
+        type: 'function_call', id: 'fc_' + call.id, call_id: call.id, name: call.name, arguments: JSON.stringify(call.input),
+      })) : [{ type: 'message', content: [{ type: 'output_text', text: 'done' }] }]
+      for (const [index, item] of output.entries()) {
+        const done = { type: 'response.output_item.done', output_index: index, item }
+        yield done
+        if (index === 0 && attempt === 2) yield done // duplicate notification, one final call
+      }
+      if (attempt === 1) {
+        if (outcome === 'abort') {
+          controller.abort()
+          controller.signal.throwIfAborted()
+        }
+        return // EOF without response.completed triggers the provider's own retry
+      }
+      if (attempt === 2) {
+        await assertUncommitted()
+        await writeFile(file, 'updated')
+      }
+      yield { type: 'response.completed', response: {
+        id: 'response_' + attempt, status: 'completed', output, usage: { input_tokens: 10, output_tokens: attempt },
+      } }
+    }
+    ;(provider as unknown as { client: unknown }).client = {
+      baseURL: 'https://example.invalid/v1',
+      responses: { create: () => ({ withResponse: async () => ({
+        data: { controller: new AbortController(), [Symbol.asyncIterator]: events }, response: new Response(),
+      }) }) },
+    }
+
+    const run = loop.run({ text: 'go' }, controller.signal)
+    if (outcome === 'abort') {
+      await assert.rejects(run, { name: 'AbortError' })
+      await assertUncommitted()
+      assert.equal(attempts, 1)
+      return
+    }
+    await run
+    assert.equal(attempts, 3)
+    assert.deepEqual(usage.map(u => u.cost?.incomplete ? 'missing' : u.outputTokens), ['missing', 2, 3])
+    const ids = calls.map(call => call.id)
+    assert.deepEqual(started, ids)
+    checkReplay(requests[1]!, ids)
+    const records = await stream.load()
+    const results = records.filter(r => r.type === 'tool_result')
+    assert.deepEqual(records.filter(r => r.type === 'tool_use').map(r => r.id), ids)
+    assert.deepEqual(results.map(r => r.toolUseId), ids)
+    assert.ok(results.every(r => r.ok), JSON.stringify(results))
+    assert.match(results[0]!.content, /updated/)
+    assert.match(results[2]!.content, /replacement/)
+    assert.equal(await readFile(file, 'utf8'), 'replacement')
+  })
+}

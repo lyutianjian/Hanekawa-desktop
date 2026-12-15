@@ -96,3 +96,37 @@ test('withPricing merges endpoint and modelKey identity with provider timing met
     firstTokenMs: 420,
   })
 })
+
+test('Anthropic tool block stop does not commit an interrupted message', async () => {
+  let rejectFinal!: (error: Error) => void
+  const final = new Promise<never>((_, reject) => { rejectFinal = reject })
+  const stream = Object.assign(new EventEmitter(), { finalMessage: () => final, abort: () => {} })
+  const events: string[] = []
+  const pending = streamWithTimeout(stream, undefined, 5000, undefined, event => events.push(event.type))
+  stream.emit('streamEvent', {
+    type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'a', name: 'Read', input: {} },
+  })
+  stream.emit('streamEvent', {
+    type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"filePath":"a"}' },
+  })
+  stream.emit('streamEvent', { type: 'content_block_stop', index: 0 })
+  rejectFinal(new Error('connection dropped'))
+  await assert.rejects(pending, /connection dropped/)
+  assert.deepEqual(events, ['tool_input_delta'])
+  assert.equal(stream.listenerCount('streamEvent'), 0)
+})
+
+test('Chat waits for finish_reason even with interleaved calls and parseable arguments', () => {
+  const collector = new ChatStreamCollector({})
+  function fragment(index: number, args: string, id?: string) {
+    const call = { index, id, function: { name: id ? 'Read' : undefined, arguments: args } }
+    collector.add({ choices: [{ delta: { tool_calls: [call] }, finish_reason: null }] } as never)
+  }
+  fragment(0, '{"filePath":', 'a')
+  fragment(1, '{"filePath":"b"}', 'b')
+  fragment(0, '"a"}')
+  assert.throws(() => collector.finish(), /without finish_reason/)
+  fragment(1, ' ')
+  collector.add({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] } as never)
+  assert.deepEqual(collector.finish().toolCalls, ['a', 'b'].map(id => ({ id, name: 'Read', input: { filePath: id } })))
+})
