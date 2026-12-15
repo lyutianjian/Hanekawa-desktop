@@ -1,4 +1,8 @@
 import test from 'node:test'
+import { mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { readFileTool } from '../src/tools/FileReadTool/FileReadTool.js'
 import assert from 'node:assert/strict'
 import { createReadSessionTool, readSessionInputSchema } from '../src/tools/ReadSessionTool/ReadSessionTool.js'
 import { getBuiltinTools } from '../src/tools/index.js'
@@ -216,4 +220,56 @@ test('a referenced saved conversation flows through loop search, anchored read, 
     assert.equal(createTranscriptState(records).items.filter((item) => item.toolName === 'ReadSession').length, 3)
     assert.equal(await readFile(sourceFile, 'utf8'), source)
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('large read and search pages retain identities and control fields without copying page bodies into display', async () => {
+  const long = '😀'.repeat(5000) + 'OMITTED SECRET' + '\u0001'.repeat(5000) + 'tail'
+  const source = host(async () => ({
+    ...result,
+    page: { ...result.page, truncated: true },
+    items: [{ ...result.items[0]!, content: long }],
+  }))
+  const coverage = { sessionsScanned: 2, bytesScanned: 400, totalSessions: 5 }
+  source.search = async () => ({
+    schemaVersion: 1, coverage, complete: false, nextCursor: 'search-next',
+    results: [{ ...result.session, matchedIn: ['content'], snippets: [{ messageId: 'm1', text: long }] }],
+  })
+  const cwd = await mkdtemp(join(tmpdir(), 'session-preview-'))
+  const runner = new ToolRunner([createReadSessionTool(source), readFileTool], new PermissionGate(async () => true),
+    { onRecord: async () => {} }, {}, text => text.replaceAll('SECRET', 'MASKED'))
+  const ctx = { ...context, cwd, readFiles: new Set<string>() }
+  for (const input of [{ action: 'read', ref: id }, { action: 'search', query: 'term' }]) {
+    const saved = await runner.run({ id: input.action, name: 'ReadSession', input }, ctx)
+    assert.ok(saved.ok)
+    assert.equal(saved.display?.detail, undefined)
+    assert.doesNotMatch(JSON.stringify(saved), /OMITTED|SECRET/)
+    const parsed = JSON.parse(saved.content)
+    assert.equal(parsed.preview.scope, 'current page only')
+    assert.equal(parsed.preview.omittedContent, true)
+    if (input.action === 'read') {
+      assert.equal(parsed.session.sessionId, id)
+      assert.deepEqual(parsed.page, { ...result.page, truncated: true })
+    } else {
+      assert.deepEqual(parsed.coverage, coverage)
+      assert.equal(parsed.complete, false)
+      assert.equal(parsed.nextCursor, 'search-next')
+      assert.equal(parsed.results[0].sessionId, id)
+    }
+    const filePath = parsed.preview.filePath
+    let text = ''
+    let offset = 1
+    while (true) {
+      const page = await runner.run({ id: 'read-' + input.action + offset, name: 'Read', input: { filePath, offset, limit: 5 } }, ctx)
+      assert.ok(page.ok)
+      assert.doesNotMatch(page.content, /line truncated|SECRET/)
+      const lines = page.content.split('\n').filter(line => /^\s*\d+\t/.test(line))
+      text += lines.map(line => JSON.parse(line.split('\t')[1]!)).join('')
+      offset += lines.length
+      const total = page.content.match(/Showing lines \d+-\d+ of (\d+)/)
+      if (!total || offset > Number(total[1])) break
+      assert.ok(lines.length > 0)
+    }
+    const original = JSON.parse(text)
+    assert.equal(original.items?.[0].content ?? original.results[0].snippets[0].text, long.replace('SECRET', 'MASKED'))
+  }
 })

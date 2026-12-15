@@ -1,5 +1,7 @@
 import { z } from 'zod/v3'
 import { zodToJsonSchema } from 'zod-to-json-schema'
+import { redactOutput } from '../../config/apiKeys.js'
+import { applyToolResultBudget } from '../../harness/outputPreview.js'
 import type { Tool } from '../../harness/types.js'
 import type { JsonSchema } from '../../harness/toolValidation.js'
 import type { ReadSessionInput, SessionReferenceHost } from '../../runtime/protocol/sessionReferences.js'
@@ -91,11 +93,10 @@ export function createReadSessionTool(host?: SessionReferenceHost): Tool {
       const redact = context.redactToolOutput ?? ((text: string) => text)
       return {
         ok: true,
-        content: redact(JSON.stringify(result)),
+        content: JSON.stringify(redactOutput(result, redact)),
         metadata: { display: {
-          summary: redact(summary),
+          summary: applyToolResultBudget(redact(summary), 500),
           headerSuffix: 'results' in result ? `${result.results.length} 个会话` : `${result.items.length} 条内容${result.page.hasMore ? ' · 还有后续页' : ''}`,
-          detail: redact(JSON.stringify(result, null, 2)),
         } },
       }
     },

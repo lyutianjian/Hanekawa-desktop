@@ -30,6 +30,7 @@ import type { ModelCatalogEntry } from '../../config/modelCatalog.js'
 import { runLifecycleHooks, type Hooks } from '../../harness/hooks.js'
 import type { AttachmentBytesLoader, AgentRunResult, ImageAttachmentImporter, ModelProvider, SessionRecord, SubagentTaskStatus, TokenUsage, Tool, ToolContext, ToolProgressEvent, ToolResult } from '../../harness/types.js'
 import type { AttachmentFactsResolver } from '../../harness/turnImages.js'
+import { applyToolResultBudget } from '../../harness/outputPreview.js'
 import { formatTokenCount } from '../display.js'
 import type { AgentContinuation, BackgroundTaskRegistry } from '../../services/backgroundTasks/registry.js'
 import { buildAgentToolDescription } from './prompt.js'
@@ -607,12 +608,14 @@ class SubagentSession implements AgentContinuation {
     )
     try {
       await appendSubagentHookOutput(this.recordStream, await runHook('subagentStart', { task: message }), 'subagentStart')
-      const result = await this.createLoop().run({ text: message }, signal).catch((error: unknown) => {
+      const rawResult = await this.createLoop().run({ text: message }, signal).catch((error: unknown) => {
         // The loop's own abort checks throw a bare AbortError; the signal's
         // reason is what says why — a user stop, say.
         const reason: unknown = signal.reason
         throw signal.aborted && reason instanceof Error ? reason : error
       })
+      // Mask before selecting either end: a boundary may land inside a secret.
+      const result = { ...rawResult, content: this.toolContext.redactToolOutput?.(rawResult.content) ?? rawResult.content }
       const records = await this.recordStream.load()
       const stats = summarizeTranscriptRecords(records.slice(this.recordsSeen))
       this.recordsSeen = records.length
@@ -621,7 +624,7 @@ class SubagentSession implements AgentContinuation {
       const worktree = this.worktree
         ? { ...this.worktree, changeSummary: await summarizeSubagentWorktree(options, this.worktree) }
         : undefined
-      const stopHookOutput = formatSubagentHookOutput(await runHook('subagentStop', { response: result.content }), 'subagentStop')
+      const stopHookOutput = formatSubagentHookOutput(await runHook('subagentStop', { response: rawResult.content }), 'subagentStop')
       const durationMs = Date.now() - startedAtMs
       return {
         result,
@@ -642,7 +645,7 @@ class SubagentSession implements AgentContinuation {
           status: 'completed',
           ...(result.stopReason ? { stopReason: result.stopReason } : {}),
           ...(result.truncated ? { truncated: true } : {}),
-          summary: appendTruncationNotice(applyAgentResultBudget(result.content, SUBAGENT_TRANSCRIPT_SUMMARY_CHARS), result),
+          summary: appendTruncationNotice(applyToolResultBudget(result.content, SUBAGENT_TRANSCRIPT_SUMMARY_CHARS), result),
           ...stats,
           ...(verdict ? { verdict } : {}),
           ...(criticalFiles.length > 0 ? { criticalFiles } : {}),
@@ -665,7 +668,7 @@ class SubagentSession implements AgentContinuation {
     const { result, transcriptRecord, worktree } = turn
     const content = appendHookOutputToToolResult(
       appendWorktreeNoticeToToolResult(
-        appendTruncationNotice(applyAgentResultBudget(result.content, agentDefinition.maxResultSizeChars), result),
+        appendTruncationNotice(applyToolResultBudget(result.content, agentDefinition.maxResultSizeChars), result),
         worktree,
       ),
       turn.stopHookOutput,
@@ -1234,14 +1237,6 @@ function buildWorktreeIsolationPrompt(worktree: SubagentWorktreeLease): string {
     'All file reads and writes should happen in this worktree. Do not merge, cherry-pick, push, or copy changes back to the parent workspace unless the caller explicitly asks later.',
     'When you finish, summarize the changes you made and any files the parent should inspect in this worktree.',
   ].join('\n')
-}
-
-function applyAgentResultBudget(content: string, maxResultSizeChars: number | undefined): string {
-  if (maxResultSizeChars === undefined || content.length <= maxResultSizeChars) return content
-  return [
-    content.slice(0, maxResultSizeChars),
-    `[Tool result truncated: exceeded ${maxResultSizeChars} chars; original ${content.length} chars]`,
-  ].join('\n\n')
 }
 
 function joinPromptParts(parts: Array<string | undefined>): string | undefined {

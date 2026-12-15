@@ -2,8 +2,9 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { projectRecordImagesToText } from './turnImages.js'
-import { outputPreview } from './outputPreview.js'
+import { outputPreview, prefix } from './outputPreview.js'
 import { countTextTokens } from '../prompts/budget.js'
+import { sessionPagePreview } from '../tools/ReadSessionTool/pagePreview.js'
 import type { SessionRecord, ToolResultRecord, ToolResultTrimRecord } from './types.js'
 
 /**
@@ -99,14 +100,20 @@ type SpillSource = Pick<ToolResultRecord, 'tool' | 'content' | 'ok' | 'errorDeta
 export function buildOversizeReplacement(
   record: SpillSource,
   spillDir?: string,
-  options: { partial?: boolean; pathOnly?: boolean } = {},
+  options: { partial?: boolean; pathOnly?: boolean; isMcp?: boolean } = {},
 ): string {
   const { content, tool, ok, errorCode, errorDetails } = record
-  const spillPath = spillDir && writeSpillFile(spillDir, content)
+  const sessionPage = ok && tool === 'ReadSession'
+  const pageable = sessionPage || options.isMcp || tool.startsWith('mcp__')
+  const chunked = pageable && needsChunks(content)
+  const spillPath = spillDir && writeSpillFile(spillDir, content, chunked)
+  const instructions = 'Read that path with offset/limit for the rest' +
+    (chunked ? '; each line is a JSON string; decode and concatenate without separators' : '')
+  if (sessionPage) return sessionPagePreview(content, spillPath || undefined, instructions, options.pathOnly)
   const incomplete = options.partial || /^\[(?:Tool result truncated:|Output truncated:|Showing (?:results |lines |\d+ of ))/m.test(content)
   const scope = incomplete ? 'partial output (upstream truncated or paginated)' : 'full output'
   const where = spillPath
-    ? `${scope} saved to ${spillPath} — Read that path with offset/limit for the rest`
+    ? `${scope} saved to ${spillPath} — ${instructions}`
     : `${scope} could not be saved; only this preview is available`
   const exit = errorDetails && typeof errorDetails === 'object' && 'exitCode' in errorDetails
     ? errorDetails.exitCode : undefined
@@ -116,11 +123,37 @@ export function buildOversizeReplacement(
   return `${header}\n${outputPreview(content, tool === 'Bash')}`
 }
 
-function writeSpillFile(spillDir: string, content: string): string | undefined {
+// Mirrors FileReadTool's line display limit; the round-trip tests exercise both sides.
+const READ_LINE_CHARS = 2000
+
+function needsChunks(content: string): boolean {
+  for (let start = 0; start < content.length;) {
+    const end = content.indexOf('\n', start)
+    if (end < 0) return content.length - start > READ_LINE_CHARS
+    if (end - start > READ_LINE_CHARS) return true
+    start = end + 1
+  }
+  return false
+}
+
+/** Read clips each line after 2,000 UTF-16 units. Encode only when needed;
+ * JSON string chunks preserve original newlines and bound escape expansion. */
+function encodeChunks(content: string): string {
+  const lines: string[] = []
+  for (let start = 0; start < content.length;) {
+    let chunk = prefix(content.slice(start, start + 1801), 1800)
+    while (JSON.stringify(chunk).length > READ_LINE_CHARS) chunk = prefix(chunk, Math.floor(chunk.length / 2))
+    lines.push(JSON.stringify(chunk))
+    start += chunk.length
+  }
+  return lines.join('\n')
+}
+
+function writeSpillFile(spillDir: string, content: string, chunked: boolean): string | undefined {
   const target = path.join(spillDir, `${randomUUID()}.txt`)
   try {
     mkdirSync(spillDir, { recursive: true })
-    writeFileSync(target, content, { flag: 'wx', mode: 0o600 })
+    writeFileSync(target, chunked ? encodeChunks(content) : content, { flag: 'wx', mode: 0o600 })
     return target
   } catch {
     return undefined

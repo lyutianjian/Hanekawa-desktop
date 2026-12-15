@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { wrapMcpTool } from '../src/services/mcp/toolWrapper.js'
+import { applyToolResultBudget, outputPreview } from '../src/harness/outputPreview.js'
 import { PermissionGate } from '../src/harness/permissions.js'
 import { prepareRecordsForRequestWithDiagnostics } from '../src/harness/requestPrep.js'
 import { buildOversizeReplacement, ToolResultTrimState } from '../src/harness/toolResultTrimState.js'
@@ -54,7 +56,10 @@ test('unknown, partial and unsaved outputs describe exactly what the preview omi
   const preview = buildOversizeReplacement(record, path.join(import.meta.filename, 'blocked'), { partial: true })
   assert.match(preview, /partial output.*could not be saved/)
   assert.doesNotMatch(preview, /full output saved/)
-  assert.match(preview, /omitted characters 2001–18003/)
+  const [, head, first, last, tail] = preview.match(/\n(A+)\n\[omitted characters (\d+)–(\d+)\]\n(A+end)$/)!
+  assert.equal(Number(first), head!.length + 1)
+  assert.equal(Number(last), content.length - tail!.length)
+  assert.ok(tail!.length > head!.length)
   assert.ok(preview.endsWith('end'))
   const paged = buildOversizeReplacement({ ...record, tool: 'Grep', content: content + '\n[Showing results 1..10 of 20 total matches]' })
   assert.match(paged, /partial output/)
@@ -107,4 +112,140 @@ test('aggregate trimming keeps a recovery path and freezes it before replay', as
   assert.match(result.content, /saved to/)
   assert.deepEqual(prepare(), result)
   assert.equal((await readdir(spillDir)).length, 1)
+})
+
+test('MCP spills a complete redacted 60k single line, readable in pages without leaking through a second channel', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'mcp-spill-'))
+  const context = { cwd, sessionId: 'mcp', readFiles: new Set<string>() }
+  const records: SessionRecord[] = []
+  const content = ('START' + 'x'.repeat(30_000) + 'HIDDEN-MIDDLE SECRET').padEnd(59_990, 'y') + 'TAIL ERROR'
+  const tool = wrapMcpTool('sample', { name: 'large', description: 'test', inputSchema: { type: 'object' } }, {
+    callTool: async () => ({ content: [{ type: 'text', text: content }] }),
+  })
+  const runner = new ToolRunner([tool, readFileTool], new PermissionGate(async () => true), {
+    onRecord: async record => { records.push(record) },
+  }, {}, text => text.replaceAll('SECRET', 'MASKED'))
+  const result = await runner.run({ id: 'mcp', name: tool.name, input: {} }, context)
+  const prepared = prepareRecordsForRequestWithDiagnostics(records, {}, new Date())
+  const sent = prepared.records.find(record => record.type === 'tool_result')
+  assert.equal(sent?.type, 'tool_result')
+  assert.equal(content.length, 60_000)
+  assert.ok(result.ok)
+  assert.equal(sent.content.length, result.content.length)
+  assert.ok(result.content.length < 5000, 'runner and request characters: ' + result.content.length)
+  assert.match(result.content, /START[\s\S]*omitted characters[\s\S]*TAIL ERROR$/)
+  assert.doesNotMatch(JSON.stringify(records), /SECRET|HIDDEN-MIDDLE/)
+  const resumed = prepareRecordsForRequestWithDiagnostics(records, {}, new Date(), { trimState: ToolResultTrimState.fromRecords(records) })
+  assert.deepEqual(resumed.records, prepared.records)
+  const filePath = result.content.match(/saved to (.+) —/)![1]!
+  const rows = (await readFile(filePath, 'utf8')).split('\n')
+  let recovered = ''
+  for (let offset = 1; offset <= rows.length; offset += 8) {
+    const page = await runner.run({ id: 'read' + offset, name: 'Read', input: { filePath, offset, limit: 8 } }, context)
+    assert.ok(page.ok)
+    assert.doesNotMatch(page.content, /line truncated|SECRET/)
+    for (const line of page.content.split('\n')) {
+      if (/^\s*\d+\t/.test(line)) recovered += JSON.parse(line.split('\t')[1]!)
+    }
+  }
+  assert.equal(recovered, content.replace('SECRET', 'MASKED'))
+})
+
+test('MCP spill failure never falls back to full protocol, display or hook metadata; images survive replay', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'mcp-failure-'))
+  const context = { cwd, sessionId: 'failure', readFiles: new Set<string>() }
+  const spillDir = getToolResultSpillDir(cwd, context.sessionId)
+  await mkdir(path.dirname(spillDir), { recursive: true })
+  await writeFile(spillDir, 'blocked')
+  const content = '🧪'.repeat(5000) + 'NEVER-COPY' + 'y'.repeat(8000) + 'end'
+  const images = [makeImageAttachmentRef()]
+  const tool = wrapMcpTool('sample', { name: 'mirror', description: 'test', inputSchema: { type: 'object' } }, {
+    callTool: async () => ({ content: [] }),
+  })
+  tool.execute = async () => ({
+    ok: false, content, images, errorDetails: { content },
+    metadata: { display: { summary: content, detail: content }, assistantMessageContent: content },
+  })
+  tool.mapToolResultToToolResultBlockParam = () => ({ type: 'tool_result', tool_use_id: 'mirror', content })
+  const records: SessionRecord[] = []
+  const runner = new ToolRunner([tool], new PermissionGate(async () => true), {
+    onRecord: async record => { records.push(record) },
+  })
+  const result = await runner.run({ id: 'mirror', name: tool.name, input: {} }, context)
+  assert.match(result.content, /could not be saved[\s\S]*end$/)
+  assert.ok(!/[\uD800-\uDFFF]/u.test(result.content))
+  assert.doesNotMatch(JSON.stringify(records), /NEVER-COPY/)
+  assert.deepEqual(result.images, images)
+  assert.equal(result.apiResultBlock, undefined)
+  const prepare = (trimState: ToolResultTrimState) => prepareRecordsForRequestWithDiagnostics(
+    records, { contextWindow: 4000 }, new Date(), { trimState, spillDir },
+  ).records
+  assert.deepEqual(prepare(new ToolResultTrimState()), prepare(ToolResultTrimState.fromRecords(records)))
+})
+
+test('tiny and large text budgets include markers and never split a Unicode code point', () => {
+  const source = '🚲'.repeat(5000)
+  for (const limit of [0, 1, 2, 3, 4, 5, 44, 79, 100, 135, 2000]) {
+    const preview = applyToolResultBudget(source, limit)
+    assert.ok(!/[\uD800-\uDFFF]/u.test(preview) && preview.length <= limit)
+  }
+  for (const command of [true, false]) {
+    const preview = outputPreview(source, command)
+    assert.ok(!/[\uD800-\uDFFF]/u.test(preview) && preview.length <= 4000)
+  }
+})
+
+test('test and compiler failure excerpts keep file locations even without node counters', () => {
+  const noise = 'building\n'.repeat(3000)
+  for (const [fixture, location] of [
+    ['FAILED tests/test_api.py::test_list - AssertionError: assert 1 == 2', 'tests/test_api.py::test_list'],
+    ['error[E0308]: mismatched types\n  --> src/main.rs:9:5', 'src/main.rs:9:5'],
+    ["thread 'tests::case' panicked at src/lib.rs:3:7:\nassertion failed: valid", 'src/lib.rs:3:7'],
+    ['--- FAIL: TestList (0.00s)\n    list_test.go:31: unexpected item', 'list_test.go:31'],
+    [' FAIL  src/test.js\n  ● list\n    at Object.test (src/test.js:3:7)', 'src/test.js:3:7'],
+    [' FAIL  test/a.test.ts > adds\nAssertionError: expected 2 to be 3\n ❯ test/a.test.ts:7:9', 'test/a.test.ts:7:9'],
+  ] as const) {
+    const output = outputPreview(noise + fixture + '\n' + noise, true)
+    assert.ok(output.includes(location), output)
+    assert.ok(output.length <= 4000)
+  }
+})
+
+test('the MCP threshold is exclusive; small output does not create spill files', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'mcp-boundary-'))
+  const context = { cwd, sessionId: 'sample', readFiles: new Set<string>() }
+  let content = 'a'.repeat(16_000)
+  const tool = wrapMcpTool('sample', { name: 'boundary', description: 'test', inputSchema: { type: 'object' } }, {
+    callTool: async () => ({ content: [{ type: 'text', text: content }] }),
+  })
+  const runner = new ToolRunner([tool], new PermissionGate(async () => true), { onRecord: async () => {} })
+  const small = await runner.run({ id: 'small', name: tool.name, input: {} }, context)
+  assert.equal(small.content, content)
+  assert.equal(small.outputPreview, undefined)
+  content += 'b'
+  const large = await runner.run({ id: 'large', name: tool.name, input: {} }, context)
+  assert.equal(large.outputPreview, true)
+  assert.ok(large.content.endsWith('b'))
+  assert.equal((await readdir(getToolResultSpillDir(cwd, context.sessionId))).length, 1)
+})
+
+test('aggregate trim without writable storage keeps structured ReadSession continuation and freezes it', () => {
+  const page = { hasMore: true, nextCursor: 'cursor', direction: 'later', truncated: true }
+  const record: ToolResultRecord = {
+    type: 'tool_result', id: 'page', toolUseId: 'read', createdAt: '', tool: 'ReadSession', ok: true,
+    content: JSON.stringify({
+      schemaVersion: 1, session: { title: 'A', sessionId: 's', uri: 'uri' }, diagnostics: [], page,
+      items: [{ messageId: 'm', role: 'user', content: 'z'.repeat(12_000) }],
+    }),
+  }
+  const trimState = new ToolResultTrimState()
+  const prepare = (state: ToolResultTrimState) => prepareRecordsForRequestWithDiagnostics([record],
+    { contextWindow: 4000, summaryOutputTokens: 0 }, new Date(), { trimState: state, repairToolPairing: false }).records[0]
+  const first = prepare(trimState)
+  assert.ok(first?.type === 'tool_result')
+  const parsed = JSON.parse(first.content)
+  assert.deepEqual(parsed.page, page)
+  assert.equal(parsed.session.sessionId, 's')
+  assert.match(parsed.preview.error, /could not be saved/)
+  assert.deepEqual(prepare(ToolResultTrimState.fromRecords([record, ...trimState.takePendingRecords()])), first)
 })

@@ -1134,7 +1134,7 @@ test('Agent tool bounds persisted sub-agent results', async () => {
   const provider: ModelProvider = {
     name: 'fake',
     async createMessage() {
-      return { content: 'x'.repeat(40_000), toolCalls: [] }
+      return { content: 'x'.repeat(39_990) + 'VERDICT OK', toolCalls: [] }
     },
   }
   let runtimeTools: Tool[] = []
@@ -1146,8 +1146,9 @@ test('Agent tool bounds persisted sub-agent results', async () => {
     cwd: testCwd,
   })
   runtimeTools = [agentTool]
+  const records: SessionRecord[] = []
   const runner = new ToolRunner(runtimeTools, new PermissionGate(async () => true), {
-    onRecord: async () => {},
+    onRecord: async record => { records.push(record) },
   })
 
   const result = await runner.run({
@@ -1156,8 +1157,13 @@ test('Agent tool bounds persisted sub-agent results', async () => {
     input: { task: 'research this', subagent_type: 'general' },
   }, toolContext('parent'))
 
+  const transcript = records.find(record => record.type === 'subagent_transcript')
+  assert.ok(transcript?.type === 'subagent_transcript')
+  assert.equal(transcript.summary?.length, 8_000)
+  assert.match(transcript.summary!, /^xxx[\s\S]*VERDICT OK$/)
   assert.equal(result.ok, true)
-  assert.equal(result.content.slice(0, 32_000), 'x'.repeat(32_000))
+  assert.equal(result.content.length, 32_000)
+  assert.match(result.content, /^xxx[\s\S]*VERDICT OK$/)
   assert.match(result.content, /Tool result truncated: exceeded 32000 chars; original 40000 chars/)
 })
 
@@ -1533,8 +1539,7 @@ test('Agent tool preserves subagentStop hook output when the sub-agent result is
   const result = await agentTool.execute({ task: 'short report', subagent_type: 'tiny-hooks' }, toolContext('parent-session'))
 
   assert.equal(result.ok, true)
-  assert.equal(result.content.slice(0, 12), 'x'.repeat(12))
-  assert.match(result.content, /Tool result truncated: exceeded 12 chars; original 100 chars/)
+  assert.equal(result.content.slice(0, 12), 'xxxxx…xxxxxx')
   assert.match(result.content, /subagentStop hook output/)
   assert.match(result.content, /hook tail survives/)
 })
@@ -2257,8 +2262,7 @@ test('custom agent maxResultSizeChars controls its result budget', async () => {
   const result = await agentTool.execute({ task: 'short report', subagent_type: 'tiny' }, toolContext())
 
   assert.equal(result.ok, true)
-  assert.equal(result.content.slice(0, 12), 'x'.repeat(12))
-  assert.match(result.content, /Tool result truncated: exceeded 12 chars; original 100 chars/)
+  assert.equal(result.content.slice(0, 12), 'xxxxx…xxxxxx')
 })
 
 test('custom agent only receives Bash when frontmatter explicitly lists it', async () => {

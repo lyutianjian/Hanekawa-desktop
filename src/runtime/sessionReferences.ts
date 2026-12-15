@@ -1,3 +1,4 @@
+import { prefix } from '../harness/outputPreview.js'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import Fuse from 'fuse.js'
@@ -313,7 +314,7 @@ export function createSessionReferenceHost(options: SessionReferenceHostOptions)
       if (position >= end || items.length >= limit || chars >= 24_000) break
       const item = { ...projected, content: redact(projected.content) }
       const remaining = item.content.slice(textOffset)
-      const content = remaining.slice(0, 24_000 - chars)
+      const content = prefix(remaining, 24_000 - chars)
       items.push({ ...item, content, ...(textOffset ? { textOffset } : {}) })
       chars += content.length
       if (content.length < remaining.length) {

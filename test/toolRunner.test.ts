@@ -211,7 +211,7 @@ test('tool runner applies maxResultSizeChars before persisting tool results', as
 
   const result = await runner.run({ id: 'call1', name: 'limitedTool', input: {} }, { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() })
 
-  assert.equal(result.content, '01234\n\n[Tool result truncated: exceeded 5 chars; original 10 chars]')
+  assert.equal(result.content, '01…89')
   assert.equal(result._tokens, countTextTokens(`limitedTool\n${result.content}`))
   assert.equal(records.find((record) => record.type === 'tool_result'), result)
 

@@ -54,7 +54,7 @@ test('known projects and global sessions resolve without opening runtimes; searc
 test('latest long-message windows retain direction and every character exactly once; start and anchors page forwards', async () => {
   const root = await mkdtemp(join(tmpdir(), 'session-pages-'))
   try {
-    const bodies = ['first', 'A'.repeat(31000), 'third', 'B'.repeat(51000), 'last']
+    const bodies = ['first', 'A'.repeat(23994) + '😀'.repeat(3503), 'third', 'B'.repeat(51000), 'last']
     const { id, records } = await fixture(root, '分页', bodies)
     const host = createSessionReferenceHost({ cwd: root })
     const readAll = async (from: 'start' | 'latest') => {
@@ -65,6 +65,7 @@ test('latest long-message windows retain direction and every character exactly o
         const page = await host.read({ action: 'read', ref: id, limit: 2, ...(cursor ? { cursor } : { from }) })
         assert.equal(page.page.direction, from === 'latest' ? 'earlier' : 'later')
         assert.ok(page.items.reduce((n, item) => n + item.content.length, 0) <= 24000)
+        assert.ok(page.items.every(item => !/[\uD800-\uDFFF]/u.test(item.content)))
         for (const item of page.items) seen.set(item.messageId, (seen.get(item.messageId) ?? '') + item.content)
         cursor = page.page.nextCursor
         assert.equal(page.page.hasMore, !!cursor)

@@ -145,7 +145,9 @@ function applyToolResultTrims(
     if (total <= toolResultLimit) break
     const { record } = candidate
     if (record.outputPreview || trimState.replacementFor(record.toolUseId) !== undefined) continue
-    const replacement = options.spillDir && record.tool !== 'Read' && record.content.length > 4000
+    const sessionPage = record.tool === 'ReadSession' && record.ok
+    if (sessionPage && record.content.length <= 4000) continue
+    const replacement = sessionPage || (options.spillDir && record.tool !== 'Read' && record.content.length > 4000)
       ? buildOversizeReplacement(record, options.spillDir, { pathOnly: true })
       : summarizedToolResultText(record, candidate.tokens)
     trimState.recordTrim(candidate.record.toolUseId, replacement, options.turnId)

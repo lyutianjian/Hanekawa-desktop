@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeferredTool, TOOL_SEARCH_TOOL_NAME, toolSearchMatches } from '../utils/toolSearch.js'
 import { getToolResultSpillDir } from '../utils/paths.js'
+import { applyToolResultBudget } from './outputPreview.js'
 import { buildOversizeReplacement } from './toolResultTrimState.js'
 import { PermissionGate } from './permissions.js'
 import { mergeHooks, runLifecycleHooks, runPreToolUseHooks } from './hooks.js'
@@ -254,11 +255,15 @@ export class ToolRunner {
           ? buildOversizeReplacement(
               { ...result, tool: tool.name },
               getToolResultSpillDir(context.projectDir ?? context.cwd, context.sessionId),
-              { partial: result.metadata?.outputTruncated },
+              { partial: result.metadata?.outputTruncated, isMcp: tool.isMcp },
             )
           : result.content
         const content = decision.reminder ? `${output}\n\n${wrapInSystemReminder(decision.reminder)}` : output
-        const record = this.result(call, tool.name, result.ok, content, result.errorCode, result.errorDetails, turnId, tool.maxResultSizeChars, result.metadata?.display, result.images)
+        // MCP adapters may mirror the entire payload in display or protocol metadata.
+        const omitCopies = preview && tool.isMcp
+        const record = this.result(call, tool.name, result.ok, content, result.errorCode,
+          omitCopies ? undefined : result.errorDetails, turnId, tool.maxResultSizeChars,
+          omitCopies ? undefined : result.metadata?.display, result.images)
         if (preview) record.outputPreview = true
         if (tool.name === TOOL_SEARCH_TOOL_NAME && result.ok) {
           // Explicitly empty on late cancellation: do not recover matches from
@@ -266,7 +271,7 @@ export class ToolRunner {
           record.discoveredTools = executionContext.abortSignal?.aborted ? [] : toolSearchMatches(result.content)
         }
         // Map tool result to API format (e.g. tool_reference blocks for ToolSearch)
-        if (tool.mapToolResultToToolResultBlockParam) {
+        if (!preview && tool.mapToolResultToToolResultBlockParam) {
           try {
             const block = tool.mapToolResultToToolResultBlockParam(result, call.id, executionContext)
             record.apiResultBlock = {
@@ -280,7 +285,7 @@ export class ToolRunner {
         }
         await settleResult(record)
         if (record.ok && !preview && record.content === content && !executionContext.abortSignal?.aborted) acknowledgeResult?.()
-        await this.emitAssistantMessageFromMetadata(result.metadata, turnId)
+        if (!omitCopies) await this.emitAssistantMessageFromMetadata(result.metadata, turnId)
         return record
       } catch (error) {
         if (resultStarted || recordFailed) throw error
@@ -665,13 +670,6 @@ function isAbortError(error: unknown): boolean {
 }
 
 function shouldSpill(tool: Tool, content: string): boolean {
+  if (tool.isMcp || tool.name === 'ReadSession') return content.length > 16_000
   return content.length > 12_000 && ['Bash', 'Grep', 'Glob'].includes(tool.name)
-}
-
-function applyToolResultBudget(content: string, maxResultSizeChars: number | undefined): string {
-  if (maxResultSizeChars === undefined || content.length <= maxResultSizeChars) return content
-  return [
-    content.slice(0, maxResultSizeChars),
-    `[Tool result truncated: exceeded ${maxResultSizeChars} chars; original ${content.length} chars]`,
-  ].join('\n\n')
 }
