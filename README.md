@@ -607,15 +607,19 @@ OpenAI 官方端点（`api.openai.com`）的 Chat Completions 请求带上基于
 
 #### OpenAI Responses
 
-`openai-responses` 同样流式请求，系统提示放在 `instructions`，带 `store: false`；工具一律 `strict: false`（不写的话 Responses 会尝试把工具转成严格模式，可选参数过不了）。工具结果里的图片直接放进 `function_call_output`。
+`openai-responses` 同样流式请求，普通端点把系统提示放在 `instructions`，Codex OAuth 把它放在输入开头的 `developer` 消息中。两者都带 `store: false`；工具一律 `strict: false`（不写的话 Responses 会尝试把工具转成严格模式，可选参数过不了）。工具结果里的图片直接放进 `function_call_output`。
 
-Responses 请求使用稳定的会话 ID 作为 `prompt_cache_key`，并回传同一回合的 `x-codex-turn-state` 路由令牌。对支持显式缓存的模型（GPT-5.6 及后续模型），发送 `prompt_cache_options: {mode: "explicit"}`，在持久用户消息和工具结果末尾放置 `prompt_cache_breakpoint`；日期、权限等每次重建的临时提示位于缓存边界之后。调度主会话已接收的线程快照和笔记作为持久消息参与缓存。一次性请求声明 `promptCaching: false` 时不设置写入边界。如果模型或兼容服务明确拒绝缓存键或显式缓存字段，则去掉对应字段重试，成功后在同一进程内记住该端点和模型的拒绝。
+Responses 请求使用稳定的会话 ID 作为 `prompt_cache_key`，并回传同一回合的 `x-codex-turn-state` 路由令牌。默认不指定缓存有效期，Codex OAuth 由服务端选择缓存边界。普通端点支持显式缓存时发送 `prompt_cache_options: {mode: "explicit"}`，在持久用户消息和工具结果末尾放置 `prompt_cache_breakpoint`。调度主会话已接收的线程快照和笔记作为持久消息参与缓存。一次性请求声明 `promptCaching: false` 时不设置写入边界。如果模型或兼容服务明确拒绝缓存键或显式缓存字段，则去掉对应字段重试，成功后在同一进程内记住该端点和模型的拒绝。
 
 开启思考时发送 `reasoning: {effort, summary: "auto"}` 和 `include: ["reasoning.encrypted_content"]`；关闭时整个 `reasoning` 都不发——`effort: "none"` 会被不支持它的模型直接拒绝。思考字段被拒时的退回与 Chat Completions 相同。
 
 Responses 的加密推理本地计数沿用 Codex 的估算：从编码长度回推字节数，扣除估计的 650 字节封装开销，再按 4 字节/token 换算；思考摘要和传输元数据不重复计入。有服务端用量时使用该用量加上后续新增内容的估算。本地估算用于上下文预算，费用和缓存命中率仍以服务端报告为准。
 
-模型思考过的回复，会把这次的输出项（推理、文本、函数调用）原样存在消息上，下次请求同一个模型时原样回传：加密推理只能交还给产生它的模型，而且要连同与它配对的输出项一起。换了模型，或历史里缺了其中某个函数调用，就退回为只发文本和工具调用、不带推理。回复以 `max_output_tokens` 截断记为输出上限；其他未完成状态和 `response.failed` 直接报错；流结束却没有收到完成事件按网络错误重试。
+Responses 会话会保存日期、权限提醒、按文件匹配的技能和延迟工具目录，后续只追加有变化的部分，压缩后重建。工具目录只追加新增和移除的条目，实际可调用的工具仍由当前权限和工具配置决定。
+
+连续至少 4 次请求的非零缓存读取量相同，输入逐次增加且累计增长至少 512 token 时，会话指标记录一次 `cache_stall`，包含输入增长量、读取量和工具定义是否变化。开启 `HANEKAWA_DEBUG_PROVIDER=1` 后还可记录首个发生改写的输入项位置。该指标独立于缓存中断次数。
+
+无论是否包含推理，Responses 都保存可回放的输出项（推理、文本、函数调用），下次请求同一个模型时一并回传。加密推理只能交还给产生它的模型，而且要连同与它配对的输出项一起。换了模型，或历史里缺了其中某个函数调用，就退回为只发文本和工具调用、不带推理。回复以 `max_output_tokens` 截断记为输出上限；其他未完成状态和 `response.failed` 直接报错；流结束却没有收到完成事件按网络错误重试。
 
 ### 服务商
 

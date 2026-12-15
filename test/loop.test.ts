@@ -4,6 +4,7 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { z } from 'zod/v3'
+import { buildResponsesPayload } from '../src/config/providers/responsesPayload.js'
 import { AgentLoop } from '../src/harness/loop.js'
 import { displayCacheSource } from '../src/harness/cacheBreakDetection.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
@@ -69,6 +70,47 @@ function testTool(name: string, options: Partial<Tool> = {}): Tool {
     ...options,
   }
 }
+
+test('Responses preserves the full input across resume and sends only changed context', async () => {
+  const records: SessionRecord[] = []
+  const inputs: unknown[][] = []
+  const provider: ModelProvider = {
+    name: 'openai-responses',
+    supportsClientToolSearch: true,
+    async createMessage(request) {
+      inputs.push(buildResponsesPayload(request, { codex: true }).input)
+      return { content: 'answer', toolCalls: [] }
+    },
+  }
+  const open = (name: string, mode: PermissionMode) => {
+    const tools = [toolSearchTool, testTool(name, { shouldDefer: true })]
+    return new AgentLoop({
+      provider, model: 'gpt-test', tools, permissionMode: () => mode,
+      contextBuilder: new ContextBuilder(),
+      toolRunner: new ToolRunner(tools, new PermissionGate(async () => true), { onRecord: async record => { records.push(record) } }),
+      toolContext: { cwd: process.cwd(), sessionId: 'responses-context', readFiles: new Set() },
+      recordStream: recordStreamFor(records),
+    })
+  }
+  const loop = open('First', 'auto')
+  await loop.run({ text: 'one' })
+  await loop.run({ text: 'two' })
+  await open('First', 'auto').run({ text: 'three' })
+  await open('Second', 'default').run({ text: 'four' })
+  for (let i = 1; i < inputs.length; i++) {
+    const previous = inputs[i - 1]!
+    assert.deepEqual(inputs[i]!.slice(0, previous.length), previous)
+  }
+  const updates = records.filter(record => record.type === 'responses_context')
+  assert.equal(updates.length, 2)
+  assert.deepEqual(updates[0]?.addedTools, ['First'])
+  assert.deepEqual(updates[1]?.removedTools, ['First'])
+  assert.deepEqual(updates[1]?.addedTools, ['Second'])
+  assert.equal(updates[1]?.permission, '')
+  assert.equal(updates[1]?.date, undefined)
+  assert.equal(JSON.stringify(inputs[2]).match(/# currentDate/g)?.length, 1)
+  assert.equal(JSON.stringify(inputs[2]).match(/<available-deferred-tools>/g)?.length, 1)
+})
 
 test('five simultaneous run and runTool calls reserve a serial tail even after rejection', async () => {
   const records: SessionRecord[] = []

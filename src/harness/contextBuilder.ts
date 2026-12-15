@@ -21,6 +21,7 @@ import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from './cacheControl.js'
 import { SystemPromptSectionCache } from './sections.js'
 import { captureReadFileStateFromStat, readFileAndRemember } from '../tools/fileState.js'
 import type { SkillDefinition } from '../services/skills/skillsService.js'
+import { responsesContextChanges, responsesContextText } from '../utils/responsesContext.js'
 import { wrapInSystemReminder } from './systemReminder.js'
 
 const require = createRequire(import.meta.url)
@@ -56,6 +57,7 @@ export interface BuildContextInput {
   skills?: SkillDefinition[]
   contextManagement?: Partial<ContextManagementConfig>
   includeUserContext?: boolean
+  responsesContext?: boolean
   /**
    * Used only in the user-context message, outside Anthropic system prompt cache
    * markers, so midnight date changes do not invalidate the cached system block.
@@ -178,13 +180,11 @@ Don't create planning or analysis documents unless the user asks.
 # Session-specific guidance
  - When the user types \`/<skill-name>\`, invoke it via Skill. Only use skills listed in the user-invocable skills section.`.trim()
 
-const PLAN_MODE_SYSTEM_REMINDER = wrapInSystemReminder(
-  'Plan mode is active. The user indicated that they do not want you to execute yet -- you MUST NOT make any edits (with the exception of the plan file), run any non-readonly tools (including changing configs or making commits), or otherwise make any changes to the system. The harness refuses every file write except the plan file, and asks the user before any other call that is not read-only. This supercedes any other instructions you have received. To take action you must first present the plan to the user via ExitPlanMode. Your turn must end only by using AskUserQuestion for unresolved requirements, or by calling ExitPlanMode when the plan is ready for approval. Do NOT ask about plan approval via text or AskUserQuestion — always use ExitPlanMode.',
-)
+const PLAN_MODE_SYSTEM_REMINDER = 'Plan mode is active. The user indicated that they do not want you to execute yet -- you MUST NOT make any edits (with the exception of the plan file), run any non-readonly tools (including changing configs or making commits), or otherwise make any changes to the system. The harness refuses every file write except the plan file, and asks the user before any other call that is not read-only. This supercedes any other instructions you have received. To take action you must first present the plan to the user via ExitPlanMode. Your turn must end only by using AskUserQuestion for unresolved requirements, or by calling ExitPlanMode when the plan is ready for approval. Do NOT ask about plan approval via text or AskUserQuestion — always use ExitPlanMode.'
 
-const AUTO_MODE_REMINDER = wrapInSystemReminder('Permission mode is "ask when needed": most tool calls run without asking. Calls the harness judges risky (irreversible or wide-reaching, such as force pushes, publishing, or writes outside the workspace) or plainly dangerous still ask the user first.')
+const AUTO_MODE_REMINDER = 'Permission mode is "ask when needed": most tool calls run without asking. Calls the harness judges risky (irreversible or wide-reaching, such as force pushes, publishing, or writes outside the workspace) or plainly dangerous still ask the user first.'
 
-const BYPASS_MODE_REMINDER = wrapInSystemReminder('Permission mode is bypass: the user will not be asked about any tool call. Only deleting a root, home or workspace directory, or a recursive delete whose target is only known at runtime, is refused; the user\'s deny rules still apply. Everything else runs, flagged calls included, and you are responsible for the consequences: before anything irreversible or visible outside this machine (force pushes, publishing, deploys, deleting data), confirm with the user through AskUserQuestion first.')
+const BYPASS_MODE_REMINDER = 'Permission mode is bypass: the user will not be asked about any tool call. Only deleting a root, home or workspace directory, or a recursive delete whose target is only known at runtime, is refused; the user\'s deny rules still apply. Everything else runs, flagged calls included, and you are responsible for the consequences: before anything irreversible or visible outside this machine (force pushes, publishing, deploys, deleting data), confirm with the user through AskUserQuestion first.'
 
 function systemPromptSection(
   sections: SystemPromptSectionCache,
@@ -276,21 +276,19 @@ export class ContextBuilder {
     const system = systemBlocks
       .filter((b) => b !== SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
       .join('\n\n')
-    const activeSkills = matchFileSkills(input.skills ?? [], input.toolContext)
-    const { items, costs } = this.history(input.records, input.imageTokenStrategy)
-    // Everything that can change between turns lives *after* the history
-    // (spec §6.2). The date rolls over, a fileMatch skill activates from a
-    // file the loop just read, the user cycles the permission mode — in front
-    // of the history each of those rewrites the first message (or the system
-    // prompt) and voids the whole cached prefix; at the tail they are an
-    // append, which costs nothing.
-    const tail = [
-      ...(input.includeUserContext === false ? [] : this.buildUserContext(input.now ?? new Date(), activeSkills)),
-      ...this.buildTransientUserContext(
-        [permissionModeReminder(input.permissionMode), ...(input.transientUserContext ?? [])],
-        input.now ?? new Date(),
-      ),
-    ]
+    const { items, costs } = this.history(input.records, input.imageTokenStrategy, input.responsesContext)
+    // Responses already has date, skills, permissions and tool updates in history.
+    // One-shot attachments stay transient for every provider.
+    const now = input.now ?? new Date()
+    const tail: ModelContextItem[] = []
+    if (!input.responsesContext && input.includeUserContext !== false) {
+      tail.push(...this.buildUserContext(now, matchFileSkills(input.skills ?? [], input.toolContext)))
+    }
+    const permission = input.responsesContext ? undefined : permissionModeReminder(input.permissionMode)
+    tail.push(...this.buildTransientUserContext([
+      permission && wrapInSystemReminder(permission),
+      ...(input.transientUserContext ?? []),
+    ], now))
     for (const item of tail) {
       items.push(item)
       costs.push(countContextItemTokens(item, input.imageTokenStrategy))
@@ -380,7 +378,7 @@ export class ContextBuilder {
     return contextItems
   }
 
-  private history(records: SessionRecord[], strategy?: ImageTokenStrategy) {
+  private history(records: SessionRecord[], strategy?: ImageTokenStrategy, responsesContext = false) {
     const items: ModelContextItem[] = []
     const costs: number[] = []
     const start = Math.max(0, findLastCompactIndex(records))
@@ -396,6 +394,7 @@ export class ContextBuilder {
     const pending = new Map<string, { record: SessionRecord; fragment: HistoryFragment }>()
     for (let i = start; i < records.length; i++) {
       const record = records[i]!
+      if (record.type === 'responses_context' && !responsesContext) continue
       if (record.type === 'compact_boundary') {
         for (const item of compactItems(record)) {
           items.push(item)
@@ -519,13 +518,26 @@ export class ContextBuilder {
     )
   }
 
-  private buildUserContext(now: Date, activeSkills: readonly ActiveSkill[]): ModelContextItem[] {
-    const currentDate = this.sections.uncachedSection(
+  responsesUpdate(input: BuildContextInput, catalog: readonly string[]) {
+    const skills = matchFileSkills(input.skills ?? [], input.toolContext)
+    return responsesContextChanges(input.records, findLastCompactIndex(input.records), {
+      date: this.currentDate(input.now ?? new Date()),
+      permission: permissionModeReminder(input.permissionMode) ?? '',
+      skills: this.buildActiveSkillUserContext(skills, true) ?? '',
+      catalog,
+    })
+  }
+
+  private currentDate(now: Date): string {
+    return this.sections.uncachedSection(
       'user-context:current-date',
       'The local date can change between turns and intentionally lives outside the cached system prompt.',
       () => `# currentDate\nToday's date is ${formatLocalDate(now)}.`,
     )
+  }
 
+  private buildUserContext(now: Date, activeSkills: readonly ActiveSkill[]): ModelContextItem[] {
+    const currentDate = this.currentDate(now)
     const activeSkillContext = this.buildActiveSkillUserContext(activeSkills)
     const innerContent = [
       'As you answer the user, you can use the following context:',
@@ -547,11 +559,11 @@ export class ContextBuilder {
     }]
   }
 
-  private buildActiveSkillUserContext(activeSkills: readonly ActiveSkill[]): string | undefined {
+  private buildActiveSkillUserContext(activeSkills: readonly ActiveSkill[], durable = false): string | undefined {
     if (activeSkills.length === 0) return undefined
     return [
       '# activeSkills',
-      'The following skills are active for this turn:',
+      durable ? 'The following file-matched skills are active:' : 'The following skills are active for this turn:',
       ...activeSkills.map((skill) => `## ${skill.name}\n${skill.content}`),
     ].join('\n\n')
   }
@@ -621,11 +633,7 @@ export class ContextBuilder {
 const RESTORE_FILE_TOKENS = 50_000
 const RESTORE_SKILL_TOKENS = 25_000
 
-/**
- * The standing reminder for the current permission mode. It rides the uncached
- * tail rather than the system prompt: the user cycles modes mid-session, and a
- * system-prompt edit invalidates every cached message behind it.
- */
+// Wrap the reminder once, either with the Responses update or as a transient message.
 function permissionModeReminder(permissionMode: PermissionMode | undefined): string | undefined {
   if (permissionMode === 'plan') return PLAN_MODE_SYSTEM_REMINDER
   if (permissionMode === 'auto') return AUTO_MODE_REMINDER
@@ -638,12 +646,7 @@ interface ActiveSkill {
   content: string
 }
 
-/**
- * fileMatch skills whose paths match a file this session has read. They ride
- * the per-request tail, uncached, so only they belong there: an `always`
- * skill lives in the cached system prompt, and an invoked skill's content is
- * already in history as its Skill tool_result.
- */
+// Always-on skills live in the system prompt and invoked skills in their tool results.
 function matchFileSkills(skills: readonly SkillDefinition[], toolContext: ToolContext | undefined): ActiveSkill[] {
   if (!toolContext) return []
   return skills
@@ -817,6 +820,20 @@ function recordItem(record: SessionRecord): ModelContextItem | undefined {
       ...(record.discoveredTools ? { discoveredTools: record.discoveredTools } : {}),
       ...(record.apiResultBlock ? { apiResultBlock: record.apiResultBlock } : {}),
       ...(record.images ? { images: record.images } : {}),
+    }
+  }
+
+  if (record.type === 'responses_context') {
+    return {
+      kind: 'message',
+      pinned: true,
+      message: {
+        id: record.id,
+        role: 'user',
+        content: wrapInSystemReminder(responsesContextText(record)),
+        createdAt: record.createdAt,
+        turnId: record.turnId,
+      },
     }
   }
 

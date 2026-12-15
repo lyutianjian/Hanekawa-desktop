@@ -940,6 +940,10 @@ export class AgentLoop {
           trimmedCount: built.selection.trimmed.count,
         })
       }
+      if (built.contextUpdate) {
+        await this.appendRecord(built.contextUpdate)
+        records = [...records, built.contextUpdate]
+      }
       const baseRequest = built.request
       const requestRecordCount = records.length
       const canReuseResponseTokenEstimate = !compactedThisStep
@@ -1014,6 +1018,9 @@ export class AgentLoop {
             recordId: records.at(-1)?.id,
           }
       lastRequestId = response.requestId
+      if (response.cacheStall) {
+        await this.emitMetric({ event: 'cache_stall', model: this.activeModel.model, ...response.cacheStall })
+      }
       if (response.cacheBreak) {
         await this.emitMetric({
           event: 'cache_break',
@@ -1508,6 +1515,7 @@ export class AgentLoop {
       this.activeContextManagement,
       new Date(),
       {
+        responsesContext: this.usesResponsesContext,
         repairToolPairing: !this.recordsCacheHasCleanToolProtocol,
         imageTokenStrategy,
         trimState: this.trimState,
@@ -1646,7 +1654,12 @@ export class AgentLoop {
     }, records)
   }
 
+  private get usesResponsesContext(): boolean {
+    return this.activeModel.provider.name === 'openai-responses'
+  }
+
   private fixedContextInput(selection: ReturnType<typeof selectRequestTools>) {
+    const responsesContext = this.usesResponsesContext
     const env: EnvironmentInfo = {
       cwd: this.options.toolContext.cwd,
       platform: process.platform,
@@ -1670,7 +1683,8 @@ export class AgentLoop {
       contextManagement: this.activeContextManagement,
       toolContext: this.options.toolContext,
       env,
-      deferredAnnouncement: selection.announcement,
+      responsesContext,
+      deferredAnnouncement: responsesContext ? undefined : selection.announcement,
       imageTokenStrategy: resolveImageTokenStrategy(this.activeModel.providerName),
     }
   }
@@ -1695,9 +1709,10 @@ export class AgentLoop {
   /** The fixed parts of the request this loop would send after `records`, for the context breakdown. */
   async describeContextSources(records: readonly SessionRecord[]): Promise<ContextSources> {
     const selection = this.toolsForRequest(records)
+    const context = this.fixedContextInput(selection)
     const built = await this.options.contextBuilder.build({
       records: [],
-      ...this.fixedContextInput(selection),
+      ...context,
       includeUserContext: false,
     })
     return {
@@ -1705,7 +1720,8 @@ export class AgentLoop {
       skillsSection: this.options.contextBuilder.skillsSystemSection(this.options.skills ?? []),
       loadedTools: selection.declared,
       deferredTools: selection.deferred,
-      deferredAnnouncement: selection.announcement,
+      deferredAnnouncement: context.deferredAnnouncement,
+      responsesContext: context.responsesContext,
       instructions: built.messages.find((message) => message.id === INSTRUCTIONS_MESSAGE_ID)?.content,
     }
   }
@@ -1724,6 +1740,7 @@ export class AgentLoop {
     tail: { includeUserContext: boolean; permissionMode?: PermissionMode; transientUserContext?: () => string[] },
   ): Promise<{
     request: ModelRequest
+    contextUpdate?: Extract<SessionRecord, { type: 'responses_context' }>
     reads: ReturnType<ReadProjection['project']>
     selection: ContextSelectionPlan
     overhead: RequestOverhead
@@ -1736,11 +1753,22 @@ export class AgentLoop {
     const imageSend = await this.prepareRequestImages(records, turnId, userMessageId)
     const selection = this.toolsForRequest(records)
 
-    const built = await this.options.contextBuilder.build({
+    const context = {
       records: imageSend.records,
       ...this.fixedContextInput(selection),
       includeUserContext: tail.includeUserContext,
       permissionMode: tail.permissionMode,
+    }
+    // Only the final selection is committed. An overflow rebuild may start a new window.
+    const changes = context.responsesContext && tail.includeUserContext
+      ? this.options.contextBuilder.responsesUpdate(context, selection.catalog)
+      : undefined
+    const contextUpdate = changes ? {
+      type: 'responses_context' as const, id: randomUUID(), turnId, createdAt: new Date().toISOString(), ...changes,
+    } : undefined
+    const built = await this.options.contextBuilder.build({
+      ...context,
+      records: contextUpdate ? [...context.records, contextUpdate] : context.records,
       transientUserContext: tail.transientUserContext?.() ?? [],
       ...(this.responseBaseline
         ? {
@@ -1770,11 +1798,12 @@ export class AgentLoop {
       turnId,
       hasDeferredTools: selection.enabled,
       allDeferredToolNames: selection.allDeferredToolNames,
-      deferredAnnouncement: selection.announcement,
+      deferredAnnouncement: context.deferredAnnouncement,
       ...(imageSend.imageBytes ? { imageBytes: imageSend.imageBytes } : {}),
     }
     return {
       request,
+      contextUpdate,
       reads,
       selection: built.selection,
       overhead: built.overhead,

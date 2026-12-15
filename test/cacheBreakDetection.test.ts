@@ -17,6 +17,29 @@ import {
 
 const MAIN_SOURCE = agentCacheSource('main')
 
+test('a fixed cache read count under sustained growth reports once and resets on compaction', () => {
+  resetCacheBreakDetection()
+  const stalls: unknown[] = []
+  const send = (input: number, tools = '[]') => {
+    recordPromptState({ system: 'stable', toolsJson: tools, model: 'gpt' }, MAIN_SOURCE)
+    assert.equal(checkResponseForCacheBreak(11904, input, MAIN_SOURCE, stall => stalls.push(stall)), null)
+  }
+  for (const input of [1538, 1653, 1969, 2065, 2180, 2348]) send(input)
+  assert.equal(stalls.length, 1)
+  assert.deepEqual(stalls[0], {
+    cache_read_tokens: 11904, input_growth: 527, requests: 4, tools_changed: false, first_changed_item: undefined,
+  })
+  notifyCompaction(MAIN_SOURCE)
+  send(3000)
+  send(3500, 'changed')
+  send(4000)
+  assert.equal(stalls.length, 1)
+  send(4500)
+  assert.equal(stalls.length, 2)
+  assert.equal((stalls[1] as { tools_changed: boolean }).tools_changed, true)
+  resetCacheBreakDetection()
+})
+
 test('cache break detection reports system prompt changes', () => {
   resetCacheBreakDetection()
 

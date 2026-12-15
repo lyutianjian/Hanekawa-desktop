@@ -1,5 +1,5 @@
 import type { ZodTypeAny } from 'zod/v3'
-import type { CacheBreakResult, CacheBreakSource } from './cacheBreakDetection.js'
+import type { CacheBreakResult, CacheBreakSource, CacheStall } from './cacheBreakDetection.js'
 import type { CacheRuntime } from './cacheControl.js'
 import type { JsonSchema, ToolValidationResult } from './toolValidation.js'
 import type { PermissionMode } from './permissions.js'
@@ -72,7 +72,7 @@ export interface ChatMessage {
   reasoningDetails?: unknown[]
   /**
    * A Responses reply's output items (reasoning, message, function calls),
-   * kept verbatim when it reasoned: the encrypted reasoning only works handed
+   * kept for same-model replay: the encrypted reasoning only works handed
    * back to the same model, together with the items it was paired with.
    */
   responseItems?: unknown[]
@@ -234,6 +234,18 @@ export interface MemoryUpdateRecord {
   content: string
   createdAt: string
   turnId?: string
+}
+
+export interface ResponsesContextRecord {
+  type: 'responses_context'
+  id: string
+  createdAt: string
+  turnId: string
+  date?: string
+  permission?: string
+  skills?: string
+  addedTools?: string[]
+  removedTools?: string[]
 }
 
 /** What the model has seen of `MEMORY.md`, which other sessions may change. */
@@ -526,6 +538,7 @@ export type SessionRecord =
   | ToolUseSummaryRecord
   | CoordinationUpdateRecord
   | MemoryUpdateRecord
+  | ResponsesContextRecord
   | SubagentTranscriptRecord
   | SubagentTaskRecord
   | BackgroundTaskRecord
@@ -1113,6 +1126,7 @@ export interface ModelResponse {
   reasoningDetails?: unknown[]
   responseItems?: unknown[]
   cacheBreak?: CacheBreakResult
+  cacheStall?: CacheStall
 }
 
 export interface ModelProvider {

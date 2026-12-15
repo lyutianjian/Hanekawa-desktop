@@ -1,4 +1,4 @@
-import type { CacheBreakSource } from './cacheBreakDetection.js'
+import type { CacheBreakSource, CacheStall } from './cacheBreakDetection.js'
 import type { RequestUsageMeta, TokenUsage, UsageCost } from './types.js'
 import { cacheCreationTokens, costField, reportsCacheCreation, promptTokens } from './usage.js'
 
@@ -84,6 +84,12 @@ export type SessionMetric =
       source: AuxUsageSource
       usage: MetricUsage
     }
+  | (CacheStall & {
+      event: 'cache_stall'
+      created_at: string
+      session_id: string
+      model: string
+    })
   | {
       event: 'cache_break'
       created_at: string
@@ -129,6 +135,7 @@ export type SessionMetricInput =
   | MetricInput<Extract<SessionMetric, { event: 'compact' }>>
   | MetricInput<Extract<SessionMetric, { event: 'subagent_usage' }>>
   | MetricInput<Extract<SessionMetric, { event: 'aux_usage' }>>
+  | MetricInput<Extract<SessionMetric, { event: 'cache_stall' }>>
   | MetricInput<Extract<SessionMetric, { event: 'cache_break' }>>
   | MetricInput<Extract<SessionMetric, { event: 'session_cache_summary' }>>
   | MetricInput<Extract<SessionMetric, { event: 'mcp_connect_failed' }>>

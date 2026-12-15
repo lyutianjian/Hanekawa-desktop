@@ -42,6 +42,34 @@ function session(cwd: string, tools: Tool[], provider: ModelProvider, records: S
   })
 }
 
+test('switching from Responses leaves Anthropic Messages and cache boundaries unchanged', async t => {
+  const cwd = await scratch(t)
+  const tools = [toolSearchTool, deferred('Current')]
+  const previous: SessionRecord = {
+    type: 'responses_context', id: 'old', createdAt: '2026-12-14T00:00:00Z', turnId: 'before',
+    date: 'stale date', permission: 'stale permission', skills: 'stale skills', addedTools: ['Removed'],
+  }
+  for (const endpoint of ['native', 'proxy'] as const) {
+    const capture = async (records: SessionRecord[]) => {
+      const provider = adapter(endpoint)
+      const requests: ModelRequest[] = []
+      provider.createMessage = async request => {
+        requests.push(request)
+        return { content: 'ok', toolCalls: [] }
+      }
+      await session(cwd, tools, provider, records).run({ text: 'hello' })
+      assert.equal(records.some(record => record.type === 'responses_context' && record.id !== 'old'), false)
+      return wire(endpoint, requests[0]!)
+    }
+    const clean = await capture([])
+    const switched = await capture([previous])
+    assert.deepEqual(switched.payload, clean.payload)
+    assert.deepEqual(switched.betas, clean.betas)
+    assert.match(switched.serialized, /cache_control/)
+    assert.doesNotMatch(switched.serialized, /stale|Removed|prompt_cache_options/)
+  }
+})
+
 test('desktop cold start: undiscovered schemas cannot crowd out history in a 48k window', async t => {
   const cwd = await scratch(t)
   const requests: ModelRequest[] = []
@@ -332,10 +360,16 @@ for (const endpoint of ['native', 'proxy', 'beta-off', 'chat', 'responses'] as c
     assert.equal(replay.serialized.split('SCHEMA_MARKER').length, 2)
     assert.doesNotMatch(more.serialized, /<functions>|untrusted hint/)
     for (const result of [first, miss, hit, replay, more]) {
-      const tail = result.messages.at(-1)
-      assert.equal(tail.role, 'user')
-      assert.match(JSON.stringify(tail), /D: select document.*mcp__alpha__do_it/)
-      assert.doesNotMatch(JSON.stringify(tail), /cache_control|prompt_cache_breakpoint/)
+      const catalog = endpoint === 'responses' ? first.messages.at(-1) : result.messages.at(-1)
+      assert.equal(catalog.role, 'user')
+      assert.match(JSON.stringify(catalog), /D: select document.*mcp__alpha__do_it/)
+      if (endpoint === 'responses') {
+        assert.match(JSON.stringify(catalog), /prompt_cache_breakpoint/)
+        assert.deepEqual(result.messages.slice(0, first.messages.length), first.messages)
+        assert.equal(JSON.stringify(result.messages).match(/<available-deferred-tools>/g)?.length, 1)
+      } else {
+        assert.doesNotMatch(JSON.stringify(catalog), /cache_control|prompt_cache_breakpoint/)
+      }
       assert.deepEqual(result.betas, endpoint === 'native' ? ['advanced-tool-use-2025-11-20'] : [])
     }
     for (const call of calls) {

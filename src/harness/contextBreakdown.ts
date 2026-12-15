@@ -24,6 +24,8 @@ export interface ContextSources {
   /** The `# Available skills` part of `system`. */
   readonly skillsSection?: string
   readonly deferredAnnouncement?: string
+  /** Responses accounts for the catalog in its durable context records. */
+  readonly responsesContext?: boolean
   readonly loadedTools: readonly Tool[]
   readonly deferredTools: readonly Tool[]
   /** The opening reminder: instruction files and the memory index. */

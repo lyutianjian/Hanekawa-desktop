@@ -11,10 +11,9 @@ npm run start:desktop
 npm run typecheck
 npm run build
 npm run build:desktop
-npm run test
 ```
 
-Focused tests:
+Run only tests relevant to the task by default. Run the full suite (`npm test` without a file filter) only when the user explicitly requests it, including for shared or cross-layer changes.
 
 ```bash
 npm test -- test/<file>.test.ts
@@ -132,7 +131,7 @@ desktop/ -> runtime/ + harness/ -> config/providers/
 
 Read the owning module, nearest tests, and relevant types before editing. Reuse existing helpers, registries, DTOs, and model functions. Preserve unrelated worktree changes and add focused regression coverage.
 
-Run the narrowest relevant tests first; run `npm run typecheck` and the full suite for shared/cross-layer changes. Reset module caches when tests change environment, project, or session scope.
+Choose focused tests for the affected behavior and run `npm run typecheck` for shared or cross-layer changes. Reset module caches when tests change environment, project, or session scope.
 
 - Use `.js` extensions for relative imports.
 - Import strict schemas from `zod/v3`.

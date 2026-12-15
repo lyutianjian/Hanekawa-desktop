@@ -70,6 +70,7 @@ const METRIC_NUMERIC_FIELDS: Record<SessionMetric['event'], ReadonlySet<string>>
     'post_tokens',
     'compact_duration_ms',
   ]),
+  cache_stall: new Set(['input_growth', 'cache_read_tokens', 'requests']),
   cache_break: new Set([
     'drop_tokens',
   ]),

@@ -18,7 +18,7 @@ import { toMetricUsage, toRequestMetricMeta } from '../harness/metrics.js'
 import { breakDownContext, fixedContextTokens, type ContextBreakdown } from '../harness/contextBreakdown.js'
 import { promptCacheTtlMs } from '../harness/cacheControl.js'
 import { shouldIdleCompact } from './coordination/contextPolicy.js'
-import { countSessionRecordTokens, countSessionRecordsTokens, textTokenWeight } from '../prompts/budget.js'
+import { countSessionRecordTokens, textTokenWeight } from '../prompts/budget.js'
 import { generateSessionTitle } from '../harness/sessionTitle.js'
 import { deriveSessionTitle, type SessionMeta, type SessionStore } from '../sessions/service.js'
 import { FileHistoryService } from '../services/fileHistory/fileHistoryService.js'
@@ -260,6 +260,7 @@ export class SessionController {
    * now: the part of a request no record accounts for. Refreshed per turn.
    */
   private fixedContextTokens: number | undefined
+  private responsesContext = false
   /** Memo for {@link contextUsed}, invalidated by any input that feeds it. */
   private contextUsedMemo:
     | { anchor: string | undefined; size: number; base: number | undefined; fixed: number | undefined; tokens: number; estimated: boolean }
@@ -885,7 +886,10 @@ export class SessionController {
     }
     void sources.then((resolved) => {
       const tokens = fixedContextTokens(resolved)
-      if (this.disposed || tokens === this.fixedContextTokens) return
+      const responsesContext = resolved.responsesContext === true
+      if (this.disposed || (tokens === this.fixedContextTokens && responsesContext === this.responsesContext)) return
+      this.responsesContext = responsesContext
+      this.contextUsedMemo = undefined
       this.fixedContextTokens = tokens
       this.publish()
     }).catch(() => {})
@@ -922,13 +926,12 @@ export class SessionController {
         }
       }
       const estimated = base === undefined || anchorIndex < 0
-      const tokens = !estimated
-        ? base + countSessionRecordsTokens(records.slice(anchorIndex + 1))
-        // No anchor: estimate the same thing a request would carry — the
-        // records the compactor would keep, plus the fixed part no record
-        // accounts for. Counting the whole ledger bare reads low on a resumed
-        // session and double-counts everything a compaction already dropped.
-        : countSessionRecordsTokens(getRecordsAfterLastCompact([...records])) + (fixed ?? 0)
+      // The ledger spans provider switches. Count only records the active request can see.
+      const pending = estimated ? getRecordsAfterLastCompact([...records]) : records.slice(anchorIndex + 1)
+      const tokens = pending.reduce((sum, record) => {
+        if (record.type === 'responses_context' && !this.responsesContext) return sum
+        return sum + countSessionRecordTokens(record)
+      }, estimated ? fixed ?? 0 : base)
       memo = this.contextUsedMemo = { anchor, size, base, fixed, tokens, estimated }
     }
     return memo.tokens + Math.ceil(this.streamedTokens)

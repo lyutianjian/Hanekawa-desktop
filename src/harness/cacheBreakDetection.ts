@@ -116,7 +116,16 @@ export interface CacheUsageSnapshot {
   outputTokens: number
 }
 
+export interface CacheStall {
+  cache_read_tokens: number
+  input_growth: number
+  requests: number
+  tools_changed: boolean
+  first_changed_item?: number
+}
+
 interface PreviousSnapshot {
+  plateau?: CacheStall & { initial: number; reported?: boolean }
   systemHash: string
   toolsHash: string
   betasHash: string
@@ -261,6 +270,7 @@ export function recordPromptState(
     systemCharCount: state.system.length,
     firstMessageHash,
     prevCacheReadTokens: previous?.prevCacheReadTokens ?? null,
+    plateau: previous?.plateau,
     ...(messageHashes ? { messageHashes } : {}),
   }
 }
@@ -285,12 +295,37 @@ function firstChangedMessageIndex(previous: string[], current: string[]): number
   return null
 }
 
+// Wait for sustained growth so brief plateaus from cache block rounding stay quiet.
+function trackPlateau(
+  snapshot: PreviousSnapshot,
+  changes: PendingChanges | undefined,
+  reads: number,
+  total: number,
+): CacheStall | undefined {
+  const run = snapshot.plateau
+  if (!run || !reads || reads !== run.cache_read_tokens || total <= run.initial + run.input_growth
+    || changes?.modelChanged || changes?.cacheScopeChanged || changes?.systemPromptChanged) {
+    snapshot.plateau = reads
+      ? { initial: total, cache_read_tokens: reads, input_growth: 0, requests: 1, tools_changed: false }
+      : undefined
+    return
+  }
+  run.input_growth = total - run.initial
+  run.requests++
+  run.tools_changed ||= Boolean(changes?.toolSchemasChanged)
+  run.first_changed_item ??= changes?.messagesChangedAt ?? undefined
+  if (run.reported || run.requests < 4 || run.input_growth < 512) return
+  run.reported = true
+  const { initial, reported, ...stall } = run
+  return stall
+}
+
 export function checkResponseForCacheBreak(
   cacheReadTokens: number,
   inputTokens: number,
   source: CacheBreakSource,
+  onStall?: (stall: CacheStall) => void,
 ): CacheBreakResult | null {
-  void inputTokens
   const pending = pendingChangesBySource.get(source)
 
   // Commit the deferred snapshot now that the response is complete.
@@ -301,6 +336,10 @@ export function checkResponseForCacheBreak(
   const previous = previousSnapshots.get(source)
   if (!previous) return null
 
+  if (onStall) {
+    const stall = trackPlateau(previous, pending, cacheReadTokens, inputTokens + cacheReadTokens)
+    if (stall) onStall(stall)
+  }
   const prevCacheRead = previous.prevCacheReadTokens
   previous.prevCacheReadTokens = cacheReadTokens
 
@@ -397,6 +436,7 @@ export function notifyCompaction(source: CacheBreakSource): void {
   const previous = previousSnapshots.get(source)
   if (previous) {
     previous.prevCacheReadTokens = null
+    previous.plateau = undefined
   }
 }
 

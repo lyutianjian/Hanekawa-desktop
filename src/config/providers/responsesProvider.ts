@@ -161,7 +161,12 @@ export class ResponsesProvider implements ModelProvider {
       debugProviderResponse('openai-responses', response)
 
       const cacheBreak = response.usage
-        ? checkResponseForCacheBreak(response.usage.cacheReadInputTokens, response.usage.inputTokens, cacheSource)
+        ? checkResponseForCacheBreak(
+            response.usage.cacheReadInputTokens,
+            response.usage.inputTokens + (response.usage.cacheCreationInputTokens ?? 0),
+            cacheSource,
+            (stall) => { response.cacheStall = stall },
+          )
         : null
       return { ...response, ...(cacheBreak ? { cacheBreak } : {}) }
     } catch (error) {
@@ -294,7 +299,6 @@ export class ResponsesStreamCollector {
         : [])
       .filter((part) => part.trim() !== '')
       .join('\n\n')
-    const reasoned = output.some((item) => item.type === 'reasoning')
     return {
       content: text,
       toolCalls,
@@ -302,7 +306,7 @@ export class ResponsesStreamCollector {
       requestId: final.id,
       stopReason: incomplete === 'max_output_tokens' ? 'max_tokens' : toolCalls.length > 0 ? 'tool_calls' : 'stop',
       ...(reasoning ? { reasoningContent: reasoning } : {}),
-      ...(reasoned ? { responseItems: replay } : {}),
+      ...(replay.length > 0 ? { responseItems: replay } : {}),
     }
   }
 }

@@ -2,8 +2,8 @@
  * Tool Search utilities for dynamically discovering deferred tools.
  *
  * When enabled, deferred tools (MCP and shouldDefer tools) are announced
- * in a transient catalog at the end of each request. The model uses ToolSearch to discover
- * their full schemas before calling them.
+ * incrementally for Responses and in a trailing catalog for other providers.
+ * The model uses ToolSearch to discover their full schemas before calling them.
  *
  * Modes (controlled by HANEKAWA_TOOL_SEARCH env var):
  *   - 'always': defer MCP + shouldDefer tools (default)
@@ -21,6 +21,7 @@
  *   3. Default 10%
  */
 
+import { deferredAnnouncement } from './responsesContext.js'
 import { toolToAPISchema } from '../harness/toolApiSchema.js'
 import type { Tool, ModelRequest, SessionRecord, ModelContextItem, ToolResultRecord, ContextToolResult } from '../harness/types.js'
 
@@ -268,14 +269,12 @@ export function extractDiscoveredToolNames(records: readonly SessionRecord[]): S
   return names
 }
 
-function deferredAnnouncement(tools: Tool[]): string | undefined {
-  if (!tools.length) return undefined
-  const lines = tools.map(tool => {
+function deferredCatalog(tools: Tool[]): string[] {
+  return tools.map(tool => {
     // Only built-in, purpose-written hints. Never use MCP descriptions as instructions.
     const hint = !tool.isMcp && tool.searchHint?.replace(/\s+/g, ' ').trim().slice(0, 96)
     return hint ? `${tool.name}: ${hint}` : tool.name
-  })
-  return `<available-deferred-tools>\n${lines.sort().join('\n')}\n</available-deferred-tools>`
+  }).sort()
 }
 
 /**
@@ -334,6 +333,7 @@ export function filterToolsForRequest(allTools: Tool[], discoveredToolNames: Set
  */
 export function selectRequestTools(input: ToolSearchInput, records: readonly SessionRecord[]) {
   const state = resolveToolSearchState(input)
+  const catalog = state.enabled ? deferredCatalog(state.deferredTools) : []
   const history = extractDiscoveredToolNames(records)
   const allowed = new Set(state.deferredTools.map(tool => tool.name))
   const discovered = new Set([...history].filter(name => allowed.has(name)))
@@ -345,6 +345,7 @@ export function selectRequestTools(input: ToolSearchInput, records: readonly Ses
       : input.tools.filter(tool => tool.name !== TOOL_SEARCH_TOOL_NAME),
     deferred: state.enabled ? state.deferredTools.filter(tool => !discovered.has(tool.name)) : [],
     allDeferredToolNames: state.allDeferredToolNames,
-    announcement: state.enabled ? deferredAnnouncement(state.deferredTools) : undefined,
+    catalog,
+    announcement: deferredAnnouncement(catalog),
   }
 }

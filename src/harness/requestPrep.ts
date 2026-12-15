@@ -34,6 +34,8 @@ export interface PreparedRecordsResult {
 }
 
 export interface RequestPrepOptions {
+  /** Keep Responses-only updates out of other providers' trim and compaction budgets. */
+  responsesContext?: boolean
   repairToolPairing?: boolean
   /** Image-token strategy of the model serving this request (design §11.2). */
   imageTokenStrategy?: ImageTokenStrategy
@@ -70,7 +72,8 @@ export function prepareRecordsForRequestWithDiagnostics(
 ): PreparedRecordsResult {
   void now
   const requestVisibleRecords = records.filter(
-    (record) => record.type !== 'subagent_transcript' && record.type !== 'tool_result_trim',
+    (record) => record.type !== 'subagent_transcript' && record.type !== 'tool_result_trim'
+      && (record.type !== 'responses_context' || options.responsesContext === true),
   )
   const recordsAfterCompact = getRecordsAfterLastCompact(requestVisibleRecords)
   orderModelCalls(recordsAfterCompact)

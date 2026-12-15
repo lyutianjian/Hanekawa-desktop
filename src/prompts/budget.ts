@@ -1,3 +1,4 @@
+import { responsesContextText } from '../utils/responsesContext.js'
 import type { ChatMessage, ModelContextItem, SessionRecord } from '../harness/types.js'
 import {
   countImageTokens,
@@ -446,6 +447,8 @@ export function countSessionRecordTokens(
   if (record.type === 'compact_boundary') {
     return countTextTokens(record.summary) + (record.restoredContext ? countTextTokens(record.restoredContext) : 0)
   }
+
+  if (record.type === 'responses_context') return countTextTokens(responsesContextText(record))
 
   if (record.type === 'coordination_update' || record.type === 'memory_update') {
     return countTextTokens(record.content)

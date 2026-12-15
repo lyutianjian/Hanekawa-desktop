@@ -840,6 +840,26 @@ test('ContextBuilder omits environment context when env is not provided', async 
   assert.doesNotMatch(first.message.content, /Primary working directory/)
 })
 
+test('Responses updates only changed sections and restores a fresh snapshot after compaction', async () => {
+  const builder = new ContextBuilder()
+  const records: SessionRecord[] = []
+  const now = new Date(2026, 11, 15, 23)
+  const input = { records, tools: [], now, permissionMode: 'auto' as const }
+  const first = builder.responsesUpdate(input, ['A', 'B'])
+  assert.ok(first?.permission)
+  records.push({ type: 'responses_context', id: 'snapshot', turnId: 'one', createdAt: now.toISOString(), ...first })
+  assert.equal(builder.responsesUpdate(input, ['A', 'B']), undefined)
+  const next = builder.responsesUpdate({ ...input, now: new Date(2026, 11, 16) }, ['B', 'C'])
+  assert.match(next?.date ?? '', /2026\/12\/16/)
+  assert.deepEqual(next?.removedTools, ['A'])
+  assert.deepEqual(next?.addedTools, ['C'])
+  assert.equal(next?.permission, undefined)
+  const other = await builder.build(input)
+  assert.equal(other.messages.some(message => message.id === 'snapshot'), false)
+  records.push({ type: 'compact_boundary', id: 'boundary', summary: 'work', preTokens: 100, createdAt: now.toISOString() })
+  assert.deepEqual(builder.responsesUpdate(input, ['A', 'B']), first)
+})
+
 test('ContextBuilder keeps currentDate dynamic across midnight boundary', async () => {
   const builder = new ContextBuilder(undefined, contextWindow(5000))
 

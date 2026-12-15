@@ -261,14 +261,41 @@ test('a streamed reply emits live events and is read off the terminal response',
   assert.deepEqual(response.usage, { inputTokens: 300, cacheCreationInputTokens: 100, cacheReadInputTokens: 600, outputTokens: 20 })
 })
 
-test('a reply without reasoning keeps no output items', async () => {
+test('a reply without reasoning preserves its original output items', async () => {
   resetCacheBreakDetection(SOURCE)
   const provider = new ResponsesProvider({ provider: 'openai-responses', model: 'gpt-x', apiKey: 'k' })
-  install(provider, () => [{ type: 'response.completed', response: finalResponse({ output: [messageItem] }) }])
+  const answer = { ...messageItem, phase: 'final_answer' }
+  install(provider, () => [{ type: 'response.completed', response: finalResponse({ output: [answer] }) }])
   const response = await provider.createMessage(request())
   resetCacheBreakDetection(SOURCE)
-  assert.equal(response.responseItems, undefined)
+  assert.deepEqual(response.responseItems, [answer])
+  const replay = buildResponsesPayload(request({ messages: [{
+    id: 'a1', role: 'assistant', createdAt: at, content: response.content, model: 'gpt-x',
+    responseItems: response.responseItems,
+  }] }))
+  assert.deepEqual(replay.input, [answer])
   assert.equal(response.stopReason, 'stop')
+})
+
+test('Responses stall diagnostics include cache writes in total growth and never request a TTL by default', async () => {
+  resetCacheBreakDetection(SOURCE)
+  const provider = new ResponsesProvider({ provider: 'openai-responses', model: 'gpt-x', apiKey: 'k' })
+  let writes = 0
+  const payloads = install(provider, () => [{
+    type: 'response.completed',
+    response: finalResponse({
+      output: [messageItem],
+      usage: { input_tokens: 12000 + writes, input_tokens_details: { cached_tokens: 11904, cache_write_tokens: writes } },
+    }),
+  }])
+  for (writes of [0, 200, 400, 600]) {
+    const response = await provider.createMessage(request())
+    assert.equal(response.cacheStall?.input_growth, writes === 600 ? 600 : undefined)
+    assert.equal(response.cacheBreak, undefined)
+  }
+  assert.deepEqual(payloads[0]?.prompt_cache_options, { mode: 'explicit' })
+  assert.equal(payloads[0]?.prompt_cache_retention, undefined)
+  resetCacheBreakDetection(SOURCE)
 })
 
 test('the conversation id is the cache key and the Codex session headers', async () => {

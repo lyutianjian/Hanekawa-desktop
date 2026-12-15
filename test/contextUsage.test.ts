@@ -16,7 +16,7 @@ import type { FileHistoryService } from '../src/services/fileHistory/fileHistory
  * status line and the desktop strip cannot drift apart.
  */
 
-async function createHarness(existingRecords: readonly SessionRecord[] = [], system?: string) {
+async function createHarness(existingRecords: readonly SessionRecord[] = [], system?: string, responsesContext = false) {
   const cwd = await mkdtemp(path.join(tmpdir(), 'hanekawa-context-usage-'))
   const store = new SessionStore(cwd)
   await store.init()
@@ -39,7 +39,7 @@ async function createHarness(existingRecords: readonly SessionRecord[] = [], sys
     getSession: () => ({
       loop: {
         invalidateRecordsCache: () => {},
-        describeContextSources: async () => ({ system: system ?? '', loadedTools: [], deferredTools: [] }),
+        describeContextSources: async () => ({ system: system ?? '', loadedTools: [], deferredTools: [], responsesContext }),
       },
     } as unknown as AgentSession),
     createFileHistoryService: () => fileHistoryService,
@@ -61,6 +61,19 @@ function toolResult(id: string, size: number): SessionRecord {
 }
 
 const used = (controller: SessionController) => controller.getSnapshot().contextUsedTokens
+
+test('resumed context estimates include Responses updates only on Responses', async () => {
+  const history: SessionRecord[] = [toolResult('result', 100)]
+  const mixed: SessionRecord[] = [...history, {
+    type: 'responses_context', id: 'update', turnId: 'one', createdAt: new Date().toISOString(),
+    addedTools: ['Deferred'], skills: 'x'.repeat(2000),
+  }]
+  const clean = await createHarness(history)
+  const switched = await createHarness(mixed)
+  const responses = await createHarness(mixed, '', true)
+  assert.equal(used(switched.controller), used(clean.controller))
+  assert.ok(used(responses.controller)! > used(clean.controller)!)
+})
 
 test('the readout grows with records appended after the anchored request', async () => {
   const { controller, proxy } = await createHarness()
