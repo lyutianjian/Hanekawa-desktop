@@ -7,6 +7,7 @@ import { selectRequestTools } from '../utils/toolSearch.js'
 import type { ContextSources } from './contextBreakdown.js'
 import type { EnvironmentInfo } from './contextBuilder.js'
 import { ToolRunner } from './toolRunner.js'
+import { isConcurrentRead, MAX_CONCURRENT_TOOL_CALLS } from './toolConcurrency.js'
 import {
   EMPTY_TOKEN_USAGE,
   addTokenUsage,
@@ -274,8 +275,6 @@ export interface AgentLoopOptions {
 
 const MAX_RECOVERY_COUNT = 3
 const DEFAULT_FALLBACK_RETRY_DELAY_MS = 5 * 60 * 1000
-/** Safe calls in one response run at most this many at a time, so a burst of shell commands cannot swamp the machine. */
-const MAX_CONCURRENT_TOOL_CALLS = 10
 
 /**
  * The parts of the context that cannot be dropped do not fit on their own, even
@@ -2002,7 +2001,7 @@ export class AgentLoop {
 
       const item = prepared[index]
       if (!item) break
-      if (!this.isConcurrencySafe(item)) {
+      if (!isConcurrentRead(item, this.options.toolRunner)) {
         const result = await run(item)
         results.push(result)
         if (result.errorCode === 'aborted' || signal?.aborted) {
@@ -2016,7 +2015,7 @@ export class AgentLoop {
       index += 1
       while (index < prepared.length && safeBatch.length < MAX_CONCURRENT_TOOL_CALLS) {
         const candidate = prepared[index]
-        if (!candidate || !this.isConcurrencySafe(candidate)) break
+        if (!candidate || !isConcurrentRead(candidate, this.options.toolRunner)) break
         safeBatch.push(candidate)
         index += 1
       }
@@ -2082,21 +2081,6 @@ export class AgentLoop {
     } else {
       this.reportAuxUsage(usage)
     }
-  }
-
-  private isConcurrencySafe({ call, tool }: ReturnType<ToolRunner['prepareModelCall']>): boolean {
-    if (!tool) return false
-    if (tool.concurrentWhenReadonly) {
-      // A classifier failure must not fail the turn; the call then just runs alone.
-      try {
-        return this.options.toolRunner.isReadonlyCall(tool, call)
-      } catch {
-        return false
-      }
-    }
-    if (tool.isDestructive === true) return false
-    if (tool.isConcurrencySafeInput) return tool.isConcurrencySafeInput(call.input)
-    return tool.isConcurrencySafe === true && tool.isReadOnly === true
   }
 
   private async emitTurnMetric(startedAt: number, usage: TokenUsage, toolCalls: number): Promise<void> {
