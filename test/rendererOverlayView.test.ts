@@ -518,11 +518,15 @@ test('the scrims are positioned against the canvas and stack above every popover
   // window because a picture at full size belongs to no single lane, and a
   // project heading's menu hangs off a row inside the sidebar's scroller, whose
   // `overflow` would crop an absolutely positioned popover, and a thread row's
-  // menu does the same inside the side panel's thread list. The temporary
-  // session drag image is attached to the body for DataTransfer.setDragImage.
+  // menu does the same inside the side panel's thread list. Task pickers also
+  // escape the scrolling editor, anchored to their trigger even near an edge.
+  // The temporary session drag image is attached to the body for DataTransfer.setDragImage.
+  assert.equal(decl('.st-select .settings-pill', 'anchor-name'), '--task-picker')
+  assert.equal(decl('.st-select .settings-menu', 'position-anchor'), '--task-picker')
+  assert.match(decl('.st-select .settings-menu', 'position-try-fallbacks') ?? '', /flip-block/)
   assert.deepEqual(
     fixed.map((block) => block.selector).sort(),
-    ['#lightbox', '#settings', '.project-menu', '.session-drag-preview', '.settings-dialog-layer', '.thread-menu', 'body.browser-maximized #browser-panel'],
+    ['#lightbox', '#settings', '.project-menu', '.session-drag-preview', '.settings-dialog-layer', '.st-select .settings-menu', '.thread-menu', 'body.browser-maximized #browser-panel'],
     'only the window-wide screens use the viewport',
   )
 
