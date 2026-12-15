@@ -6,17 +6,17 @@ import { redactApiKeyFields, REDACTED_API_KEY } from '../../config/apiKeys.js'
 // stream caps. Trim in batches so tiny writes don't copy the tail each time.
 const CAPACITY = 64 * 1024
 const MULTILINE_API_KEY = /"apiKey"[^\S\n]*(?::[^\S\n]*)?\n/
-type Stream = 'stdout' | 'stderr'
+export type BashOutputStream = 'stdout' | 'stderr'
 
 export class BashOutputTail {
   private readonly decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
   private readonly streams = { stdout: '', stderr: '' }
-  private previous?: Stream
+  private previous?: BashOutputStream
   private interrupted = false
   private text = ''
   private clipped = false
 
-  append(stream: Stream, data: Buffer): void {
+  append(stream: BashOutputStream, data: Buffer): void {
     const chunk = this.decoders[stream].write(data)
     if (!chunk) return
     if (this.previous && this.previous !== stream && !this.text.endsWith('\n')) this.interrupted = true
@@ -31,7 +31,7 @@ export class BashOutputTail {
     }
   }
 
-  preview(redact = redactApiKeyFields): string {
+  preview(redact = redactApiKeyFields, maxLines = 30, maxChars = 2_000): string {
     // stderr can interrupt a secret halfway through stdout (and vice versa).
     // The merged representation alone can no longer recognize that secret.
     if (this.streams.stdout && this.streams.stderr) {
@@ -42,7 +42,7 @@ export class BashOutputTail {
         if (MULTILINE_API_KEY.test(plain) || (this.interrupted && mask(plain, redact) !== plain)) return REDACTED_API_KEY
       }
     }
-    return terminalTail(this.text, this.clipped, redact, 30, 2_000)
+    return terminalTail(this.text, this.clipped, redact, maxLines, maxChars)
   }
 }
 
@@ -71,8 +71,8 @@ export function terminalTail(
   const newline = plain.indexOf('\n')
   if (clipped && newline < 0) return ''
   if (clipped && possibleContinuation(plain)) return REDACTED_API_KEY
-  // Background notices have merged bytes only. A line inserted between a
-  // field and its value is indistinguishable from the value itself.
+  // The displayed text can interleave streams. Once another line splits
+  // a field from its value, do not assume the rest of the preview is safe.
   if (MULTILINE_API_KEY.test(plain)) return REDACTED_API_KEY
   const masked = mask(clipped ? plain.slice(newline + 1) : plain, redact)
   const lines = masked.trimEnd().split('\n').slice(-maxLines).join('\n')

@@ -11,7 +11,7 @@ import type {
 } from '../../harness/types.js'
 import { wrapInSystemReminder } from '../../harness/systemReminder.js'
 import { terminateProcessTree } from './processTree.js'
-import { terminalTail } from '../../tools/BashTool/outputTail.js'
+import type { BashOutputStream, BashOutputTail } from '../../tools/BashTool/outputTail.js'
 import { redactApiKeyFields } from '../../config/apiKeys.js'
 
 export const MAX_BACKGROUND_OUTPUT_BYTES = 1_000_000
@@ -83,6 +83,7 @@ interface MonitorEvents {
 interface InternalTask extends BackgroundTaskSnapshot {
   cwd?: string
   output: ByteRingBuffer
+  outputPreview?: BashOutputTail
   outputFile?: OutputFile
   monitor?: MonitorEvents
   proc?: ChildProcess
@@ -136,6 +137,8 @@ export class BackgroundTaskRegistry {
     description?: string
     proc: ChildProcess
     outputDir?: string
+    /** Live, stream-aware preview; on handoff it already contains foreground output. */
+    outputPreview?: BashOutputTail
     monitor?: { description: string }
   }): BackgroundTaskSnapshot {
     const id = this.nextId(input.sessionId, 'shell')
@@ -154,6 +157,7 @@ export class BackgroundTaskRegistry {
       startedAt: Date.now(),
       outputBytes: 0,
       output,
+      outputPreview: input.outputPreview,
       ...(outputFile ? { outputFile, outputPath: outputFile.path } : {}),
       proc: input.proc,
       stop: () => terminateProcessTree(input.proc),
@@ -356,9 +360,10 @@ export class BackgroundTaskRegistry {
     }
   }
 
-  appendOutput(sessionId: string, taskId: string, data: Buffer): void {
+  appendOutput(sessionId: string, taskId: string, data: Buffer, stream?: BashOutputStream): void {
     const task = this.getInternal(sessionId, taskId)
     if (!task || task.kind !== 'shell') return
+    if (stream) task.outputPreview?.append(stream, data)
     task.output.append(data)
     task.outputFile?.append(data)
     this.changed(task)
@@ -398,6 +403,8 @@ export class BackgroundTaskRegistry {
 
   /** A stop someone asked for (KillShell, the user, session exit) is already known to whoever asked. */
   private notifyShellEnded(task: InternalTask): void {
+    const preview = task.outputPreview
+    delete task.outputPreview
     if (task.status === 'killed') return
     if (task.monitor) {
       if (task.monitor.partial) pushMonitorLine(task.monitor, this.redact(task.monitor.partial))
@@ -411,14 +418,17 @@ export class BackgroundTaskRegistry {
     const outcome = task.status === 'completed'
       ? 'completed'
       : `failed${task.reason ? ` (${task.reason})` : ''}`
-    const bytes = task.output.tail(NOTIFY_TAIL_MAX_CHARS * 4)
-    const tail = terminalTail(bytes.toString('utf8'), task.output.totalBytes > bytes.length,
-      this.redact, NOTIFY_TAIL_LINES, NOTIFY_TAIL_MAX_CHARS)
+    // The raw file/ring is not a safe fallback: a write on stderr can
+    // interrupt a sensitive field being printed on stdout.
+    const tail = preview?.preview(this.redact, NOTIFY_TAIL_LINES, NOTIFY_TAIL_MAX_CHARS)
+    const output = tail
+      ? [`Last ${tail.split('\n').length} lines of output:`, tail]
+      : [task.output.totalBytes ? 'Output preview unavailable.' : 'No output.']
     this.notifyParent(task.sessionId, [
       `Background shell ${task.id} ${outcome}.`,
       `Command: ${command}`,
       ...(task.outputPath ? [`Full output: ${task.outputPath}`] : []),
-      ...(tail ? [`Last ${tail.split('\n').length} lines of output:`, tail] : ['No output.']),
+      ...output,
     ].join('\n'))
   }
 
@@ -466,7 +476,10 @@ export class BackgroundTaskRegistry {
     task.requestedStatus = failed ? 'failed' : 'killed'
     task.reason = reason
     await task.stop?.()
-    if (task.status === 'running') this.transition(task, task.requestedStatus, { reason })
+    if (task.status === 'running') {
+      delete task.outputPreview
+      this.transition(task, task.requestedStatus, { reason })
+    }
     return this.toSnapshot(task)
   }
 

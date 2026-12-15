@@ -309,9 +309,8 @@ export function attachBackgroundLifecycle(options: {
     }, killAfterMs)
   }
 
-  const onData = (data: Buffer) => backgroundTasks.appendOutput(sessionId, taskId, data)
-  proc.stdout?.on('data', onData)
-  proc.stderr?.on('data', onData)
+  proc.stdout?.on('data', (data: Buffer) => backgroundTasks.appendOutput(sessionId, taskId, data, 'stdout'))
+  proc.stderr?.on('data', (data: Buffer) => backgroundTasks.appendOutput(sessionId, taskId, data, 'stderr'))
   if (monitor) proc.stdout?.on('data', (data: Buffer) => backgroundTasks.appendMonitorStdout(sessionId, taskId, data))
 
   proc.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
@@ -422,6 +421,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
         ...(options.description === undefined ? {} : { description: options.description }),
         proc,
         outputDir: getToolResultSpillDir(context.projectDir ?? context.cwd, context.sessionId),
+        outputPreview: new BashOutputTail(),
       })
       // Explicit BG: only install a kill timer when the caller set timeout.
       attachBackgroundLifecycle({
@@ -544,6 +544,7 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
           ...(options.description === undefined ? {} : { description: options.description }),
           proc,
           outputDir: getToolResultSpillDir(context.projectDir ?? context.cwd, context.sessionId),
+          outputPreview: tail,
         })
 
         // The output file starts with what the foreground call already collected.

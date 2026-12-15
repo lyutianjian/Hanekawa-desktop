@@ -324,3 +324,17 @@ test('a background shell stopped on request does not notify the parent', async (
   await new Promise((resolve) => setTimeout(resolve, 100))
   assert.equal(registry.hasParentNotifications('killed-bg'), false)
 })
+
+test('completion distinguishes unavailable safe preview from no output', () => {
+  const registry = new BackgroundTaskRegistry()
+  const proc = new EventEmitter() as ChildProcess
+  const first = registry.registerShell({ sessionId: 'preview', command: 'one', proc })
+  registry.appendOutput('preview', first.id, Buffer.from('unclassified bytes'))
+  registry.finishShell('preview', first.id, 0, null)
+  const second = registry.registerShell({ sessionId: 'preview', command: 'two', proc })
+  registry.finishShell('preview', second.id, 0, null)
+  const [withBytes, withoutBytes] = registry.consumeParentNotifications('preview')
+  assert.match(withBytes!, /Output preview unavailable\.\n/)
+  assert.doesNotMatch(withBytes!, /unclassified bytes/)
+  assert.match(withoutBytes!, /No output\.\n/)
+})

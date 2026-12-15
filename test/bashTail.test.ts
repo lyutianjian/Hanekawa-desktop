@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -91,3 +91,43 @@ test('multiline JSON values stay masked across stream changes and clipped key pr
   assert.doesNotMatch(clipped.preview(), /fixture-value/)
   assert.doesNotMatch(terminalTail(field.slice(4), true, redactApiKeyFields, 30, 2000), /fixture-value/)
 })
+
+for (const mode of ['explicit', 'promoted', 'ordinary'] as const) {
+  test('completion notice uses the stream-aware preview: ' + mode, async t => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), 'bash-notice-'))
+    const registry = new BackgroundTaskRegistry()
+    t.after(async () => {
+      await registry.stopAll()
+      await rm(cwd, { recursive: true, force: true })
+    })
+    const fixture = 'synthetic-only-value'
+    const delay = mode === 'promoted' ? 850 : 80
+    await writeFile(path.join(cwd, 'fixture.cjs'), [
+      mode === 'ordinary' ? 'console.log("first")' : 'process.stdout.write(\'{"apiKey":\')',
+      'setTimeout(() => console.error("progress"), ' + delay + ')',
+      'setTimeout(() => console.log(' + JSON.stringify(mode === 'ordinary' ? 'last 🦉' : ' "' + fixture + '"}') + '), ' + (delay + 90) + ')',
+    ].join('\n'))
+    const runner = new ToolRunner([createBashTool(registry)], new PermissionGate(async () => true, [], { cwd }),
+      { onRecord: async () => {} })
+    const sessionId = path.basename(cwd)
+    const result = await runner.run({ id: 'notice', name: 'Bash', input: {
+      cwd: '.', command: 'node fixture.cjs',
+      ...(mode === 'promoted' ? { timeout: 500 } : { run_in_background: true }),
+    } }, { cwd, sessionId, readFiles: new Set() })
+    assert.ok(result.ok, result.content)
+    assert.match(result.content, /Task ID: bash_1/)
+    for (let i = 0; i < 150 && !registry.hasParentNotifications(sessionId); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    const notes = registry.consumeParentNotifications(sessionId)
+    assert.equal(notes.length, 1)
+    const [notice] = notes
+    assert.match(notice!, /Background shell bash_1 completed/)
+    if (mode === 'ordinary') {
+      assert.match(notice!, /Last 3 lines of output:\nfirst\nprogress\nlast 🦉\n/)
+    } else {
+      assert.match(notice!, /\[REDACTED\]/)
+      assert.doesNotMatch(notice!, /synthetic-only-value/)
+    }
+  })
+}
