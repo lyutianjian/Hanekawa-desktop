@@ -1179,3 +1179,20 @@ test('the final check rejects a request whose serialized body exceeds the adapte
   )
   assert.equal(requests.length, 0)
 })
+
+test('Anthropic accepts SDK objects or encoded arguments without retaining malformed text', async () => {
+  const provider = new AnthropicProvider({ model: 'claude-sonnet', apiKey: 'test-key' })
+  const stream = new FakeAnthropicStream()
+  ;(provider as unknown as { client: unknown }).client = { messages: { stream: () => stream } }
+  stream.finishWithContent([
+    { type: 'tool_use', id: 'sdk', name: 'Read', input: { path: 'a' } },
+    { type: 'tool_use', id: 'encoded', name: 'Read', input: '{"path":"b"}' },
+    { type: 'tool_use', id: 'bad', name: 'Read', input: '{"secret":' },
+  ])
+  const result = await provider.createMessage(cacheRequest())
+  assert.deepEqual(result.toolCalls, [
+    { id: 'sdk', name: 'Read', input: { path: 'a' } },
+    { id: 'encoded', name: 'Read', input: { path: 'b' } },
+    { id: 'bad', name: 'Read', input: {}, inputError: 'invalid_json' },
+  ])
+})

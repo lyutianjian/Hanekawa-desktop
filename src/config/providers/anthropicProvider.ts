@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk'
+import { parseToolArguments } from './toolArguments.js'
 import { createHash } from 'node:crypto'
 import type { ModelConfig } from '../service.js'
 import type { PromptCachingMode } from '../routing.js'
@@ -254,15 +255,8 @@ export class AnthropicProvider implements ModelProvider {
       content: textContent,
       toolCalls: toolUses.map((c) => {
         if (c.type !== 'tool_use') throw new Error('Unexpected content type')
-        let input = c.input
-        if (typeof input === 'string') {
-          try { input = JSON.parse(input) } catch { /* keep as-is */ }
-        }
-        return {
-          id: c.id,
-          name: c.name,
-          input,
-        }
+        const args = typeof c.input === 'string' ? parseToolArguments(c.input) : { input: c.input }
+        return { id: c.id, name: c.name, ...args }
       }),
       usage: normalizeAnthropicUsage(response.usage),
       requestId: response.id,

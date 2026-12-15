@@ -59,6 +59,49 @@ export class ToolRunner {
     return this.permissionGate.riskLevel(tool, call.input) === 'readonly'
   }
 
+  // Resolve against the loop's restricted view before classifying. The closure
+  // keeps scheduling and execution on one input without a public "skip validation" flag.
+  prepareModelCall(raw: ToolCall, available: readonly Tool[]) {
+    const tool = available.find(candidate => candidate.name === raw.name)
+    const call = tool ? canonicalCall(tool, raw) : raw
+    return {
+      call,
+      tool: call.inputError ? undefined : tool,
+      run: async (context: ToolContext, signal?: AbortSignal, turnId?: string, options?: ToolRunOptions) => {
+        if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError')
+        // MCP registrations can change while earlier calls run. Never dispatch
+        // a different implementation under an old classification.
+        const registered = this.tools.find(candidate => candidate.name === call.name)
+        if (!tool || registered !== tool || !available.includes(tool)) {
+          return this.rejectUnavailable(call, available, registered, turnId)
+        }
+        return this.runCanonical(tool, call, context, signal, turnId, options)
+      },
+    }
+  }
+
+  private async rejectUnavailable(call: ToolCall, available: readonly Tool[], registered?: Tool, turnId?: string): Promise<ToolResultRecord> {
+    // No authorized implementation: record the pair without invoking any tool hooks.
+    await this.emitRecord({
+      type: 'tool_use', id: call.id, tool: call.name, input: call.inputError ? {} : call.input,
+      riskLevel: registered?.riskLevel ?? 'confirm', ...(turnId ? { turnId } : {}),
+      createdAt: new Date().toISOString(),
+    })
+    const reason = registered ? 'Tool not allowed for this run.' : 'Unknown tool.'
+    const suggestions = available.filter(tool => tool.name !== call.name && this.tools.includes(tool))
+      .slice(0, 5).map(tool => {
+        const keys = tool.apiInputSchema?.properties
+          ? Object.keys(tool.apiInputSchema.properties).slice(0, 8)
+          : acceptedParameterNames(tool).slice(0, 8)
+        return keys.length ? `${tool.name}(${keys.join(', ')})` : tool.name
+      })
+    const hint = suggestions.length ? ` Available tools include: ${suggestions.join('; ')}.` : ''
+    const result = this.result(call, call.name, false, reason + hint,
+      registered ? 'permission_denied' : 'invalid_input', undefined, turnId)
+    await this.emitRecord(result)
+    return result
+  }
+
   async run(call: ToolCall, context: ToolContext, signal?: AbortSignal, turnId?: string, options?: ToolRunOptions): Promise<ToolResultRecord> {
     if (signal?.aborted) {
       throw new DOMException('The operation was aborted.', 'AbortError')
@@ -66,14 +109,11 @@ export class ToolRunner {
 
     const tool = this.tools.find((candidate) => candidate.name === call.name)
     if (!tool) throw new Error(`Unknown tool: ${call.name}`)
+    return this.runCanonical(tool, canonicalCall(tool, call), context, signal, turnId, options)
+  }
+
+  private async runCanonical(tool: Tool, call: ToolCall, context: ToolContext, signal?: AbortSignal, turnId?: string, options?: ToolRunOptions): Promise<ToolResultRecord> {
     const activeHooks = mergeHooks(this.hooks, options?.hooks)
-
-    // Rewrite the model's parameter names to this tool's before anything reads
-    // them, so permissions, hooks, display and the persisted record all see one
-    // canonical shape. Done here rather than in a schema preprocess because
-    // execute() below receives `call.input` itself, not zod's parsed output.
-    call.input = normalizeToolInput(tool.name, call.input)
-
     const toolUse: ToolUseRecord = {
       id: call.id,
       type: 'tool_use',
@@ -118,6 +158,12 @@ export class ToolRunner {
 
       if (signal?.aborted) {
         throw new DOMException('The operation was aborted.', 'AbortError')
+      }
+
+      if (call.inputError) {
+        const record = this.result(call, tool.name, false, 'Invalid JSON in tool arguments. Send a complete JSON object.', 'invalid_input', undefined, turnId)
+        await settleResult(record)
+        return record
       }
 
       const validation = validateToolInput(tool, call.input)
@@ -504,6 +550,10 @@ function formatValidationFailure(tool: Tool, errors: ToolValidationError[]): str
   const accepted = acceptedParameterNames(tool)
   const footer = accepted.length > 0 ? `\nAccepted parameters: ${accepted.join(', ')}.` : ''
   return `Tool input validation failed for ${tool.name}:\n${lines.join('\n')}${footer}`
+}
+
+function canonicalCall(tool: Tool, call: ToolCall): ToolCall {
+  return { ...call, input: call.inputError ? {} : normalizeToolInput(tool.name, call.input) }
 }
 
 function acceptedParameterNames(tool: Tool): string[] {

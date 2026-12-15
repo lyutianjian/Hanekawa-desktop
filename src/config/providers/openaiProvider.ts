@@ -8,7 +8,7 @@ import {
   type CacheBreakResult,
 } from '../../harness/cacheBreakDetection.js'
 import { withRetry } from '../retry.js'
-import { safeJsonParse } from '../../utils/json.js'
+import { parseToolArguments } from './toolArguments.js'
 import { debugProviderPayload, debugProviderResponse, debugProviderSummary } from './debug.js'
 import { buildOpenAIPayload, getOpenAICacheScope } from './openaiPayload.js'
 import { chatThinkingParams, resolveChatCompat, sendWithCacheKeyFallback, sendWithThinkingFallback, wantsThinking } from './openaiCompat.js'
@@ -278,7 +278,7 @@ export class ChatStreamCollector {
     const toolCalls: ToolCall[] = this.toolCalls.map((call) => ({
       id: call.id,
       name: call.name,
-      input: call.arguments.trim() === '' ? {} : safeJsonParse(call.arguments),
+      ...parseToolArguments(call.arguments),
     }))
     return {
       content: this.text,

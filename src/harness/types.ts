@@ -934,6 +934,8 @@ export interface Command {
 }
 
 export interface ToolCall {
+  /** Provider could not decode the arguments; input is a safe replay placeholder, never executable. */
+  inputError?: 'invalid_json'
   id: string
   name: string
   input: unknown

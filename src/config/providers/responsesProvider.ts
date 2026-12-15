@@ -14,7 +14,7 @@ import {
 } from '../../harness/cacheBreakDetection.js'
 import { withRetry } from '../retry.js'
 import { CODEX_ORIGINATOR, CODEX_USER_AGENT } from '../../utils/userAgent.js'
-import { safeJsonParse } from '../../utils/json.js'
+import { parseToolArguments } from './toolArguments.js'
 import { debugProviderPayload, debugProviderResponse, debugProviderSummary } from './debug.js'
 import { getOpenAICacheScope } from './openaiPayload.js'
 import { sendWithCacheBreakpointsFallback, sendWithCacheKeyFallback, sendWithThinkingFallback, wantsThinking } from './openaiCompat.js'
@@ -266,9 +266,14 @@ export class ResponsesStreamCollector {
       .flatMap((item) => item.type === 'message' ? item.content : [])
       .map((part) => part.type === 'output_text' ? part.text : '')
       .join('')
-    const toolCalls = output.flatMap((item) => item.type === 'function_call'
-      ? [{ id: item.call_id, name: item.name, input: item.arguments.trim() === '' ? {} : safeJsonParse(item.arguments) }]
-      : [])
+    const toolCalls: ModelResponse['toolCalls'] = []
+    const replay = output.filter((item) => REPLAYED_ITEM_TYPES.has(item.type)).map((item) => {
+      if (item.type !== 'function_call') return item
+      const args = parseToolArguments(item.arguments)
+      toolCalls.push({ id: item.call_id, name: item.name, ...args })
+      // Preserve valid wire arguments verbatim, including formatting and aliases.
+      return args.inputError ? { ...item, arguments: '{}' } : item
+    })
     const reasoning = output
       .flatMap((item) => item.type === 'reasoning'
         ? [...item.summary.map((part) => part.text), ...(item.content ?? []).map((part) => part.text)]
@@ -283,7 +288,7 @@ export class ResponsesStreamCollector {
       requestId: final.id,
       stopReason: incomplete === 'max_output_tokens' ? 'max_tokens' : toolCalls.length > 0 ? 'tool_calls' : 'stop',
       ...(reasoning ? { reasoningContent: reasoning } : {}),
-      ...(reasoned ? { responseItems: output.filter((item) => REPLAYED_ITEM_TYPES.has(item.type)) } : {}),
+      ...(reasoned ? { responseItems: replay } : {}),
     }
   }
 }

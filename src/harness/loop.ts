@@ -150,7 +150,6 @@ export interface AgentRunOverrides {
 
 interface ActiveRunOverrides {
   compactBeforeSend?: boolean
-  allowedTools?: Set<string>
   tools?: Tool[]
   model?: ActiveModelRuntime
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -546,7 +545,6 @@ export class AgentLoop {
       if (unknown.length > 0) {
         throw new Error(`Unknown allowed tool${unknown.length === 1 ? '' : 's'} for skill command: ${unknown.join(', ')}`)
       }
-      normalized.allowedTools = allowed
       normalized.tools = this.options.tools.filter((tool) => allowed.has(tool.name))
     }
     if (overrides.model) normalized.model = overrides.model
@@ -2015,21 +2013,21 @@ export class AgentLoop {
 
   private async runToolCallsInOrder(calls: ToolCall[], signal?: AbortSignal, turnId?: string): Promise<ToolResultRecord[]> {
     const results: ToolResultRecord[] = []
+    const prepared = calls.map(call => this.options.toolRunner.prepareModelCall(call, this.currentTools))
+    const run = (item: typeof prepared[number]) => item.run(this.options.toolContext, signal, turnId, {
+      hooks: this.activeRunOverrides?.hooks,
+    })
     let index = 0
 
-    while (index < calls.length) {
+    while (index < prepared.length) {
       if (signal?.aborted) {
         throw new DOMException('The operation was aborted.', 'AbortError')
       }
 
-      const call = calls[index]
-      if (!call) break
-      this.assertToolAllowed(call.name)
-
-      if (!this.isConcurrencySafe(call)) {
-        const result = await this.options.toolRunner.run(call, this.options.toolContext, signal, turnId, {
-          hooks: this.activeRunOverrides?.hooks,
-        })
+      const item = prepared[index]
+      if (!item) break
+      if (!this.isConcurrencySafe(item)) {
+        const result = await run(item)
         results.push(result)
         if (result.errorCode === 'aborted' || signal?.aborted) {
           throw new DOMException('The operation was aborted.', 'AbortError')
@@ -2038,19 +2036,16 @@ export class AgentLoop {
         continue
       }
 
-      const safeBatch: ToolCall[] = []
-      while (index < calls.length && safeBatch.length < MAX_CONCURRENT_TOOL_CALLS) {
-        const candidate = calls[index]
+      const safeBatch = [item]
+      index += 1
+      while (index < prepared.length && safeBatch.length < MAX_CONCURRENT_TOOL_CALLS) {
+        const candidate = prepared[index]
         if (!candidate || !this.isConcurrencySafe(candidate)) break
         safeBatch.push(candidate)
         index += 1
       }
 
-      const settled = await Promise.allSettled(
-        safeBatch.map((toolCall) => this.options.toolRunner.run(toolCall, this.options.toolContext, signal, turnId, {
-          hooks: this.activeRunOverrides?.hooks,
-        })),
-      )
+      const settled = await Promise.allSettled(safeBatch.map(run))
       let firstRejection: unknown
       let sawAbort = false
       for (const item of settled) {
@@ -2137,8 +2132,7 @@ export class AgentLoop {
     }
   }
 
-  private isConcurrencySafe(call: ToolCall): boolean {
-    const tool = this.currentTools.find((candidate) => candidate.name === call.name)
+  private isConcurrencySafe({ call, tool }: ReturnType<ToolRunner['prepareModelCall']>): boolean {
     if (!tool) return false
     if (tool.concurrentWhenReadonly) {
       // A classifier failure must not fail the turn; the call then just runs alone.
@@ -2151,13 +2145,6 @@ export class AgentLoop {
     if (tool.isDestructive === true) return false
     if (tool.isConcurrencySafeInput) return tool.isConcurrencySafeInput(call.input)
     return tool.isConcurrencySafe === true && tool.isReadOnly === true
-  }
-
-  private assertToolAllowed(toolName: string): void {
-    if (!this.activeRunOverrides?.allowedTools) return
-    if (!this.activeRunOverrides.allowedTools.has(toolName)) {
-      throw new Error(`Tool ${toolName} is not allowed for this skill command.`)
-    }
   }
 
   private async emitTurnMetric(startedAt: number, usage: TokenUsage, toolCalls: number): Promise<void> {

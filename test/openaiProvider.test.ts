@@ -1058,3 +1058,17 @@ test('a silent stream warns, then is aborted as a transient idle timeout', async
   assert.deepEqual(items, ['first'])
   assert.deepEqual(events, ['idle_warning'])
 })
+
+test('Chat discards malformed final arguments but preserves valid JSON strings', async () => {
+  const provider = new OpenAIProvider({ provider: 'openai', model: 'gpt-test', apiKey: 'test-key' })
+  requestPayloads(provider, 'https://api.openai.com/v1', () => [
+    chunk({ tool_calls: [{ index: 0, id: 'bad', function: { name: 'Read', arguments: '{"secret":' } }] }),
+    chunk({ tool_calls: [{ index: 1, id: 'ok', function: { name: 'Read', arguments: '"value"' } }] }),
+    chunk({}, 'tool_calls'),
+  ])
+  const result = await provider.createMessage(baseRequest('agent:chat-malformed'))
+  assert.deepEqual(result.toolCalls, [
+    { id: 'bad', name: 'Read', input: {}, inputError: 'invalid_json' },
+    { id: 'ok', name: 'Read', input: 'value' },
+  ])
+})

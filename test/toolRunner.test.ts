@@ -595,3 +595,26 @@ test('a tool result carrying image refs persists them on the tool_result record'
   assert.equal(denied.ok, false)
   assert.equal('images' in denied, false)
 })
+
+test('malformed arguments cannot reach a permissive validator; unavailable result persistence failures propagate', async () => {
+  const tool: Tool = {
+    name: 'mcp__any', isMcp: true, description: '', inputSchema: z.any(), riskLevel: 'safe',
+    validateInput: () => assert.fail('unexpected validation'),
+    execute: async () => assert.fail('unexpected execution'),
+  }
+  const records: SessionRecord[] = []
+  const runner = new ToolRunner([tool], new PermissionGate(async () => assert.fail('unexpected approval')), {
+    onRecord: async record => {
+      if (record.type === 'tool_result' && record.toolUseId === 'missing') throw new Error('disk failed')
+      records.push(record)
+    },
+  })
+  const context = { cwd: process.cwd(), sessionId: 'bad-input', readFiles: new Set<string>() }
+  const result = await runner.run({ id: 'bad', name: tool.name, input: 'secret', inputError: 'invalid_json' }, context)
+  assert.equal(result.errorCode, 'invalid_input')
+  assert.doesNotMatch(JSON.stringify(records), /secret/)
+  const unavailable = runner.prepareModelCall({ id: 'missing', name: 'Missing', input: {} }, [tool])
+  await assert.rejects(unavailable.run(context, AbortSignal.abort()), { name: 'AbortError' })
+  assert.equal(records.length, 2)
+  await assert.rejects(unavailable.run(context), /disk failed/)
+})

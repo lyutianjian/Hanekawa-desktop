@@ -13,6 +13,7 @@ import { PermissionGate, type PermissionMode } from '../src/harness/permissions.
 import { PlanModeManager } from '../src/harness/planModeManager.js'
 import { ToolRunner } from '../src/harness/toolRunner.js'
 import { createAgentTool } from '../src/tools/AgentTool/AgentTool.js'
+import { createBrowserTool } from '../src/tools/BrowserTool/BrowserTool.js'
 import { exitPlanModeTool } from '../src/tools/ExitPlanModeTool/ExitPlanModeTool.js'
 import { toolSearchTool } from '../src/tools/ToolSearchTool/ToolSearchTool.js'
 import { SessionStore } from '../src/sessions/service.js'
@@ -4762,4 +4763,74 @@ test('costs ride on the turn metric, and a subagent run gets a usage metric of i
     model: 'helper',
     usage: { input_tokens: 4, cache_read_tokens: 6, response_tokens: 2, cost: { amounts: { CNY: 1 } } },
   })
+})
+
+test('a mixed skill batch pairs unknown, disabled and malformed calls before continuing with normalized Browser reads', async () => {
+  const records: SessionRecord[] = []
+  const canonical = { operation: 'page.elements.snapshot', tabId: 't1' }
+  const inputs: unknown[] = []
+  const classified: boolean[] = []
+  const browser = createBrowserTool({} as Parameters<typeof createBrowserTool>[0])
+  const classify = browser.isConcurrencySafeInput!
+  browser.isConcurrencySafeInput = input => {
+    const safe = classify(input)
+    classified.push(safe)
+    return safe
+  }
+  browser.execute = async input => {
+    inputs.push(input)
+    return { ok: true, content: 'snapshot' }
+  }
+  let unexpected = 0
+  const blocked = ['Blocked', 'Bash', 'Edit', 'Write', 'mcp__Case'].map(name => testTool(name, {
+    isMcp: name.startsWith('mcp__'),
+    inputSchema: z.any(),
+    execute: async () => { unexpected++; return { ok: true, content: 'unexpected' } },
+  }))
+  const tools = [browser, ...blocked]
+  const unknown = ['exec_command', 'edit_file', 'write_file', 'mcp__case']
+  let requests = 0
+  const provider: ModelProvider = {
+    name: 'fake',
+    async createMessage(request) {
+      if (requests++ === 0) return {
+        content: '', toolCalls: [
+          ...unknown.map(name => ({ id: name, name, input: {} })),
+          { id: 'disabled', name: 'Blocked', input: {} },
+          { id: 'invalid', name: 'mcp__Case', input: {}, inputError: 'invalid_json' as const },
+          { id: 'alias', name: 'Browser', input: { action: canonical.operation, tab_id: 't1' } },
+          { id: 'normal', name: 'Browser', input: canonical },
+        ],
+      }
+      assert.equal(request.contextItems?.filter(item => item.kind === 'tool_result').length, 8)
+      return { content: 'done', toolCalls: [] }
+    },
+  }
+  const loop = new AgentLoop({
+    provider, model: 'fake', tools, contextBuilder: new ContextBuilder(),
+    toolRunner: new ToolRunner(tools, new PermissionGate(async () => true), {
+      onRecord: async record => { records.push(record) },
+    }),
+    toolContext: { cwd: process.cwd(), sessionId: 'mixed', readFiles: new Set() },
+    recordStream: recordStreamFor(records),
+  })
+  await loop.run({ text: 'test' }, undefined, undefined, { allowedTools: tools.map(tool => tool.name).filter(name => name !== 'Blocked') })
+  assert.equal(requests, 2)
+  assert.equal(unexpected, 0)
+  assert.deepEqual(classified, [true, true])
+  assert.deepEqual(inputs, [canonical, canonical])
+  const uses = records.filter(record => record.type === 'tool_use')
+  const results = records.filter(record => record.type === 'tool_result')
+  const ids = [...unknown, 'disabled', 'invalid', 'alias', 'normal']
+  assert.deepEqual(uses.map(record => record.id), ids)
+  assert.deepEqual(uses.slice(-2).map(record => record.input), inputs)
+  assert.deepEqual(results.map(record => record.toolUseId).sort(), ids.sort())
+  assert.deepEqual(results.map(record => record.errorCode), [
+    ...unknown.map(() => 'invalid_input'), 'permission_denied', 'invalid_input', undefined, undefined,
+  ])
+  assert.match(results[0]!.content, /Browser/)
+  assert.doesNotMatch(results[0]!.content, /Blocked/)
+  assert.match(results[5]!.content, /Invalid JSON/)
+  assert.equal(records.filter(record => record.type === 'tool_approval').length, 2)
+  await assert.rejects(loop.runTool({ id: 'direct', name: 'exec_command', input: {} }), /Unknown tool/)
 })

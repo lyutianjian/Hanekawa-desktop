@@ -395,3 +395,17 @@ test('input_image parts count against the per-request image cap', async () => {
   })), (error: Error & { imageInputBlock?: string }) => error.imageInputBlock === 'too-many-images')
   assert.equal(payloads.length, 0)
 })
+
+test('Responses replaces only invalid arguments in reasoning replay, retaining call IDs and valid wire text', async () => {
+  const provider = new ResponsesProvider({ provider: 'openai-responses', model: 'gpt-x', apiKey: 'k' })
+  const bad = { ...callItem, arguments: '{"secret":' }
+  const good = { ...callItem, id: 'fc_2', call_id: 'call_2', arguments: ' { "file_path": "a.ts" } ' }
+  install(provider, () => [{ type: 'response.completed', response: finalResponse({ output: [reasoningItem, bad, good] }) }])
+  const result = await provider.createMessage(request())
+  assert.deepEqual(result.toolCalls, [
+    { id: 'call_1', name: 'Read', input: {}, inputError: 'invalid_json' },
+    { id: 'call_2', name: 'Read', input: { file_path: 'a.ts' } },
+  ])
+  assert.deepEqual(result.responseItems, [reasoningItem, { ...bad, arguments: '{}' }, good])
+  resetCacheBreakDetection(SOURCE)
+})
