@@ -56,6 +56,8 @@ const ALLOWED_SHARED_IMPORTS = [
   '../../../runtime/suggestions/atToken.js',
   '../../../runtime/suggestions/insertSuggestion.js',
   '../../../config/effort.js',
+  '../../../config/routing.js',
+  '../../../config/oauth/types.js',
   // The desktop shell's own shared modules, one directory up. Both are pure:
   // `shellProtocol.ts` is types plus one string constant, `paneBudget.ts` has no
   // imports at all. Listed rather than waved through because they sit *outside*

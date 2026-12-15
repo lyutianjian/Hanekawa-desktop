@@ -16,6 +16,8 @@ import type {
   WireMenuAction,
   WireShellSetWindowThemeResult,
   WireShellProbeEndpointResult,
+  WireShellChatGptOAuthResult,
+  WireShellChatGptOAuthCancelResult,
   WireShellPickImagesResult,
   SettingsChange,
   WireShellOpenProjectResult,
@@ -23,6 +25,7 @@ import type {
   WireShellOpenSessionResult,
   WireShellPanesResult,
   WireShellSessionsResult,
+  WireShellUsageDashboardResult,
   WireShellUsageStatsResult,
   WireShellModelNamesResult,
   WireEditor,
@@ -204,6 +207,13 @@ export class ShellClient {
     }) as Promise<WireShellUsageStatsResult>
   }
 
+  async usageDashboard(): Promise<WireShellUsageDashboardResult> {
+    return this.send({
+      type: 'usage-dashboard',
+      id: crypto.randomUUID(),
+    }) as Promise<WireShellUsageDashboardResult>
+  }
+
   async modelNames(): Promise<WireShellModelNamesResult> {
     return this.send({ type: 'model-names', id: crypto.randomUUID() }) as Promise<WireShellModelNamesResult>
   }
@@ -290,6 +300,41 @@ export class ShellClient {
     request: Omit<Extract<ShellCommand, { type: 'probe-endpoint' }>, 'type' | 'id'>,
   ): Promise<WireShellProbeEndpointResult> {
     return this.send({ type: 'probe-endpoint', id: crypto.randomUUID(), ...request }) as Promise<WireShellProbeEndpointResult>
+  }
+
+  async startChatGptOAuth(options?: {
+    projectRoot?: string
+    skillsScope?: 'personal'
+    permissionsScope?: 'personal'
+  }): Promise<WireShellChatGptOAuthResult> {
+    return this.send({
+      type: 'chatgpt-oauth-start',
+      id: crypto.randomUUID(),
+      ...(options?.projectRoot ? { projectRoot: options.projectRoot } : {}),
+      ...(options?.skillsScope ? { skillsScope: options.skillsScope } : {}),
+      ...(options?.permissionsScope ? { permissionsScope: options.permissionsScope } : {}),
+    }) as Promise<WireShellChatGptOAuthResult>
+  }
+
+  async cancelChatGptOAuth(): Promise<WireShellChatGptOAuthCancelResult> {
+    return this.send({
+      type: 'chatgpt-oauth-cancel',
+      id: crypto.randomUUID(),
+    }) as Promise<WireShellChatGptOAuthCancelResult>
+  }
+
+  async disconnectChatGptOAuth(options?: {
+    projectRoot?: string
+    skillsScope?: 'personal'
+    permissionsScope?: 'personal'
+  }): Promise<WireShellChatGptOAuthResult> {
+    return this.send({
+      type: 'chatgpt-oauth-disconnect',
+      id: crypto.randomUUID(),
+      ...(options?.projectRoot ? { projectRoot: options.projectRoot } : {}),
+      ...(options?.skillsScope ? { skillsScope: options.skillsScope } : {}),
+      ...(options?.permissionsScope ? { permissionsScope: options.permissionsScope } : {}),
+    }) as Promise<WireShellChatGptOAuthResult>
   }
 
   /** One skill's `SKILL.md`, verbatim: 复制 Markdown uses it because the snapshot holds a preview. */

@@ -64,6 +64,7 @@ import {
   Notification,
   powerMonitor,
   powerSaveBlocker,
+  safeStorage,
   screen,
   shell as electronShell, systemPreferences,
   Tray,
@@ -104,6 +105,7 @@ import { SessionHost } from '../runtime/protocol/host.js'
 import { createLaneMux } from '../runtime/protocol/laneChannel.js'
 import type { RuntimeHost } from '../runtime/types.js'
 import { ShellHost } from './shellHost.js'
+import { ChatGptOAuthService, type SecretCipher } from '../config/oauth/index.js'
 import { QuitCoordinator } from './quitCoordinator.js'
 import { PowerSaveController } from './powerSave.js'
 import { loadUserSettings } from '../config/settings.js'
@@ -358,6 +360,21 @@ let unwatchComputerStatus: (() => void) | undefined
  * settings edit is visible to the next lifecycle decision without a reload
  * here.
  */
+const chatGptCipher: SecretCipher = {
+  get isAvailable() {
+    return safeStorage.isEncryptionAvailable()
+  },
+  encrypt: (plaintext) => safeStorage.encryptString(plaintext),
+  decrypt: (ciphertext) => safeStorage.decryptString(ciphertext),
+}
+
+const chatGptOAuth = new ChatGptOAuthService({
+  cipher: chatGptCipher,
+  openExternal: async (url) => {
+    await electronShell.openExternal(url)
+  },
+})
+
 const settingsConfig = new ConfigService(userHome())
 
 /** The two day counts every project shares. */
@@ -907,6 +924,7 @@ async function bootstrapProject(
     store,
     session,
     scheduledMode: options.task?.mode,
+    oauthTokenProvider: chatGptOAuth,
     confirmMcpTrust: promptTrustMcpServer,
     listSessionProjectRoots: async () => [...await loadRecentProjects(), ...directory.entries().map((entry) => entry.cwd)],
     getSessionLiveState: (sessionId) => {
@@ -1239,6 +1257,7 @@ async function createShell(): Promise<Shell> {
     mux,
     scheduler,
     directory,
+    chatGptOAuth,
     nextLaneKey: () => `${++laneCounter}`,
     onPreventSleepChanged: (enabled) => powerSave.setEnabled(enabled),
     onNotificationsChanged: (settings) => {
@@ -1506,6 +1525,7 @@ async function createShell(): Promise<Shell> {
 
 async function teardown(): Promise<void> {
   try {
+    chatGptOAuth.cancelLogin()
     await scheduler.stop()
     await computerHost.dispose()
     // Lanes first, in the fixed order inside `workspace.close`

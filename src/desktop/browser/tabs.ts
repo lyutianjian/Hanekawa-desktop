@@ -589,6 +589,8 @@ export class BrowserTabHost {
         backgroundThrottling: false,
       },
     })
+    // Match #browser-hole's --radius-sm in device-independent pixels.
+    view.setBorderRadius(6)
     entry.view = view
     this.wire(entry, view.webContents)
     this.applyGeometry(entry)

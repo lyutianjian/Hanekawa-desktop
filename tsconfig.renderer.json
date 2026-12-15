@@ -39,7 +39,9 @@
     "src/runtime/rewindPresentation.ts",
     "src/runtime/suggestions/commandSuggestions.ts",
     "src/runtime/suggestions/atToken.ts",
-    "src/config/effort.ts"
+    "src/config/effort.ts",
+    "src/config/routing.ts",
+    "src/config/oauth/types.ts"
   ],
   // `exclude` is inherited, and the base config excludes exactly the two DOM
   // paths this config exists to check — so it has to be overridden here or the

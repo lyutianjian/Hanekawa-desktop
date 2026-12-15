@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { ActiveModelRuntime } from './loop.js'
-import type { ModelRequest, TokenUsage } from './types.js'
+import type { ModelRequest, RequestUsageMeta, TokenUsage } from './types.js'
 import { sessionTitleCacheSource } from './cacheBreakDetection.js'
 import { requestModel } from './requestUsage.js'
 
@@ -32,7 +32,7 @@ export interface GeneratedSessionTitle {
  * Answers no title when the model gives nothing usable; throws on provider errors.
  */
 export async function generateSessionTitle(params: {
-  onUsage?(usage: TokenUsage, model: string): void
+  onUsage?(usage: TokenUsage, model: string, meta?: RequestUsageMeta): void
   runtime: Pick<ActiveModelRuntime, 'provider' | 'model' | 'promptCacheRetention'>
   text: string
   cwd?: string

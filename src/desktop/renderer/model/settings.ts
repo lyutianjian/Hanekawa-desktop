@@ -17,6 +17,8 @@ import {
   type WireShellSettingsResult,
   type ProbedModel,
   type WireShellProbeEndpointResult,
+  type WireShellChatGptOAuthResult,
+  type EndpointAuth,
 } from '../../shellProtocol.js'
 import type { DesktopPlatform } from '../../types.js'
 import { isPrimaryModifier } from './desktopShortcuts.js'
@@ -29,6 +31,8 @@ import {
   normalizeSupportedEfforts,
   type EffortLevel,
 } from '../../../config/effort.js'
+import { SESSION_TITLE_OFF, isSessionTitleOff } from '../../../config/routing.js'
+import { CHATGPT_OAUTH_API_BASE_URL } from '../../../config/oauth/types.js'
 
 /**
  * The settings screen: pick a category, edit one thing at a time, save.
@@ -77,6 +81,7 @@ export type SettingsDraft =
        */
       readonly originalName?: string
       readonly provider: string
+      readonly authMode?: 'api-key' | 'chatgpt-oauth'
       readonly baseUrl: string
       readonly apiKey: string
       /**
@@ -179,8 +184,13 @@ export interface SettingsProbeRequest {
   readonly provider: 'anthropic' | 'openai' | 'openai-responses'
   readonly baseUrl?: string
   readonly apiKey?: string
+  readonly auth?: EndpointAuth
   /** No key typed while editing: the host tests with the one it has saved. */
   readonly endpointName?: string
+}
+
+export interface SettingsOAuthAction {
+  readonly kind: 'start' | 'cancel' | 'disconnect'
 }
 
 export interface SettingsState {
@@ -197,6 +207,9 @@ export interface SettingsState {
   readonly probeSeq: number
   /** The open provider form's 获取模型列表. */
   readonly probe?: SettingsProbe
+  /** Active ChatGPT OAuth operation in the provider dialog. */
+  readonly chatGptOAuthBusy?: 'login' | 'disconnect'
+  readonly chatGptOAuthError?: string
   /** First-run setup: once the snapshot shows no endpoint, the wizard opens by itself. */
   readonly setupWizard?: boolean
   readonly projectRoot?: string
@@ -288,6 +301,7 @@ export const CATEGORY_LABELS: Record<SettingsCategory, string> = {
   general: '通用',
   personalization: '个性化',
   appearance: '外观',
+  usage: '用量统计',
 }
 
 /** The `inherit` sentinel, spelled once. */
@@ -317,6 +331,7 @@ function groupOf(category: SettingsCategory): SettingsGroup {
     case 'general':
     case 'personalization':
     case 'appearance':
+    case 'usage':
       return 'personal'
     case 'provider':
     case 'extensions':
@@ -527,6 +542,8 @@ export type SettingsForm =
       readonly header: { readonly initial: string; readonly name: string; readonly protocol?: string }
       /** Name, protocol, key and address; empty for the unassigned pseudo-provider. */
       readonly fields: readonly SettingsFormField[]
+      /** Present when the provider uses ChatGPT OAuth instead of an API key. */
+      readonly oauth?: SettingsOAuthView
       /** Absent where there is nothing to list from. */
       readonly probe?: SettingsProbeView
       readonly picker?: SettingsModelPicker
@@ -546,6 +563,14 @@ export type SettingsForm =
 export interface SettingsProbeView {
   readonly status: 'idle' | 'running' | 'ok' | 'failed'
   readonly message?: string
+}
+
+export interface SettingsOAuthView {
+  readonly connected: boolean
+  readonly busy?: 'login' | 'disconnect'
+  readonly summary: string
+  readonly detail?: string
+  readonly error?: string
 }
 
 /** What 获取模型列表 found; checking a row adds it to the table. */
@@ -628,6 +653,8 @@ export interface SettingsViewModel {
   readonly openMenu?: string
   /** A full-page text editor in place of cards: the 自定义指令 page. */
   readonly editor?: SettingsEditor
+  /** Mounts the standalone usage statistics dashboard in place of cards. */
+  readonly usageDashboard?: true
   /** The tab strip above the cards; only the 技能和 MCP page has one. */
   readonly tabs?: readonly SettingsTab[]
   readonly skillDetail?: SettingsSkillDetail
@@ -671,6 +698,7 @@ const ALL_CATEGORIES: readonly SettingsCategory[] = [
   'general',
   'personalization',
   'appearance',
+  'usage',
 ]
 
 /**
@@ -720,8 +748,11 @@ function cardMatches(card: SettingsCard, query: string): boolean {
  * its cards. `appearance` is renderer-local, so it can answer with no snapshot;
  * the four host pages fall back to label-only until one is loaded.
  */
+const USAGE_SEARCH_KEYWORDS = '用量统计 token 金额 成本 费用 缓存 命中率 tps 速度 首字 ttft 请求日志 模型 供应商'
+
 function categoryMatches(category: SettingsCategory, state: SettingsState, query: string): boolean {
   if (matchesQuery(query, CATEGORY_LABELS[category])) return true
+  if (category === 'usage') return matchesQuery(query, USAGE_SEARCH_KEYWORDS)
   const cards =
     category === 'appearance'
       ? appearanceCards(state.themePref)
@@ -811,12 +842,15 @@ function projectOne(snapshot: WireSettingsSnapshot, change: SettingsChange): Wir
         ...(snapshot.defaultModel === change.from ? { defaultModel: change.to } : {}),
       }
     case 'set-endpoint': {
-      const apiKey = change.apiKey ?? existingEndpoint(snapshot, change.name)?.apiKey
+      const existing = existingEndpoint(snapshot, change.name)
+      const isOAuth = change.auth?.type === 'chatgpt-oauth'
+      const apiKey = isOAuth ? undefined : (change.apiKey ?? existing?.apiKey)
       const row: WireEndpointInfo = {
         name: change.name,
-        provider: change.provider,
+        provider: isOAuth ? 'openai-responses' : change.provider,
         ...(change.baseUrl !== undefined ? { baseUrl: change.baseUrl } : {}),
         ...(apiKey !== undefined ? { apiKey } : {}),
+        ...(isOAuth ? { auth: change.auth } : {}),
       }
       return { ...snapshot, endpoints: upsert(snapshot.endpoints, row, (item) => item.name) }
     }
@@ -948,6 +982,8 @@ function projectOne(snapshot: WireSettingsSnapshot, change: SettingsChange): Wir
       return { ...snapshot, general: { ...snapshot.general, thinking: change.enabled } }
     case 'set-prevent-sleep':
       return { ...snapshot, general: { ...snapshot.general, preventSleep: change.enabled } }
+    case 'set-session-title-routing':
+      return { ...snapshot, routing: { ...snapshot.routing, sessionTitle: change.value } }
     case 'set-turn-completion-notification':
       return { ...snapshot, general: { ...snapshot.general, notifications: { ...snapshot.general.notifications, turnCompletion: change.value } } }
     case 'set-permission-notifications':
@@ -1057,6 +1093,9 @@ export function pendingRowIds(pending: readonly PendingMutation[]): Set<string> 
       case 'set-prevent-sleep':
         ids.add('general:prevent-sleep')
         break
+      case 'set-session-title-routing':
+        ids.add('general:session-title')
+        break
       case 'set-turn-completion-notification':
         ids.add('notifications:turn-completion')
         break
@@ -1143,6 +1182,15 @@ export function settingsView(state: SettingsState): SettingsViewModel {
     }
   }
 
+  if (state.category === 'usage') {
+    return {
+      ...base,
+      title: CATEGORY_LABELS.usage,
+      cards: [],
+      usageDashboard: true,
+    }
+  }
+
   // No `searchEmpty` here on purpose: 「还没有加载」 and 「没有匹配」 are different
   // facts, and the screen must not claim the second when the cause is the first.
   if (!state.snapshot) {
@@ -1197,7 +1245,7 @@ export function settingsView(state: SettingsState): SettingsViewModel {
     ...(state.draft
       ? {
           form: {
-            ...draftForm(state.draft, projected, state.probe),
+            ...draftForm(state.draft, projected, state.probe, state),
             confirmDiscard: state.discardArmed === true,
             submitting: state.draftSubmit !== undefined,
           },
@@ -1313,8 +1361,8 @@ function markSaved(cards: SettingsCard[], saved: SettingsState['savedRows']): Se
   }))
 }
 
-/** The host-backed categories: everything except renderer-local `appearance`. */
-type HostCategory = Exclude<SettingsCategory, 'appearance'>
+/** The host-backed categories: everything except renderer-local `appearance` and standalone `usage`. */
+type HostCategory = Exclude<SettingsCategory, 'appearance' | 'usage'>
 
 /** Exhaustive by construction: a new host category cannot compile without cards. */
 function cardsFor(
@@ -1427,13 +1475,25 @@ function isUnassigned(model: WireModelInfo, snapshot: WireSettingsSnapshot): boo
 
 function providersCard(snapshot: WireSettingsSnapshot): SettingsCard {
   const unassigned = snapshot.models.filter((model) => isUnassigned(model, snapshot))
+  const oauth = snapshot.chatGptOAuth
+  const hasOAuthEndpoint = snapshot.endpoints.some((endpoint) => endpoint.auth?.type === 'chatgpt-oauth')
   const rows: SettingsRow[] = snapshot.endpoints.map((endpoint) => {
     const models = snapshot.models.filter((model) => model.endpoint === endpoint.name)
+    const isOAuth = endpoint.auth?.type === 'chatgpt-oauth'
+    const oauthTag = isOAuth
+      ? oauth?.connected
+        ? `ChatGPT OAuth${oauth.email ? `（${oauth.email}）` : ''}`
+        : 'ChatGPT OAuth（未登录）'
+      : providerLabel(endpoint.provider)
+    const baseWarning = unresolvedWarning(models)
+    const warning = isOAuth && !oauth?.connected
+      ? 'ChatGPT 尚未登录，点编辑重新登录'
+      : baseWarning.warning
     return {
       id: `endpoint:${endpoint.name}`,
       label: endpoint.name,
-      detail: `${providerLabel(endpoint.provider)} · ${models.length} 个模型`,
-      ...unresolvedWarning(models),
+      detail: `${oauthTag} · ${models.length} 个模型`,
+      ...(warning ? { warning } : {}),
       control: {
         kind: 'buttons',
         buttons: [
@@ -1461,13 +1521,23 @@ function providersCard(snapshot: WireSettingsSnapshot): SettingsCard {
       },
     })
   }
+  const footerButtons: SettingsButton[] = [
+    { label: '添加服务商', title: '添加服务商', icon: 'plus', intent: { kind: 'new-endpoint' } },
+  ]
+  if (!hasOAuthEndpoint) {
+    footerButtons.push({
+      label: oauth?.connected ? '添加 ChatGPT 服务商' : '使用 ChatGPT 登录',
+      title: '使用 ChatGPT 订阅账号 OAuth 登录并调用模型',
+      intent: { kind: 'new-chatgpt-oauth-endpoint' },
+    })
+  }
   return {
     id: 'providers',
     title: '服务商',
-    note: 'API key 只在本机保存，界面上始终以掩码显示。',
+    note: 'ChatGPT 登录仅使用 OpenAI 官方接口。自定义接口地址请使用 API Key。',
     empty: '还没有服务商',
     rows,
-    footerButtons: [{ label: '添加服务商', title: '添加服务商', icon: 'plus', intent: { kind: 'new-endpoint' } }],
+    footerButtons,
   }
 }
 
@@ -1506,7 +1576,6 @@ const ROUTING_ROLE_LABELS: Record<ModelRoutingRole, string> = {
   main: '主对话',
   plan: '计划模式',
   compact: '压缩',
-  sessionTitle: '会话标题',
 }
 
 function routingCard(snapshot: WireSettingsSnapshot): SettingsCard {
@@ -1527,17 +1596,9 @@ function routingCard(snapshot: WireSettingsSnapshot): SettingsCard {
       intentOnChange: (key: string): SettingsIntent => key ? { kind: 'set-default-model', key } : { kind: 'none' },
     },
   }]
-  const titleChoices = [
-    { value: INHERIT, label: '跟随压缩模型' },
-    ...snapshot.models.filter(model => model.resolves && model.key !== INHERIT).map(model => ({
-      value: model.key,
-      label: [model.key, model.endpoint ?? model.provider, model.model].filter(Boolean).join(' · '),
-    })),
-  ]
   const roles = MODEL_ROUTING_ROLES.map((role) => ({
     id: `routing:${role}`,
     label: ROUTING_ROLE_LABELS[role],
-    ...(role === 'sessionTitle' ? { detail: '新会话会将首条消息的文字发给所选模型生成标题' } : {}),
     // Only the main role, and only when it is actually winning: this row is the
     // one that quietly outranks 「默认模型」, and saying so here is what makes the
     // two cards agree instead of each stating a different startup model.
@@ -1547,7 +1608,7 @@ function routingCard(snapshot: WireSettingsSnapshot): SettingsCard {
     control: {
       kind: 'select' as const,
       value: snapshot.routing[role],
-      choices: role === 'sessionTitle' ? titleChoices : choices,
+      choices,
       intentOnChange: (value: string): SettingsIntent => ({ kind: 'set-routing', role, value }),
     },
   }))
@@ -1820,7 +1881,32 @@ const CONTEXT_RATIO_FIELDS: readonly WireContextManagementField[] = [
 ]
 
 function generalCards(snapshot: WireSettingsSnapshot): SettingsCard[] {
-  return [runtimeCard(snapshot), notificationCard(snapshot), cacheCard(snapshot), contextCard(snapshot)]
+  return [runtimeCard(snapshot), sessionCard(snapshot), notificationCard(snapshot), cacheCard(snapshot), contextCard(snapshot)]
+}
+
+function sessionCard(snapshot: WireSettingsSnapshot): SettingsCard {
+  const titleOff = isSessionTitleOff(snapshot.routing.sessionTitle)
+  return {
+    id: 'session',
+    title: '会话',
+    note: SAVED_GLOBAL,
+    noteHint: snapshot.saveTarget,
+    rows: [{
+      id: 'general:session-title',
+      label: '会话标题',
+      detail: titleOff ? '直接用首条消息作为标题，不调用模型' : '新会话会将首条消息的文字发给所选模型生成标题',
+      control: {
+        kind: 'select',
+        value: titleOff ? SESSION_TITLE_OFF : snapshot.routing.sessionTitle,
+        choices: [
+          { value: SESSION_TITLE_OFF, label: '仅用首条消息' },
+          { value: INHERIT, label: '跟随压缩模型' },
+          ...routingOptions(snapshot).slice(1),
+        ],
+        intentOnChange: (value: string): SettingsIntent => ({ kind: 'set-session-title-routing', value }),
+      },
+    }],
+  }
 }
 
 function notificationCard({ general }: WireSettingsSnapshot): SettingsCard {
@@ -2303,6 +2389,7 @@ function draftForm(
   draft: SettingsDraft,
   snapshot: WireSettingsSnapshot,
   probe: SettingsProbe | undefined,
+  state?: Pick<SettingsState, 'chatGptOAuthBusy' | 'chatGptOAuthError'>,
 ): SettingsForm {
   if (draft.kind === 'mcp-server') {
     return {
@@ -2333,11 +2420,90 @@ function draftForm(
       ],
     }
   }
-  return providerForm(draft, snapshot, probe)
+  return providerForm(draft, snapshot, probe, state)
 }
 
-function providerForm(draft: EndpointDraft, snapshot: WireSettingsSnapshot, probe: SettingsProbe | undefined): SettingsForm {
+function oauthViewFor(
+  snapshot: WireSettingsSnapshot,
+  state?: Pick<SettingsState, 'chatGptOAuthBusy' | 'chatGptOAuthError'>,
+): SettingsOAuthView {
+  const oauth = snapshot.chatGptOAuth
+  const connected = oauth?.connected === true
+  const busy = state?.chatGptOAuthBusy
+  const identity = oauth?.email ?? oauth?.name
+  const plan = oauth?.planType ? ` · ${oauth.planType}` : ''
+  const summary = busy === 'login'
+    ? '正在浏览器中完成 ChatGPT 登录…'
+    : busy === 'disconnect'
+      ? '正在断开 ChatGPT 连接…'
+      : connected
+        ? `已登录 ChatGPT${identity ? `（${identity}）` : ''}${plan}`
+        : '尚未登录 ChatGPT 账号'
+  const detail = connected
+    ? '通过 ChatGPT Plus / Pro / Business 订阅额度调用官方 Responses API，凭据已使用系统加密存储。'
+    : '使用现有 ChatGPT 订阅额度调用模型，无需手动申请 OpenAI API Key。'
+  return {
+    connected,
+    ...(busy ? { busy } : {}),
+    summary,
+    detail,
+    ...(state?.chatGptOAuthError ? { error: state.chatGptOAuthError } : {}),
+  }
+}
+
+function providerForm(
+  draft: EndpointDraft,
+  snapshot: WireSettingsSnapshot,
+  probe: SettingsProbe | undefined,
+  state?: Pick<SettingsState, 'chatGptOAuthBusy' | 'chatGptOAuthError'>,
+): SettingsForm {
   const name = draft.unassigned ? '未归属服务商的模型' : draft.name.trim() || '新服务商'
+  const isOAuth = !draft.unassigned && draft.authMode === 'chatgpt-oauth'
+  const fields: SettingsFormField[] = draft.unassigned ? [] : [
+    { id: 'name', label: '名称', value: draft.name, placeholder: '输入名称' },
+    {
+      id: 'authMode',
+      label: '认证方式',
+      value: draft.authMode ?? 'api-key',
+      choices: [
+        { value: 'api-key', label: 'API Key' },
+        { value: 'chatgpt-oauth', label: 'ChatGPT 账号登录（OAuth）' },
+      ],
+    },
+    ...(isOAuth
+      ? [
+          {
+            id: 'provider',
+            label: 'API 协议',
+            value: 'openai-responses',
+            choices: [{ value: 'openai-responses', label: providerLabel('openai-responses') }],
+          },
+        ]
+      : [
+          {
+            id: 'provider',
+            label: 'API 协议',
+            value: draft.provider,
+            choices: snapshot.providers.map((provider) => ({ value: provider, label: providerLabel(provider) })),
+          },
+          {
+            id: 'apiKey',
+            label: 'API Key',
+            value: draft.apiKey,
+            mono: true,
+            secret: true,
+            reveal: { visible: draft.keyVisible === true, intent: { kind: 'toggle-key-visible' as const } },
+            placeholder: draft.isNew ? '粘贴 API key' : '留空表示不修改',
+          },
+          {
+            id: 'baseUrl',
+            label: '接口地址（Base URL）',
+            value: draft.baseUrl,
+            mono: true,
+            placeholder: draft.isNew ? 'https://' : '留空使用官方地址',
+          },
+        ]),
+  ]
   return {
     kind: 'provider',
     submitLabel: '保存',
@@ -2353,34 +2519,17 @@ function providerForm(draft: EndpointDraft, snapshot: WireSettingsSnapshot, prob
     header: {
       initial: [...name][0]!.toUpperCase(),
       name,
-      ...(draft.unassigned || !draft.provider ? {} : { protocol: providerLabel(draft.provider) }),
+      ...(draft.unassigned
+        ? {}
+        : isOAuth
+          ? { protocol: 'ChatGPT OAuth' }
+          : draft.provider
+            ? { protocol: providerLabel(draft.provider) }
+            : {}),
     },
-    fields: draft.unassigned ? [] : [
-      { id: 'name', label: '名称', value: draft.name, placeholder: '输入名称' },
-      {
-        id: 'provider',
-        label: 'API 协议',
-        value: draft.provider,
-        choices: snapshot.providers.map((provider) => ({ value: provider, label: providerLabel(provider) })),
-      },
-      {
-        id: 'apiKey',
-        label: 'API Key',
-        value: draft.apiKey,
-        mono: true,
-        secret: true,
-        reveal: { visible: draft.keyVisible === true, intent: { kind: 'toggle-key-visible' } },
-        placeholder: draft.isNew ? '粘贴 API key' : '留空表示不修改',
-      },
-      {
-        id: 'baseUrl',
-        label: '接口地址（Base URL）',
-        value: draft.baseUrl,
-        mono: true,
-        placeholder: draft.isNew ? 'https://' : '留空使用官方地址',
-      },
-    ],
-    ...(draft.unassigned ? {} : { probe: probeView(probe) }),
+    fields,
+    ...(isOAuth ? { oauth: oauthViewFor(snapshot, state) } : {}),
+    ...(draft.unassigned ? {} : { probe: probeView(probe, isOAuth) }),
     ...(draft.listed ? { picker: modelPicker(draft) } : {}),
     models: draft.models.map((row) => modelRowView(row, snapshot)),
     modelCount: `${draft.models.length} 个模型`,
@@ -2578,21 +2727,35 @@ export function draftToChanges(
     if (name !== draft.originalName && snapshot.endpoints.some((endpoint) => endpoint.name === name)) {
       return { error: `已经有一个叫 ${name} 的服务商。` }
     }
-    if (!draft.provider) return { error: '请选择 API 协议。' }
+    const isOAuth = draft.authMode === 'chatgpt-oauth'
+    if (isOAuth && !snapshot.chatGptOAuth?.connected) {
+      return { error: '请先点击「使用 ChatGPT 登录」完成账号授权。' }
+    }
+    const effectiveProvider = isOAuth ? 'openai-responses' : draft.provider
+    if (!effectiveProvider) return { error: '请选择 API 协议。' }
     if (draft.originalName !== undefined && draft.originalName !== name) {
       endpointChanges.push({ scope: 'provider', kind: 'rename-endpoint', from: draft.originalName, to: name })
     }
-    const baseUrl = draft.baseUrl.trim()
-    const apiKey = typedKey(draft)
+    const baseUrl = isOAuth ? CHATGPT_OAUTH_API_BASE_URL : draft.baseUrl.trim()
+    const apiKey = isOAuth ? undefined : typedKey(draft)
+    const nextAuth: EndpointAuth | undefined = isOAuth
+      ? {
+          type: 'chatgpt-oauth',
+          ...(snapshot.chatGptOAuth?.accountId ? { accountId: snapshot.chatGptOAuth.accountId } : {}),
+        }
+      : undefined
     const saved = snapshot.endpoints.find((endpoint) => endpoint.name === draft.originalName)
-    if (!saved || saved.provider !== draft.provider || (saved.baseUrl ?? '') !== baseUrl || apiKey !== undefined) {
+    const authChanged = (saved?.auth?.type ?? 'api-key') !== (draft.authMode ?? 'api-key')
+      || (isOAuth && saved?.auth?.accountId !== nextAuth?.accountId)
+    if (!saved || saved.provider !== effectiveProvider || (saved.baseUrl ?? '') !== baseUrl || apiKey !== undefined || authChanged) {
       endpointChanges.push({
         scope: 'provider',
         kind: 'set-endpoint',
         name,
-        provider: draft.provider,
+        provider: effectiveProvider,
         ...(baseUrl ? { baseUrl } : {}),
         ...(apiKey !== undefined ? { apiKey } : {}),
+        ...(nextAuth ? { auth: nextAuth } : {}),
       })
     }
   }
@@ -2760,7 +2923,8 @@ function editProviderDraft(snapshot: WireSettingsSnapshot, name: string | undefi
     isNew: false,
     ...(endpoint ? { originalName: endpoint.name } : { unassigned: true }),
     provider: endpoint?.provider ?? '',
-    baseUrl: endpoint?.baseUrl ?? '',
+    authMode: endpoint?.auth?.type === 'chatgpt-oauth' ? 'chatgpt-oauth' : 'api-key',
+    baseUrl: endpoint?.auth?.type === 'chatgpt-oauth' ? CHATGPT_OAUTH_API_BASE_URL : endpoint?.baseUrl ?? '',
     // `keyTouched` still decides whether it is sent: an untouched field leaves the key alone.
     apiKey: endpoint?.apiKey ?? '',
     keyTouched: false,
@@ -2775,6 +2939,7 @@ const NEW_ENDPOINT_DRAFT: SettingsDraft = {
   name: '',
   isNew: true,
   provider: 'openai',
+  authMode: 'api-key',
   baseUrl: '',
   apiKey: '',
   keyTouched: false,
@@ -2783,7 +2948,28 @@ const NEW_ENDPOINT_DRAFT: SettingsDraft = {
   rowSeq: 0,
 }
 
-const PROBED_FIELDS: ReadonlySet<string> = new Set(['provider', 'baseUrl', 'apiKey'])
+function newChatGptOAuthDraft(snapshot: WireSettingsSnapshot | undefined): EndpointDraft {
+  const existingNames = new Set((snapshot?.endpoints ?? []).map((endpoint) => endpoint.name))
+  let name = 'chatgpt'
+  for (let suffix = 2; existingNames.has(name); suffix += 1) {
+    name = `chatgpt-${suffix}`
+  }
+  return {
+    kind: 'endpoint',
+    name,
+    isNew: true,
+    provider: 'openai-responses',
+    authMode: 'chatgpt-oauth',
+    baseUrl: CHATGPT_OAUTH_API_BASE_URL,
+    apiKey: '',
+    keyTouched: false,
+    models: [],
+    removedKeys: [],
+    rowSeq: 0,
+  }
+}
+
+const PROBED_FIELDS: ReadonlySet<string> = new Set(['provider', 'authMode', 'baseUrl', 'apiKey'])
 
 /**
  * A provider batch that failed part-way: the endpoint may already exist, and
@@ -2828,24 +3014,30 @@ function typedKey(draft: EndpointDraft): string | undefined {
 function startProbe(state: SettingsState, cleared: SettingsState): SettingsOutcome {
   const draft = state.draft
   if (draft?.kind !== 'endpoint' || draft.unassigned || state.probe?.status === 'running') return { state }
-  const provider = draft.provider
+  const isOAuth = draft.authMode === 'chatgpt-oauth'
+  if (isOAuth && !state.snapshot?.chatGptOAuth?.connected) {
+    return { state: { ...state, error: '请先登录 ChatGPT 账号，再获取模型列表。', openMenu: undefined } }
+  }
+  const provider = isOAuth ? 'openai-responses' : draft.provider
   if (provider !== 'anthropic' && provider !== 'openai' && provider !== 'openai-responses') {
     return { state: { ...state, error: '请选择 API 协议。', openMenu: undefined } }
   }
   const seq = state.probeSeq + 1
-  const baseUrl = draft.baseUrl.trim()
-  const apiKey = typedKey(draft)
+  const baseUrl = isOAuth ? CHATGPT_OAUTH_API_BASE_URL : draft.baseUrl.trim()
+  const apiKey = isOAuth ? undefined : typedKey(draft)
   return {
     state: { ...cleared, probeSeq: seq, probe: { seq, status: 'running' } },
     probe: {
       seq,
       provider,
       ...(baseUrl ? { baseUrl } : {}),
-      ...(apiKey !== undefined
-        ? { apiKey }
-        : !draft.isNew && draft.originalName !== undefined
-          ? { endpointName: draft.originalName }
-          : {}),
+      ...(isOAuth
+        ? { auth: { type: 'chatgpt-oauth' as const } }
+        : apiKey !== undefined
+          ? { apiKey }
+          : !draft.isNew && draft.originalName !== undefined
+            ? { endpointName: draft.originalName }
+            : {}),
     },
   }
 }
@@ -2865,7 +3057,7 @@ const PROBE_FAILURES: Record<Exclude<WireShellProbeEndpointResult, { ok: true }>
   other: '连接失败。',
 }
 
-function probeView(probe: SettingsProbe | undefined): SettingsProbeView {
+function probeView(probe: SettingsProbe | undefined, isOAuth = false): SettingsProbeView {
   if (!probe) return { status: 'idle' }
   if (probe.status === 'running') return { status: 'running', message: '正在获取模型列表…' }
   const { result } = probe
@@ -2874,6 +3066,12 @@ function probeView(probe: SettingsProbe | undefined): SettingsProbeView {
     return { status: 'ok', message: `已连接 · ${result.latencyMs} ms${moved}` }
   }
   const status = result.status !== undefined ? `（${result.status}）` : ''
+  if (isOAuth && result.reason === 'auth') {
+    return { status: 'failed', message: result.detail || `ChatGPT 登录已失效，请重新登录。${status}` }
+  }
+  if (isOAuth && result.reason === 'forbidden') {
+    return { status: 'failed', message: `当前 ChatGPT 账号没有访问权限（需要 Plus / Pro / Business 订阅）。${status}` }
+  }
   const detail = result.reason === 'other' && result.detail ? ` ${result.detail}` : ''
   return { status: 'failed', message: `${PROBE_FAILURES[result.reason]}${status}${detail}` }
 }
@@ -2957,6 +3155,11 @@ export type SettingsIntent =
   | { kind: 'select-skill-project'; projectRoot?: string }
   | { kind: 'select-permission-project'; projectRoot?: string }
   | { kind: 'new-endpoint' }
+  | { kind: 'new-chatgpt-oauth-endpoint' }
+  | { kind: 'chatgpt-oauth-login' }
+  | { kind: 'chatgpt-oauth-cancel' }
+  | { kind: 'chatgpt-oauth-disconnect' }
+  | { kind: 'chatgpt-oauth-result'; action: 'login' | 'disconnect'; result: WireShellChatGptOAuthResult | { error: string } }
   /** 获取模型列表: the connection test, whose listing opens the picker. */
   | { kind: 'test-endpoint' }
   | { kind: 'probe-result'; seq: number; result: WireShellProbeEndpointResult }
@@ -3007,6 +3210,7 @@ export type SettingsIntent =
   | { kind: 'set-cache-ttl'; enabled: boolean }
   | { kind: 'set-thinking'; enabled: boolean }
   | { kind: 'set-prevent-sleep'; enabled: boolean }
+  | { kind: 'set-session-title-routing'; value: string }
   | { kind: 'set-turn-completion-notification'; value: TurnCompletionNotification }
   | { kind: 'set-permission-notifications'; enabled: boolean }
   | { kind: 'set-question-notifications'; enabled: boolean }
@@ -3047,6 +3251,7 @@ export interface SettingsOutcome {
   /** The caller should (re)load the snapshot for `state.projectRoot`. */
   readonly load?: boolean
   readonly probe?: SettingsProbeRequest
+  readonly oauthAction?: SettingsOAuthAction
   /**
    * A renderer-local theme write. Never a `SettingsChange`: the theme has no host
    * config. `app.ts` persists it to `localStorage` and applies it to the document.
@@ -3147,9 +3352,15 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       }
     }
     case 'close':
-      return { state: { ...cleared, open: false, ...NO_DRAFT, skillDetail: undefined } }
+      return {
+        state: { ...cleared, open: false, ...NO_DRAFT, chatGptOAuthBusy: undefined, chatGptOAuthError: undefined, skillDetail: undefined },
+        ...(state.chatGptOAuthBusy === 'login' ? { oauthAction: { kind: 'cancel' } } : {}),
+      }
     case 'select-category':
-      return { state: { ...cleared, category: intent.category, ...NO_DRAFT, skillDetail: undefined } }
+      return {
+        state: { ...cleared, category: intent.category, ...NO_DRAFT, chatGptOAuthBusy: undefined, chatGptOAuthError: undefined, skillDetail: undefined },
+        ...(state.chatGptOAuthBusy === 'login' ? { oauthAction: { kind: 'cancel' } } : {}),
+      }
     case 'select-extensions-tab':
       // No `load`: both cards are drawn from the snapshot already in hand. A tab
       // is a view switch, and so leaves a skill's detail page behind.
@@ -3240,7 +3451,76 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       }
 
     case 'new-endpoint':
-      return { state: { ...cleared, ...NO_DRAFT, draft: NEW_ENDPOINT_DRAFT } }
+      return { state: { ...cleared, ...NO_DRAFT, chatGptOAuthError: undefined, draft: NEW_ENDPOINT_DRAFT } }
+    case 'new-chatgpt-oauth-endpoint': {
+      const draft = newChatGptOAuthDraft(state.snapshot)
+      const nextState: SettingsState = {
+        ...cleared,
+        ...NO_DRAFT,
+        chatGptOAuthError: undefined,
+        draft,
+      }
+      if (state.snapshot?.chatGptOAuth?.connected) {
+        return startProbe(nextState, nextState)
+      }
+      return {
+        state: { ...nextState, chatGptOAuthBusy: 'login' },
+        oauthAction: { kind: 'start' },
+      }
+    }
+    case 'chatgpt-oauth-login':
+      if (state.chatGptOAuthBusy !== undefined) return { state }
+      return {
+        state: { ...cleared, chatGptOAuthBusy: 'login', chatGptOAuthError: undefined },
+        oauthAction: { kind: 'start' },
+      }
+    case 'chatgpt-oauth-cancel':
+      return {
+        state: { ...cleared, chatGptOAuthBusy: undefined, chatGptOAuthError: undefined },
+        oauthAction: { kind: 'cancel' },
+      }
+    case 'chatgpt-oauth-disconnect':
+      if (state.chatGptOAuthBusy !== undefined) return { state }
+      return {
+        state: {
+          ...cleared,
+          chatGptOAuthBusy: 'disconnect',
+          chatGptOAuthError: undefined,
+          probe: undefined,
+          draft: state.draft?.kind === 'endpoint' && state.draft.authMode === 'chatgpt-oauth'
+            ? { ...state.draft, listed: undefined, modelFilter: undefined }
+            : state.draft,
+        },
+        oauthAction: { kind: 'disconnect' },
+      }
+    case 'chatgpt-oauth-result': {
+      if ('error' in intent.result) {
+        return {
+          state: {
+            ...state,
+            chatGptOAuthBusy: undefined,
+            chatGptOAuthError: intent.result.error,
+          },
+        }
+      }
+      const snapshot = intent.result.settings
+        ?? (state.snapshot ? { ...state.snapshot, chatGptOAuth: intent.result.status } : undefined)
+      const nextState: SettingsState = {
+        ...state,
+        ...(snapshot ? { snapshot } : {}),
+        chatGptOAuthBusy: undefined,
+        chatGptOAuthError: undefined,
+      }
+      if (
+        intent.action === 'login'
+        && intent.result.status.connected
+        && nextState.draft?.kind === 'endpoint'
+        && nextState.draft.authMode === 'chatgpt-oauth'
+      ) {
+        return startProbe(nextState, nextState)
+      }
+      return { state: nextState }
+    }
     case 'test-endpoint':
       return startProbe(state, cleared)
     case 'probe-result': {
@@ -3536,9 +3816,15 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       if (state.draftEdited && !state.discardArmed) {
         return { state: { ...state, discardArmed: true, openMenu: undefined } }
       }
-      return { state: { ...cleared, ...NO_DRAFT } }
+      return {
+        state: { ...cleared, ...NO_DRAFT, chatGptOAuthBusy: undefined, chatGptOAuthError: undefined },
+        ...(state.chatGptOAuthBusy === 'login' ? { oauthAction: { kind: 'cancel' } } : {}),
+      }
     case 'discard-draft':
-      return { state: { ...cleared, ...NO_DRAFT } }
+      return {
+        state: { ...cleared, ...NO_DRAFT, chatGptOAuthBusy: undefined, chatGptOAuthError: undefined },
+        ...(state.chatGptOAuthBusy === 'login' ? { oauthAction: { kind: 'cancel' } } : {}),
+      }
     case 'keep-editing':
       return { state: { ...state, discardArmed: undefined } }
     case 'submit-draft': {
@@ -3646,6 +3932,11 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       return {
         state: { ...cleared, busy: true },
         changes: [{ scope: 'general', kind: 'set-prevent-sleep', enabled: intent.enabled }],
+      }
+    case 'set-session-title-routing':
+      return {
+        state: { ...cleared, busy: true },
+        changes: [{ scope: 'general', kind: 'set-session-title-routing', value: intent.value }],
       }
     case 'set-turn-completion-notification':
       return {
@@ -3775,6 +4066,17 @@ function withField(draft: SettingsDraft, field: string, value: string): Settings
     switch (field) {
       case 'name':
         return { ...draft, name: value }
+      case 'authMode': {
+        const nextMode = value === 'chatgpt-oauth' ? 'chatgpt-oauth' : 'api-key'
+        if (nextMode === 'chatgpt-oauth') {
+          return {
+            ...draft,
+            authMode: 'chatgpt-oauth',
+            name: draft.isNew && draft.name.trim() === '' ? 'chatgpt' : draft.name,
+          }
+        }
+        return { ...draft, authMode: 'api-key' }
+      }
       case 'provider':
         return { ...draft, provider: value }
       case 'baseUrl':

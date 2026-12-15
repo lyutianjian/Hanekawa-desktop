@@ -73,6 +73,8 @@ async function createHarness(options: {
   titleUsage?: TokenUsage
   /** The naming call never answers — what a provider that hung looks like from here. */
   titleHangs?: boolean
+  /** Disable model-based title generation, keeping the first-message fallback directly. */
+  titleOff?: boolean
   titleGate?: Promise<void>
   /** How long the placeholder bar stands before the fallback name takes over. */
   titlePlaceholderMs?: number
@@ -97,7 +99,7 @@ async function createHarness(options: {
   const loop = {
     run: options.run ?? (async () => okResult()),
     retry: options.retry ?? (async () => okResult()),
-    getSessionTitleModel: () => ({
+    getSessionTitleModel: () => options.titleOff ? undefined : ({
       model: 'side-model',
       provider: {
         name: 'stub',
@@ -1554,6 +1556,26 @@ test('a naming call that never answers stops holding the placeholder bar', async
   await waitUntil(() => !harness.controller.isTitlePending(), 'the placeholder bar to give up')
   assert.equal(harness.controller.getSessionMeta().title, '帮我把登录页的按钮改成蓝色')
   assert.deepEqual(pendingAtMeta, [true, false], 'the fallback is announced as pending, then the settle')
+})
+
+test('when model-based title naming is off, the first-message title settles immediately without pending', async () => {
+  const record: SessionRecord = {
+    id: randomUUID(),
+    type: 'message',
+    role: 'user',
+    content: '帮我把登录页的按钮改成蓝色',
+    createdAt: new Date().toISOString(),
+  }
+  const harness = await createHarness({ untitled: true, titleOff: true })
+  const pendingAtMeta: boolean[] = []
+  harness.controller.onEvent((event) => {
+    if (event.type === 'session-meta') pendingAtMeta.push(harness.controller.isTitlePending())
+  })
+  await harness.store.appendRecord(harness.session.id, record)
+  harness.proxy.onRecord(record)
+  assert.equal(harness.controller.isTitlePending(), false)
+  assert.equal(harness.controller.getSessionMeta().title, '帮我把登录页的按钮改成蓝色')
+  assert.deepEqual(pendingAtMeta, [false])
 })
 
 test('turn events carry the origin and whether the turn failed', async () => {

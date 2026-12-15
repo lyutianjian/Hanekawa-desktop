@@ -96,6 +96,7 @@ import {
   settingsView,
   type PendingMutation,
   type SettingsIntent,
+  type SettingsOAuthAction,
   type SettingsProbeRequest,
   type SkillFileAction,
 } from './model/settings.js'
@@ -115,6 +116,7 @@ import { button } from './dom/controls.js'
 import { closeAllDismissables, closeTopDismissable, hasOpenDismissable, onPressOutside } from './dom/dismiss.js'
 import { createCanvasHeaderView } from './dom/canvasHeaderView.js'
 import { createSettingsView } from './dom/settingsView.js'
+import { createUsageDashboardView } from './dom/usageDashboardView.js'
 import { createScheduledPage } from './dom/scheduledPage.js'
 import { createProjectsPageView } from './dom/projectsPageView.js'
 import { projectCards } from './model/projectsPage.js'
@@ -1728,6 +1730,8 @@ let modelSetupOpened = false
 // Seed the model with the persisted theme so the appearance picker shows it.
 settingsState = { ...settingsState, themePref: themePreference }
 
+const usageDashboardView = createUsageDashboardView(() => shellClient.usageDashboard())
+
 const settingsView_ = createSettingsView(
   required('settings'),
   (intent) => runSettingsIntent(intent),
@@ -1737,6 +1741,7 @@ const settingsView_ = createSettingsView(
     runSettingsIntent(intent)
     return true
   },
+  usageDashboardView.element,
 )
 
 function renderSettings(): void {
@@ -1798,7 +1803,11 @@ function runSettingsIntent(intent: SettingsIntent): void {
   }
   if (outcome.load) void loadSettingsNow()
   else if (intent.kind === 'select-category' || intent.kind === 'open') void refreshComputerPermissions()
+  if (settingsState.open && settingsState.category === 'usage' && (!wasOpen || intent.kind === 'select-category' || intent.kind === 'open')) {
+    void usageDashboardView.refresh()
+  }
   if (outcome.probe) void runProbeNow(outcome.probe)
+  if (outcome.oauthAction) void runOAuthActionNow(outcome.oauthAction)
   if (outcome.skillAction) void runSkillAction(outcome.skillAction)
   // The pending batch, not the raw changes: the rows are already drawn as though
   // they landed, and `runSettingsChanges` retires them by id as the replies come.
@@ -1815,6 +1824,39 @@ async function runProbeNow({ seq, ...request }: SettingsProbeRequest): Promise<v
     result = { ok: false, reason: 'other', detail: error instanceof Error ? error.message : String(error) }
   }
   runSettingsIntent({ kind: 'probe-result', seq, result })
+}
+
+// A cancelled login can reply after the user has started a different one.
+let oauthRequest = 0
+async function runOAuthActionNow(action: SettingsOAuthAction): Promise<void> {
+  const request = ++oauthRequest
+  if (action.kind === 'cancel') {
+    await shellClient.cancelChatGptOAuth().catch(error => reportError({ action: '取消 ChatGPT 登录' }, error))
+    return
+  }
+  const scope = {
+    ...(settingsState.projectRoot ? { projectRoot: settingsState.projectRoot } : {}),
+    ...(settingsState.skillsScope ? { skillsScope: settingsState.skillsScope } : {}),
+    ...(settingsState.permissionsScope ? { permissionsScope: settingsState.permissionsScope } : {}),
+  }
+  const operation = action.kind === 'start' ? 'login' : 'disconnect'
+  try {
+    const result = operation === 'login'
+      ? await shellClient.startChatGptOAuth(scope)
+      : await shellClient.disconnectChatGptOAuth(scope)
+    if (request !== oauthRequest) return
+    runSettingsIntent({ kind: 'chatgpt-oauth-result', action: operation, result })
+    if (operation === 'disconnect') {
+      toastHost.push('info', '已断开本机 ChatGPT 连接。如需彻底撤销授权，请前往 ChatGPT 设置移除。')
+    }
+  } catch (error) {
+    if (request !== oauthRequest) return
+    runSettingsIntent({
+      kind: 'chatgpt-oauth-result',
+      action: operation,
+      result: { error: error instanceof Error ? error.message : String(error) },
+    })
+  }
 }
 
 async function loadSettingsNow(): Promise<void> {

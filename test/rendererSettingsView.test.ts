@@ -174,7 +174,7 @@ test('the nav draws one section per group, labelled, in order', (t) => {
   )
   assert.deepEqual(
     groups.map((group) => findAll(group, 'settings-nav-item').map((item) => item.text)),
-    [['通用', '个性化', '外观'], ['模型与服务商', '技能和 MCP'], ['权限']],
+    [['通用', '个性化', '外观', '用量统计'], ['模型与服务商', '技能和 MCP'], ['权限']],
   )
   for (const item of findAll(nav, 'settings-nav-item')) {
     const icons = findAll(item, 'icon')
@@ -1527,15 +1527,20 @@ test('model aliases are drafts, not duplicated IDs; expansion retains the inputs
   assert.equal(toggle().attributes.get('aria-expanded'), 'false')
 })
 
-test('the title dropdown identifies the destination and sends a dedicated routing change', t => {
-  const { view, stub, intents, apply } = mount(t)
-  apply({ kind: 'toggle-menu', menu: 'row:routing:sessionTitle' })
+test('the title dropdown lives on the general page, shares routing model labels, offers off, and sends a general change', t => {
+  const { view, stub, intents, apply } = mount(t, stateOf({ category: 'general' }))
+  apply({ kind: 'toggle-menu', menu: 'row:general:session-title' })
   intents.length = 0
   const body = region(view(), 'settings-body')
-  assert.match(body.text, /压缩.*会话标题.*新会话会将首条消息的文字发给所选模型生成标题/s)
+  assert.match(body.text, /会话.*会话标题.*新会话会将首条消息的文字发给所选模型生成标题/s)
   const options = findAll(body, 'settings-menu-item')
-  assert.match(options[0]!.text, /跟随压缩模型/)
-  assert.match(options[1]!.text, /big · main · claude-big/)
-  stub.click(options[1]!.node)
-  assert.deepEqual(intents, [{ kind: 'set-routing', role: 'sessionTitle', value: 'big' }])
+  assert.equal(options[0]!.text, '仅用首条消息')
+  assert.equal(options[1]!.text, '跟随压缩模型')
+  assert.equal(options[2]!.text, 'big')
+  stub.click(options[0]!.node)
+  assert.deepEqual(intents, [{ kind: 'set-session-title-routing', value: 'off' }])
+  intents.length = 0
+  apply({ kind: 'toggle-menu', menu: 'row:general:session-title' })
+  stub.click(findAll(region(view(), 'settings-body'), 'settings-menu-item')[2]!.node)
+  assert.deepEqual(intents, [{ kind: 'set-session-title-routing', value: 'big' }])
 })

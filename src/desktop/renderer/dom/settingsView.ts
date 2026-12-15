@@ -22,6 +22,7 @@ import type {
   SettingsModelRowView,
   ModelRowTextField,
   SettingsNavItem,
+  SettingsOAuthView,
   SettingsProbeView,
   SettingsRow,
   SettingsSkillDetail,
@@ -65,6 +66,7 @@ export function createSettingsView(
   container: HTMLElement,
   onIntent: (intent: SettingsIntent) => void,
   onKey: (chord: SettingsChord) => boolean,
+  usageDashboardElement?: HTMLElement,
 ): SettingsViewHandle {
   // Built once, outside `render()`: it lives in the nav column, which is replaced
   // on every render, and an `<input>` rebuilt under the user would drop the caret.
@@ -423,6 +425,58 @@ export function createSettingsView(
     return line
   }
 
+  /** ChatGPT OAuth status & login controls inside the provider dialog. */
+  function oauthNode(oauth: SettingsOAuthView, key: string): HTMLElement {
+    const box = node(`${key}:oauth`, 'div', `settings-oauth-card${oauth.connected ? ' connected' : ''}`)
+    const statusLine = el(
+      'div',
+      'settings-oauth-summary',
+      oauth.busy ? icon('spinner') : icon(oauth.connected ? 'check' : 'plug'),
+      el('span', undefined, oauth.summary),
+    )
+    const detailLine = oauth.detail ? el('div', 'settings-oauth-detail', oauth.detail) : null
+    const errorLine = oauth.error ? el('div', 'settings-oauth-error', oauth.error) : null
+    const actions = node(`${key}:oauth-actions`, 'div', 'settings-oauth-actions')
+    reconcile(
+      actions,
+      oauth.busy === 'login'
+        ? [
+            keptButton(`${key}:oauth-cancel`, 'settings-btn', '取消登录', { kind: 'chatgpt-oauth-cancel' }),
+          ]
+        : oauth.connected
+          ? [
+              keptButton(
+                `${key}:oauth-relogin`,
+                'settings-btn',
+                '重新登录',
+                { kind: 'chatgpt-oauth-login' },
+                { enabled: oauth.busy === undefined },
+              ),
+              keptButton(
+                `${key}:oauth-disconnect`,
+                'settings-btn danger',
+                oauth.busy === 'disconnect' ? '断开中…' : '断开连接',
+                { kind: 'chatgpt-oauth-disconnect' },
+                { enabled: oauth.busy === undefined },
+              ),
+            ]
+          : [
+              keptButton(
+                `${key}:oauth-login`,
+                'settings-btn primary',
+                '使用 ChatGPT 登录',
+                { kind: 'chatgpt-oauth-login' },
+                { enabled: oauth.busy === undefined },
+              ),
+            ],
+    )
+    reconcile(box, [
+      el('div', 'settings-oauth-info', statusLine, detailLine, errorLine),
+      actions,
+    ])
+    return box
+  }
+
   /** The provider dialog: the connection fields and the model table. */
   function providerNodes(
     form: Extract<SettingsForm, { kind: 'provider' }>,
@@ -458,6 +512,7 @@ export function createSettingsView(
     ])
     return [
       connection,
+      form.oauth ? oauthNode(form.oauth, key) : null,
       head,
       form.probe ? probeNode(form.probe, key) : null,
       form.picker ? pickerNode(form.picker, key) : null,
@@ -936,6 +991,7 @@ export function createSettingsView(
         removal && !inCard && removal.anchor.cardId !== skillDetail?.card.id ? removal.group : null,
         view.searchEmpty ? el('div', 'settings-empty', view.searchEmpty) : null,
         view.editor ? editorNode(view.editor) : null,
+        view.usageDashboard && usageDashboardElement ? usageDashboardElement : null,
         ...view.cards.map((card) =>
           cardNode(card, {
             openMenu: view.openMenu,
@@ -1082,7 +1138,8 @@ const CATEGORY_ICONS: Record<SettingsNavItem['category'], IconName> = {
   general: 'gear',
   personalization: 'sliders-horizontal',
   appearance: 'palette',
-  provider: 'cpu',
+  usage: 'chart-bar',
+  provider: 'model',
   extensions: 'plug',
   permissions: 'shield',
 }

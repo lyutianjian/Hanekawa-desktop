@@ -1027,6 +1027,17 @@ export interface ContextToolResult {
 
 export type ModelContextItem = ContextChatMessage | ContextToolUse | ContextToolResult
 
+export interface RequestUsageMeta {
+  /** Total request duration from send to stream completion, in milliseconds. */
+  durationMs?: number
+  /** Time from send to the first real output delta (TTFT), in milliseconds. */
+  firstTokenMs?: number
+  /** Configured endpoint (provider) name attached by `withPricing`. */
+  endpoint?: string
+  /** Configured model key attached by `withPricing`. */
+  modelKey?: string
+}
+
 export interface ModelRequest {
   thinkingSource?: string
   system?: string
@@ -1076,7 +1087,7 @@ export interface ModelRequest {
   onTextDelta?: (delta: string) => void
   onStreamEvent?: (event: ModelStreamEvent) => void
   /** One settlement per API attempt, including billed attempts that fail. */
-  onUsage?: (usage: TokenUsage) => void
+  onUsage?: (usage: TokenUsage, meta?: RequestUsageMeta) => void
 }
 
 export interface ModelResponse {

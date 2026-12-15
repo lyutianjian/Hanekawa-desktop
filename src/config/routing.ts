@@ -9,7 +9,8 @@
  *  - main:        the main loop
  *  - plan:        used while permissionMode === 'plan'
  *  - compact:     used by autoCompact
- *  - sessionTitle: names new sessions, inheriting the effective compact model
+ *  - sessionTitle: names new sessions, inheriting the effective compact model,
+ *                  or `'off'` to keep the first-message fallback without calling a model
  *  - coordinator: the project's coordination session
  *  - thread:      sessions a coordinator starts for one task
  *  - subagent:    per subagent_type (general / explore / plan / ...)
@@ -22,6 +23,7 @@
  */
 
 import type { ChatThinkingFormat } from './providers/openaiCompat.js'
+import type { EndpointAuth } from './oauth/types.js'
 
 export type PromptCachingMode = 'auto' | 'on' | 'off'
 
@@ -29,6 +31,8 @@ export interface Endpoint {
   provider: string
   baseUrl?: string
   apiKey?: string
+  /** Alternative authentication mode (e.g. Sign in with ChatGPT OAuth). */
+  auth?: EndpointAuth
   /** Anthropic prompt caching. Defaults to auto with compatibility fallback. */
   promptCaching?: PromptCachingMode
   /**
@@ -39,8 +43,15 @@ export interface Endpoint {
   thinkingFormat?: ChatThinkingFormat
 }
 
-/** A model key, or the `'inherit'` sentinel. */
+/** A model key, or the `'inherit'` sentinel (`'off'` is also valid for `sessionTitle`). */
 export type RoutedModel = string
+
+/** Sentinel for `routing.sessionTitle`: skip model naming and keep the first-message title. */
+export const SESSION_TITLE_OFF = 'off'
+
+export function isSessionTitleOff(value: string | undefined): boolean {
+  return value?.trim().toLowerCase() === SESSION_TITLE_OFF
+}
 
 export interface SubagentRouting {
   general?: RoutedModel
@@ -73,7 +84,7 @@ export const DEFAULT_ROUTING: Required<Pick<Routing, 'main' | 'plan' | 'compact'
   main: 'inherit',
   plan: 'inherit',
   compact: 'inherit',
-  sessionTitle: 'inherit',
+  sessionTitle: SESSION_TITLE_OFF,
   coordinator: 'inherit',
   thread: 'inherit',
   subagent: {

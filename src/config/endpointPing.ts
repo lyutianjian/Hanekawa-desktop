@@ -1,4 +1,5 @@
 import type { Endpoint } from './routing.js'
+import { CHATGPT_OAUTH_API_BASE_URL, isChatGptOAuthAuth, type ChatGptOAuthTokenProvider } from './oauth/types.js'
 import { USER_AGENT } from '../utils/userAgent.js'
 
 export interface EndpointPingResult {
@@ -29,9 +30,14 @@ const PING_TIMEOUT_MS = 5_000
  * The apiKey is sent as Bearer to give the user a chance to see auth errors
  * but never appears in the result message.
  */
-export async function pingEndpoint(endpoint: Endpoint): Promise<EndpointPingResult> {
+export async function pingEndpoint(
+  endpoint: Endpoint,
+  options?: { oauthTokenProvider?: ChatGptOAuthTokenProvider },
+): Promise<EndpointPingResult> {
   const start = Date.now()
-  if (!endpoint.baseUrl) {
+  const isOAuth = isChatGptOAuthAuth(endpoint.auth)
+  const rawBaseUrl = isOAuth ? CHATGPT_OAUTH_API_BASE_URL : endpoint.baseUrl
+  if (!rawBaseUrl) {
     return {
       ok: false,
       durationMs: 0,
@@ -41,12 +47,25 @@ export async function pingEndpoint(endpoint: Endpoint): Promise<EndpointPingResu
 
   let baseUrl: URL
   try {
-    baseUrl = new URL(endpoint.baseUrl)
+    baseUrl = new URL(rawBaseUrl)
   } catch {
     return {
       ok: false,
       durationMs: 0,
-      message: `Invalid baseUrl: ${endpoint.baseUrl}`,
+      message: `Invalid baseUrl: ${rawBaseUrl}`,
+    }
+  }
+
+  let bearerToken = isOAuth ? undefined : endpoint.apiKey
+  if (isOAuth && options?.oauthTokenProvider) {
+    try {
+      bearerToken = await options.oauthTokenProvider.getAccessToken()
+    } catch (error) {
+      return {
+        ok: false,
+        durationMs: Date.now() - start,
+        message: error instanceof Error ? error.message : String(error),
+      }
     }
   }
 
@@ -62,14 +81,19 @@ export async function pingEndpoint(endpoint: Endpoint): Promise<EndpointPingResu
     const timer = setTimeout(() => controller.abort(), PING_TIMEOUT_MS)
     try {
       const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': USER_AGENT }
-      if (endpoint.apiKey) {
-        headers.Authorization = `Bearer ${endpoint.apiKey}`
-        // Anthropic also uses x-api-key. Sending both is safe: servers ignore
-        // headers they don't recognize, and we don't reveal the key in logs.
-        headers['x-api-key'] = endpoint.apiKey
-        headers['anthropic-version'] = '2023-06-01'
+      if (bearerToken) {
+        headers.Authorization = `Bearer ${bearerToken}`
+        if (!isOAuth) {
+          // Anthropic also uses x-api-key. Sending both is safe: servers ignore
+          // headers they don't recognize, and we don't reveal the key in logs.
+          headers['x-api-key'] = bearerToken
+          headers['anthropic-version'] = '2023-06-01'
+        }
       }
-      const response = await fetch(url, { method: 'GET', headers, signal: controller.signal })
+      const response = await fetch(url, {
+        method: 'GET', headers, signal: controller.signal,
+        ...(isOAuth ? { redirect: 'error' } : {}),
+      })
       const durationMs = Date.now() - start
       const message = describeStatus(response.status)
       return {

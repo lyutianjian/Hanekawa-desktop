@@ -10,10 +10,16 @@ import { maskKey } from '../config/maskKey.js'
 import { VALID_EFFORT_LEVELS, normalizeSupportedEfforts } from '../config/effort.js'
 import { SUPPORTED_PROVIDER_NAMES } from '../config/providers/registry.js'
 import { probeEndpoint } from '../config/providers/probe.js'
+import {
+  CHATGPT_OAUTH_API_BASE_URL,
+  CHATGPT_OAUTH_AUTH_TYPE,
+  isChatGptOAuthAuth,
+  type ChatGptOAuthController,
+} from '../config/oauth/types.js'
 import { carryJsonOnlyModelFields } from '../config/service.js'
 import type { Config, ModelConfig } from '../config/service.js'
 import { MODEL_ROUTING_ROLES } from '../runtime/protocol/wire.js'
-import type { Endpoint, Routing } from '../config/routing.js'
+import { SESSION_TITLE_OFF, type Endpoint, type Routing } from '../config/routing.js'
 import type { CoordinationConfig, CoordinationRole, ResolvedCoordinationConfig } from '../config/coordination.js'
 import {
   loadLocalSettings,
@@ -81,6 +87,8 @@ import {
   type WireMenuAction,
   type WireShellSetWindowThemeResult,
   type WireShellProbeEndpointResult,
+  type WireShellChatGptOAuthResult,
+  type WireShellChatGptOAuthCancelResult,
   type WireShellPickImagesResult,
   type WireBrowserRect, type WireComputerBinding, type WireComputerPreview, type WireMacOSPermissions, type ComputerPermissionTarget,
   type WireBrowserTabInfo,
@@ -92,6 +100,7 @@ import {
   type WireShellPanesResult,
   type WireSessionSummary,
   type WireShellSessionsResult,
+  type WireShellUsageDashboardResult,
   type WireShellUsageStatsResult,
   type WireShellModelNamesResult,
   type WireShellRenameSessionResult,
@@ -348,6 +357,7 @@ export interface ShellHostDeps<
   mux: LaneMux
   scheduler?: Pick<Scheduler, 'command' | 'onChange'>
   directory: ProjectDirectory<P, W>
+  chatGptOAuth?: ChatGptOAuthController
   /** Mints lane keys. Monotonic and never reused — `/clear` and `/resume` must not move it. */
   nextLaneKey: () => string
   /** Builds a lane's occupant (production: the `SessionHost` for that pane). */
@@ -539,6 +549,13 @@ const mcpServerConfigSchema: z.ZodType<McpServerConfig> = z
  * fails the build *by name*, and `_NoSettingsDrift` below catches a field that
  * drifted rather than a whole variant that went missing.
  */
+const endpointAuthSchema = z
+  .object({
+    type: z.literal(CHATGPT_OAUTH_AUTH_TYPE),
+    accountId: z.string().optional(),
+  })
+  .strict()
+
 const SETTINGS_CHANGE_SCHEMAS = {
   'set-endpoint': z
     .object({
@@ -548,6 +565,7 @@ const SETTINGS_CHANGE_SCHEMAS = {
       provider: z.string(),
       baseUrl: z.string().optional(),
       apiKey: z.string().optional(),
+      auth: endpointAuthSchema.optional(),
     })
     .strict(),
   'clear-endpoint-key': z
@@ -673,6 +691,9 @@ const SETTINGS_CHANGE_SCHEMAS = {
   'set-prevent-sleep': z
     .object({ scope: z.literal('general'), kind: z.literal('set-prevent-sleep'), enabled: z.boolean() })
     .strict(),
+  'set-session-title-routing': z
+    .object({ scope: z.literal('general'), kind: z.literal('set-session-title-routing'), value: z.string() })
+    .strict(),
   'set-turn-completion-notification': z
     .object({ scope: z.literal('general'), kind: z.literal('set-turn-completion-notification'), value: z.enum(TURN_COMPLETION_NOTIFICATIONS) })
     .strict(),
@@ -785,6 +806,7 @@ const SHELL_COMMAND_SCHEMAS = {
   'task-catalog': z.object({ type: z.literal('task-catalog'), id: commandId }).strict(),
   'scheduled-tasks': z.object({ type: z.literal('scheduled-tasks'), id: commandId, action: taskActionSchema }).strict(),
   'usage-stats': z.object({ type: z.literal('usage-stats'), id: commandId }).strict(),
+  'usage-dashboard': z.object({ type: z.literal('usage-dashboard'), id: commandId }).strict(),
   'model-names': z.object({ type: z.literal('model-names'), id: commandId }).strict(),
   'delete-session': z
     .object({
@@ -815,7 +837,32 @@ const SHELL_COMMAND_SCHEMAS = {
       provider: z.enum(SUPPORTED_PROVIDER_NAMES),
       baseUrl: z.string().optional(),
       apiKey: z.string().optional(),
+      auth: endpointAuthSchema.optional(),
       endpointName: z.string().optional(),
+    })
+    .strict(),
+  'chatgpt-oauth-start': z
+    .object({
+      type: z.literal('chatgpt-oauth-start'),
+      id: commandId,
+      projectRoot: z.string().optional(),
+      skillsScope: z.literal('personal').optional(),
+      permissionsScope: z.literal('personal').optional(),
+    })
+    .strict(),
+  'chatgpt-oauth-cancel': z
+    .object({
+      type: z.literal('chatgpt-oauth-cancel'),
+      id: commandId,
+    })
+    .strict(),
+  'chatgpt-oauth-disconnect': z
+    .object({
+      type: z.literal('chatgpt-oauth-disconnect'),
+      id: commandId,
+      projectRoot: z.string().optional(),
+      skillsScope: z.literal('personal').optional(),
+      permissionsScope: z.literal('personal').optional(),
     })
     .strict(),
   'rename-session': z
@@ -1473,6 +1520,8 @@ export class ShellHost<
       }
       case 'usage-stats':
         return this.usageStats()
+      case 'usage-dashboard':
+        return this.usageDashboard()
       case 'model-names':
         return this.modelNames()
       case 'delete-session':
@@ -1483,6 +1532,12 @@ export class ShellHost<
         return this.applySettingsChange(command.projectRoot, command.change, command.skillsScope, command.permissionsScope)
       case 'probe-endpoint':
         return this.probeEndpoint(command)
+      case 'chatgpt-oauth-start':
+        return this.startChatGptOAuth(command)
+      case 'chatgpt-oauth-cancel':
+        return this.cancelChatGptOAuth()
+      case 'chatgpt-oauth-disconnect':
+        return this.disconnectChatGptOAuth(command)
       case 'rename-session':
         return this.renameSession(command.projectRoot, command.sessionId, command.title)
       case 'editor-options': return this.deps.onEditorOptions?.(command.preferred) ?? []
@@ -1709,6 +1764,39 @@ export class ShellHost<
 
   private usageStats(): Promise<WireShellUsageStatsResult> {
     return this.knownRoots().then((roots) => this.usageScanner.scan(roots))
+  }
+
+  private async usageDashboard(): Promise<WireShellUsageDashboardResult> {
+    const [roots, modelToEndpoint] = await Promise.all([
+      this.knownRoots(),
+      this.modelEndpointMap(),
+    ])
+    return this.usageScanner.scanDashboard(roots, modelToEndpoint)
+  }
+
+  /** Maps API model id (and model key) -> endpoint name for historical records lacking an endpoint field. */
+  private async modelEndpointMap(): Promise<Map<string, string>> {
+    const map = new Map<string, string>()
+    const root = await this.settingsRoot().catch(() => undefined)
+    if (!root) return map
+    return this.withProjectEntry(root, async (entry) => {
+      const models = entry.project.config.get().models
+      const apiIdEndpoints = new Map<string, Set<string>>()
+      for (const [key, config] of Object.entries(models)) {
+        const endpoint = config.endpoint?.trim()
+        if (!endpoint) continue
+        map.set(key, endpoint)
+        const set = apiIdEndpoints.get(config.model) ?? new Set<string>()
+        set.add(endpoint)
+        apiIdEndpoints.set(config.model, set)
+      }
+      for (const [apiId, endpoints] of apiIdEndpoints) {
+        if (endpoints.size === 1 && !map.has(apiId)) {
+          map.set(apiId, [...endpoints][0]!)
+        }
+      }
+      return map
+    }).catch(() => map)
   }
 
   private async modelNames(): Promise<WireShellModelNamesResult> {
@@ -2025,15 +2113,52 @@ export class ShellHost<
   private async probeEndpoint(
     command: Extract<ShellCommand, { type: 'probe-endpoint' }>,
   ): Promise<WireShellProbeEndpointResult> {
-    const apiKey = command.apiKey ?? (command.endpointName === undefined
+    const savedEndpoint = command.endpointName === undefined
       ? undefined
       : await this.withProjectEntry(await this.settingsRoot(command.projectRoot), async (entry) =>
-        entry.project.config.get().endpoints?.[command.endpointName!]?.apiKey))
+        entry.project.config.get().endpoints?.[command.endpointName!])
+    const auth = command.auth ?? savedEndpoint?.auth
+    const apiKey = command.apiKey ?? savedEndpoint?.apiKey
     return probeEndpoint({
       provider: command.provider,
       ...(command.baseUrl === undefined ? {} : { baseUrl: command.baseUrl }),
       ...(apiKey === undefined ? {} : { apiKey }),
+      ...(auth === undefined ? {} : { auth }),
+      ...(this.deps.chatGptOAuth ? { oauthTokenProvider: this.deps.chatGptOAuth } : {}),
     })
+  }
+
+  private async startChatGptOAuth(
+    command: Extract<ShellCommand, { type: 'chatgpt-oauth-start' }>,
+  ): Promise<WireShellChatGptOAuthResult> {
+    if (!this.deps.chatGptOAuth) {
+      throw new Error('当前桌面环境未启用 ChatGPT OAuth 登录。')
+    }
+    const status = await this.deps.chatGptOAuth.startLogin()
+    const settings = command.projectRoot
+      ? await this.withProjectEntry(await this.settingsRoot(command.projectRoot), (entry) =>
+          this.describeSettings(entry, command.skillsScope, command.permissionsScope))
+      : undefined
+    return { status, ...(settings ? { settings } : {}) }
+  }
+
+  private cancelChatGptOAuth(): WireShellChatGptOAuthCancelResult {
+    this.deps.chatGptOAuth?.cancelLogin()
+    return { ok: true }
+  }
+
+  private async disconnectChatGptOAuth(
+    command: Extract<ShellCommand, { type: 'chatgpt-oauth-disconnect' }>,
+  ): Promise<WireShellChatGptOAuthResult> {
+    if (!this.deps.chatGptOAuth) {
+      return { status: { connected: false } }
+    }
+    await this.deps.chatGptOAuth.disconnect()
+    const settings = command.projectRoot
+      ? await this.withProjectEntry(await this.settingsRoot(command.projectRoot), (entry) =>
+          this.describeSettings(entry, command.skillsScope, command.permissionsScope))
+      : undefined
+    return { status: { connected: false }, ...(settings ? { settings } : {}) }
   }
 
   private async applySettingsChangeTo(
@@ -2249,6 +2374,7 @@ export class ShellHost<
       const info: WireEndpointInfo = { name, provider: endpoint.provider }
       if (endpoint.baseUrl !== undefined) info.baseUrl = endpoint.baseUrl
       if (endpoint.apiKey) info.apiKey = endpoint.apiKey
+      if (endpoint.auth !== undefined) info.auth = endpoint.auth
       return info
     })
 
@@ -2323,7 +2449,7 @@ export class ShellHost<
         main: routing.main ?? 'inherit',
         plan: routing.plan ?? 'inherit',
         compact: routing.compact ?? 'inherit',
-        sessionTitle: routing.sessionTitle ?? 'inherit',
+        sessionTitle: routing.sessionTitle ?? SESSION_TITLE_OFF,
         subagent: subagentTypes.map((type) => ({
           type,
           value: routing.subagent?.[type] ?? 'inherit',
@@ -2340,6 +2466,7 @@ export class ShellHost<
       mcpServers,
       contextManagement,
       userInstructions: readUserInstructions(),
+      chatGptOAuth: this.deps.chatGptOAuth ? await this.deps.chatGptOAuth.getStatus() : { connected: false },
       coordination: describeCoordination(config, this.deps.coordinationMigrationFindings?.() ?? []),
       general: {
         settingsPath: path.join(getGlobalHanekawaDir(), 'settings.json'),
@@ -2806,6 +2933,11 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
     case 'set-prevent-sleep':
       await setPreventSleepForUser(change.enabled)
       return { saveConfig: false, rebuild: false, scope: 'models', allProjects: true }
+    case 'set-session-title-routing': {
+      const routing = entry.project.config.getRouting()
+      entry.project.config.setRouting({ ...routing, sessionTitle: change.value })
+      return { saveConfig: true, rebuild: false, scope: 'routing', allProjects: true }
+    }
     case 'set-turn-completion-notification':
       await setNotificationsForUser({ turnCompletion: change.value })
       return { saveConfig: false, rebuild: false, scope: 'models', allProjects: true }
@@ -2951,17 +3083,23 @@ function applyProviderChange(
   switch (change.kind) {
     case 'set-endpoint': {
       const existing = config.get().endpoints?.[change.name]
-      const endpoint: Endpoint = { provider: change.provider }
+      const isOAuth = isChatGptOAuthAuth(change.auth)
+      const endpoint: Endpoint = { provider: isOAuth ? 'openai-responses' : change.provider }
       if (existing?.promptCaching !== undefined) endpoint.promptCaching = existing.promptCaching
       if (existing?.thinkingFormat !== undefined) endpoint.thinkingFormat = existing.thinkingFormat
-      if (change.baseUrl !== undefined && change.baseUrl !== '') endpoint.baseUrl = change.baseUrl
-      // An absent `apiKey` means "leave it alone", so the stored key is carried
-      // forward. Clearing is `clear-endpoint-key`, precisely so this branch
-      // never has to guess what an empty string meant.
-      if (change.apiKey !== undefined) {
-        if (change.apiKey !== '') endpoint.apiKey = change.apiKey
-      } else if (existing?.apiKey !== undefined) {
-        endpoint.apiKey = existing.apiKey
+      if (isOAuth) {
+        endpoint.auth = change.auth
+        endpoint.baseUrl = CHATGPT_OAUTH_API_BASE_URL
+      } else {
+        if (change.baseUrl !== undefined && change.baseUrl !== '') endpoint.baseUrl = change.baseUrl
+        // An absent `apiKey` means "leave it alone", so the stored key is carried
+        // forward. Clearing is `clear-endpoint-key`, precisely so this branch
+        // never has to guess what an empty string meant.
+        if (change.apiKey !== undefined) {
+          if (change.apiKey !== '') endpoint.apiKey = change.apiKey
+        } else if (existing?.apiKey !== undefined) {
+          endpoint.apiKey = existing.apiKey
+        }
       }
       config.setEndpoint(change.name, endpoint)
       return 'endpoints'
@@ -2971,6 +3109,7 @@ function applyProviderChange(
       if (!existing) throw new Error(`No endpoint named ${change.name}`)
       const endpoint: Endpoint = { provider: existing.provider }
       if (existing.baseUrl !== undefined) endpoint.baseUrl = existing.baseUrl
+      if (existing.auth !== undefined) endpoint.auth = existing.auth
       if (existing.promptCaching !== undefined) endpoint.promptCaching = existing.promptCaching
       if (existing.thinkingFormat !== undefined) endpoint.thinkingFormat = existing.thinkingFormat
       config.setEndpoint(change.name, endpoint)

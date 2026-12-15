@@ -93,8 +93,12 @@ export class OpenAIProvider implements ModelProvider {
     debugProviderSummary('openai', request, payload)
     debugProviderPayload('openai', payload, request)
 
-    const collector = new ChatStreamCollector(request)
     request.retry?.signal?.throwIfAborted()
+    const startedAt = performance.now()
+    let firstTokenMs: number | undefined
+    const collector = new ChatStreamCollector(request, () => {
+      if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Math.round(performance.now() - startedAt))
+    })
     let failure: unknown
     try {
       const stream = await this.client.chat.completions.create(
@@ -118,7 +122,11 @@ export class OpenAIProvider implements ModelProvider {
       failure = error
       throw augmentImageEndpointRejection(error, request, this.client.baseURL)
     } finally {
-      reportProviderUsage(request, collector.getUsage(), failure)
+      const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
+      reportProviderUsage(request, collector.getUsage(), failure, {
+        durationMs,
+        ...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
+      })
     }
   }
 }
@@ -163,7 +171,10 @@ export class ChatStreamCollector {
   private usage: unknown
   private usageComplete = false
 
-  constructor(private readonly request: Pick<ModelRequest, 'onStreamEvent' | 'onTextDelta'>) {}
+  constructor(
+    private readonly request: Pick<ModelRequest, 'onStreamEvent' | 'onTextDelta'>,
+    private readonly onFirstToken?: () => void,
+  ) {}
 
   private emit(event: ModelStreamEvent): void {
     this.request.onStreamEvent?.(event)
@@ -202,6 +213,7 @@ export class ChatStreamCollector {
     const reasoning = [delta.reasoning_content, delta.reasoning, delta.reasoning_text]
       .find((value): value is string => typeof value === 'string' && value.length > 0)
     if (reasoning) {
+      this.onFirstToken?.()
       if (!this.thinkingOpen) {
         this.thinkingOpen = true
         this.emit({ type: 'thinking_start', index: 0, redacted: false })
@@ -216,6 +228,7 @@ export class ChatStreamCollector {
     }
 
     if (typeof delta.content === 'string' && delta.content.length > 0) {
+      this.onFirstToken?.()
       this.closeThinking()
       this.text += delta.content
       this.request.onTextDelta?.(delta.content)
@@ -233,9 +246,13 @@ export class ChatStreamCollector {
       }
       this.toolCallsByIndex.set(index, call)
       if (!call.id && toolDelta.id) call.id = toolDelta.id
-      if (!call.name && toolDelta.function?.name) call.name = toolDelta.function.name
+      if (!call.name && toolDelta.function?.name) {
+        call.name = toolDelta.function.name
+        this.onFirstToken?.()
+      }
       const args = toolDelta.function?.arguments
       if (args) {
+        this.onFirstToken?.()
         call.arguments += args
         this.emit({ type: 'tool_input_delta', index: 2 + index, ...(call.name ? { name: call.name } : {}), partialJson: args })
       }

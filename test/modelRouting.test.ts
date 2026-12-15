@@ -86,6 +86,7 @@ test('mergeRouting: every role inherits by default', () => {
   assert.equal(merged.main, 'inherit')
   assert.equal(merged.plan, 'inherit')
   assert.equal(merged.compact, 'inherit')
+  assert.equal(merged.sessionTitle, 'off')
   assert.equal(merged.subagent?.explore, undefined)
   assert.equal(merged.subagent?.plan, undefined)
 })
@@ -724,7 +725,7 @@ test('migration: a clean config reports nothing', async () => {
   }
 })
 
-test('sessionTitle survives restart, tracks renames and inherits effective compaction after deletion', async t => {
+test('sessionTitle defaults to off, survives restart, tracks renames and resets to off after deletion', async t => {
   const dir = await tmpDir()
   t.after(() => rm(dir, { recursive: true, force: true }))
   await writeConfig(dir, {
@@ -738,6 +739,9 @@ test('sessionTitle survives restart, tracks renames and inherits effective compa
   })
   const original = new ConfigService(dir)
   await original.load()
+  assert.equal(original.getRouting().sessionTitle, 'off')
+  assert.equal(original.resolveModelKeyFor({ kind: 'sessionTitle' }), undefined)
+  original.setRouting({ ...original.getRouting(), sessionTitle: 'inherit' })
   assert.equal(original.resolveModelKeyFor({ kind: 'sessionTitle' }), 'B')
   original.setRouting({ ...original.getRouting(), sessionTitle: 'C' })
   await original.save()
@@ -748,10 +752,19 @@ test('sessionTitle survives restart, tracks renames and inherits effective compa
   service.renameModel('C', 'renamed')
   assert.equal(title(), 'renamed')
   service.removeEndpoint('titles')
-  assert.equal(service.getRouting().sessionTitle, 'inherit')
+  assert.equal(service.getRouting().sessionTitle, 'off')
+  assert.equal(title(), undefined)
+  service.setRouting({ ...service.getRouting(), sessionTitle: 'inherit' })
   assert.equal(title(), 'B')
   service.setCompactModel('A')
   assert.equal(title(), 'A')
   service.setRouting({ sessionTitle: 'unknown', compact: 'B' })
   assert.equal(title(), 'A')
+  service.setRouting({ ...service.getRouting(), sessionTitle: 'off' })
+  assert.equal(title(), undefined)
+  await service.save()
+  const reloaded = new ConfigService(dir)
+  await reloaded.load()
+  assert.equal(reloaded.getRouting().sessionTitle, 'off')
+  assert.equal(reloaded.resolveModelKeyFor({ kind: 'sessionTitle' }), undefined)
 })

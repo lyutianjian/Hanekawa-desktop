@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ConfigService } from '../config/service.js'
+import { isSessionTitleOff } from '../config/routing.js'
 import { migrateProjectConfig } from '../config/migrateProjectConfig.js'
 import {
   loadMergedSettings,
@@ -129,7 +130,9 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
   const configuredEffortLevel = (): EffortLevel => settings.effortLevel ?? 'high'
   // Report legacy repository config without importing an untrusted source.
   const migrationFindings = await migrateProjectConfig(cwd)
-  const config = new ConfigService(cwd)
+  const config = new ConfigService(cwd, options.oauthTokenProvider
+    ? { getDynamicSecrets: () => options.oauthTokenProvider!.getActiveSecrets() }
+    : undefined)
   await config.load()
   const settingsValidation = validateShellSettings(settings)
   if (!settingsValidation.valid) {
@@ -313,7 +316,7 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
   const contextManagement = config.get().agent.contextManagement
   const isGitRepo = existsSync(join(cwd, '.git'))
 
-  const createActiveModelRuntime = createActiveModelRuntimeFactory(config, contextManagement)
+  const createActiveModelRuntime = createActiveModelRuntimeFactory(config, contextManagement, options.oauthTokenProvider)
 
   const scopeDeps: SessionScopeDeps = {
     memoryRevisions: new Map(),
@@ -477,9 +480,14 @@ function agentDefinitionDiagnostics(
 
 function checkOptionalModelReferences(config: ConfigService): RuntimeDiagnostic[] {
   const diagnostics: RuntimeDiagnostic[] = []
+  const sessionTitle = config.getRouting().sessionTitle
   const optional = [
     { code: 'unknown_fallback_model', label: 'fallbackModel', raw: config.get().fallbackModel },
-    { code: 'unknown_session_title_model', label: 'routing.sessionTitle', raw: config.getRouting().sessionTitle },
+    {
+      code: 'unknown_session_title_model',
+      label: 'routing.sessionTitle',
+      raw: isSessionTitleOff(sessionTitle) ? undefined : sessionTitle,
+    },
     { code: 'unknown_compact_model', label: 'compactModel', raw: config.get().compactModel },
   ] as const
 

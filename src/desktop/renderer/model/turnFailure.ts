@@ -48,11 +48,13 @@ export function classifyTurnFailure(input: { error: string; status?: number; cod
   const text = input.error.toLowerCase()
 
   if (status === 401 || status === 403 || code === 'invalid_api_key' || code === 'authentication_error'
-    || /unauthorized|invalid[_ ]api[_ -]?key|incorrect api key|authentication|permission denied|forbidden/.test(text)) {
+    || code === 'not_connected' || code === 'reauth_required'
+    || /unauthorized|invalid[_ ]api[_ -]?key|incorrect api key|authentication|permission denied|forbidden|chatgpt 登录已失效|尚未登录 chatgpt/.test(text)) {
     return 'auth'
   }
   if (status === 402 || code === 'insufficient_quota' || code === 'billing_not_active'
-    || /insufficient[_ ](quota|balance|funds|credit)|exceeded your current quota|credit balance|billing|余额|欠费/.test(text)) {
+    || code === 'subscription_sharing_usage_limit_exceeded'
+    || /subscription_sharing_usage_limit_exceeded|insufficient[_ ](quota|balance|funds|credit)|exceeded your current quota|credit balance|billing|余额|欠费/.test(text)) {
     return 'quota'
   }
   if (code === 'model_not_found' || /model[^.]{0,80}(not found|does not exist|not exist)|unknown model|invalid model|no such model/.test(text)
@@ -113,6 +115,24 @@ export function turnFailureCard(record: TurnFailureRecord): TurnFailureCard {
     ...(record.status === undefined ? {} : { status: record.status }),
     ...(record.code === undefined ? {} : { code: record.code }),
   })
+  const lowerCode = (record.code ?? '').toLowerCase()
+  const lowerText = record.error.toLowerCase()
+  const isSubscriptionSharingLimit = lowerCode === 'subscription_sharing_usage_limit_exceeded'
+    || lowerText.includes('subscription_sharing_usage_limit_exceeded')
+  const isChatGptReauth = lowerCode === 'reauth_required'
+    || lowerCode === 'not_connected'
+    || /chatgpt 登录已失效|尚未登录 chatgpt/.test(lowerText)
+  const copy = isSubscriptionSharingLimit
+    ? {
+        reason: 'ChatGPT 订阅共享额度已达上限',
+        hint: '请到 ChatGPT 网页端 Settings → Usage → App limits 检查第三方应用开关与配额比例，或等待周期重置后重试。',
+      }
+    : isChatGptReauth
+      ? {
+          reason: 'ChatGPT 登录已失效',
+          hint: '请打开「设置 → 模型与服务商」重新使用 ChatGPT 账号登录。',
+        }
+      : COPY[kind]
   const endpoint = endpointLabel(record.baseUrl, record.providerName)
   const target = [
     record.model === undefined ? undefined : `模型 ${modelName(record.model)}`,
@@ -121,7 +141,7 @@ export function turnFailureCard(record: TurnFailureRecord): TurnFailureCard {
   return {
     id: record.id,
     kind,
-    ...COPY[kind],
+    ...copy,
     ...(target === '' ? {} : { target }),
     detail: record.error.trim(),
     userMessageId: record.userMessageId,

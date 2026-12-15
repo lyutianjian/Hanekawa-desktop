@@ -6,8 +6,10 @@ import type { EffortLevel } from '../config/effort.js'
 import type { EndpointProbeResult } from '../config/providers/probe.js'
 import type { SupportedProviderName } from '../config/providers/registry.js'
 import type { NotificationSettings, TurnCompletionNotification } from '../config/notifications.js'
+import type { ChatGptOAuthStatus, EndpointAuth } from '../config/oauth/types.js'
 
 export type { EndpointProbeFailure, ProbedModel } from '../config/providers/probe.js'
+export type { ChatGptOAuthStatus, EndpointAuth } from '../config/oauth/types.js'
 
 export type { McpServerConfig }
 
@@ -126,6 +128,8 @@ export type ShellCommand =
   | { type: 'resolve-session-reference'; id: string; ref: string }
   /** Per-day token and activity buckets over every project's metrics — the home page's statistics card. */
   | { type: 'usage-stats'; id: string }
+  /** Detailed usage dashboard aggregates (per day/endpoint/model) and recent request logs. */
+  | { type: 'usage-dashboard'; id: string }
   | { type: 'task-catalog'; id: string }
   | { type: 'scheduled-tasks'; id: string; action: import('../runtime/protocol/scheduledTasks.js').TaskAction }
   /** Every configured model key with its API id, for drawing recorded ids by their display names. */
@@ -178,8 +182,12 @@ export type ShellCommand =
       provider: SupportedProviderName
       baseUrl?: string
       apiKey?: string
+      auth?: EndpointAuth
       endpointName?: string
     }
+  | { type: 'chatgpt-oauth-start'; id: string; projectRoot?: string; skillsScope?: 'personal'; permissionsScope?: 'personal' }
+  | { type: 'chatgpt-oauth-cancel'; id: string }
+  | { type: 'chatgpt-oauth-disconnect'; id: string; projectRoot?: string; skillsScope?: 'personal'; permissionsScope?: 'personal' }
   /**
    * Retitles a session. `sessionId` may be a prefix — the host resolves it,
    * for the same reason `delete-session` does.
@@ -413,6 +421,7 @@ export type SettingsCategory =
   | 'general'
   | 'personalization'
   | 'appearance'
+  | 'usage'
 
 /** An endpoint as the screen shows it; the edit form shows the real key. */
 export interface WireEndpointInfo {
@@ -420,6 +429,7 @@ export interface WireEndpointInfo {
   provider: string
   baseUrl?: string
   apiKey?: string
+  auth?: EndpointAuth
 }
 
 export interface WireModelInfo {
@@ -446,6 +456,8 @@ export interface WireModelInfo {
 }
 
 export interface WireRoutingInfo extends Record<ModelRoutingRole, string> {
+  /** Session title naming route (`'off'`, `'inherit'`, or a model key). Edited on the General page. */
+  sessionTitle: string
   /** An array, not a Record: it pins the order the selects are drawn in. */
   subagent: Array<{ type: string; value: string }>
 }
@@ -652,6 +664,8 @@ export interface WireSettingsSnapshot {
   coordination: WireCoordinationSettingsInfo
   /** `~/.hanekawa/AGENTS.md`; empty when the file does not exist. Global, not per project. */
   userInstructions: string
+  /** Current Sign in with ChatGPT OAuth status (public metadata only, never tokens). */
+  chatGptOAuth?: ChatGptOAuthStatus
 }
 
 /**
@@ -666,7 +680,7 @@ export interface WireSettingsSnapshot {
  * did not touch this" from "the user emptied it".
  */
 export type SettingsChange =
-  | { scope: 'provider'; kind: 'set-endpoint'; name: string; provider: string; baseUrl?: string; apiKey?: string }
+  | { scope: 'provider'; kind: 'set-endpoint'; name: string; provider: string; baseUrl?: string; apiKey?: string; auth?: EndpointAuth }
   | { scope: 'provider'; kind: 'clear-endpoint-key'; name: string }
   | { scope: 'provider'; kind: 'remove-endpoint'; name: string }
   | { scope: 'provider'; kind: 'rename-endpoint'; from: string; to: string }
@@ -712,6 +726,7 @@ export type SettingsChange =
   | { scope: 'general'; kind: 'set-cache-ttl'; enabled: boolean }
   | { scope: 'general'; kind: 'set-thinking'; enabled: boolean }
   | { scope: 'general'; kind: 'set-prevent-sleep'; enabled: boolean }
+  | { scope: 'general'; kind: 'set-session-title-routing'; value: string }
   | { scope: 'general'; kind: 'set-turn-completion-notification'; value: TurnCompletionNotification }
   | { scope: 'general'; kind: 'set-permission-notifications'; enabled: boolean }
   | { scope: 'general'; kind: 'set-question-notifications'; enabled: boolean }
@@ -894,6 +909,57 @@ export interface WireShellUsageStatsResult {
   days: WireUsageDay[]
 }
 
+/** One `(day, endpoint, model)` aggregate slice for the Settings usage dashboard. */
+export interface WireUsageSlice {
+  /** Local date, `YYYY-MM-DD`. */
+  day: string
+  /** Configured endpoint (provider) name, or empty string when unknown/unassigned. */
+  endpoint: string
+  /** Recorded model id. */
+  model: string
+  requests: number
+  inputTokens: number
+  /** Present only when at least one request in this slice reported cache writes. */
+  cacheCreationTokens?: number
+  cacheReadTokens: number
+  outputTokens: number
+  /** Per-currency spend totals (`USD`, `CNY`, ...). */
+  costAmounts: Record<string, number>
+  /** At least one request in this slice had no pricing configured. */
+  hasUnpriced?: true
+  /** Output tokens from speed-eligible requests (`Σoutput`). */
+  speedOutputTokens: number
+  /** Generation time (`Σ(duration - firstToken)`) in ms from speed-eligible requests. */
+  speedGenerationMs: number
+  /** Sampled TTFT values in ms from eligible requests, for median computation. */
+  firstTokenSamples: number[]
+}
+
+/** One recent request record for the Settings usage dashboard request log & hourly chart. */
+export interface WireUsageRequestLog {
+  /** Unix epoch milliseconds. */
+  createdAt: number
+  source: string
+  endpoint: string
+  model: string
+  inputTokens: number
+  cacheCreationTokens?: number
+  cacheReadTokens: number
+  outputTokens: number
+  costAmounts: Record<string, number>
+  unpriced?: true
+  incomplete?: true
+  durationMs?: number
+  firstTokenMs?: number
+}
+
+export interface WireShellUsageDashboardResult {
+  slices: WireUsageSlice[]
+  /** Descending by `createdAt`, capped to recent retention window. */
+  logs: WireUsageRequestLog[]
+  scannedAt: number
+}
+
 export interface WireShellModelNamesResult {
   models: { key: string; model: string }[]
 }
@@ -928,6 +994,15 @@ export interface WireShellSettingsChangeResult {
 }
 
 export type WireShellProbeEndpointResult = EndpointProbeResult
+
+export interface WireShellChatGptOAuthResult {
+  status: ChatGptOAuthStatus
+  settings?: WireSettingsSnapshot
+}
+
+export interface WireShellChatGptOAuthCancelResult {
+  ok: true
+}
 
 export interface WireShellRenameSessionResult {
   ok: true

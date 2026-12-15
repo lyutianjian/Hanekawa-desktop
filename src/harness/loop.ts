@@ -25,7 +25,7 @@ import {
 import { applyProgressiveCompaction } from './progressiveCompact.js'
 import { agentCacheSource, compactCacheSource, formatCacheHitRate, notifyCompaction, resetCacheBreakDetection, type CacheBreakSource } from './cacheBreakDetection.js'
 import { logDiagnostics, type RuntimeDiagnostic } from './diagnostics.js'
-import { toMetricUsage, type RequestUsage, type RequestUsageSource, type SessionMetricInput } from './metrics.js'
+import { toMetricUsage, toRequestMetricMeta, type RequestUsage, type RequestUsageSource, type SessionMetricInput } from './metrics.js'
 import { requestModel } from './requestUsage.js'
 import type { RecordStream } from './recordStream.js'
 import { MemoryRecordStream } from './recordStream.js'
@@ -219,7 +219,7 @@ export interface AgentLoopOptions {
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
   fallbackModel?: ActiveModelRuntime
   compactModel?: ActiveModelRuntime
-  sessionTitleModel?: (primary: ActiveModelRuntime) => ActiveModelRuntime
+  sessionTitleModel?: (primary: ActiveModelRuntime) => ActiveModelRuntime | undefined
   planModel?: ActiveModelRuntime
   fallbackRetryDelayMs?: number
   hooks?: Hooks
@@ -363,8 +363,9 @@ export class AgentLoop {
     })
   }
 
-  getSessionTitleModel(): ActiveModelRuntime {
-    return this.options.sessionTitleModel?.(this.modelState.primary) ?? this.options.compactModel ?? this.modelState.primary
+  getSessionTitleModel(): ActiveModelRuntime | undefined {
+    if (this.options.sessionTitleModel) return this.options.sessionTitleModel(this.modelState.primary)
+    return this.options.compactModel ?? this.modelState.primary
   }
 
   /**
@@ -482,7 +483,7 @@ export class AgentLoop {
   async summarizeRecordsForRewind(records: SessionRecord[], signal?: AbortSignal): Promise<{ summary: string; usage?: TokenUsage; preTokens: number }> {
     return this.enqueue(async () => {
       const result = await summarizeRecordsForContinuation({
-        onUsage: (usage, model) => this.recordRequestUsage('rewind_summary', usage, model),
+        onUsage: (usage, model, meta) => this.recordRequestUsage('rewind_summary', usage, model, undefined, meta),
         records,
         signal,
         provider: this.activeModel.provider,
@@ -965,9 +966,9 @@ export class AgentLoop {
       let response
       const modelStartedAt = Date.now()
       try {
-        response = (await requestModel(this.activeModel.provider, modelRequest, (spend, model) => {
+        response = (await requestModel(this.activeModel.provider, modelRequest, (spend, model, meta) => {
           usage = addTokenUsage(usage, spend)
-          this.recordRequestUsage('foreground', spend, model, records.at(-1)?.id)
+          this.recordRequestUsage('foreground', spend, model, records.at(-1)?.id, meta)
         })).response
         pendingAssistantStreamContent = ''
       } catch (error) {
@@ -1863,7 +1864,7 @@ export class AgentLoop {
       provider: this.activeModel.provider,
       model: this.activeModel.model,
       compactRuntime: this.options.compactModel,
-      onUsage: (usage, model) => this.recordRequestUsage('compact', usage, model),
+      onUsage: (usage, model, meta) => this.recordRequestUsage('compact', usage, model, undefined, meta),
       tools: this.currentTools,
       system: this.options.system,
       contextManagement: this.activeContextManagement,
@@ -2089,10 +2090,22 @@ export class AgentLoop {
     this.options.onAuxUsage?.(usage)
   }
 
-  private recordRequestUsage(source: RequestUsageSource, usage: TokenUsage, model: string, anchorRecordId?: string): void {
+  private recordRequestUsage(
+    source: RequestUsageSource,
+    usage: TokenUsage,
+    model: string,
+    anchorRecordId?: string,
+    meta?: import('./types.js').RequestUsageMeta,
+  ): void {
     if (!hasTokenSpend(usage)) return
-    void this.emitMetric({ event: 'request_usage', source, model, usage: toMetricUsage(usage) })
-    this.options.onUsage?.({ source, usage, model })
+    void this.emitMetric({
+      event: 'request_usage',
+      source,
+      model,
+      usage: toMetricUsage(usage),
+      ...toRequestMetricMeta(meta),
+    })
+    this.options.onUsage?.({ source, usage, model, ...(meta ? { meta } : {}) })
     if (source === 'foreground' && promptTokens(usage) + usage.outputTokens > 0) {
       this.options.onRequestUsage?.(usage, anchorRecordId)
     } else {

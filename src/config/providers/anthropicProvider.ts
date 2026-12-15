@@ -165,6 +165,11 @@ export class AnthropicProvider implements ModelProvider {
     debugProviderPayload('anthropic', payload, request)
 
     request.retry?.signal?.throwIfAborted()
+    const startedAt = performance.now()
+    let firstTokenMs: number | undefined
+    const markFirstToken = () => {
+      if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Math.round(performance.now() - startedAt))
+    }
     const stream = this.client.messages.stream(
       payload as unknown as Anthropic.Messages.MessageStreamParams,
       betas.length > 0
@@ -183,6 +188,7 @@ export class AnthropicProvider implements ModelProvider {
         request.onStreamEvent,
         STREAM_IDLE_WARNING_MS,
         (usage) => { reported = usage },
+        markFirstToken,
       )
       reported = response.usage
       complete = true
@@ -204,10 +210,16 @@ export class AnthropicProvider implements ModelProvider {
       failure = error
       throw error
     } finally {
+      const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
       const usage = reported ? normalizeAnthropicUsage(reported) : undefined
-      reportProviderUsage(request, usage && !complete
-        ? { ...usage, cost: { amounts: {}, incomplete: true } }
-        : usage, failure)
+      reportProviderUsage(
+        request,
+        usage && !complete
+          ? { ...usage, cost: { amounts: {}, incomplete: true } }
+          : usage,
+        failure,
+        { durationMs, ...(firstTokenMs !== undefined ? { firstTokenMs } : {}) },
+      )
     }
   }
 
@@ -276,6 +288,7 @@ export async function streamWithTimeout(
   onStreamEvent?: (event: ModelStreamEvent) => void,
   idleWarningMs = STREAM_IDLE_WARNING_MS,
   onUsage?: (usage: Record<string, unknown>) => void,
+  onFirstToken?: () => void,
 ): Promise<Anthropic.Messages.Message> {
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined
   let warningTimer: ReturnType<typeof setTimeout> | undefined
@@ -308,6 +321,13 @@ export async function streamWithTimeout(
       onUsage?.(partialUsage)
     }
     for (const modelEvent of extractModelStreamEvents(event, blockTypes, toolNames)) {
+      if (
+        modelEvent.type === 'text_delta'
+        || modelEvent.type === 'thinking_delta'
+        || modelEvent.type === 'tool_input_delta'
+      ) {
+        onFirstToken?.()
+      }
       if (modelEvent.type === 'text_delta') onTextDelta?.(modelEvent.text)
       onStreamEventCallback?.(modelEvent)
     }

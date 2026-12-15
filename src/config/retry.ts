@@ -14,6 +14,7 @@
 
 import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
+import { ChatGptOAuthError } from './oauth/types.js'
 
 export type RetryCallerKind = 'interactive' | 'background'
 
@@ -262,8 +263,29 @@ export function classifyError(error: unknown): RetryErrorCategory {
     || error instanceof Anthropic.APIUserAbortError) {
     return 'unknown'
   }
+  if (error instanceof ChatGptOAuthError) {
+    if (error.code === 'network') return 'transient'
+    if (error.code === 'not_connected' || error.code === 'reauth_required' || error.code === 'storage_unavailable') {
+      return 'auth'
+    }
+    return 'unknown'
+  }
   // SDK network failures and timeouts ("Connection error.", "Request timed out.") carry no status.
   if (error instanceof OpenAI.APIConnectionError || error instanceof Anthropic.APIConnectionError) return 'transient'
+
+  const errorCode = networkCode(error)?.toLowerCase()
+  const nestedError = (error as Error & { error?: { code?: unknown } }).error
+  const nestedErrorCode = typeof nestedError?.code === 'string'
+    ? nestedError.code.toLowerCase()
+    : undefined
+  // Subscription-sharing quota exhaustion arrives as HTTP 429; retrying cannot fix it.
+  if (
+    errorCode === 'subscription_sharing_usage_limit_exceeded'
+    || nestedErrorCode === 'subscription_sharing_usage_limit_exceeded'
+    || error.message.toLowerCase().includes('subscription_sharing_usage_limit_exceeded')
+  ) {
+    return 'unknown'
+  }
 
   const status = structuredStatus(error)
   if (status !== undefined) return categoryForStatus(status) ?? 'unknown'

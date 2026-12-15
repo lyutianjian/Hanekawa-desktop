@@ -5,6 +5,7 @@ import type { ContextManagementConfig } from '../prompts/budget.js'
 import type { ModelPricing } from '../harness/types.js'
 import type { ModelCatalogEntry } from './modelCatalog.js'
 import { ApiKeyRedactor } from './apiKeys.js'
+import { CHATGPT_OAUTH_API_BASE_URL, isChatGptOAuthAuth, type EndpointAuth } from './oauth/types.js'
 import { loadUserSettings, type HanekawaSettings } from './settings.js'
 import type { ChatThinkingFormat } from './providers/openaiCompat.js'
 import {
@@ -20,6 +21,8 @@ import {
   type EffortLevel,
 } from './effort.js'
 import {
+  DEFAULT_ROUTING,
+  isSessionTitleOff,
   mergeRouting,
   pickRoutedModel,
   type Endpoint,
@@ -51,6 +54,8 @@ export interface ModelConfig {
   endpoint?: string
   apiKey?: string
   baseUrl?: string
+  /** Carried from the endpoint by `resolveModel`; e.g. Sign in with ChatGPT OAuth. */
+  auth?: EndpointAuth
   /** Overrides the endpoint's Anthropic prompt caching mode; defaults to auto. */
   promptCaching?: PromptCachingMode
   promptCacheRetention?: 'in_memory' | '24h'
@@ -145,6 +150,8 @@ export interface ConfigServiceOptions {
    * not need this.
    */
   configPath?: string
+  /** Dynamic runtime secrets (e.g. active OAuth tokens) that should also be redacted. */
+  getDynamicSecrets?: () => readonly string[]
 }
 
 /**
@@ -164,13 +171,16 @@ export interface ConfigServiceOptions {
  */
 export class ConfigService {
   private readonly apiKeyRedactor = new ApiKeyRedactor()
+  private readonly getDynamicSecrets?: () => readonly string[]
   redactionRevision = (): number => {
     this.apiKeyRedactor.rememberConfig(this.config)
+    if (this.getDynamicSecrets) this.apiKeyRedactor.rememberSecrets(this.getDynamicSecrets())
     return this.apiKeyRedactor.revision
   }
 
   redactToolOutput = (text: string): string => {
     this.apiKeyRedactor.rememberConfig(this.config)
+    if (this.getDynamicSecrets) this.apiKeyRedactor.rememberSecrets(this.getDynamicSecrets())
     return this.apiKeyRedactor.redact(text)
   }
   private config: Config
@@ -187,6 +197,7 @@ export class ConfigService {
    */
   constructor(_cwd: string, options?: ConfigServiceOptions) {
     this.configPath = options?.configPath ?? getGlobalConfigPath()
+    this.getDynamicSecrets = options?.getDynamicSecrets
     this.config = structuredClone(DEFAULT_CONFIG)
   }
 
@@ -424,20 +435,18 @@ export class ConfigService {
     const model = this.config.models[name]
     if (!model) return undefined
 
-    if (!model.endpoint) {
-      return model.provider ? { ...model } : undefined
-    }
-
-    const endpoint = this.config.endpoints?.[model.endpoint]
+    const endpoint = model.endpoint ? this.config.endpoints?.[model.endpoint] : model
     if (!endpoint) return undefined
     const resolved: ModelConfig = {
       provider: endpoint.provider,
       ...(endpoint.baseUrl !== undefined ? { baseUrl: endpoint.baseUrl } : {}),
       ...(endpoint.apiKey !== undefined ? { apiKey: endpoint.apiKey } : {}),
+      ...(endpoint.auth !== undefined ? { auth: endpoint.auth } : {}),
       ...(endpoint.promptCaching !== undefined ? { promptCaching: endpoint.promptCaching } : {}),
       ...(endpoint.thinkingFormat !== undefined ? { thinkingFormat: endpoint.thinkingFormat } : {}),
       ...model,
     }
+    if (isChatGptOAuthAuth(resolved.auth)) resolved.baseUrl = CHATGPT_OAUTH_API_BASE_URL
     return resolved.provider ? resolved : undefined
   }
 
@@ -451,6 +460,7 @@ export class ConfigService {
       if (override) return override
     }
     const routed = pickRoutedModel(this.getRouting(), role)
+    if (role.kind === 'sessionTitle' && isSessionTitleOff(routed)) return undefined
     if (routed && routed !== 'inherit' && this.resolveModel(routed)) return routed
     return role.kind === 'sessionTitle'
       ? this.resolveModelKeyFor({ kind: 'compact' }, options)
@@ -570,7 +580,7 @@ export class ConfigService {
     if (!routing) return
     for (const [role] of routingReferences(routing).filter(([, value]) => value === name)) {
       if (role.startsWith('subagent.')) routing.subagent![role.slice('subagent.'.length)] = 'inherit'
-      else routing[role as DirectRouteRole] = 'inherit'
+      else routing[role as DirectRouteRole] = DEFAULT_ROUTING[role as DirectRouteRole]
     }
   }
 

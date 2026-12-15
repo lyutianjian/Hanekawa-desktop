@@ -738,9 +738,9 @@ test('models that name no configured endpoint get their own row and keep their r
 // --- the view model ----------------------------------------------------------
 
 test('every category draws its own cards, and none draws a placeholder', () => {
-  for (const category of ['provider', 'extensions', 'permissions', 'general', 'personalization', 'appearance'] as const) {
+  for (const category of ['provider', 'extensions', 'permissions', 'general', 'personalization', 'appearance', 'usage'] as const) {
     const view = settingsView(openState({ category }))
-    assert.ok(view.cards.length > 0 || view.editor, `${category} has no cards`)
+    assert.ok(view.cards.length > 0 || view.editor || view.usageDashboard, `${category} has no cards`)
     assert.ok(
       view.cards.every((card) => card.id !== 'pending'),
       `${category} still draws the placeholder card`,
@@ -748,7 +748,7 @@ test('every category draws its own cards, and none draws a placeholder', () => {
   }
   assert.deepEqual(
     settingsView(openState()).navGroups.flatMap((group) => group.items.map((item) => item.category)),
-    ['general', 'personalization', 'appearance', 'provider', 'extensions', 'permissions'],
+    ['general', 'personalization', 'appearance', 'usage', 'provider', 'extensions', 'permissions'],
   )
 })
 
@@ -764,7 +764,7 @@ test('the nav is three named sections, and every page lands in exactly one', () 
   )
   assert.deepEqual(
     groups.map((group) => group.items.map((item) => item.category)),
-    [['general', 'personalization', 'appearance'], ['provider', 'extensions'], ['permissions']],
+    [['general', 'personalization', 'appearance', 'usage'], ['provider', 'extensions'], ['permissions']],
   )
   // Each item carries the section it was filed under, so the DOM never has to
   // re-derive the grouping (two views of one list is how they come to disagree).
@@ -836,7 +836,7 @@ test('matching is case-insensitive and trimmed', () => {
   )
   // A query of nothing but whitespace is not a query at all.
   const blank = settingsView(openState({ category: 'general', query: '   ' }))
-  assert.deepEqual(blank.cards.map((card) => card.id), ['runtime', 'notifications', 'general', 'context'])
+  assert.deepEqual(blank.cards.map((card) => card.id), ['runtime', 'session', 'notifications', 'general', 'context'])
   assert.equal(blank.searchEmpty, undefined)
 })
 
@@ -1506,7 +1506,7 @@ test('the extensions page draws one card at a time: skills by default, MCP on it
   assert.deepEqual(mcp.cards.map((card) => card.id), ['mcp'])
   // And the general page no longer carries MCP.
   const general = settingsView(openState({ category: 'general' }))
-  assert.deepEqual(general.cards.map((card) => card.id), ['runtime', 'notifications', 'general', 'context'])
+  assert.deepEqual(general.cards.map((card) => card.id), ['runtime', 'session', 'notifications', 'general', 'context'])
   // Other pages have no tab strip.
   assert.equal(general.tabs, undefined)
 })
@@ -2109,7 +2109,7 @@ test('a new provider opens straight on the form, and 获取模型列表 fills it
   assert.equal(state.draft.name, '')
   assert.equal(state.draft.provider, 'openai')
   let form = providerForm(state)
-  assert.deepEqual(form.fields.map((field) => field.id), ['name', 'provider', 'apiKey', 'baseUrl'])
+  assert.deepEqual(form.fields.map((field) => field.id), ['name', 'authMode', 'provider', 'apiKey', 'baseUrl'])
   assert.equal(form.fields[0]?.placeholder, '输入名称')
   assert.equal(form.probe?.status, 'idle')
 
@@ -2603,16 +2603,41 @@ test('the instructions editor is dirty only when the draft differs, and save sen
   assert.equal(settingsView(state).editor?.value, 'old')
 })
 
-test('session title choices exclude broken models and pending updates leave compression alone', () => {
+test('session title lives on the general page, matches routing model options, and pending updates leave compression alone', () => {
   const snapshot = snapshotOf()
-  const pending = pendingOf({ scope: 'provider', kind: 'set-routing', role: 'sessionTitle', value: 'big' })
+  const pending = pendingOf({ scope: 'general', kind: 'set-session-title-routing', value: 'big' })
   const projected = projectSnapshot(snapshot, pending)
   assert.equal(projected.routing.sessionTitle, 'big')
   assert.equal(projected.routing.compact, 'inherit')
   assert.equal(snapshot.routing.sessionTitle, 'inherit')
-  assert.deepEqual([...pendingRowIds(pending)], ['routing:sessionTitle'])
-  const routing = settingsView(openState({ snapshot: projected })).cards.find(card => card.id === 'routing')
-  const row = routing?.rows.find(row => row.id === 'routing:sessionTitle')
+  assert.deepEqual([...pendingRowIds(pending)], ['general:session-title'])
+
+  const providerRouting = settingsView(openState({ category: 'provider', snapshot: projected })).cards
+    .find(card => card.id === 'routing')
+  assert.equal(providerRouting?.rows.find(row => row.id === 'routing:sessionTitle'), undefined)
+  const compactRow = providerRouting?.rows.find(row => row.id === 'routing:compact')
+  assert.ok(compactRow?.control.kind === 'select')
+
+  const generalSession = settingsView(openState({ category: 'general', snapshot: projected })).cards
+    .find(card => card.id === 'session')
+  const row = generalSession?.rows.find(entry => entry.id === 'general:session-title')
   assert.ok(row?.control.kind === 'select')
-  assert.deepEqual(row.control.choices.map(choice => choice.value), ['inherit', 'big'])
+  assert.deepEqual(row.control.choices, [
+    { value: 'off', label: '仅用首条消息' },
+    { value: 'inherit', label: '跟随压缩模型' },
+    ...compactRow.control.choices.slice(1),
+  ])
+
+  const offOutcome = applySettingsIntent(openState({ category: 'general', snapshot }), {
+    kind: 'set-session-title-routing',
+    value: 'off',
+  })
+  assert.deepEqual(offOutcome.changes, [{ scope: 'general', kind: 'set-session-title-routing', value: 'off' }])
+  const offProjected = projectSnapshot(snapshot, pendingOf(offOutcome.changes[0]!))
+  const offRow = settingsView(openState({ category: 'general', snapshot: offProjected })).cards
+    .find(card => card.id === 'session')
+    ?.rows.find(entry => entry.id === 'general:session-title')
+  assert.equal(offRow?.detail, '直接用首条消息作为标题，不调用模型')
+  assert.ok(offRow?.control.kind === 'select')
+  assert.equal(offRow.control.value, 'off')
 })

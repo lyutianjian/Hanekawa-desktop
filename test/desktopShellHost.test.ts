@@ -30,7 +30,7 @@ import {
 import type { RuntimeChannel } from '../src/runtime/protocol/channel.js'
 import { SessionStore, type SessionMeta } from '../src/sessions/service.js'
 import type { Config, ModelConfig } from '../src/config/service.js'
-import { mergeRouting, type Endpoint, type Routing } from '../src/config/routing.js'
+import { DEFAULT_ROUTING, mergeRouting, type Endpoint, type Routing } from '../src/config/routing.js'
 import {
   resolveCoordination,
   type CoordinationConfig,
@@ -217,7 +217,7 @@ class FakeConfig {
     }
     const routing = this.getRouting()
     for (const role of ['main', 'plan', 'compact', 'sessionTitle'] as const) {
-      if (routing[role] === name) routing[role] = 'inherit'
+      if (routing[role] === name) routing[role] = DEFAULT_ROUTING[role]
     }
     this.config.routing = routing
   }
@@ -725,6 +725,7 @@ const COMMAND_SAMPLES = {
   'scheduled-tasks': { type: 'scheduled-tasks', id: 'st', action: { kind: 'list' } },
   'task-catalog': { type: 'task-catalog', id: 'tc' },
   'usage-stats': { type: 'usage-stats', id: 'u' },
+  'usage-dashboard': { type: 'usage-dashboard', id: 'ud' },
   'model-names': { type: 'model-names', id: 'mn' },
   'delete-session': { type: 'delete-session', id: 'e', projectRoot: 'r', sessionId: 's1' },
   'get-settings': { type: 'get-settings', id: 'f', projectRoot: 'r' },
@@ -772,6 +773,9 @@ const COMMAND_SAMPLES = {
   'thread-stop': { type: 'thread-stop', id: 'ac', projectRoot: 'r', threadId: 't1' },
   'thread-resolve': { type: 'thread-resolve', id: 'ad', projectRoot: 'r', threadId: 't1' },
   'thread-transcript': { type: 'thread-transcript', id: 'ae', projectRoot: 'r', threadId: 't1', since: '10:1' },
+  'chatgpt-oauth-start': { type: 'chatgpt-oauth-start', id: 'af', projectRoot: 'r' },
+  'chatgpt-oauth-cancel': { type: 'chatgpt-oauth-cancel', id: 'ag' },
+  'chatgpt-oauth-disconnect': { type: 'chatgpt-oauth-disconnect', id: 'ah', projectRoot: 'r' },
 } as const satisfies Record<ShellCommand['type'], ShellCommand>
 
 /**
@@ -807,6 +811,7 @@ const SETTINGS_CHANGE_SAMPLES = {
   'set-cache-ttl': { scope: 'general', kind: 'set-cache-ttl', enabled: true },
   'set-thinking': { scope: 'general', kind: 'set-thinking', enabled: false },
   'set-prevent-sleep': { scope: 'general', kind: 'set-prevent-sleep', enabled: false },
+  'set-session-title-routing': { scope: 'general', kind: 'set-session-title-routing', value: 'off' },
   'set-turn-completion-notification': { scope: 'general', kind: 'set-turn-completion-notification', value: 'unfocused' },
   'set-permission-notifications': { scope: 'general', kind: 'set-permission-notifications', enabled: false },
   'set-question-notifications': { scope: 'general', kind: 'set-question-notifications', enabled: false },
@@ -897,6 +902,9 @@ test('every shell command variant round-trips through its schema', () => {
       'browser-reload',
       'browser-set-bounds',
       'browser-take-over',
+      'chatgpt-oauth-cancel',
+      'chatgpt-oauth-disconnect',
+      'chatgpt-oauth-start',
       'computer-open-permission',
       'computer-permissions',
       'computer-preview-surface',
@@ -938,6 +946,7 @@ test('every shell command variant round-trips through its schema', () => {
       'thread-resolve',
       'thread-stop',
       'thread-transcript',
+      'usage-dashboard',
       'usage-stats',
     ],
     'a variant added to ShellCommand must fail the satisfies table by name',
@@ -1963,6 +1972,7 @@ test('get-settings projects models, routing and the save target', async () => {
   assert.equal(settings.models[0]?.contextWindow, 200_000)
   assert.equal(settings.routing.main, 'big')
   assert.equal(settings.routing.plan, 'inherit', 'an unset role reads as inherit')
+  assert.equal(settings.routing.sessionTitle, 'off', 'an unset sessionTitle reads as off')
   assert.deepEqual(
     settings.routing.subagent.map((row) => row.type),
     ['general', 'explore', 'plan'],
@@ -2170,6 +2180,18 @@ test('an endpoint whose model is mid-turn is refused as a whole', async () => {
   // removing the endpoint would have taken the running model with it.
   assert.ok(h.project.config.config.endpoints?.main, 'the endpoint survived the refusal')
   assert.ok(h.project.config.config.models.big)
+})
+
+test('OAuth endpoint changes replace any custom target and drop the previous API key', async () => {
+  const h = createHarness()
+  seedConfig(h.project)
+  await h.client.changeSettings(h.entry.root, {
+    scope: 'provider', kind: 'set-endpoint', name: 'main', provider: 'openai',
+    auth: { type: 'chatgpt-oauth' }, baseUrl: 'https://gateway.example.test/v1',
+  })
+  assert.deepEqual(h.project.config.config.endpoints?.main, {
+    provider: 'openai-responses', auth: { type: 'chatgpt-oauth' }, baseUrl: 'https://api.openai.com/v1',
+  })
 })
 
 test('set-endpoint without an apiKey leaves the stored key alone', async () => {
@@ -3635,12 +3657,13 @@ test('a timed-out quit preflight cannot authorize a later quit attempt', async (
   assert.deepEqual(h.disposed, [])
 })
 
-test('set-routing persists sessionTitle independently through the strict shell protocol', async () => {
+test('set-session-title-routing persists sessionTitle independently under general scope', async () => {
   const h = createHarness()
   seedConfig(h.project)
-  await h.client.changeSettings(h.entry.root, {
-    scope: 'provider', kind: 'set-routing', role: 'sessionTitle', value: 'small',
+  const result = await h.client.changeSettings(h.entry.root, {
+    scope: 'general', kind: 'set-session-title-routing', value: 'small',
   })
+  assert.equal(result.rebuiltLanes, 0)
   const { settings } = await h.client.getSettings(h.entry.root)
   assert.equal(settings.routing.sessionTitle, 'small')
   assert.equal(settings.routing.compact, 'inherit')

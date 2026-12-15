@@ -7,7 +7,7 @@ Hanekawa 是一个轻量、开源的自托管编程 agent，带 Electron 桌面�
 - Node.js 24 及以上
 - 桌面运行时固定为 Electron 45.2.1；macOS 13 及以上，Windows／macOS 使用 64 位系统
 - npm
-- 使用模型需要一个 Anthropic 或 OpenAI 兼容的 API Key；启动和配置本身不需要
+- 使用模型可以登录 ChatGPT，也可以配置 Anthropic 或 OpenAI 兼容的 API Key
 
 ## 安装与启动
 
@@ -63,6 +63,8 @@ Electron 偏好与 Chromium 数据固定在 `appData/hanekawa`（macOS 为 `~/Li
 ### 模型与服务商
 
 没有可用的默认模型时，应用启动后会自动打开 **模型与服务商** 配置页，并弹出添加服务商的窗口。可以先关掉它浏览会话和历史，之后从 **配置模型** 入口重新打开。
+
+选择「使用 ChatGPT 登录」后，在系统浏览器中完成授权。ChatGPT OAuth 的模型列表和对话请求固定使用 `https://api.openai.com/v1`，忽略旧配置中的自定义地址。需要使用第三方接口时，请选择 API Key 认证。断开本机连接会清除登录凭据，之前发起的登录或刷新请求不会恢复连接。
 
 配置页只列服务商（名称、协议、模型数）。点「添加服务商」先选一个预设，再在同一个窗口里填名称、API 协议、API Key、Base URL，并在下方的模型表格里添加模型：「获取模型列表」从服务商拉取可选模型，勾选即加入表格，也可以「添加模型」手动填写模型 ID。新服务商至少要有一个模型。展开模型行可以设置「支持扩展思考」、上下文长度、最大输出 Token、每个思考档位是否支持，以及可折叠的「价格」。显示名就是模型在配置里的键名，不填时用模型 ID；与别的服务商下的模型同名时需要填一个不同的显示名。改服务商名或显示名会同步更新引用它的路由。一次「保存」提交整个窗口的改动。
 
@@ -153,7 +155,7 @@ Hanekawa 每次请求都会把指令文件放在对话开头的一条 `<system-r
     "main": "inherit",
     "plan": "claude",
     "compact": "openai-compatible",
-    "sessionTitle": "inherit",
+    "sessionTitle": "off",
     "subagent": {
       "general": "inherit",
       "explore": "openai-compatible"
@@ -162,9 +164,9 @@ Hanekawa 每次请求都会把指令文件放在对话开头的一条 `<system-r
 }
 ```
 
-在「模型路由」中选择「会话标题」后，新会话会将首条消息的文字（最多 2,000 个字符）发给所选模型生成标题。默认「跟随压缩模型」依次采用可用的 `compactModel`、`routing.compact` 和当前主模型。标题在后台生成，失败时保留首条消息派生的本地标题，手动改名优先。更改路由不会批量重命名已有会话。
+在「通用 → 会话」中选择「会话标题」后，默认「仅用首条消息」（`"off"`）不调用模型，直接使用首条消息作为标题；选择「跟随压缩模型」（`"inherit"`）或指定模型时，新会话会将首条消息的文字（最多 2,000 个字符）发给所选模型在后台生成标题（「跟随压缩模型」依次采用可用的 `compactModel`、`routing.compact` 和当前主模型），失败时保留首条消息派生的本地标题，手动改名优先。更改路由不会批量重命名已有会话。
 
-没有单独配置的 `subagent` 类型回落到 `subagent.general`，再回落到 `inherit`。所有项默认 `inherit`，所以单模型配置完全不需要 `routing`。
+没有单独配置的 `subagent` 类型回落到 `subagent.general`，再回落到 `inherit`。除 `sessionTitle` 默认 `off` 外其余项默认 `inherit`，所以单模型配置完全不需要 `routing`。
 
 > **不兼容变更。** `fast` / `balanced` / `powerful` 档位以及把它们映射到模型的 `profiles` 层已经删除，`routing` 直接写模型 key。仍在使用旧写法的配置可以正常启动并打印警告：写成档位的 `routing` 项按 `"inherit"` 处理，`defaultModel` 写成档位时回落到第一个可解析的模型。随档位一起消失的还有两个行为——plan 模式不再自动升级模型，压缩不再自动降级模型。需要的话用 `routing.plan` / `routing.compact`（或独立的 `compactModel`）设回来。
 
@@ -226,7 +228,7 @@ Anthropic 回复中的签名思考只会回传给产生它的同一模型和服�
 
 桌面端的设置页（侧栏底部的 `⚙ 设置`，或 macOS 上 ⌘、其他平台 Ctrl+,）覆盖上述配置，分为 模型与服务商、技能和 MCP、权限、通用、个性化、外观 六类。各页写入的文件不同，页面上会标明即将修改的文件：
 
-左侧分类配有 Lucide 图标；右侧内容铺满可用宽度，以紧凑的分组和列表间距展示设置。
+左侧分类配有 Iconoir 线性图标；右侧内容铺满可用宽度，以紧凑的分组和列表间距展示设置。
 
 | 内容 | 写入位置 |
 |---|---|

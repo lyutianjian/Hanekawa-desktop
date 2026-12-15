@@ -1,5 +1,5 @@
 import type { CacheBreakSource } from './cacheBreakDetection.js'
-import type { TokenUsage, UsageCost } from './types.js'
+import type { RequestUsageMeta, TokenUsage, UsageCost } from './types.js'
 import { cacheCreationTokens, costField, reportsCacheCreation, promptTokens } from './usage.js'
 
 /**
@@ -22,6 +22,14 @@ export type SessionMetric =
       model: string
       source: RequestUsageSource
       usage: MetricUsage
+      /** Total request duration in milliseconds; absent on historical records. */
+      duration_ms?: number
+      /** Time to first real output delta in milliseconds; absent when non-streaming or historical. */
+      first_token_ms?: number
+      /** Configured endpoint (provider) name; absent on inline models or historical records. */
+      endpoint?: string
+      /** Configured model key; absent on historical records. */
+      model_key?: string
     }
   | {
       event: 'turn'
@@ -112,6 +120,7 @@ export interface RequestUsage {
   model: string
   source: RequestUsageSource
   usage: TokenUsage
+  meta?: RequestUsageMeta
 }
 
 export type SessionMetricInput =
@@ -128,6 +137,25 @@ export type SessionMetricInput =
 // function of a `TokenUsage`, not of two loose numbers, and the denominator has
 // to include cache writes — which a caller passing `(inputTokens, readTokens)`
 // cannot supply.
+
+export function toRequestMetricMeta(meta?: RequestUsageMeta): {
+  duration_ms?: number
+  first_token_ms?: number
+  endpoint?: string
+  model_key?: string
+} {
+  if (!meta) return {}
+  return {
+    ...(typeof meta.durationMs === 'number' && Number.isFinite(meta.durationMs) && meta.durationMs >= 0
+      ? { duration_ms: Math.round(meta.durationMs) }
+      : {}),
+    ...(typeof meta.firstTokenMs === 'number' && Number.isFinite(meta.firstTokenMs) && meta.firstTokenMs >= 0
+      ? { first_token_ms: Math.round(meta.firstTokenMs) }
+      : {}),
+    ...(meta.endpoint ? { endpoint: meta.endpoint } : {}),
+    ...(meta.modelKey ? { model_key: meta.modelKey } : {}),
+  }
+}
 
 export function toMetricUsage(usage: TokenUsage): MetricUsage {
   return {

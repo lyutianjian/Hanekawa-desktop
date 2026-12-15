@@ -1,12 +1,21 @@
 import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
 import { USER_AGENT } from '../../utils/userAgent.js'
+import {
+  CHATGPT_OAUTH_API_BASE_URL,
+  ChatGptOAuthError,
+  isChatGptOAuthAuth,
+  type ChatGptOAuthTokenProvider,
+  type EndpointAuth,
+} from '../oauth/types.js'
 import type { SupportedProviderName } from './registry.js'
 
 export interface EndpointProbeInput {
   provider: SupportedProviderName
   baseUrl?: string
   apiKey?: string
+  auth?: EndpointAuth
+  oauthTokenProvider?: ChatGptOAuthTokenProvider
 }
 
 /** What the service says about one model; every field but `id` is only there when it was reported. */
@@ -50,6 +59,7 @@ const MAX_MODELS = 2_000
  * and costs no tokens.
  */
 export async function probeEndpoint(input: EndpointProbeInput): Promise<EndpointProbeResult> {
+  if (isChatGptOAuthAuth(input.auth)) return attemptOAuth(input.oauthTokenProvider)
   const baseUrl = input.baseUrl?.trim() || undefined
   if (baseUrl !== undefined && !/^https?:\/\/[^/\s]+/i.test(baseUrl)) {
     return { ok: false, reason: 'bad-url', detail: baseUrl }
@@ -65,6 +75,116 @@ export async function probeEndpoint(input: EndpointProbeInput): Promise<Endpoint
   // A 401 there means the path was right and the key is the problem, which says
   // more; any other answer to a guessed path says nothing about the real one.
   return second.reason === 'auth' ? second : first
+}
+
+async function attemptOAuth(
+  oauthTokenProvider: ChatGptOAuthTokenProvider | undefined,
+  forceRefresh = false,
+): Promise<EndpointProbeResult> {
+  if (!oauthTokenProvider) {
+    return { ok: false, reason: 'auth', detail: '尚未登录 ChatGPT 账号。' }
+  }
+  const started = Date.now()
+  try {
+    const token = await oauthTokenProvider.getAccessToken({ forceRefresh })
+    const models = await listChatGptOAuthModels(token)
+    return { ok: true, latencyMs: Date.now() - started, models }
+  } catch (error) {
+    const status = (error as { status?: unknown }).status
+    if (!forceRefresh && status === 401) {
+      return attemptOAuth(oauthTokenProvider, true)
+    }
+    return classifyProbeError(error)
+  }
+}
+
+interface RawOAuthModelEntry {
+  slug?: unknown
+  id?: unknown
+  display_name?: unknown
+  name?: unknown
+  visibility?: unknown
+  supported_in_api?: unknown
+  context_window?: unknown
+  context_length?: unknown
+  max_input_tokens?: unknown
+  max_output_tokens?: unknown
+  max_tokens?: unknown
+}
+
+async function listChatGptOAuthModels(accessToken: string): Promise<ProbedModel[]> {
+  const response = await fetch(`${CHATGPT_OAUTH_API_BASE_URL}/models`, {
+    method: 'GET',
+    redirect: 'error',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+  })
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      const body = await response.json() as { error?: { message?: unknown; code?: unknown }; detail?: unknown }
+      if (typeof body.error?.message === 'string' && body.error.message) detail = body.error.message
+      else if (typeof body.detail === 'string' && body.detail) detail = body.detail
+    } catch {
+      // Keep status fallback when error body is not JSON.
+    }
+    throw Object.assign(new Error(detail), { status: response.status })
+  }
+  assertJson(response)
+  const payload = await response.json() as { models?: unknown; data?: unknown }
+
+  // Sign in with ChatGPT returns `{ models: [{ slug, display_name, visibility, supported_in_api, ... }] }`;
+  // fall back to standard `{ data: [{ id, ... }] }` if the endpoint serves the platform shape.
+  const rawList: RawOAuthModelEntry[] = Array.isArray(payload.models)
+    ? payload.models as RawOAuthModelEntry[]
+    : Array.isArray(payload.data)
+      ? payload.data as RawOAuthModelEntry[]
+      : []
+
+  const extract = (entries: readonly RawOAuthModelEntry[]): ProbedModel[] => {
+    const seen = new Set<string>()
+    const result: ProbedModel[] = []
+    for (const item of entries) {
+      if (!item || typeof item !== 'object') continue
+      const id = typeof item.slug === 'string' && item.slug.trim() !== ''
+        ? item.slug.trim()
+        : typeof item.id === 'string' && item.id.trim() !== ''
+          ? item.id.trim()
+          : undefined
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      const displayName = typeof item.display_name === 'string' && item.display_name.trim() !== ''
+        ? item.display_name.trim()
+        : typeof item.name === 'string' && item.name.trim() !== ''
+          ? item.name.trim()
+          : undefined
+      const contextWindow = [item.context_window, item.context_length, item.max_input_tokens].find(positive)
+      const maxOutputTokens = [item.max_output_tokens, item.max_tokens].find(positive)
+      result.push({
+        id,
+        ...(displayName ? { name: displayName } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+      })
+      if (result.length >= MAX_MODELS) break
+    }
+    return result
+  }
+
+  if (Array.isArray(payload.models)) {
+    const visible = rawList.filter((item) =>
+      item
+      && typeof item === 'object'
+      && (item.visibility === undefined || item.visibility === 'list')
+      && item.supported_in_api !== false,
+    )
+    const filtered = extract(visible)
+    if (filtered.length > 0) return filtered
+  }
+  return extract(rawList)
 }
 
 async function attempt(
@@ -150,6 +270,10 @@ const UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EH
 /** Exported for the table-driven test; a probe never throws. */
 export function classifyProbeError(error: unknown): EndpointProbeResult & { ok: false } {
   const detail = error instanceof Error ? error.message : String(error)
+  if (error instanceof ChatGptOAuthError) {
+    const reason: EndpointProbeFailure = error.code === 'network' ? 'unreachable' : 'auth'
+    return { ok: false, reason, detail }
+  }
   if (error instanceof NotApiError) return { ok: false, reason: 'not-api', detail }
   const status = (error as { status?: unknown }).status
   if (typeof status === 'number') {
@@ -161,7 +285,11 @@ export function classifyProbeError(error: unknown): EndpointProbeResult & { ok: 
       : 'other'
     return { ok: false, reason, status, detail }
   }
-  if (error instanceof Anthropic.APIConnectionTimeoutError || error instanceof OpenAI.APIConnectionTimeoutError) {
+  if (
+    error instanceof Anthropic.APIConnectionTimeoutError
+    || error instanceof OpenAI.APIConnectionTimeoutError
+    || (error instanceof Error && error.name === 'TimeoutError')
+  ) {
     return { ok: false, reason: 'timeout', detail }
   }
   const code = causeCode(error)

@@ -2076,7 +2076,7 @@ test('the composer raises its panels, and they no longer span the canvas', () =>
 test('tool disclosure chevrons stay visible with a fuller stroke, while thoughts reveal theirs on hover', () => {
   const tools = blockFor('.run > .run-line > .icon, .step-head[aria-expanded] > .icon')
   assert.ok(declares(tools, 'opacity', '1'))
-  assert.ok(declares(tools, 'stroke-width', '3'))
+  assert.ok(declares(tools, 'stroke-width', '2'))
   for (const block of blocks.filter((candidate) => candidate.at === undefined && declares(candidate, 'opacity', '0'))) {
     const selectors = block.selector.split(',').map((selector) => selector.trim())
     assert.ok(!selectors.includes('.run-line > .icon'), 'tool summaries must not need hover')

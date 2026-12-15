@@ -126,7 +126,7 @@ test('v1 migration backs up and deduplicates renamed paths while preserving dele
     assert.equal(result.days[0]!.sessions, 2)
     assert.deepEqual(JSON.parse(await readFile(`${a.history}.v1.bak`, 'utf8')), legacy)
     const migrated = JSON.parse(await readFile(a.history, 'utf8'))
-    assert.equal(migrated.version, 2)
+    assert.equal(migrated.version, 3)
     assert.deepEqual(Object.keys(migrated.files).sort(), ['deleted', 's'])
     assert.deepEqual(await new UsageScanner(a.history).scan([a.root]), result)
     await rm(file)
@@ -149,4 +149,121 @@ test('a migrated cache still reparses old files first discovered on a later scan
     await new UsageScanner(a.history).scan([])
     assert.equal((await new UsageScanner(a.history).scan([a.root])).days[0]!.tokens, 190)
   } finally { await a.cleanup() }
+})
+
+test('scanDashboard aggregates slices, filters TPS outliers, retains 30d logs, and resolves fallback endpoints', async () => {
+  const a = await scratchRoot()
+  try {
+    const now = new Date(2026, 9, 15, 12, 0)
+    const recent = new Date(2026, 9, 15, 10, 30)
+    const old = new Date(2026, 7, 1, 10, 0) // > 30 days before `now`
+    const req = (at: Date, over: Record<string, unknown> = {}) => JSON.stringify({
+      event: 'request_usage',
+      created_at: at.toISOString(),
+      session_id: 's1',
+      model: 'claude-sonnet-4-6',
+      source: 'foreground',
+      endpoint: 'Anthropic',
+      duration_ms: 3200,
+      first_token_ms: 1200,
+      usage: {
+        input_tokens: 100,
+        cache_creation_tokens: 50,
+        cache_read_tokens: 850,
+        response_tokens: 200,
+        cost: { amounts: { USD: 0.01 } },
+      },
+      ...over,
+    })
+
+    await writeFile(
+      path.join(a.dir, 's1.metrics.jsonl'),
+      [
+        // Valid speed-eligible request: 200 output / (3200 - 1200)ms = 100 tok/s, TTFT = 1200ms
+        req(recent),
+        // Short output (< 100): excluded from TPS, still included in TTFT & tokens & logs
+        req(new Date(2026, 9, 15, 10, 35), {
+          duration_ms: 900,
+          first_token_ms: 800,
+          usage: { input_tokens: 50, cache_read_tokens: 50, response_tokens: 20, cost: { amounts: { USD: 0.002 } } },
+        }),
+        // Buffered burst (generationMs = 5ms < 100ms): excluded from TPS
+        req(new Date(2026, 9, 15, 10, 40), {
+          duration_ms: 505,
+          first_token_ms: 500,
+          usage: { input_tokens: 10, cache_read_tokens: 0, response_tokens: 300, cost: { amounts: { USD: 0.005 } } },
+        }),
+        // Historical record without endpoint (> 30d old): stays in slices, omitted from recent logs, falls back to endpoint map
+        req(old, {
+          model: 'deepseek-chat',
+          endpoint: undefined,
+          duration_ms: undefined,
+          first_token_ms: undefined,
+          usage: { input_tokens: 400, cache_read_tokens: 100, response_tokens: 150, cost: { amounts: { CNY: 0.5 } } },
+        }),
+      ].join('\n') + '\n',
+    )
+
+    const fallbackEndpoints = new Map([['deepseek-chat', 'DeepSeek']])
+    const dashboard = await new UsageScanner(a.history).scanDashboard([a.root], fallbackEndpoints, now)
+
+    assert.equal(dashboard.logs.length, 3)
+    assert.equal(dashboard.logs[0]!.firstTokenMs, 500)
+    assert.equal(dashboard.slices.length, 2)
+
+    const oldSlice = dashboard.slices.find((s) => s.model === 'deepseek-chat')!
+    assert.equal(oldSlice.endpoint, 'DeepSeek')
+    assert.equal(oldSlice.costAmounts.CNY, 0.5)
+    assert.equal(oldSlice.speedOutputTokens, 0)
+
+    const todaySlice = dashboard.slices.find((s) => s.model === 'claude-sonnet-4-6')!
+    assert.equal(todaySlice.endpoint, 'Anthropic')
+    assert.equal(todaySlice.requests, 3)
+    assert.equal(todaySlice.speedOutputTokens, 200)
+    assert.equal(todaySlice.speedGenerationMs, 2000)
+    assert.deepEqual(todaySlice.firstTokenSamples, [1200, 800, 500])
+  } finally {
+    await a.cleanup()
+  }
+})
+
+test('v2 migration backs up .v2.bak, preserves deleted sessions, and reparses surviving files for dashboard', async () => {
+  const a = await scratchRoot()
+  try {
+    const file = path.join(a.dir, 'live.metrics.jsonl')
+    const at = new Date(2026, 9, 10, 14, 0)
+    await writeFile(
+      file,
+      JSON.stringify({
+        event: 'request_usage',
+        created_at: at.toISOString(),
+        session_id: 'live',
+        model: 'm1',
+        source: 'foreground',
+        endpoint: 'OpenAI',
+        usage: { input_tokens: 100, cache_read_tokens: 200, response_tokens: 120, cost: { amounts: { USD: 0.02 } } },
+      }) + '\n',
+    )
+    const info = await stat(file)
+    const v2 = {
+      version: 2,
+      files: {
+        live: { path: file, mtimeMs: info.mtimeMs, size: info.size, parsedVersion: 2, firstDay: '2026-10-10', days: [{ day: '2026-10-10', turns: 1, tokens: 420, hours: new Array(24).fill(0), models: { m1: 420 } }] },
+        gone: { path: path.join(a.dir, 'gone.metrics.jsonl'), mtimeMs: 1, size: 1, parsedVersion: 2, firstDay: '2026-10-09', days: [{ day: '2026-10-09', turns: 2, tokens: 100, hours: new Array(24).fill(0), models: { m1: 100 } }] },
+      },
+    }
+    await writeFile(a.history, JSON.stringify(v2))
+
+    const scanner = new UsageScanner(a.history)
+    const dashboard = await scanner.scanDashboard([a.root], new Map(), new Date(2026, 9, 15))
+    assert.equal(dashboard.slices.length, 1)
+    assert.equal(dashboard.slices[0]!.endpoint, 'OpenAI')
+    assert.equal(dashboard.logs.length, 1)
+    assert.deepEqual(JSON.parse(await readFile(`${a.history}.v2.bak`, 'utf8')), v2)
+
+    const stats = await scanner.scan([a.root])
+    assert.deepEqual(stats.days.map((d) => d.day), ['2026-10-09', '2026-10-10'])
+  } finally {
+    await a.cleanup()
+  }
 })

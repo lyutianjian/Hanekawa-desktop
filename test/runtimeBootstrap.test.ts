@@ -1112,7 +1112,7 @@ test('a chat memory review keeps source pages in the analyst and applies a selec
   }
 })
 
-for (const titleRoute of ['C', 'inherit', 'missing']) {
+for (const titleRoute of ['C', 'inherit', 'missing', 'off']) {
   test(`first reply is independent of slow title routing (${titleRoute})`, { timeout: 10000 }, async t => {
     const { cwd, store } = await createProject({ config: {
       models: Object.fromEntries(['A', 'B', 'C'].map(model => [model, { provider: 'anthropic', model, apiKey: 'test-key' }])),
@@ -1142,15 +1142,16 @@ for (const titleRoute of ['C', 'inherit', 'missing']) {
       const options = (pane.runtimeSlot.requireCurrent().loop as unknown as { options: AgentLoopOptions }).options
       assert.equal(options.compactModel?.model, 'B')
       await pane.controller.submit({ text: '只返回 JSON' })
-      assert.equal(pane.controller.isTitlePending(), true)
+      assert.equal(pane.controller.isTitlePending(), titleRoute !== 'off')
       const records = await store.loadRecords(session.id)
       assert.ok(records.some(r => r.type === 'message' && r.role === 'assistant' && r.content === json))
-      assert.deepEqual(calls.sort(), titleRoute === 'C' ? ['A', 'A', 'C'] : ['A', 'B'])
+      const expectedCalls = titleRoute === 'off' ? ['A'] : titleRoute === 'C' ? ['A', 'A', 'C'] : ['A', 'B']
+      assert.deepEqual(calls.sort(), expectedCalls)
       releaseTitle()
       for (let i = 0; i < 200 && pane.controller.isTitlePending(); i++) {
         await new Promise(resolve => setTimeout(resolve, 5))
       }
-      assert.equal(pane.controller.getSessionMeta().title, '自动标题')
+      assert.equal(pane.controller.getSessionMeta().title, titleRoute === 'off' ? '只返回 JSON' : '自动标题')
     } finally {
       releaseTitle()
       await pane.close()

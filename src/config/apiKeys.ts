@@ -22,6 +22,10 @@ export class ApiKeyRedactor {
     }
   }
 
+  rememberSecrets(secrets: readonly string[]): void {
+    for (const secret of secrets) this.remember(secret)
+  }
+
   private remember(key: string | undefined): void {
     if (typeof key !== 'string' || !key || key === REDACTED_API_KEY) return
     this.keys.add(key)

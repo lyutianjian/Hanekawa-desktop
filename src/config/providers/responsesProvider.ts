@@ -1,4 +1,10 @@
 import OpenAI from 'openai'
+import {
+  CHATGPT_OAUTH_API_BASE_URL,
+  ChatGptOAuthError,
+  isChatGptOAuthAuth,
+  type ChatGptOAuthTokenProvider,
+} from '../oauth/types.js'
 import type { ModelConfig } from '../service.js'
 import type { ModelProvider, ModelRequest, ModelResponse, ModelStreamEvent, TokenUsage } from '../../harness/types.js'
 import {
@@ -25,20 +31,32 @@ const REPLAYED_ITEM_TYPES = new Set(['reasoning', 'message', 'function_call'])
 /** A sticky-routing token a Codex backend hands out; sent back for the rest of that turn. */
 const TURN_STATE_HEADER = 'x-codex-turn-state'
 
+export interface ResponsesProviderOptions {
+  oauthTokenProvider?: ChatGptOAuthTokenProvider
+}
+
 export class ResponsesProvider implements ModelProvider {
   name = 'openai-responses'
   private client: OpenAI
+  private readonly oauthTokenProvider?: ChatGptOAuthTokenProvider
+  private readonly isChatGptOAuth: boolean
   private readonly imageInputEnabled: boolean | undefined
   private readonly thinkingOff: boolean
   private readonly turnStates = new Map<string, { turnId: string; state: string }>()
 
-  constructor(config: ModelConfig) {
+  constructor(config: ModelConfig, options?: ResponsesProviderOptions) {
+    this.isChatGptOAuth = isChatGptOAuthAuth(config.auth)
+    this.oauthTokenProvider = options?.oauthTokenProvider
     this.client = new OpenAI({
-      apiKey: config.apiKey,
-      baseURL: config.baseUrl,
+      // OpenAI SDK requires a non-empty apiKey at construction; OAuth requests
+      // inject the live Bearer token per call in `sendMessage`.
+      apiKey: this.isChatGptOAuth ? 'chatgpt-oauth' : config.apiKey,
+      baseURL: this.isChatGptOAuth ? CHATGPT_OAUTH_API_BASE_URL : config.baseUrl,
       // withRetry owns retries; SDK retries would multiply its budget.
       maxRetries: 0,
-      defaultHeaders: { 'User-Agent': CODEX_USER_AGENT, originator: CODEX_ORIGINATOR },
+      ...(this.isChatGptOAuth
+        ? { fetchOptions: { redirect: 'error' } }
+        : { defaultHeaders: { 'User-Agent': CODEX_USER_AGENT, originator: CODEX_ORIGINATOR } }),
     })
     this.imageInputEnabled = config.supportsImageInput
     this.thinkingOff = config.thinking?.type === 'disabled'
@@ -70,7 +88,21 @@ export class ResponsesProvider implements ModelProvider {
     )
   }
 
-  private async sendMessage(request: ModelRequest, attempt: number, options: ResponsesPayloadOptions): Promise<ModelResponse> {
+  private async resolveOAuthHeaders(forceRefresh: boolean, signal?: AbortSignal): Promise<Record<string, string>> {
+    if (!this.isChatGptOAuth) return {}
+    if (!this.oauthTokenProvider) {
+      throw new ChatGptOAuthError('not_connected', '当前环境未初始化 ChatGPT OAuth 凭据服务，请重新登录。')
+    }
+    const token = await this.oauthTokenProvider.getAccessToken({ forceRefresh, ...(signal ? { signal } : {}) })
+    return { Authorization: `Bearer ${token}` }
+  }
+
+  private async sendMessage(
+    request: ModelRequest,
+    attempt: number,
+    options: ResponsesPayloadOptions,
+    refreshedAfter401 = false,
+  ): Promise<ModelResponse> {
     const payload = buildResponsesPayload(request, options)
     const conversationId = responsesConversationId(request)
     const turnState = this.turnStates.get(conversationId)
@@ -88,18 +120,29 @@ export class ResponsesProvider implements ModelProvider {
     debugProviderSummary('openai-responses', request, payload)
     debugProviderPayload('openai-responses', payload, request)
 
-    const collector = new ResponsesStreamCollector(request)
     request.retry?.signal?.throwIfAborted()
+    const authHeaders = await this.resolveOAuthHeaders(refreshedAfter401, request.retry?.signal)
+    const startedAt = performance.now()
+    let firstTokenMs: number | undefined
+    const collector = new ResponsesStreamCollector(request, () => {
+      if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Math.round(performance.now() - startedAt))
+    })
     let failure: unknown
+    let retryingAfter401 = false
     try {
       const { data: stream, response: httpResponse } = await this.client.responses.create(
         payload as OpenAI.Responses.ResponseCreateParamsStreaming,
         {
           headers: {
-            'session-id': conversationId,
-            'thread-id': conversationId,
+            ...authHeaders,
             'x-client-request-id': conversationId,
-            ...(turnState && turnState.turnId === request.turnId ? { [TURN_STATE_HEADER]: turnState.state } : {}),
+            ...(this.isChatGptOAuth
+              ? {}
+              : {
+                  'session-id': conversationId,
+                  'thread-id': conversationId,
+                  ...(turnState && turnState.turnId === request.turnId ? { [TURN_STATE_HEADER]: turnState.state } : {}),
+                }),
           },
           ...(request.retry?.signal ? { signal: request.retry.signal } : {}),
         },
@@ -115,10 +158,21 @@ export class ResponsesProvider implements ModelProvider {
         : null
       return { ...response, ...(cacheBreak ? { cacheBreak } : {}) }
     } catch (error) {
+      const status = (error as { status?: unknown }).status
+      if (this.isChatGptOAuth && !refreshedAfter401 && status === 401 && !request.retry?.signal?.aborted) {
+        retryingAfter401 = true
+        return this.sendMessage(request, attempt, options, true)
+      }
       failure = error
       throw error
     } finally {
-      reportProviderUsage(request, collector.getUsage(), failure)
+      if (!retryingAfter401) {
+        const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
+        reportProviderUsage(request, collector.getUsage(), failure, {
+          durationMs,
+          ...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
+        })
+      }
     }
   }
 }
@@ -133,7 +187,10 @@ export class ResponsesStreamCollector {
   private final: OpenAI.Responses.Response | undefined
   private readonly toolNames = new Map<number, string>()
 
-  constructor(private readonly request: Pick<ModelRequest, 'onStreamEvent' | 'onTextDelta'>) {}
+  constructor(
+    private readonly request: Pick<ModelRequest, 'onStreamEvent' | 'onTextDelta'>,
+    private readonly onFirstToken?: () => void,
+  ) {}
 
   private emit(event: ModelStreamEvent): void {
     this.request.onStreamEvent?.(event)
@@ -154,17 +211,22 @@ export class ResponsesStreamCollector {
         return
       case 'response.reasoning_summary_text.delta':
       case 'response.reasoning_text.delta':
-        if (event.delta) this.emit({ type: 'thinking_delta', index: event.output_index, thinking: event.delta })
+        if (event.delta) {
+          this.onFirstToken?.()
+          this.emit({ type: 'thinking_delta', index: event.output_index, thinking: event.delta })
+        }
         return
       case 'response.output_item.done':
         if (event.item.type === 'reasoning') this.emit({ type: 'thinking_stop', index: event.output_index })
         return
       case 'response.output_text.delta':
         if (!event.delta) return
+        this.onFirstToken?.()
         this.request.onTextDelta?.(event.delta)
         this.emit({ type: 'text_delta', index: event.output_index, text: event.delta })
         return
       case 'response.function_call_arguments.delta': {
+        if (event.delta) this.onFirstToken?.()
         const name = this.toolNames.get(event.output_index)
         this.emit({ type: 'tool_input_delta', index: event.output_index, ...(name ? { name } : {}), partialJson: event.delta })
         return

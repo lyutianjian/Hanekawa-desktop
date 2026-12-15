@@ -14,7 +14,7 @@ import type {
 } from '../harness/types.js'
 import { getRecordsAfterLastCompact } from '../harness/requestPrep.js'
 import { hasTokenSpend, promptTokens } from '../harness/usage.js'
-import { toMetricUsage } from '../harness/metrics.js'
+import { toMetricUsage, toRequestMetricMeta } from '../harness/metrics.js'
 import { breakDownContext, fixedContextTokens, type ContextBreakdown } from '../harness/contextBreakdown.js'
 import { promptCacheTtlMs } from '../harness/cacheControl.js'
 import { shouldIdleCompact } from './coordination/contextPolicy.js'
@@ -1061,10 +1061,19 @@ export class SessionController {
     if (title === undefined) return
     const text = record.type === 'message' ? (record.displayContent ?? record.content).trim() : ''
     this.session = { ...this.session, title }
-    if (text) this.titlePendingFor = this.session.id
+    const titleModel = text ? this.resolveTitleModel() : undefined
+    if (titleModel) this.titlePendingFor = this.session.id
     this.publish()
     this.emit({ type: 'session-meta', session: this.session })
-    if (text) void this.generateTitle(text, title)
+    if (titleModel) void this.generateTitle(text, title, titleModel)
+  }
+
+  private resolveTitleModel(): ActiveModelRuntime | undefined {
+    try {
+      return this.getSession().loop.getSessionTitleModel()
+    } catch {
+      return undefined
+    }
   }
 
   /**
@@ -1082,21 +1091,25 @@ export class SessionController {
    * background. Only lands if the title is still the fallback — a rename the
    * user made meanwhile, or a session switch, wins. Failure keeps the fallback.
    */
-  private async generateTitle(text: string, fallback: string): Promise<void> {
+  private async generateTitle(text: string, fallback: string, runtime: ActiveModelRuntime): Promise<void> {
     const sessionId = this.session.id
     // The bar gives up on its own, whether or not the call ever answers: an
     // absent title must not be what holds the row nameless.
     const placeholder = setTimeout(() => this.settleTitlePending(sessionId), this.titlePlaceholderMs)
     try {
       const { title: generated } = await generateSessionTitle({
-        onUsage: (usage, model) => {
+        onUsage: (usage, model, meta) => {
           if (!hasTokenSpend(usage)) return
           this.store.appendSessionMetric(sessionId, {
-            event: 'request_usage', source: 'session_title', model, usage: toMetricUsage(usage),
+            event: 'request_usage',
+            source: 'session_title',
+            model,
+            usage: toMetricUsage(usage),
+            ...toRequestMetricMeta(meta),
           })
           if (this.session.id === sessionId && !this.disposed) this.handleAuxUsage(usage)
         },
-        runtime: this.getSession().loop.getSessionTitleModel(),
+        runtime,
         text,
         cwd: this.cwd,
       })

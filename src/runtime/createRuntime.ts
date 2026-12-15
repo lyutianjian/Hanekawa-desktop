@@ -1,10 +1,11 @@
 import { createProvider } from '../config/providers.js'
+import type { ChatGptOAuthTokenProvider } from '../config/oauth/types.js'
 import { buildMemoryIndexContext, buildMemoryPrompt, readMemoryIndex } from '../services/memory/memoryPrompt.js'
 import { createMemoryIndexWatch } from '../services/memory/memoryIndexWatch.js'
 import { composeProjectContext, readUserInstructions } from '../services/context/projectContext.js'
 import type { ConfigService, ModelConfig, ThinkingConfig } from '../config/service.js'
 import type { EffortLevel, EffortValue } from '../config/effort.js'
-import type { RoutingRole } from '../config/routing.js'
+import { isSessionTitleOff, type RoutingRole } from '../config/routing.js'
 import { validateSettings, type HanekawaSettings } from '../config/settings.js'
 import { COORDINATOR_ROLE_PROMPT } from '../prompts/coordinatorPrompt.js'
 import { CoordinationStore } from '../services/coordination/threadStore.js'
@@ -13,12 +14,12 @@ import { createModelConfigPort } from './modelConfigPort.js'
 import { AgentLoop, type ActiveModelRuntime } from '../harness/loop.js'
 import { ContextBuilder } from '../harness/contextBuilder.js'
 import { priceUsage } from '../harness/usage.js'
-import { toMetricUsage } from '../harness/metrics.js'
+import { toMetricUsage, toRequestMetricMeta } from '../harness/metrics.js'
 import { PlanModeManager } from '../harness/planModeManager.js'
 import { ToolRunner } from '../harness/toolRunner.js'
 import type { SystemPromptSectionCache } from '../harness/sections.js'
 import type { PermissionGate } from '../harness/permissions.js'
-import type { AttachmentBytesLoader, CoordinationRole, ImageAttachmentImporter, MemoryIndexWatch, ModelPricing, ModelProvider, SessionRecord, TokenUsage, ToolContext } from '../harness/types.js'
+import type { AttachmentBytesLoader, CoordinationRole, ImageAttachmentImporter, MemoryIndexWatch, ModelPricing, ModelProvider, RequestUsageMeta, SessionRecord, TokenUsage, ToolContext } from '../harness/types.js'
 import type { AttachmentFactsResolver } from '../harness/turnImages.js'
 import { MODEL_CONTEXT_WINDOW_DEFAULT } from '../prompts/budget.js'
 import type { ContextManagementConfig } from '../prompts/budget.js'
@@ -37,12 +38,16 @@ import type { AgentSession } from './types.js'
 import { resolveSessionModelSelection } from './sessionSelection.js'
 import { START_THREAD_TOOL_NAME, buildStartThreadDescription } from '../tools/StartThreadTool/prompt.js'
 
-function createModelProvider(modelKey: string, modelConfig: ModelConfig) {
+function createModelProvider(
+  modelKey: string,
+  modelConfig: ModelConfig,
+  oauthTokenProvider?: ChatGptOAuthTokenProvider,
+) {
   const validation = validateSettings({ models: { [modelKey]: modelConfig } })
   if (!validation.valid) throw new RuntimeStartupError('unknown_model', validation.errors.join('\n'))
   let provider
   try {
-    provider = createProvider(modelConfig)
+    provider = createProvider(modelConfig, oauthTokenProvider ? { oauthTokenProvider } : undefined)
   } catch (error) {
     // SDKs can reject local configuration (for example a missing API key)
     // during construction, before the user has had a chance to open settings.
@@ -56,16 +61,28 @@ function createModelProvider(modelKey: string, modelConfig: ModelConfig) {
   }
   // Every runtime's provider comes through here, so each response is priced by
   // the model that actually served it.
-  return withPricing(provider, modelConfig.pricing)
+  const endpoint = modelConfig.endpoint?.trim() || undefined
+  return withPricing(provider, modelConfig.pricing, { ...(endpoint ? { endpoint } : {}), modelKey })
 }
 
-/** Attaches `pricing`'s cost to every response's usage, on the provider itself. */
-export function withPricing(provider: ModelProvider, pricing: ModelPricing | undefined): ModelProvider {
+/** Attaches `pricing`'s cost and model identity to every response's usage, on the provider itself. */
+export function withPricing(
+  provider: ModelProvider,
+  pricing: ModelPricing | undefined,
+  identity?: Pick<RequestUsageMeta, 'endpoint' | 'modelKey'>,
+): ModelProvider {
   const createMessage = provider.createMessage.bind(provider)
   provider.createMessage = async (request) => {
     const response = await createMessage({
       ...request,
-      ...(request.onUsage ? { onUsage: (usage: TokenUsage) => request.onUsage!(priceUsage(usage, pricing)) } : {}),
+      ...(request.onUsage
+        ? {
+            onUsage: (usage: TokenUsage, meta?: RequestUsageMeta) => {
+              const merged = identity || meta ? { ...identity, ...meta } : undefined
+              request.onUsage!(priceUsage(usage, pricing), merged)
+            },
+          }
+        : {}),
     })
     return response.usage ? { ...response, usage: priceUsage(response.usage, pricing) } : response
   }
@@ -88,13 +105,14 @@ export function resolveContextWindow(
 export function createActiveModelRuntimeFactory(
   config: ConfigService,
   contextManagement?: Partial<ContextManagementConfig>,
+  oauthTokenProvider?: ChatGptOAuthTokenProvider,
 ): (modelKey: string) => ActiveModelRuntime {
   return (modelKey: string): ActiveModelRuntime => {
     const targetModelConfig = config.getModel(modelKey)
     if (!targetModelConfig) {
       throw new RuntimeStartupError('unknown_model', `Unknown model: ${modelKey}`)
     }
-    const targetProvider = createModelProvider(modelKey, targetModelConfig)
+    const targetProvider = createModelProvider(modelKey, targetModelConfig, oauthTokenProvider)
     return {
       provider: targetProvider,
       model: targetModelConfig.model,
@@ -253,7 +271,7 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       throw new RuntimeStartupError('unknown_model', `Unknown model: ${modelKey}`)
     }
 
-    const targetProvider = createModelProvider(modelKey, targetModelConfig)
+    const targetProvider = createActiveModelRuntime(modelKey).provider
 
     // Past the last throwing validation, so a rejected model key never
     // retargets session-scoped state.
@@ -267,7 +285,8 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
     const compactModel = createRoutedRuntime({ kind: 'compact' }, modelKey)
     const planModel = createRoutedRuntime({ kind: 'plan' }, modelKey)
     // A provider used only for naming must not prevent the conversation from opening.
-    const sessionTitleModel = (primary: ActiveModelRuntime) => {
+    const sessionTitleModel = (primary: ActiveModelRuntime): ActiveModelRuntime | undefined => {
+      if (isSessionTitleOff(config.getRouting().sessionTitle)) return undefined
       const key = config.resolveModelKeyFor({ kind: 'sessionTitle' }, { currentModelKey: modelKey })
       if (!key || key === modelKey) return primary
       return [compactModel, planModel, fallbackModel].find(runtime => runtime?.modelKey === key)
@@ -336,8 +355,14 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
     }))
     for (const tool of toolOverrides) runtimeTools[runtimeTools.findIndex((entry) => entry.name === tool.name)] = tool
     runtimeTools.push(createAgentTool({
-      onUsage: ({ usage, model }) => {
-        void recordStream.appendMetric({ event: 'request_usage', source: 'subagent', model, usage: toMetricUsage(usage) })
+      onUsage: ({ usage, model, meta }) => {
+        void recordStream.appendMetric({
+          event: 'request_usage',
+          source: 'subagent',
+          model,
+          usage: toMetricUsage(usage),
+          ...toRequestMetricMeta(meta),
+        })
         recordEvents.onAuxUsage(usage)
       },
       provider: targetProvider,

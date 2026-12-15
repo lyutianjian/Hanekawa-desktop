@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { ChatMessage, CompactBoundaryRecord, ModelProvider, SessionRecord, Tool, TokenUsage } from './types.js'
+import type { ChatMessage, CompactBoundaryRecord, ModelProvider, RequestUsageMeta, SessionRecord, Tool, TokenUsage } from './types.js'
 import type { ActiveModelRuntime } from './loop.js'
 import { EMPTY_TOKEN_USAGE, addTokenUsage } from './usage.js'
 import { requestModel } from './requestUsage.js'
@@ -26,7 +26,7 @@ const compactFailuresByKey = new Map<string, number>()
 const compactRunsByKey = new Map<string, Promise<CompactCheckResult>>()
 
 export interface CompactCheckInput {
-  onUsage?(usage: TokenUsage, model: string): void
+  onUsage?(usage: TokenUsage, model: string, meta?: RequestUsageMeta): void
   records: SessionRecord[]
   provider: ModelProvider
   model: string
@@ -74,7 +74,7 @@ export interface CompactCheckInput {
    * conversation goes out as text. A failure or an empty answer falls back to
    * that text path.
    */
-  summarizeWithSharedPrefix?(prompt: string, onUsage?: (usage: TokenUsage, model: string) => void): Promise<{ content: string; usage?: TokenUsage }>
+  summarizeWithSharedPrefix?(prompt: string, onUsage?: (usage: TokenUsage, model: string, meta?: RequestUsageMeta) => void): Promise<{ content: string; usage?: TokenUsage }>
   /** Cancels the entire summary chain, including fallback and retry waits. */
   signal?: AbortSignal
   appendRecord(record: SessionRecord): Promise<void>
@@ -101,7 +101,7 @@ export interface CompactCheckResult {
 }
 
 export interface ContinuationSummaryInput {
-  onUsage?(usage: TokenUsage, model: string): void
+  onUsage?(usage: TokenUsage, model: string, meta?: RequestUsageMeta): void
   signal?: AbortSignal
   records: SessionRecord[]
   provider: ModelProvider
@@ -165,9 +165,9 @@ async function autoCompactIfNeededOnce(input: CompactCheckInput, circuitKey: str
   // leaves out is gone from every later request.
   let spent: TokenUsage = { ...EMPTY_TOKEN_USAGE }
   try {
-    return await compactRecords({ ...input, onUsage: (usage, model) => {
+    return await compactRecords({ ...input, onUsage: (usage, model, meta) => {
       spent = addTokenUsage(spent, usage)
-      input.onUsage?.(usage, model)
+      input.onUsage?.(usage, model, meta)
     } }, compactableRecords, tokenCount, 'auto', circuitKey)
   } catch (error) {
     if (isCancelled(input.signal, error)) throw error
@@ -254,10 +254,10 @@ async function summarizeForAutoCompact(
   if (input.summarizeWithSharedPrefix) {
     try {
       let reported = false
-      const response = await input.summarizeWithSharedPrefix(getSharedPrefixCompactPrompt(input.compactInstructions, input.compactPromptVariant), (usage, model) => {
+      const response = await input.summarizeWithSharedPrefix(getSharedPrefixCompactPrompt(input.compactInstructions, input.compactPromptVariant), (usage, model, meta) => {
         reported = true
         sharedUsage = addTokenUsage(sharedUsage ?? EMPTY_TOKEN_USAGE, usage)
-        input.onUsage?.(usage, model)
+        input.onUsage?.(usage, model, meta)
       })
       if (!reported && response.usage) {
         sharedUsage = response.usage

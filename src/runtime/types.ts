@@ -7,6 +7,7 @@ import type { SystemPromptSectionCache } from '../harness/sections.js'
 import type { AgentRunResult, CoordinationRole, SessionRecord, Tool } from '../harness/types.js'
 import type { RuntimeDiagnostic } from '../harness/diagnostics.js'
 import type { ConfigService, ModelConfig } from '../config/service.js'
+import type { ChatGptOAuthTokenProvider } from '../config/oauth/types.js'
 import type { EffortLevel } from '../config/effort.js'
 import type { HanekawaSettings } from '../config/settings.js'
 import type { SessionMeta, SessionStore } from '../sessions/service.js'
@@ -69,6 +70,7 @@ export interface BootstrapOptions {
   extraTools?: Tool[]
   listSessionProjectRoots?: () => Promise<readonly string[]>
   getSessionLiveState?: (sessionId: string) => 'running' | 'idle' | 'unknown'
+  oauthTokenProvider?: ChatGptOAuthTokenProvider
 }
 
 /**
