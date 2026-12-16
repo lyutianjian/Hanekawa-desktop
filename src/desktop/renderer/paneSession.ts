@@ -543,6 +543,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   let threadChipEl: HTMLElement | undefined
   let threadChipKey = ''
   const transcriptEl = el('div', 'transcript')
+  transcriptEl.tabIndex = -1
   // A log: new entries are announced, old ones are not re-read. `aria-busy`
   // below holds the announcement while a turn streams, so a screen reader
   // reads the finished answer once instead of every half-sentence on the way.

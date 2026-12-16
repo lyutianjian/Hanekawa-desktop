@@ -65,6 +65,9 @@ export function captureDOM(selection: Selection, sessionId: string): Capture | u
   const backwards = selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset
   const anchor = rects[backwards ? 0 : rects.length - 1] ?? range.getBoundingClientRect()
   const messageId = root.dataset.quoteMessage
+  if (messageId && root.classList.contains('sidechat-answer')) {
+    return { quote: { text, source: { kind: 'sidechat', sessionId, messageId } }, anchor }
+  }
   if (messageId && root.closest('.pane')) return { quote: { text, source: { kind: 'message', sessionId, messageId } }, anchor }
   const path = root.dataset.quotePath
   if (!path) return
@@ -94,11 +97,12 @@ export function installSelectionBar(actions: Actions): void {
     callback(saved.quote)
   }
   const add = () => apply(actions.add)
-  const action = button('selection-add', '添加到对话', '添加到对话（Alt + Enter）', add)
+  const action = button('selection-add', '引用', '引用到主对话（Alt + Enter）', add, { icon: 'plus' })
   action.setAttribute('aria-keyshortcuts', 'Alt+Enter')
   const bar = el('div', 'selection-bar', action)
   const ask = actions.ask
-  if (ask) bar.appendChild(button('selection-ask', '在侧边聊天中提问', '在侧边聊天中提问', () => apply(ask)))
+  const side = ask && button('selection-ask', '侧聊', '添加到侧边聊天', () => apply(ask), { icon: 'message-circle' })
+  if (side) bar.appendChild(side)
   bar.setAttribute('role', 'group')
   bar.setAttribute('aria-label', '选中文字')
   bar.addEventListener('mousedown', event => event.preventDefault())
@@ -114,6 +118,7 @@ export function installSelectionBar(actions: Actions): void {
     close()
     if (!capture?.quote.text.trim() || actions.session() !== sessionId) return
     pending = { quote: capture.quote, sessionId, origin }
+    if (side) side.hidden = capture.quote.source.kind === 'sidechat'
     document.body.appendChild(bar)
     const { left, top } = barPosition(capture.anchor, bar.offsetWidth, bar.offsetHeight, window.innerWidth, window.innerHeight)
     bar.style.setProperty('--selection-x', left + 'px')
@@ -141,12 +146,22 @@ export function installSelectionBar(actions: Actions): void {
     }
   }
 
+  // A drag can end in the gutter even when the entire range is in one
+  // message. Match its anchor to the source where the drag began.
+  let dragStart: Element | undefined
   document.addEventListener('pointerdown', event => {
     if (!bar.contains(event.target as Node)) close()
+    if (event.button !== 0) return
+    const target = event.target
+    dragStart = target instanceof Element && (region(target) || target.closest('.cm-editor')) ? target : undefined
   }, true)
   document.addEventListener('pointerup', event => {
-    if (event.button === 0) capture(event.target)
+    if (event.button !== 0) return
+    const target = dragStart ?? event.target
+    dragStart = undefined
+    capture(target)
   }, true)
+  document.addEventListener('pointercancel', () => { dragStart = undefined }, true)
   document.addEventListener('keyup', event => {
     if (event.isComposing) return
     if ((event.shiftKey && /^(Arrow|Home|End|Page)/.test(event.key))
@@ -177,5 +192,8 @@ export function installSelectionBar(actions: Actions): void {
     if (!bar.contains(event.target as Node)) close()
   }, true)
   window.addEventListener('resize', close)
-  window.addEventListener('blur', close)
+  window.addEventListener('blur', () => {
+    dragStart = undefined
+    close()
+  })
 }

@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { Socket } from 'node:net'
 import test from 'node:test'
 import { delayGate, protocolSetup } from './helpers/protocolSetup.js'
+import { AnthropicProvider } from '../src/config/providers/anthropicProvider.js'
+import type { ModelRequest } from '../src/harness/types.js'
+import type { SidechatEvent } from '../src/runtime/protocol/sidechat.js'
 import { sidechatFixture } from './helpers/sidechatFixture.js'
 
 type Route = 'codex' | 'openai' | 'anthropic'
@@ -255,4 +258,42 @@ test('stopped main stream stays in the transcript but never reaches fresh or syn
   }
   assert.match(JSON.stringify(sent.get('sync after stop')), /main-reference/)
   assert.match(JSON.stringify(sent.get('fresh after next main')), /FINAL_AFTER/)
+})
+
+test('sidechat holds desktop activity independently and discards buffered output after cancellation', { timeout: 10000 }, async t => {
+  t.mock.method(Socket.prototype, 'connect', () => { throw new Error('No network in protocol tests') })
+  const started = delayGate()
+  const release = delayGate()
+  t.after(() => release.release())
+  t.mock.method(AnthropicProvider.prototype, 'createMessage', async (request: ModelRequest) => {
+    if (request.sidechat) {
+      started.release()
+      await release.wait
+      request.onStreamEvent?.({ type: 'request_start' })
+      request.onTextDelta?.('buffered after stop')
+    }
+    return { content: 'ok', toolCalls: [] }
+  })
+  const { pane, client, configure } = await protocolSetup(t)
+  await configure()
+  const sessionId = client.getSession()!.id
+  const events: SidechatEvent[] = []
+  const edges: boolean[] = []
+  t.after(client.onSidechat(event => events.push(event)))
+  t.after(pane.controller.onActivityChange(() => edges.push(pane.controller.isActive())))
+  const pending = client.sendSidechat({ sessionId, text: 'side' })
+  const rejection = assert.rejects(pending, /停止/)
+  await started.wait
+  assert.equal(client.getSnapshot().isStreaming, false)
+  assert.deepEqual(edges, [true])
+  await client.submit('main')
+  assert.deepEqual(edges, [true])
+  const start = events.find(event => event.kind === 'start')
+  assert.ok(start)
+  await client.stopSidechat(start)
+  const before = events.length
+  release.release()
+  await rejection
+  assert.deepEqual(events.slice(before).map(event => event.kind), ['stopped'])
+  assert.deepEqual(edges, [true, false])
 })

@@ -104,7 +104,7 @@ export class SidechatBranch {
       const output = runtime.provider.resolveOutputTokens?.({ thinking: snapshot.thinking }) ?? 0
       const usable = Math.min(budget.usableContextWindow, budget.contextWindow - output)
       const { selected, trimmed } = selectSidechatContext(snapshot, [...this.#history, input], usable)
-      const images = await sidechatImages(parent, runtime.provider, snapshot, selected.flat(), signal)
+      const images = await sidechatImages(parent, runtime.provider, snapshot, selected, signal)
       signal.throwIfAborted()
       const rebuilt = trimmed || images.trimmed
       const { system, systemBlocks, responsesDeveloperMessages, thinking, effort, promptCacheRetention,
@@ -143,7 +143,8 @@ export class SidechatBranch {
       answer.message = { ...answer.message, model: source.model, completesStepWithoutTools: true,
         reasoningContent, thinkingBlocks, thinkingSource, reasoningDetails, responseItems, responseSource }
       // Commit the pair and its budget cut together. Cancellation/retry sees the last successful prefix.
-      this.#history = [...selected.slice(0, -1), [...input, answer]]
+      // Historical images omitted on the wire must not reappear inside a later cache prefix.
+      this.#history = [...images.units.slice(0, -1), [...input, answer]]
       if (staged) {
         this.#cursor = staged.through
         this.#staged = undefined

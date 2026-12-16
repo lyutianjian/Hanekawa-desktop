@@ -105,6 +105,7 @@ export interface SideRailView {
   /** The page on screen, `undefined` while the panel is closed. */
   readonly open: SideMode | undefined
   /** A command or sub-agent is running: a dot on 任务. */
+  readonly chatRunning?: boolean
   readonly running: boolean
   /** Threads waiting on someone, on 线程: `9+` past nine, empty for none. */
   readonly threadsBadge: string
@@ -113,6 +114,7 @@ export interface SideRailView {
 export function sideRailView(input: {
   modes: readonly SideMode[]
   open: SideMode | undefined
+  chatRunning?: boolean
   running: boolean
   blockedThreads: number
 }): SideRailView {
@@ -120,6 +122,7 @@ export function sideRailView(input: {
   return {
     modes: input.modes,
     open: input.open,
+    ...(input.chatRunning && { chatRunning: true }),
     running: input.running,
     threadsBadge: blocked <= 0 ? '' : blocked > 9 ? '9+' : String(blocked),
   }
@@ -160,6 +163,7 @@ export function titleBarRenderSignature(view: TitleBarView): string {
     view.sidebarCollapsed ? 'c' : '-',
     view.side.modes.join(','),
     view.side.open ?? '-',
+    view.side.chatRunning ? 'c' : '-',
     view.side.running ? 'r' : '-',
     view.side.threadsBadge,
     view.canCreate ? 'n' : '-',

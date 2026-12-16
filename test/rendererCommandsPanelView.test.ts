@@ -151,7 +151,7 @@ test('commands and agents share rows; each opens its own detail and only running
   assert.deepEqual(f.rows('finished')[0]?.children.map((child) => child.classes[0]), ['bt-head', 'bt-command', 'bt-output', 'bt-meta'])
   assert.deepEqual(find(f.rows('finished')[0], 'bt-output')?.children.map((child) => child.classes[0]), ['command-output', 'step-output-copy'])
   assert.equal(find(f.rows('finished')[0], 'command-output')?.classes.includes('step-terminal'), true)
-  assert.equal(find(f.rows('finished')[0], 'command-output')?.attributes.get('tabindex'), '0')
+  assert.equal(find(f.rows('finished')[0], 'command-output')?.attributes.get('tabindex'), '-1')
   const before = find(f.rows('finished')[0], 'command-output')!.node
   f.render([live, agent, done])
   assert.equal(find(f.rows('finished')[0], 'command-output')?.node, before)

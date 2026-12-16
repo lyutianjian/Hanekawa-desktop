@@ -14,7 +14,7 @@
 import type { WireCoordinationThreads } from '../../shellProtocol.js'
 import { coordinationCounts, threadBlocked } from './coordinationStatus.js'
 
-export type SideMode = 'tasks' | 'threads' | 'changes' | 'files' | 'browser'
+export type SideMode = 'tasks' | 'threads' | 'changes' | 'files' | 'sidechat' | 'browser'
 export type SideSection = 'plan' | 'running' | 'finished'
 
 export const SIDE_SECTIONS: readonly SideSection[] = ['plan', 'running', 'finished']
@@ -24,6 +24,7 @@ export const SIDE_MODE_LABELS: Readonly<Record<SideMode, string>> = {
   threads: '线程',
   changes: '改动',
   files: '文件',
+  sidechat: '侧边聊天',
   browser: '浏览器',
 }
 
@@ -112,7 +113,7 @@ export interface SidePanelView {
 
 export function sidePanelView(input: SidePanelInput): SidePanelView {
   const sections = SIDE_SECTIONS.filter((section) => input.has[section])
-  const modes: SideMode[] = input.coordinated ? ['tasks', 'threads', 'changes', 'files', 'browser'] : ['tasks', 'changes', 'files', 'browser']
+  const modes: SideMode[] = input.coordinated ? ['tasks', 'threads', 'changes', 'files', 'sidechat', 'browser'] : ['tasks', 'changes', 'files', 'sidechat', 'browser']
   const mode = modes.includes(input.mode) ? input.mode : 'tasks'
   return { open: input.coordinated ? !input.panelClosed : input.laneOpen, mode, modes, sections }
 }

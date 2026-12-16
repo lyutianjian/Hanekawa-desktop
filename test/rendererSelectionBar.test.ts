@@ -87,6 +87,36 @@ test('stream redraw keeps a snapshot; Escape, scroll, outside press, collapse an
   assert.deepEqual(added, [{ text: 'original', source: { kind: 'message', messageId: 'x', sessionId: 'b' } }])
 })
 
+test('dragging into the margin keeps both actions available only for the selected message', t => {
+  const stub = installDomStub()
+  t.after(() => stub.uninstall())
+  const received: string[] = []
+  installSelectionBar({
+    session: () => 's', stale: () => assert.fail(),
+    add: q => received.push('add ' + q.text), ask: q => received.push('ask ' + q.text),
+  })
+  const p = message('m')
+  const other = message('other')
+  const drag = (start: HTMLElement, selection: Selection) => {
+    stub.dispatchDocument('pointerdown', { target: start })
+    window.getSelection = () => selection
+    stub.dispatchDocument('pointerup', { target: document.body })
+  }
+  for (const action of ['add', 'ask']) {
+    drag(p, range(p, p, 'whole line', action === 'ask'))
+    const button = document.body.querySelector('.selection-' + action)
+    assert.ok(button)
+    stub.dispatchDocument('pointerdown', { target: button })
+    stub.dispatchDocument('pointerup', { target: button })
+    stub.click(button)
+  }
+  assert.deepEqual(received, ['add whole line', 'ask whole line'])
+  drag(p, range(p, other, 'mixed'))
+  assert.equal(document.body.querySelector('.selection-bar'), null)
+  drag(other, range(p, p, 'old selection'))
+  assert.equal(document.body.querySelector('.selection-bar'), null)
+})
+
 test('ask transfers exactly the captured selection without adding to the main draft', t => {
   const stub = installDomStub()
   t.after(() => stub.uninstall())
@@ -98,4 +128,21 @@ test('ask transfers exactly the captured selection without adding to the main dr
   stub.click(document.body.querySelector('.selection-ask'))
   assert.deepEqual(quotes, [{ text: 'selected', source: { kind: 'message', sessionId: 's', messageId: 'm' } }])
   assert.equal(document.body.querySelector('.selection-bar'), null)
+})
+
+test('a selected passage of a side answer only offers to quote back to the main draft', t => {
+  const stub = installDomStub()
+  t.after(() => stub.uninstall())
+  const quotes: SelectionQuote[] = []
+  installSelectionBar({ session: () => 's', add: q => quotes.push(q), ask: () => assert.fail(), stale: () => assert.fail() })
+  const answer = document.createElement('div')
+  answer.className = 'sidechat-answer'
+  answer.setAttribute('data-quote-message', 'request')
+  answer.dataset.quoteMessage = 'request'
+  document.body.appendChild(answer)
+  window.getSelection = () => range(answer, answer, 'one sentence')
+  stub.dispatchDocument('pointerup', { target: answer })
+  assert.ok(document.body.querySelector<HTMLElement>('.selection-ask')?.hidden)
+  stub.click(document.body.querySelector('.selection-add'))
+  assert.deepEqual(quotes, [{ text: 'one sentence', source: { kind: 'sidechat', sessionId: 's', messageId: 'request' } }])
 })

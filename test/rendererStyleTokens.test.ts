@@ -357,10 +357,7 @@ test('the palette is the one that was agreed, value for value', () => {
   // of a token is that it is a decision, and a decision that can be edited
   // without anything noticing is a preference. The 2026 redesign's values
   // (design_guidance.md 二.2/二.3): one neutral grey ladder, a two-rung clay
-  // brand, no wash. `--link` and `--focus-ring` are pinned as the aliases they
-  // now are — links are brand-coloured *text* (the strong rung), the focus ring
-  // is the brand at hairline weight — so these pins are the equality itself,
-  // and the tokens they resolve to carry the hexes.
+  // brand, no wash. Keyboard focus shares the blue used for interactive references.
   assert.deepEqual(
     Object.fromEntries([...tokens].filter(([name]) => !isContentColour(name))),
     {
@@ -392,13 +389,12 @@ test('the palette is the one that was agreed, value for value', () => {
       '--permission-danger-hover': '#f69090',
       '--permission-danger-active': '#e66767',
       '--permission-on-danger': '#151515',
-      '--permission-focus': '#bfbfbf',
       '--text-danger': 'var(--accent-danger)',
       '--text-warn': 'var(--accent-warn)',
       '--text-success': 'var(--accent-review)',
       '--border-subtle': '#2b2b2b',
       '--border-strong': '#444444',
-      '--focus-ring': 'var(--accent-brand)',
+      '--focus-ring': 'var(--accent-info)',
       '--shadow-float': '0 6px 20px rgba(0, 0, 0, 0.45)',
       '--shadow-modal': '0 16px 48px rgba(0, 0, 0, 0.6)',
       '--space-1': '4px',
@@ -466,6 +462,7 @@ test('the palette is the one that was agreed, value for value', () => {
       // rail's above: a layout number `app.ts` re-declares on the document
       // element when the handle between the canvas and the panel is dragged.
       '--browser-panel-width': 'clamp(240px, (100vw - var(--sidebar-width)) / 2, 900px)',
+      '--sidechat-panel-width': 'clamp(300px, 30vw, 440px)',
       '--tasks-panel-width': '320px',
       '--threads-panel-width': '320px',
       '--files-panel-width': 'clamp(420px, (100vw - var(--sidebar-width)) * 0.48, 680px)',
@@ -582,13 +579,12 @@ test('the palette is the one that was agreed, value for value', () => {
       '--permission-danger-hover': '#a82b2b',
       '--permission-danger-active': '#922323',
       '--permission-on-danger': '#ffffff',
-      '--permission-focus': '#515151',
       '--text-danger': 'var(--accent-danger)',
       '--text-warn': 'var(--accent-warn)',
       '--text-success': 'var(--accent-review)',
       '--border-subtle': '#e5e5e5',
       '--border-strong': '#cfcfcf',
-      '--focus-ring': 'var(--accent-brand)',
+      '--focus-ring': 'var(--accent-info)',
       '--shadow-float': '0 6px 20px rgba(26, 26, 26, 0.08), 0 1px 2px rgba(26, 26, 26, 0.06)',
       '--shadow-modal': '0 16px 48px rgba(26, 26, 26, 0.16)',
       '--space-1': '4px',
@@ -656,6 +652,7 @@ test('the palette is the one that was agreed, value for value', () => {
       // rail's above: a layout number `app.ts` re-declares on the document
       // element when the handle between the canvas and the panel is dragged.
       '--browser-panel-width': 'clamp(240px, (100vw - var(--sidebar-width)) / 2, 900px)',
+      '--sidechat-panel-width': 'clamp(300px, 30vw, 440px)',
       '--tasks-panel-width': '320px',
       '--threads-panel-width': '320px',
       '--files-panel-width': 'clamp(420px, (100vw - var(--sidebar-width)) * 0.48, 680px)',
@@ -897,7 +894,7 @@ test('surfaces and text stay neutral; accents and links do not, in both themes',
   // colour that sits on a brand fill, white on clay in light and the canvas's
   // near-black in dark. It must not fall into the chromatic group just because
   // it is declared beside the brand accents.
-  const NEUTRAL_PREFIXES = ['--surface-', '--text-', '--border-', '--on-brand', '--permission-on-danger', '--permission-focus']
+  const NEUTRAL_PREFIXES = ['--surface-', '--text-', '--border-', '--on-brand', '--permission-on-danger']
   const CHROMATIC = ['--accent-', '--link', '--focus-ring', '--permission-danger']
 
   for (const { name: themeName, tokens: palette } of THEMES) {
@@ -953,12 +950,7 @@ test('accents are for icons and state rules, never for fills', () => {
     'border-left-color',
     'outline-color',
     'caret-color',
-    // The five aliases, spelled out rather than allowing every custom property:
-    // aliasing an accent into `--surface-x` would otherwise slip past the
-    // neutrality check, which only sees literal values. `--link` and
-    // `--focus-ring` joined the aliases with the redesign — both point at the
-    // brand, and both are inherently paint roles (a text colour and a ring
-    // colour), not surfaces.
+    // Text and keyboard focus are the only accent aliases.
     '--text-danger',
     '--text-warn',
     '--text-success',
@@ -1040,11 +1032,9 @@ test('the weak brand rung never carries text', () => {
   // holds ~3.9:1 on the paper in light — a glyph, a hairline, an indicator bar,
   // not a paragraph. Brand-coloured *text* is the strong rung's job (`--link`,
   // `#submit`), and this is the assertion that keeps the rungs from converging
-  // as rules land in later stages. `--focus-ring` is checked alongside it
-  // because it is pinned as the weak rung's alias: text painted in it would be
-  // brand text by another name, invisible to a check on the token itself.
+  // as rules land in later stages.
   const TEXT_PROPS = ['color', 'caret-color']
-  const WEAK_RUNG = /var\(\s*(?:--accent-brand|--focus-ring)\s*\)/
+  const WEAK_RUNG = /var\(\s*--accent-brand\s*\)/
   let nonText = 0
   for (const { selector, prop, value } of declarations) {
     if (TOKEN_SELECTORS.has(selector)) continue // the token block's own alias
@@ -1055,8 +1045,6 @@ test('the weak brand rung never carries text', () => {
     )
     nonText += 1
   }
-  // Non-vacuity: the focus ring alone supplies several of these today. Zero
-  // means the weak rung fell out of use entirely and this guard went quiet.
   assert.ok(nonText >= 3, `expected the weak brand rung in use, found ${nonText} declarations`)
 })
 
@@ -1715,7 +1703,7 @@ test('a running session highlights only its glyphs without a blurred glow layer'
     'the steady running title must not cast a halo outside its glyphs')
 })
 
-test('the search box and the permission pill are grooves at rest, and the model chip shades instead of outlining', () => {
+test('the search box keeps its fill while composer controls rest on a transparent background', () => {
   // design_guidance 六.2 / 六.4. Three bordered capsules — the search box on the
   // sidebar's paper, the two chips over the composer's own hairline — read as
   // line noise; the fill alone says "this is a control". The border stays in the
@@ -1728,10 +1716,8 @@ test('the search box and the permission pill are grooves at rest, and the model 
     'focus rings the groove with a shadow, not a border that would resize the box',
   )
 
-  // The permission pill states a mode, so it can rest as the groove it shares
-  // with the composer and answer the pointer by firming its own hairline.
   const permission = blockFor('#chip-permission')
-  assert.ok(declares(permission, 'background', 'var(--surface-card)'), 'the permission pill is a card groove')
+  assert.ok(declares(permission, 'background', 'transparent'), 'the permission label rests on the canvas')
   assert.ok(
     declares(permission, 'border', '1px solid transparent'),
     'the permission pill must reserve its border, or hover reflows the composer\'s bottom row',
@@ -1773,7 +1759,7 @@ test('the search box and the permission pill are grooves at rest, and the model 
   )
 
   const context = blockFor('#composer-context')
-  assert.ok(declares(context, 'background', 'var(--surface-card)'), 'the context indicator is the same card groove')
+  assert.ok(declares(context, 'background', 'transparent'), 'only the context ring is visible at rest')
   assert.ok(
     declares(context, 'border', '1px solid transparent'),
     'the context indicator reserves its border, so hover cannot reflow the composer row',
@@ -3030,14 +3016,14 @@ test('model names and cascade details can wrap without squeezing marks or separa
   assert.ok(declares(blockFor('.request-source'), 'overflow-wrap', 'anywhere'))
 })
 
-test('permission keycaps and danger text keep AA contrast, with an independent neutral focus indicator', () => {
+test('permission keycaps and danger text keep AA contrast, with the shared keyboard focus indicator', () => {
   const scope = '#composer-request .permission-actions'
   const danger = '#composer-request.tone-danger .permission-actions .dialog-btn.primary'
   const property = (selector: string, prop: string) => blocks.find((block) => block.selector === selector)
     ?.decls.find((decl) => decl.prop === prop)?.value
   assert.equal(property(scope + ' .dialog-btn .kbd', 'opacity'), '1')
   assert.equal(property(scope + ' .dialog-btn .kbd', 'color'), 'inherit')
-  assert.equal(property(scope + ' .dialog-btn:focus-visible', 'outline'), '2px solid var(--permission-focus)')
+  assert.equal(property(scope + ' .dialog-btn:focus', 'outline'), '2px solid var(--focus-ring)')
   assert.equal(property(scope + ' .dialog-btn.selected::before', 'visibility'), 'visible')
   assert.equal(property(danger, 'color'), 'var(--permission-on-danger)')
   for (const { name, tokens: palette } of THEMES) {
@@ -3049,7 +3035,18 @@ test('permission keycaps and danger text keep AA contrast, with an independent n
       assert.ok(ratio >= 4.5, name + ' ' + token + ': ' + ratio)
     }
     for (const bg of ['--surface-canvas', '--surface-card', '--surface-hover', '--surface-active']) {
-      assert.ok(contrast(tokenValue('--permission-focus', palette), tokenValue(bg, palette)) >= 3, name + bg)
+      assert.ok(contrast(tokenValue('--accent-info', palette), tokenValue(bg, palette)) >= 3, name + bg)
     }
+  }
+})
+
+test('keyboard focus follows the current option, never the entire list', () => {
+  for (const [list, row, focus] of [
+    ['.ask-options', '.ask-option', ':focus'],
+    ['.sidebar-list', '.session-row', ':focus-visible'],
+    ['#rewind-panel .rows', '.row', ':focus-visible'],
+  ]) {
+    assert.ok(declares(blockFor(list + ':focus-visible'), 'outline', 'none'))
+    assert.ok(declares(blockFor(list + focus + ' ' + row + '.selected'), 'outline', '2px solid var(--focus-ring)'))
   }
 })

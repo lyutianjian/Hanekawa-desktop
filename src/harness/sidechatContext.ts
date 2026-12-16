@@ -73,12 +73,13 @@ export function selectSidechatContext(snapshot: SidechatSnapshot, units: Sidecha
 /** A branch only has historical images. Omit unavailable/over-limit refs visibly, never load new paths. */
 export async function sidechatImages(
   loop: Pick<AgentLoop, 'readSidechatImage'>, provider: ModelProvider, snapshot: SidechatSnapshot,
-  items: ModelContextItem[], signal: AbortSignal,
+  units: SidechatUnit[], signal: AbortSignal,
 ) {
+  const items = units.flat()
   const refsFor = (item: ModelContextItem) => item.kind === 'message' ? item.message.images
     : item.kind === 'tool_result' ? item.images : undefined
   const refs = items.flatMap(item => refsFor(item) ?? [])
-  if (!refs.length) return { items, trimmed: false, imageBytes: undefined }
+  if (!refs.length) return { units, items, trimmed: false, imageBytes: undefined }
   const imageBytes = new Map<string, RequestImageBytes>()
   const maxBody = resolveMaxRequestBodyBytes(provider.maxRequestBodyBytes?.())
   const maxImage = resolveMaxImageBytes(provider.maxImageBytes?.())
@@ -100,17 +101,18 @@ export async function sidechatImages(
     retained.add(index)
     remaining -= estimateImageBlockBytes(ref)
   }
-  if (retained.size === refs.length) return { items, trimmed: false, imageBytes }
+  if (retained.size === refs.length) return { units, items, trimmed: false, imageBytes }
   let index = 0
-  const projected = items.map(item => {
+  const projected = units.map(group => group.map(item => {
     const refs = refsFor(item)
     if (!refs?.length || item.kind === 'tool_use') return item
     const images = refs.filter(() => retained.has(index++))
     if (images.length === refs.length) return item
     const original = item.kind === 'message' ? item.message : item
-    const content = original.content + '\n[部分历史图片不可用或超过请求限制，已省略。]'
+    const notice = '\n[部分历史图片不可用或超过请求限制，已省略。]'
+    const content = original.content.endsWith(notice) ? original.content : original.content + notice
     return item.kind === 'message' ? { ...item, message: { ...item.message, images, content } }
       : { ...item, images, content, apiResultBlock: undefined }
-  })
-  return { items: projected, trimmed: true, imageBytes }
+  }))
+  return { units: projected, items: projected.flat(), trimmed: true, imageBytes }
 }

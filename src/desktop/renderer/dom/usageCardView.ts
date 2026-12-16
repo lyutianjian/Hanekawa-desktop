@@ -167,7 +167,7 @@ export function createUsageCard(now: () => Date = () => new Date()): UsageCardDo
       )
     }))
     const scroll = el('div', 'usage-models-scroll', el('table', 'usage-models-table', header, rows))
-    scroll.tabIndex = 0
+    scroll.tabIndex = -1
     scroll.setAttribute('role', 'region')
     scroll.setAttribute('aria-label', '模型用量，可滚动查看全部模型')
     return [cells('usage-facts', view.facts), scroll]

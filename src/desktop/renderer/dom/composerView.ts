@@ -9,7 +9,7 @@ import {
 } from '../model/composer.js'
 import type { AttachmentStripView } from '../model/composerAttachments.js'
 import { matchInputCommand } from '../model/commandRouting.js'
-import { quoteNode } from './quoteView.js'
+import { deleteLastQuote, quoteNode } from './quoteView.js'
 import type { SelectionQuote } from '../../../media/selectionQuotes.js'
 import type { AttachedPath } from '../../../media/attachedPaths.js'
 import {
@@ -1035,6 +1035,7 @@ export function createComposerView(els: {
   els.input.addEventListener('compositionend', () => renderInput())
   els.input.addEventListener('keydown', (event) => {
     if (event.key !== 'Backspace' || event.isComposing) return
+    if (actions.onRemoveQuote && deleteLastQuote(event, els.input, paintedQuotes.length, actions.onRemoveQuote)) return
     const match = matchInputCommand(els.input.value, commands)
     const cursor = els.input.selectionStart
     if (!match?.command.isSkill || cursor !== els.input.selectionEnd || cursor <= match.start) return

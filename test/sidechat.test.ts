@@ -68,7 +68,40 @@ test('images are loaded only after history selection and only within provider li
   await branch.ask(loop, { text: 'again' })
   assert.deepEqual(loaded, ['new'])
   assert.equal(requests[1]!.imageBytes!.size, 0)
+  assert.equal(requests[1]!.messages[0]!.content, requests[0]!.messages[0]!.content)
+  provider.maxImageBytes = () => 100
+  const followUp = await branch.ask(loop, { text: 'what changed?' })
+  assert.equal(followUp.trimmed, false)
+  assert.deepEqual(loaded, ['new'])
+  assert.deepEqual(requests[2]!.contextItems!.slice(0, -2), requests[1]!.contextItems)
+  branch.close()
+})
+
+test('a failed attempt does not commit missing images, a successful omission fixes the next prefix', async () => {
+  const ref = { ownerSessionId: 'parent', id: 'one', name: 'image', mimeType: 'image/png' as const,
+    byteLength: 2, width: 1, height: 1 }
+  const { parent, provider, requests } = fixture([
+    { kind: 'message', message: { id: 'photo', role: 'user', content: 'photo', createdAt: '', images: [ref] } },
+  ])
+  let available = false
+  const loop = { ...parent, async readSidechatImage() {
+    return available ? { ok: true as const, value: { mimeType: ref.mimeType, bytes: new Uint8Array([1, 2]) } } : undefined
+  } }
+  const branch = await SidechatBranch.open(loop)
+  const answer = provider.createMessage
+  provider.createMessage = async () => { throw new Error('offline') }
+  await assert.rejects(branch.ask(loop, { text: 'describe' }), /offline/)
+  available = true
+  provider.createMessage = answer
+  await branch.ask(loop, { text: 'describe' })
+  assert.ok(requests[0]!.imageBytes?.has('one'))
+  available = false
+  await branch.ask(loop, { text: 'again' })
   assert.match(requests[1]!.messages[0]!.content, /省略/)
+  available = true
+  await branch.ask(loop, { text: 'continue' })
+  assert.deepEqual(requests[2]!.contextItems!.slice(0, -2), requests[1]!.contextItems)
+  assert.equal(requests[2]!.imageBytes, undefined)
   branch.close()
 })
 

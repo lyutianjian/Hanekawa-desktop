@@ -128,6 +128,8 @@ export function createTitleBarView(
   })) as Record<SideMode, HTMLButtonElement>
   const runningDot = el('span', 'titlebar-side-dot')
   sideButtons.tasks.appendChild(runningDot)
+  const chatDot = el('span', 'titlebar-side-dot')
+  sideButtons.sidechat.appendChild(chatDot)
   const threadsBadge = el('span', 'titlebar-side-badge')
   sideButtons.threads.appendChild(threadsBadge)
 
@@ -157,6 +159,7 @@ export function createTitleBarView(
         node.setAttribute('aria-pressed', String(view.side.open === mode))
         node.classList.toggle('open', view.side.open === mode)
       }
+      chatDot.hidden = !view.side.chatRunning
       runningDot.hidden = !view.side.running
       threadsBadge.textContent = view.side.threadsBadge
       threadsBadge.hidden = view.side.threadsBadge === ''
@@ -184,5 +187,6 @@ const SIDE_ICONS: Readonly<Record<SideMode, IconName>> = {
   threads: 'network',
   changes: 'diff',
   files: 'folder-open',
+  sidechat: 'message-circle',
   browser: 'globe',
 }

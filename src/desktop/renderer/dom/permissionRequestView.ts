@@ -61,6 +61,7 @@ function permissionHeader(view: PermissionViewModel, bar: HTMLElement): HTMLElem
   for (const action of bar.children) action.setAttribute('aria-describedby', origin ? 'permission-head permission-source' : 'permission-head')
   if (!origin) return [head]
   origin.id = 'permission-source'
+  origin.tabIndex = -1
   origin.title = source
   bar.addEventListener('keydown', (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || origin.scrollHeight <= origin.clientHeight) return
@@ -118,6 +119,11 @@ export function createPermissionRequestView(
         // border is a focus affordance, and recolouring it would say "this field
         // is wrong" instead of "this request is dangerous".
         container.classList.add(`tone-${view.tone}`)
+        const evidence = view.inputBlock.kind !== 'none' ? el('div', 'request-block', view.inputBlock.content) : undefined
+        const preview = view.preview && previewNode(view.preview)
+        // Chromium otherwise adds long, scrollable text to the keyboard sequence.
+        if (evidence) evidence.tabIndex = -1
+        if (preview) preview.tabIndex = -1
         replace(
           container,
           ...permissionHeader(view, bar),
@@ -126,8 +132,8 @@ export function createPermissionRequestView(
           ...view.warnings.map((warning) => el('div', 'request-warning', warning.message)),
           view.inputBlock.kind === 'bash' && view.inputBlock.description !== undefined
             && el('div', 'request-description', view.inputBlock.description),
-          view.inputBlock.kind !== 'none' && el('div', 'request-block', view.inputBlock.content),
-          view.preview !== undefined && previewNode(view.preview),
+          evidence,
+          preview,
           view.alsoWaiting.length > 0
             && el('div', 'request-waiting', `还在等待：${view.alsoWaiting.join('、')}`),
           bar,

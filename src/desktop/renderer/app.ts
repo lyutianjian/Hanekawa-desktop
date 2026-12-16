@@ -623,17 +623,23 @@ function attachPaneSession(lane: string): void {
     current?.dispose()
     sidechats.delete(lane)
     if (!id) return
-    const view = createSidechatView(transcriptArea, required('composer-bar'), id, session.client, {
+    const view = createSidechatView(sidePanel, id, session.client, {
       quote: quote => {
         if (session === activePane() && session.client.getSession()?.id === id && session.addDraftQuote(quote)) {
           if (!session.shellState().hasOverlay) composer.focus()
         }
       },
-      focusMain: () => session.shellState().hasOverlay ? session.revealOverlay() : composer.focus(),
+      open: () => showSideTab('sidechat'),
+      close: () => {
+        closeSidePanel()
+        if (session.shellState().hasOverlay) session.revealOverlay()
+        else composer.focus()
+      },
+      onBusyChanged: () => { if (activeLane === lane) renderTitleBar() },
       onOccupiedChanged: () => { renderSidebar(); renderCanvasHeader() },
     })
     sidechats.set(lane, view)
-    view.activate(activeLane === lane)
+    if (activeLane === lane) renderSubagents()
   }
   bindSidechat()
   session.client.subscribe(() => { bindSidechat(); openModelSetupIfNeeded() })
@@ -671,7 +677,6 @@ function activateLane(lane: string): void {
   // lane showed now, and pull this one's after the debounce.
   renderMergeBar()
   paneSessions.get(lane)!.activate()
-  activeSidechat()?.activate(true)
   scheduleMergePull()
   openModelSetupIfNeeded()
 }
@@ -922,6 +927,7 @@ function sideRail() {
   const info = activeLaneInfo()
   return sideRailView({
     modes: view.modes,
+    chatRunning: activeSidechat()?.busy(),
     open: view.open && !canvasPage ? view.mode : undefined,
     running: (pane?.client.getBackgroundTasks().some((task) => task.status === 'running') ?? false)
       || (pane?.subagents().some((entry) => entry.status === 'running' || entry.status === 'awaiting-approval') ?? false),
@@ -2056,6 +2062,9 @@ function runTitleBarAction(action: TitleBarAction): void {
     case 'toggle-changes':
       toggleSide('changes')
       return
+    case 'toggle-sidechat':
+      toggleSide('sidechat')
+      return
     case 'toggle-files':
       toggleSide('files')
       return
@@ -2083,7 +2092,7 @@ function applySideWidth(mode: SideMode, px: number | undefined): void {
   // An empty value removes the declaration (CSSOM `setProperty`).
   document.documentElement.style.setProperty(SIDE_WIDTH_VARIABLES[mode], px === undefined ? '' : `${clampSideWidth(px)}px`)
 }
-for (const mode of ['tasks', 'threads', 'changes', 'files', 'browser'] as const) {
+for (const mode of ['tasks', 'threads', 'changes', 'files', 'sidechat', 'browser'] as const) {
   applySideWidth(mode, parseSideWidth(localStorage.getItem(SIDE_WIDTH_STORAGE_KEYS[mode])))
 }
 
@@ -2093,6 +2102,8 @@ for (const mode of ['tasks', 'threads', 'changes', 'files', 'browser'] as const)
  * has tabs — a derived flag would spring straight back open.
  */
 const panelOpenLanes = new Set<string>()
+// Temporary chats belong to one live session, even in a coordination project.
+const chatPages = new WeakSet<ReturnType<typeof createSidechatView>>()
 /** The page an ordinary session's panel shows while it is open. */
 let sideMode: SideMode = 'tasks'
 /** A coordinator or thread session ignores `panelOpenLanes`: its switch is remembered per project. */
@@ -2110,11 +2121,12 @@ function sidePanelInput(): SidePanelInput {
   const root = activeLaneInfo()?.projectRoot
   const pane = activePane()
   const isCoordinated = coordinated()
+  const chat = activeSidechat()
   const groups = backgroundTasks.visibleGroups(activeLaneInfo()?.sessionId ?? '', backgroundTaskGroups(pane?.client.getBackgroundTasks() ?? [], pane?.subagents() ?? []))
   return {
     coordinated: isCoordinated,
     laneOpen: activeLane !== undefined && panelOpenLanes.has(activeLane),
-    mode: isCoordinated ? coordMode : sideMode,
+    mode: chat && chatPages.has(chat) ? 'sidechat' : isCoordinated ? coordMode : sideMode,
     panelClosed: root !== undefined && panelClosed.has(root),
     has: {
       plan: pane?.plan() !== undefined,
@@ -2125,6 +2137,12 @@ function sidePanelInput(): SidePanelInput {
 }
 
 function setMode(mode: SideMode): void {
+  const chat = activeSidechat()
+  if (mode === 'sidechat') {
+    if (chat) chatPages.add(chat)
+    return
+  }
+  if (chat) chatPages.delete(chat)
   if (coordinated()) coordMode = mode
   else sideMode = mode
 }
@@ -2235,12 +2253,13 @@ function renderBrowser(): void {
 const sidePanel = required('browser-panel')
 const sideClose = required('side-close')
 sideClose.appendChild(icon('close'))
-sideClose.addEventListener('click', () => {
+sideClose.addEventListener('click', closeSidePanel)
+function closeSidePanel(): void {
   browserMaximized = false
   setPanelOpen(false)
   renderSidebar()
   renderBrowser()
-})
+}
 /** 放大: the browser covers the canvas. Window-wide, and dropped when the panel closes. */
 let browserMaximized = false
 const browserMaximize = required('browser-maximize')
@@ -2363,7 +2382,8 @@ function renderSubagents(): void {
   const visible = view.open && !canvasPage
   show(sidePanel, visible)
   show(sideResizer, visible)
-  for (const mode of ['tasks', 'threads', 'changes', 'files'] as const) sidePanel.classList.toggle(mode, view.mode === mode)
+  for (const mode of ['tasks', 'threads', 'changes', 'files', 'sidechat'] as const) sidePanel.classList.toggle(mode, view.mode === mode)
+  activeSidechat()?.activate(visible && view.mode === 'sidechat')
   show(sideClose, visible)
   const onBrowser = visible && view.mode === 'browser'
   const onFiles = visible && view.mode === 'files' && !settingsState.open && !imageViewerOpen
@@ -2498,7 +2518,8 @@ function toggleSide(mode: SideMode): void {
     renderBrowser()
     return
   }
-  showSideTab(mode)
+  if (mode === 'sidechat') activeSidechat()?.open()
+  else showSideTab(mode)
 }
 
 function openSubagent(id: string): void {

@@ -24,6 +24,10 @@ export class SidechatSession {
 
   constructor(private readonly cwd: string, private readonly ledger: SessionRecordLedger) {}
 
+  get active(): boolean {
+    return this.fork?.active !== undefined
+  }
+
   noteRecord(record: SessionRecord): void {
     const fork = this.fork
     if (!fork?.branch || fork.progress === 'oversized') return
@@ -140,9 +144,12 @@ export class SidechatSession {
         signal,
         // Capture the issuing runtime, not whichever session owns the pane at settlement.
         onUsage: (usage, model, meta) => loop.recordSidechatUsage(usage, model, meta),
-        onTextDelta: text => this.emit({ ...request, kind: 'delta', text }),
+        // A provider can still flush buffered chunks after cancellation.
+        onTextDelta: text => {
+          if (!signal.aborted) this.emit({ ...request, kind: 'delta', text })
+        },
         onStreamEvent: event => {
-          if (event.type === 'request_start') this.emit({ ...request, kind: 'reset-text' })
+          if (!signal.aborted && event.type === 'request_start') this.emit({ ...request, kind: 'reset-text' })
         },
       })
       signal.throwIfAborted()

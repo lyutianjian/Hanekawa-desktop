@@ -573,7 +573,7 @@ test('the segments switch the tab and the range locally', async (t) => {
   assert.equal(loads.count, 1)
 })
 
-test('all models remain in a focusable scroll region with separate numeric columns', async (t) => {
+test('model usage scrolls outside the Tab sequence with separate numeric columns', async (t) => {
   const names = Array.from({ length: 30 }, (_, i) => `provider/model-with-a-long-name-${i}`)
   const models = Object.fromEntries(names.map((name, i) => [name, 30 - i]))
   const { view, stub } = render(t, welcomeViewFixture(), Promise.resolve([{ ...DAYS[0]!, models }]))
@@ -584,7 +584,7 @@ test('all models remain in a focusable scroll region with separate numeric colum
   const scroll = child(view(), 'usage-models-scroll')
   assert.equal(scroll.attributes.get('role'), 'region')
   assert.equal(scroll.attributes.get('aria-label'), '模型用量，可滚动查看全部模型')
-  assert.equal((scroll.node as HTMLElement).tabIndex, 0)
+  assert.equal((scroll.node as HTMLElement).tabIndex, -1)
   const rows = child(scroll, 'usage-shares').children
   assert.equal(rows.length, 30)
   assert.deepEqual(rows.map((row) => child(row, 'usage-share-model').text), names)

@@ -743,17 +743,11 @@ export function createTranscriptView(
 
   const view: TranscriptView = {
     revealMessage(id) {
-      let node: HTMLElement | undefined
       for (const turn of currentTurns) {
         const item = turn.items.find(item => (item.kind === 'user' || item.kind === 'assistant') && (item.messageId ?? item.id) === id)
-        if (!item) continue
-        node = revealEntry(turn.id, item.id)
-        break
+        if (item) return revealEntry(turn.id, item.id) !== undefined
       }
-      if (!node) return false
-      node.tabIndex = -1
-      node.focus({ preventScroll: true })
-      return true
+      return false
     },
     beginLayoutChange: () => beginLayoutChange(),
     openFind() {

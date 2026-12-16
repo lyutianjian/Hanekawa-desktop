@@ -1898,3 +1898,18 @@ test('quote strip keeps draft, files and images; expansion survives a repaint an
   assert.deepEqual(removed, [1])
   assert.equal(r.composer.value(), 'draft')
 })
+
+test('quote deletion requires a fresh Backspace in an empty draft, outside composition', t => {
+  const removed: number[] = []
+  const r = render(t, removed)
+  const quote = { text: '引用', source: { kind: 'message', sessionId: 's', messageId: 'm' } } as const
+  r.composer.renderAttachments(stripView(), [], [quote, quote])
+  const backspace = (flags = {}) => r.stub.dispatch(r.els.input, 'keydown', { key: 'Backspace', ...flags })
+  r.composer.setValue('正文')
+  backspace()
+  r.composer.setValue('')
+  for (const flags of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { shiftKey: true }]) backspace(flags)
+  assert.deepEqual(removed, [])
+  assert.ok(backspace().defaultPrevented)
+  assert.deepEqual(removed, [1])
+})

@@ -295,6 +295,10 @@ export class SessionController {
     this.titlePlaceholderMs = deps.titlePlaceholderMs ?? TITLE_PLACEHOLDER_MS
     this.ledger = new SessionRecordLedger(deps.existingRecords)
     this.sidechat = new SidechatSession(deps.cwd, this.ledger)
+    this.sidechat.subscribe(event => {
+      if (event.kind === 'start' || event.kind === 'done' || event.kind === 'stopped'
+          || event.kind === 'failed' || event.kind === 'cleared') this.publishActivity()
+    })
     this.taskSnapshot = findLatestTaskSnapshot(deps.existingRecords)
     this.snapshot = this.buildSnapshot()
 
@@ -356,7 +360,7 @@ export class SessionController {
   }
 
   isActive(): boolean {
-    return this.streaming || this.compacting
+    return this.streaming || this.compacting || this.sidechat.active
   }
 
   onActivityChange = (listener: () => void): (() => void) => {

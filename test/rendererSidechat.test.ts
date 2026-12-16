@@ -113,8 +113,8 @@ test('independent panel: lazy first fork, Enter, collapse, stop, retry, return q
   const io = setup()
   const root = stub.createContainer()
   const main: SelectionQuote[] = []
-  const view = createSidechatView(root, root, 's', io.client, { quote: q => main.push(q), focusMain() {} })
-  const panel = root.querySelector('.sidechat-panel')!
+  const view = createSidechatView(root, 's', io.client, { quote: q => main.push(q), open() { view.activate(true) }, close() { view.activate(false) } })
+  const panel = root.querySelector<HTMLElement>('.sidechat-panel')!
   const input = root.querySelector<HTMLTextAreaElement>('.sidechat-input')!
   view.activate(true)
   view.open(quote)
@@ -130,7 +130,8 @@ test('independent panel: lazy first fork, Enter, collapse, stop, retry, return q
   assert.ok(stub.dispatch(panel, 'keydown', enter).defaultPrevented)
   assert.deepEqual(io.calls[0], { sessionId: 's', branchId: undefined, text: 'why', quotes: [quote] })
   io.emit({ ...request, kind: 'start' })
-  stub.click(root.querySelector('.sidechat-hide'))
+  stub.dispatch(panel, 'keydown', { target: input, key: 'Escape' })
+  assert.equal(panel.hidden, true)
   io.emit({ ...request, kind: 'delta', text: 'partial' })
   view.activate(false)
   assert.equal(io.calls.length, 1)
@@ -150,6 +151,12 @@ test('independent panel: lazy first fork, Enter, collapse, stop, retry, return q
   assert.equal(io.calls.length, 3)
   assert.ok(view.reveal('r2'))
   stub.click(root.querySelector('.sidechat-clear'))
+  assert.equal(io.calls.length, 3)
+  stub.click(root.querySelector('.sidechat-cancel'))
+  assert.ok(view.reveal('r2'))
+  stub.click(root.querySelector('.sidechat-clear'))
+  stub.click(root.querySelector('.sidechat-delete'))
+  assert.deepEqual(io.calls.at(-1), { clear: { sessionId: 's', branchId: 'b' } })
   io.emit({ ...next, kind: 'cleared', reason: 'clear' })
   assert.ok(!view.reveal('r2'))
   assert.equal(root.querySelector('.sidechat-turn'), null)
@@ -174,7 +181,7 @@ test('sync is explicit; restarting after compaction preserves old answers, refer
   t.after(() => stub.uninstall())
   const io = setup()
   const root = stub.createContainer()
-  const view = createSidechatView(root, root, 's', io.client, { quote() {}, focusMain() {} })
+  const view = createSidechatView(root, 's', io.client, { quote() {}, open() { view.activate(true) }, close() { view.activate(false) } })
   view.activate(true)
   view.open()
   const input = root.querySelector<HTMLTextAreaElement>('.sidechat-input')!

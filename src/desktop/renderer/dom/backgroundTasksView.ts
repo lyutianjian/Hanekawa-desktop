@@ -138,17 +138,15 @@ export function createBackgroundTasksView(containers: Readonly<Record<TaskGroup,
       el('pre', 'bt-command-text step-terminal', ...shellNodes(row.command ?? row.title)),
     ) : undefined
     if (command) {
-      command.setAttribute('tabindex', '0')
+      command.setAttribute('tabindex', '-1')
       command.setAttribute('role', 'region')
       command.setAttribute('aria-label', '完整命令')
-      command.dataset.focusKey = `task:${row.id}:command`
     }
     const pre = open ? el('pre', 'command-output step-terminal', outputs.get(row.id) || EMPTY_OUTPUT) : undefined
     if (pre) {
-      pre.setAttribute('tabindex', '0')
+      pre.setAttribute('tabindex', '-1')
       pre.setAttribute('role', 'region')
       pre.setAttribute('aria-label', `${row.title} 的输出`)
-      pre.dataset.focusKey = `task:${row.id}:output`
       outputNodes.set(row.id, pre)
     }
     const copy = copyButton('step-output-copy', '复制输出', () => copyText(outputs.get(row.id) ?? ''))
