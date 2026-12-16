@@ -22,7 +22,7 @@ import { SystemPromptSectionCache } from './sections.js'
 import { captureReadFileStateFromStat, readFileAndRemember } from '../tools/fileState.js'
 import type { SkillDefinition } from '../services/skills/skillsService.js'
 import { permissionModeReminder, responsesContextChanges, responsesContextItems } from '../utils/responsesContext.js'
-import { wrapInSystemReminder } from './systemReminder.js'
+import { isSystemReminderBlock, wrapInSystemReminder } from './systemReminder.js'
 
 const require = createRequire(import.meta.url)
 const picomatch = require('picomatch') as {
@@ -58,6 +58,8 @@ export interface BuildContextInput {
   contextManagement?: Partial<ContextManagementConfig>
   includeUserContext?: boolean
   responsesContext?: boolean
+  /** Inputs not yet sent at this sampling step, together with their references. */
+  pendingUserInputIds?: readonly string[]
   /**
    * Used only in the user-context message, outside Anthropic system prompt cache
    * markers, so midnight date changes do not invalidate the cached system block.
@@ -290,7 +292,9 @@ export class ContextBuilder {
 
   async build(input: BuildContextInput): Promise<BuiltContext> {
     const { system, systemBlocks, responsesDeveloperMessages, environmentContext, skillsSection } = this.buildSystemPrompt(input)
-    const { items, costs, openingPolicy } = this.history(input.records, input.imageTokenStrategy, input.responsesContext)
+    const { items, costs, openingPolicy } = this.history(
+      input.records, input.imageTokenStrategy, input.responsesContext, input.pendingUserInputIds,
+    )
     // Responses already has date, skills, permissions and tool updates in history.
     // One-shot attachments stay transient for every provider.
     const now = input.now ?? new Date()
@@ -398,16 +402,26 @@ export class ContextBuilder {
     return contextItems
   }
 
-  private history(records: SessionRecord[], strategy?: ImageTokenStrategy, responsesContext = false) {
+  private history(
+    records: SessionRecord[], strategy?: ImageTokenStrategy, responsesContext = false,
+    pendingUserInputIds: readonly string[] = [],
+  ) {
     const items: ModelContextItem[] = []
     const costs: number[] = []
     const start = Math.max(0, findLastCompactIndex(records))
+    const pendingInputs = new Set(pendingUserInputIds)
     let latestUserId: string | undefined
-    for (let i = records.length - 1; i >= 0; i--) {
-      const record = records[i]!
-      if (record.type === 'message' && record.role === 'user') {
-        latestUserId = record.id
-        break
+    if (pendingInputs.size === 0) {
+      // Runtime notifications ride user-role records, but must not displace
+      // the actual task when the request has no newly submitted input.
+      for (let i = records.length - 1; i >= start; i--) {
+        const record = records[i]!
+        if (record.type !== 'message' || record.role !== 'user' || record.transient) continue
+        latestUserId ??= record.id // Wake-only histories still need a latest input.
+        if (record.inputOrigin !== 'wake' && !isSystemReminderBlock(record.content)) {
+          latestUserId = record.id
+          break
+        }
       }
     }
 
@@ -465,9 +479,11 @@ export class ContextBuilder {
         else this.fragments.set(record, fragment)
       }
       const { item, textTokens } = fragment
-      const pin = record.id === latestUserId ||
-        ((record.type === 'session_reference_context' || (responsesContext && record.type === 'at_mention_context'))
-          && record.userMessageId === latestUserId)
+      const pin = record.type === 'message'
+        ? pendingInputs.has(record.id) || record.id === latestUserId
+        : (record.type === 'session_reference_context' || record.type === 'at_mention_context')
+          && (pendingInputs.has(record.userMessageId)
+            || ((record.type === 'session_reference_context' || responsesContext) && record.userMessageId === latestUserId))
       items.push(pin && item.kind === 'message' ? { ...item, pinned: true } : item)
       costs.push(textTokens + contextItemImageTokens(item, strategy))
     }

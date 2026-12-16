@@ -139,7 +139,7 @@ function orderModelCalls(records: SessionRecord[]): void {
   }
 }
 
-export function getRecordsAfterLastCompact(records: SessionRecord[]): SessionRecord[] {
+export function getRecordsAfterLastCompact(records: readonly SessionRecord[]): SessionRecord[] {
   for (let index = records.length - 1; index >= 0; index--) {
     // Keep the boundary so ContextBuilder can render its summary into the next request.
     const boundary = records[index]

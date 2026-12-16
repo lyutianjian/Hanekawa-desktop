@@ -660,16 +660,16 @@ export class AgentLoop {
    * in order. A message the gates refuse, and everything behind it,
    * stay queued for the queue pump once the turn is over.
    */
-  private async takeSteerMessages(turnId: string, signal?: AbortSignal): Promise<string | undefined> {
-    let firstId: string | undefined
+  private async takeSteerMessages(turnId: string, signal?: AbortSignal): Promise<string[]> {
+    const inputIds: string[] = []
     const steer = this.options.steer
-    if (!steer) return firstId
+    if (!steer) return inputIds
     for (const message of steer.pending()) {
       // The message this turn started from; its removal may still be in flight.
       if (message.id === this.activeRunOverrides?.sourceQueuedMessageId) continue
       // A coordinator message never joins a turn someone else is driving; it
       // stays queued (and keeps the order) for the pump.
-      if (message.origin === 'coordinator' && this.activeRunOverrides?.origin !== 'coordinator') return firstId
+      if (message.origin === 'coordinator' && this.activeRunOverrides?.origin !== 'coordinator') return inputIds
       if (steer.claim?.(message.id) === false) continue
       try {
         let userMessage: ChatMessage & { type: 'message' }
@@ -680,16 +680,16 @@ export class AgentLoop {
             { id: randomUUID(), sourceQueuedMessageId: message.id },
           )
         } catch {
-          return firstId
+          return inputIds
         }
-        firstId ??= userMessage.id
+        inputIds.push(userMessage.id)
         await steer.consume(message.id)
         await this.runUserPromptSubmitHooks(userMessageInput(userMessage), turnId, signal)
       } finally {
         steer.release?.(message.id)
       }
     }
-    return firstId
+    return inputIds
   }
 
   /**
@@ -839,8 +839,9 @@ export class AgentLoop {
         }
         await this.takeCoordinationUpdate(turnId)
         await this.takeMemoryUpdate(turnId)
-        const firstSteer = await this.takeSteerMessages(turnId, signal)
-        const pendingInputId = iteration === 0 ? userMessage.id : firstSteer
+        const steerInputIds = await this.takeSteerMessages(turnId, signal)
+        const pendingUserInputIds = iteration === 0 ? [userMessage.id, ...steerInputIds] : steerInputIds
+        const pendingInputId = pendingUserInputIds[0]
         await this.options.planModeManager?.beforeTurn()
         if (this.syncRoleModel(cacheSource)) {
           resetModelRequestState()
@@ -906,6 +907,7 @@ export class AgentLoop {
       const firstSubmission = iteration === 0 && !retrying
       let built = await this.buildModelRequest(records, turnId, userMessage.id, cacheSource, {
         firstSubmission,
+        pendingUserInputIds,
         includeUserContext: true,
         permissionMode: this.options.permissionMode?.(),
         transientUserContext,
@@ -928,6 +930,7 @@ export class AgentLoop {
           records = await this.materializePostCompactRestore(await this.loadPreparedRecords(turnId, userMessage.id))
           built = await this.buildModelRequest(records, turnId, userMessage.id, cacheSource, {
             firstSubmission,
+            pendingUserInputIds,
             includeUserContext: true,
             permissionMode: this.options.permissionMode?.(),
             transientUserContext,
@@ -1754,7 +1757,13 @@ export class AgentLoop {
     turnId: string,
     userMessageId: string,
     cacheSource: CacheBreakSource,
-    tail: { includeUserContext: boolean; firstSubmission?: boolean; permissionMode?: PermissionMode; transientUserContext?: () => string[] },
+    tail: {
+      includeUserContext: boolean
+      firstSubmission?: boolean
+      pendingUserInputIds?: readonly string[]
+      permissionMode?: PermissionMode
+      transientUserContext?: () => string[]
+    },
   ): Promise<{
     request: ModelRequest
     contextUpdate?: Extract<SessionRecord, { type: 'responses_context' }>
@@ -1775,6 +1784,7 @@ export class AgentLoop {
       ...this.fixedContextInput(selection),
       includeUserContext: tail.includeUserContext,
       permissionMode: tail.permissionMode,
+      pendingUserInputIds: tail.pendingUserInputIds,
     }
     // Only the final selection is committed. An overflow rebuild may start a new window.
     const changes = context.responsesContext && tail.includeUserContext
@@ -1887,6 +1897,7 @@ export class AgentLoop {
     extra: Partial<CompactCheckInput>,
     signal?: AbortSignal,
   ): Promise<CompactCheckResult> {
+    const { records: sourceRecords } = await this.loadRecordsOnce()
     let compacting = false
     const selection = this.toolsForRequest(records)
     const fixedOverheadTokens = extra.fixedOverheadTokens ?? await this.fixedRequestOverheadTokens(selection)
@@ -1897,6 +1908,7 @@ export class AgentLoop {
       : Math.max(0, extra.lastResponseTokenCount + fixedOverheadTokens - this.responseBaseline.fixedOverhead)
     const result = await compact({
       records,
+      sourceRecords,
       provider: this.activeModel.provider,
       model: this.activeModel.model,
       compactRuntime: this.options.compactModel,

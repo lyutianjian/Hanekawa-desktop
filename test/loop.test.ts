@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { z } from 'zod/v3'
 import { buildResponsesPayload } from '../src/config/providers/responsesPayload.js'
-import { AgentLoop } from '../src/harness/loop.js'
+import { AgentLoop, ContextOverflowError } from '../src/harness/loop.js'
 import { displayCacheSource } from '../src/harness/cacheBreakDetection.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import { PromptComposer } from '../src/prompts/composer.js'
@@ -23,7 +23,8 @@ import { getAutoCompactThreshold } from '../src/prompts/budget.js'
 import { getCompactPrompt } from '../src/prompts/compactPrompt.js'
 import type { SessionMetricInput } from '../src/harness/metrics.js'
 import type { RecordStream } from '../src/harness/recordStream.js'
-import type { ChatMessage, ModelProvider, ModelRequest, ModelStreamEvent, SessionRecord, TokenUsage, Tool } from '../src/harness/types.js'
+import type { ChatMessage, ModelProvider, ModelRequest, ModelStreamEvent, PersistedQueuedMessage, SessionRecord, TokenUsage, Tool } from '../src/harness/types.js'
+import { wrapInSystemReminder } from '../src/harness/systemReminder.js'
 import { TurnImageBlockError } from '../src/harness/turnImages.js'
 import { FallbackTriggeredError } from '../src/config/retry.js'
 import { resetAutoCompactFailureState } from '../src/harness/compact.js'
@@ -4928,6 +4929,151 @@ test('a mixed skill batch pairs unknown, disabled and malformed calls before con
   assert.match(results[5]!.content, /Invalid JSON/)
   assert.equal(records.filter(record => record.type === 'tool_approval').length, 2)
   await assert.rejects(loop.runTool({ id: 'direct', name: 'exec_command', input: {} }), /Unknown tool/)
+})
+
+test('compaction does not mistake a foreground pairing repair for a settled tool call', async () => {
+  const records: SessionRecord[] = [
+    { type: 'message', id: 'u', role: 'user', content: 'my instruction', createdAt: '' },
+    { type: 'tool_use', id: 'read', tool: 'Read', input: {}, riskLevel: 'safe', createdAt: '' },
+  ]
+  const initialRecords = [...records]
+  const requests: ModelRequest[] = []
+  const loop = new AgentLoop({
+    provider: { name: 'fake', async createMessage(request) {
+      requests.push(request)
+      return { content: 'summary or answer', toolCalls: [] }
+    } },
+    model: 'fake', tools: [], contextBuilder: cheapContextBuilder(),
+    toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async () => {} }),
+    toolContext: { cwd: process.cwd(), sessionId: 'compact-unsettled-tool', readFiles: new Set() },
+    recordStream: recordStreamFor(records),
+  })
+
+  // Both /compact and a forced automatic check must defer, not summarize
+  // the repaired projection. Ordinary foreground requests still need pairing.
+  assert.equal((await loop.compact()).compacted, false)
+  assert.deepEqual(records, initialRecords)
+  assert.equal(requests.length, 0)
+  await loop.run({ text: 'continue' }, undefined, undefined, { compactBeforeSend: true })
+  assert.deepEqual(requests.map(req => displayCacheSource(req.cacheSource!)), ['agent:compact-unsettled-tool'])
+  assert.equal(records.some(r => r.type === 'compact_boundary' || r.type === 'tool_result'), false)
+  assert.match(JSON.stringify(requests[0]!.contextItems), /Tool result was lost in transport/)
+
+  // A persisted error is a real settlement. The same loop should now compact
+  // and the summary request should carry that error, not the synthetic one.
+  const settled: SessionRecord = {
+    type: 'tool_result', id: 'read-result', toolUseId: 'read', tool: 'Read',
+    ok: false, content: 'actual read failure', createdAt: '',
+  }
+  records.push(settled)
+  loop.noteRecordAppended(settled)
+  assert.equal((await loop.compact()).compacted, true)
+  assert.deepEqual(requests.map(req => displayCacheSource(req.cacheSource!)), ['agent:compact-unsettled-tool', 'compact'])
+  assert.match(JSON.stringify(requests[1]!.contextItems), /actual read failure/)
+  assert.doesNotMatch(JSON.stringify(requests[1]!.contextItems), /Tool result was lost in transport/)
+  assert.equal(records.filter(r => r.type === 'compact_boundary').length, 1)
+})
+
+for (const providerName of ['openai-responses', 'anthropic'] as const) {
+  for (const oversized of [false, true]) {
+    test(`${providerName} protects the whole pending input group after compaction (oversized=${oversized})`, async () => {
+      const records: SessionRecord[] = [
+        { type: 'message', id: 'old', role: 'user', content: 'previous task', createdAt: '' },
+      ]
+      const sent: ModelRequest[] = []
+      let summaries = 0
+      const steerInputs: PersistedQueuedMessage[] = [
+        { id: 's1', content: 'first steer hanekawa://session/22222222-2222-4222-8222-222222222222', priority: 'next', createdAt: '' },
+        { id: 's2', content: 'second steer', priority: 'next', createdAt: '' },
+      ]
+      let notified = false
+      const loop = new AgentLoop({
+        provider: { name: providerName, async createMessage(request) {
+          if (displayCacheSource(request.cacheSource!) === 'compact') {
+            summaries++
+            assert.doesNotMatch(JSON.stringify(request.messages), /current task|first steer|background notification/)
+            return { content: 'previous progress', toolCalls: [] }
+          }
+          sent.push(request)
+          return { content: 'done', toolCalls: [] }
+        } },
+        model: 'fake', tools: [], contextBuilder: cheapContextBuilder(),
+        toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async () => {} }),
+        toolContext: { cwd: process.cwd(), sessionId: `compact-pending-${providerName}-${oversized}`, readFiles: new Set() },
+        contextWindow: 20_000,
+        contextManagement: { contextWindow: 20_000, summaryOutputTokens: 1_000 },
+        recordStream: recordStreamFor(records),
+        consumePendingUserMessages: () => {
+          if (notified) return []
+          notified = true
+          return [wrapInSystemReminder('background notification')]
+        },
+        steer: {
+          pending: () => [...steerInputs],
+          consume: async (id) => { steerInputs.splice(steerInputs.findIndex(item => item.id === id), 1) },
+        },
+      })
+      const text = 'current task hanekawa://session/11111111-1111-4111-8111-111111111111'
+        + (oversized ? ' x'.repeat(30_000) : '')
+      // Large reproduction has no steering: a later role:user background
+      // reminder used to displace the oversized primary input entirely.
+      if (oversized) steerInputs.length = 0
+      const run = loop.run({ text }, undefined, 'current', { compactBeforeSend: true })
+      if (oversized) {
+        await assert.rejects(run, ContextOverflowError)
+        assert.equal(sent.length, 0)
+      } else {
+        await run
+        assert.equal(sent.length, 1)
+        const items = sent[0]!.contextItems!.flatMap(item => item.kind === 'message' ? [item] : [])
+        const pending = records.flatMap(record => record.type === 'session_reference_context'
+          || (record.type === 'message' && (record.id === 'current' || record.sourceQueuedMessageId))
+          ? [record.id] : [])
+        assert.equal(pending.length, 5)
+        assert.deepEqual(items.filter(item => pending.includes(item.message.id)).map(item => item.message.id), pending)
+        assert.ok(items.filter(item => pending.includes(item.message.id)).every(item => item.pinned))
+        assert.equal(items.find(item => item.message.content.includes('background notification'))?.pinned, undefined)
+      }
+      assert.equal(summaries, 1)
+      const boundary = records.find(record => record.type === 'compact_boundary')
+      assert.ok(boundary?.pendingInputIds?.includes('current'))
+    })
+  }
+}
+
+test('manual compact retains literal user text rather than historical image placeholders', async () => {
+  const instruction = 'Keep this literal: [Historical image omitted by the user.]'
+  const photos = {
+    type: 'message', id: 'photos', role: 'user', content: '', createdAt: '',
+    images: [makeImageAttachmentRef(), makeImageAttachmentRef({ id: 'second' })],
+  } as const
+  const records: SessionRecord[] = [
+    { type: 'message', id: 'expired', role: 'user', content: 'outside the active window', createdAt: '' },
+    { type: 'compact_boundary', id: 'old-boundary', summary: 'earlier progress', preTokens: 123,
+      earlierInstructions: [], postCompactRestore: 'pending', createdAt: '' },
+    { type: 'message', id: 'u', role: 'user', content: instruction, createdAt: '' },
+    { ...photos, images: [...photos.images] },
+  ]
+  const compactRequests: ModelRequest[] = []
+  const loop = new AgentLoop({
+    provider: { name: 'fake', maxImagesPerRequest: () => 1, async createMessage(request) {
+      compactRequests.push(request)
+      return { content: 'summary', toolCalls: [] }
+    } },
+    model: 'fake', tools: [], contextBuilder: cheapContextBuilder(),
+    toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async () => {} }),
+    toolContext: { cwd: process.cwd(), sessionId: 'compact-image-projection', readFiles: new Set() },
+    recordStream: recordStreamFor(records),
+  })
+
+  assert.equal((await loop.compact()).compacted, true)
+  assert.equal(compactRequests.length, 1)
+  assert.match(compactRequests[0]!.messages.find(message => message.id === photos.id)?.content ?? '', /Historical image omitted/)
+  const firstBoundary = records.at(-1)
+  assert.ok(firstBoundary?.type === 'compact_boundary')
+  assert.deepEqual(firstBoundary.continuation?.lastInstruction, { recordId: 'u', text: instruction })
+  assert.deepEqual(firstBoundary.earlierInstructions, [])
+  assert.deepEqual(records.find(record => record.id === photos.id), photos)
 })
 
 test('manual compact respects the selected provider even when model names match', async () => {

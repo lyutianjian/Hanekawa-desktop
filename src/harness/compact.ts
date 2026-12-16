@@ -32,6 +32,8 @@ const compactRunsByKey = new Map<string, Promise<CompactCheckResult>>()
 export interface CompactCheckInput {
   onUsage?(usage: TokenUsage, model: string, meta?: RequestUsageMeta): void
   records: SessionRecord[]
+  /** Unprojected transcript for verifying tool settlement and literal instructions. */
+  sourceRecords?: readonly SessionRecord[]
   provider: ModelProvider
   model: string
   compactRuntime?: ActiveModelRuntime
@@ -217,6 +219,19 @@ async function compactRecords(
     || !completed.some(r => r.type === 'message' || r.type === 'tool_result')) {
     return { compacted: false, usage: { ...EMPTY_TOKEN_USAGE } }
   }
+  // Pairing repairs and omitted-image placeholders belong to a request
+  // copy. Only persisted records can prove settlement or supply original text.
+  let originalMessages: ReadonlyMap<string, ChatMessage> | undefined
+  if (input.sourceRecords) {
+    const source = getRecordsAfterLastCompact(input.sourceRecords)
+    const settlements = new Set(source.flatMap(record => record.type === 'tool_result' ? [record.toolUseId] : []))
+    if (source.some(record => record.type === 'tool_use' && !settlements.has(record.id))) {
+      return { compacted: false, usage: { ...EMPTY_TOKEN_USAGE } }
+    }
+    originalMessages = new Map(source.flatMap(record =>
+      record.type === 'message' && record.role === 'user' ? [[record.id, record] as const] : [],
+    ))
+  }
   recordsToCompact = completed
   const compactStartedAt = Date.now()
   throwIfCancelled(input.signal)
@@ -229,10 +244,10 @@ async function compactRecords(
   const compactDurationMs = Date.now() - compactStartedAt
   // Captured before the records are summarized away: a thread's task outlives
   // the boundary, and the latest real instruction outranks the original brief.
-  const candidates = instructionHistory(recordsToCompact)
+  const candidates = instructionHistory(recordsToCompact, originalMessages)
   // A still-unsubmitted real instruction already occupies the protected live
   // slot. In that case every completed instruction belongs to the older budget.
-  const lastInstruction = findLastUserInstruction(pending) ? undefined : candidates.pop()
+  const lastInstruction = instructionHistory(pending, originalMessages).length ? undefined : candidates.pop()
   const boundary: CompactBoundaryRecord = {
     id: randomUUID(),
     type: 'compact_boundary',
@@ -636,15 +651,22 @@ export function findLastUserInstruction(
   return instructionHistory(records).at(-1)
 }
 
-function instructionHistory(records: readonly SessionRecord[]): RetainedInstruction[] {
+function instructionHistory(
+  records: readonly SessionRecord[], originals?: ReadonlyMap<string, ChatMessage>,
+): RetainedInstruction[] {
   const byId = new Map<string, RetainedInstruction>()
   for (const record of records) {
     if (record.type === 'compact_boundary') {
       byId.clear()
       for (const item of retainedInstructions(record)) byId.set(item.recordId, item)
-    } else if (record.type === 'message' && record.role === 'user' && record.inputOrigin !== 'wake'
-      && !record.transient && record.content.trim() && !isSystemReminderBlock(record.content)) {
-      byId.set(record.id, { text: record.content, recordId: record.id })
+    } else if (record.type === 'message' && record.role === 'user') {
+      // Membership and order still come from the selected window; the
+      // original only replaces the projected payload for that same ID.
+      const original = originals ? originals.get(record.id) : record
+      if (original && original.inputOrigin !== 'wake' && !original.transient
+        && original.content.trim() && !isSystemReminderBlock(original.content)) {
+        byId.set(record.id, { text: original.content, recordId: record.id })
+      }
     }
   }
   return [...byId.values()]
