@@ -449,6 +449,7 @@ function attachPaneSession(lane: string): void {
     platform,
     channel: mux.lane(lane),
     mount: transcriptArea,
+    switcherMount: required('composer-switchers'),
     permissionRequest,
     questionCard,
     planCard,

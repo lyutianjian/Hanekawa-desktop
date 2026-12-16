@@ -108,6 +108,9 @@ function render(
       return typeof usage === 'function' ? usage() : usage
     },
   })
+  const page = stub.createContainer()
+  page.appendChild(container)
+  page.appendChild(dom.pills)
   dom.render(initial)
   return {
     stub,
@@ -115,7 +118,7 @@ function render(
     intents,
     projectIntents,
     loads,
-    view: () => stub.inspect(container),
+    view: () => stub.inspect(page),
     rerender: (next = initial) => dom.render(next),
     dispose: () => dom.dispose(),
   }
@@ -151,7 +154,8 @@ test('the empty state draws the title, the usage card and the pills', (t) => {
   const { view } = render(t)
   const root = view()
 
-  assert.equal(root.hidden, false)
+  assert.equal(root.children[0]?.hidden, false)
+  assert.equal(root.children[1]?.className, 'welcome-pills')
   const title = child(root, 'welcome-title')
   assert.equal(title.tagName, 'H1')
   assert.equal(title.text, '接下来做什么？')
@@ -307,10 +311,10 @@ test('an invisible screen is hidden and holds no focusable node', (t) => {
   const { view } = render(t, welcomeViewFixture({ visible: false }))
   const root = view()
 
-  assert.equal(root.hidden, true)
+  assert.equal(root.children[0]?.hidden, true)
   // Dropped, not merely hidden: a leftover button is still a Tab stop out of the
   // composer.
-  assert.equal(root.children.length, 0)
+  assert.ok(root.children.every((node) => node.children.length === 0))
 })
 
 test('a screen that goes invisible keeps its scaffolding and drops every button', (t) => {
@@ -320,8 +324,8 @@ test('a screen that goes invisible keeps its scaffolding and drops every button'
   rerender(welcomeViewFixture({ visible: false }))
   const root = view()
 
-  assert.equal(root.hidden, true)
-  assert.ok(root.children.length > 0, 'the scaffolding survives')
+  assert.equal(root.children[0]?.hidden, true)
+  assert.ok(root.children[0]!.children.length > 0, 'the scaffolding survives')
   assert.deepEqual(buttons(root), [])
 })
 

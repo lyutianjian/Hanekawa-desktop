@@ -21,6 +21,8 @@ export function createProjectPickerView(
   onKey: (chord: { key: string; ctrlKey: boolean; metaKey: boolean }) => boolean,
 ): ProjectPickerDom {
   const search = el('input', 'project-picker-input')
+  // An unmatched search must never submit the surrounding message form on Enter.
+  search.setAttribute('form', '')
   search.placeholder = '搜索项目'
   search.setAttribute('aria-label', search.placeholder)
   search.addEventListener('input', () => onIntent({ kind: 'search', query: search.value }))

@@ -1478,6 +1478,16 @@ test('an image paste becomes attachments; a text paste stays the textarea\'s', (
 // business. What is left here is the tile's half — the URL it paints, and the
 // repaint discipline around the URL arriving.
 
+test('adding and removing the only image refreshes submit without a text edit', (t) => {
+  const r = render(t)
+  r.composer.renderAttachments({ rows: [
+    { draftId: 'd1', state: 'ready', label: '图片', name: 'shot.png', imageId: 'img-1' },
+  ], readyCount: 1 })
+  assert.deepEqual(r.view('submit').classes, ['ready'])
+  r.composer.renderAttachments({ rows: [], readyCount: 0 })
+  assert.deepEqual(r.view('submit').classes, ['idle'])
+})
+
 test('a ready tile paints a thumbnail whose click opens the viewer', (t) => {
   const r = render(t)
   r.composer.renderAttachments(stripView({ rows: [

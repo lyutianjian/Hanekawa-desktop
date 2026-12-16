@@ -242,6 +242,7 @@ export interface PaneSessionDeps {
   channel: RuntimeChannel
   /** `#transcript-area`; this pane's subtree is appended here. */
   mount: HTMLElement
+  switcherMount: HTMLElement
   /**
    * The permission request's home: the composer, not the modal layer. Held
    * separately from `overlay` because the two are painted on different nodes and
@@ -2649,6 +2650,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     if (active) return
     active = true
     show(paneEl, true)
+    deps.switcherMount.appendChild(welcome.pills)
     // The draft was banked when this pane went to the background; the composer
     // is the source of truth again from here until the next deactivation.
     deps.composer.setValue(draftText, draftText.length, commands)
@@ -2682,6 +2684,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     }
     active = false
     show(paneEl, false)
+    welcome.pills.remove()
     // Clear the *paint* this pane left on the singleton panels, not the state:
     // a background pane's open dialogs must not leak onto whichever pane
     // becomes active, and `activate()` repaints from this pane's state when it

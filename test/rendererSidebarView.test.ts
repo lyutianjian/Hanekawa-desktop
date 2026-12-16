@@ -1326,3 +1326,84 @@ test('dragging a long session uses a separate static preview and preserves the c
   t.mock.timers.tick(0)
   assert.equal((captured as HTMLElement).parentElement, null, 'the temporary preview is removed after capture')
 })
+
+test('clicking a session or project row outside its inner label button still activates it', (t) => {
+  const { render, root, stub, intents } = mount(t)
+  render(viewOf(tieredState()))
+
+  const rows = sessionRows(root())
+  const background = rows[1]!
+  const history = rows[2]!
+  stub.click(background.node)
+  stub.click(history.node)
+  assert.deepEqual(intents, [
+    { kind: 'switch', lane: 'l2' },
+    { kind: 'open', projectRoot: '/w/app', sessionId: 'history' },
+  ])
+
+  // Clicking the inner button stops propagation so a bubbling click in the real
+  // DOM cannot fire the intent twice.
+  intents.length = 0
+  const openEvent = stub.dispatch(find(history, 'session-open')!.node, 'click')
+  assert.equal(openEvent.propagationStopped, true)
+  assert.deepEqual(intents, [{ kind: 'open', projectRoot: '/w/app', sessionId: 'history' }])
+
+  // Clicking inside `.session-actions` (including the gap around its buttons)
+  // must never open the session.
+  intents.length = 0
+  stub.dispatch(history.node, 'click', { target: find(history, 'session-actions')!.node })
+  assert.deepEqual(intents, [])
+
+  // Project headings share the same outer-padding box.
+  const projectRow = find(root(), 'project-row')!
+  stub.click(projectRow.node)
+  assert.deepEqual(intents, [{ kind: 'toggle-project', projectRoot: '/w/app' }])
+  intents.length = 0
+  stub.dispatch(projectRow.node, 'click', { target: find(projectRow, 'project-actions')!.node })
+  assert.deepEqual(intents, [])
+
+  // Confirming rows do not activate on row clicks either.
+  render(viewOf({ ...tieredState(), pendingDelete: 'history', pendingRemoveProject: '/w/app' }))
+  stub.click(sessionRows(root())[2]!.node)
+  stub.click(find(root(), 'project-row')!.node)
+  assert.deepEqual(intents, [])
+
+  // Fallback pinned coordinator row activates from its outer row box too.
+  render(viewOf({
+    projects: [{ projectRoot: '/w/app', projectName: 'app', sessions: [] }],
+    coordination: new Map([['/w/app', { projectRoot: '/w/app', started: true, threads: [] }]]),
+  }))
+  const pinnedRow = find(find(root(), 'sidebar-pinned')!, 'session-row')!
+  stub.click(pinnedRow.node)
+  assert.deepEqual(intents, [{ kind: 'open-coordinator', projectRoot: '/w/app' }])
+})
+
+test('a fresh pointerdown clears stale drag state and row actions never start a session drag', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { render, root, stub, intents } = mount(t)
+  const id = '11111111-1111-4111-8111-111111111111'
+  render(viewOf({
+    projects: [{
+      projectRoot: '/w/app',
+      projectName: 'app',
+      sessions: [{ id, title: '只是历史', updatedAt: '2026-10-31T00:00:00Z', messageCount: 2 }],
+    }],
+  }))
+
+  const row = sessionRows(root())[0]!
+  const transfer = { effectAllowed: 'none', setData: () => {}, setDragImage: () => {} }
+  const actionDrag = stub.dispatch(row.node, 'dragstart', {
+    target: find(row, 'session-delete')!.node,
+    dataTransfer: transfer,
+  })
+  assert.equal(actionDrag.defaultPrevented, true, 'pressing a row action must not drag the row')
+
+  // Simulate a drag whose `dragend` never arrived: the next press still clicks.
+  stub.dispatch(row.node, 'dragstart', { dataTransfer: transfer })
+  t.mock.timers.tick(0)
+  stub.click(row.node)
+  assert.deepEqual(intents, [])
+  stub.dispatch(row.node, 'pointerdown')
+  stub.click(row.node)
+  assert.deepEqual(intents, [{ kind: 'open', projectRoot: '/w/app', sessionId: id }])
+})

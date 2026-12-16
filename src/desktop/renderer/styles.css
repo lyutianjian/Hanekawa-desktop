@@ -268,12 +268,7 @@
      between 28px and 40px: a canvas narrowed by the browser panel stops
      spending 80px of its width on two empty margins. */
   --reading-gutter: clamp(28px, 4cqi, 40px);
-  /* How far the composer capsule overhangs the reading column on each side.
-     It is not a decoration: `#composer` carries 16px of its own padding, so a
-     capsule aligned edge-to-edge with the transcript puts its *text* 16px
-     inside the text above it, and the composer reads as the narrower box. The
-     overhang cancels that — the capsule is wider, the two runs of text are not.
-     Matched to `#composer`'s horizontal padding; move them together. */
+  /* How far the composer capsule overhangs the reading column on each side. */
   --composer-overhang: 16px;
   --composer-input-indent: 0px;
   --composer-scroll-y: 0px;
@@ -4301,8 +4296,7 @@ button.receipt-head:hover { background: var(--surface-hover); }
   flex-direction: column;
   align-items: stretch;
   gap: var(--space-4);
-  /* The composer's column, the same box `#input-row` gives it, so the title,
-     the card and the pills all start at the capsule's left edge. */
+  /* Keep the title and card on the composer's axis. */
   width: 100%;
   max-width: calc(var(--reading-measure) + 2 * var(--reading-gutter));
   margin: 0 auto;
@@ -4454,23 +4448,21 @@ button.receipt-head:hover { background: var(--surface-hover); }
   .welcome-head { margin-bottom: 0; }
   .usage-card { padding: var(--space-3); gap: var(--space-3); }
 }
-/* The pills sit at the foot of the page, just above the composer. */
+#composer-switchers { min-width: 0; max-width: 48%; }
+#composer-switchers:not(:has(.welcome-pill)) { display: none; }
 .welcome-pills {
   display: flex;
-  flex: none;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: auto;
+  gap: var(--space-1);
 }
 .welcome-pill {
   display: inline-flex;
   align-items: center;
   min-width: 0;
   gap: var(--space-2);
-  padding: 4px 9px;
-  border: 1px solid var(--border-subtle);
+  padding: var(--space-1) var(--space-2);
+  border: 0;
   border-radius: var(--radius-row);
-  background: var(--surface-card);
+  background: transparent;
   color: var(--text-primary);
   font: inherit;
   font-size: var(--type-ui);
@@ -4483,7 +4475,6 @@ button.welcome-pill { cursor: pointer; }
 .welcome-project-slot:not(:has(.welcome-project-clear)) .project { color: var(--text-tertiary); }
 .welcome-pill-slot:hover button.welcome-pill,
 button.welcome-pill[aria-expanded="true"] {
-  border-color: var(--border-strong);
   background: var(--surface-hover);
   color: var(--text-primary);
 }
@@ -4519,10 +4510,7 @@ button.welcome-pill[aria-expanded="true"] {
   white-space: nowrap;
   pointer-events: none;
 }
-/* The two switchers. A menu, so they take the menu depth — `--radius-md` and
-   `--shadow-float` — rather than inventing a third step. They open *upward*: the
-   pills sit just above the composer, and a popover hanging below them would
-   unroll straight into it. Flush with the pill's left edge. */
+.welcome-pill > .icon { flex: none; }
 .branch-picker,
 .project-picker {
   position: absolute;
@@ -4530,6 +4518,7 @@ button.welcome-pill[aria-expanded="true"] {
   bottom: calc(100% + var(--space-2));
   z-index: var(--z-popover);
   width: 16rem;
+  max-width: 100cqw;
   max-height: 40vh;
   display: flex;
   flex-direction: column;
@@ -4972,18 +4961,18 @@ button.welcome-pill[aria-expanded="true"] {
 .task-mark.pending .icon { color: var(--text-tertiary); }
 .task-mark.pending circle { stroke-dasharray: 2.618 2.618; stroke-linecap: butt; }
 .task-label { min-width: 0; overflow-wrap: anywhere; }
-/* The horizontal padding is `--composer-overhang`'s other half; the two are one
-   number and move together (see that token). */
+
 #composer {
   interpolate-size: allow-keywords;
   position: relative;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
   gap: var(--space-2);
   background: var(--surface-card);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
-  padding: var(--space-3) var(--space-4);
+  padding: 6px var(--space-2);
   transition: border-color var(--motion-micro) var(--ease-out),
     box-shadow var(--motion-micro) var(--ease-out), height var(--motion-layout) var(--ease-out);
 }
@@ -5007,9 +4996,12 @@ button.welcome-pill[aria-expanded="true"] {
    The capsule interpolates its measured height into the new content's natural
    height. Business intent switches controls immediately; a closing request is
    an inert visual laid over the available textarea until its exit settles. */
-#composer.request-open > #composer-editor,
-#composer.request-open > #composer-bar,
-#composer.request-open > #composer-attachments { display: none; }
+#composer.request-open {
+  display: block;
+  padding: var(--space-3) var(--space-4);
+}
+#composer.request-open > :not(#composer-request),
+#composer.request-open + #composer-bar { display: none; }
 #composer.request-changing { overflow: clip; }
 #composer.request-measuring { transition: none; }
 #composer-request.presence-closing {
@@ -5028,19 +5020,30 @@ button.welcome-pill[aria-expanded="true"] {
    is either truncated to nothing or wider than the picture it labels, so the
    name lives in the tile's `title` and its accessible name — one hover or one
    screen reader away — and the tile itself is the picture. */
+#composer-attachments:empty { display: none; }
 #composer-attachments {
+  grid-column: 1 / -1;
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-2);
+  max-height: 30vh;
+  overflow-y: auto;
+  gap: var(--space-3);
+  padding: var(--space-2);
 }
-/* `overflow: visible` is load-bearing: the ✕ hangs off the corner. */
-.attachment-tile {
+#composer-attachments:not(:empty) ~ #composer-editor {
+  grid-area: 2 / 1 / 3 / -1;
+  margin-inline: var(--space-2);
+}
+#composer-attachments:not(:empty) ~ #composer-attach { grid-row: 3; }
+#composer > .attachment-menu { bottom: calc(100% + var(--space-1)); }
+.attachment-tile,
+.attachment-picture {
   position: relative;
-  flex: 0 0 auto;
-  width: 64px;
-  height: 64px;
+  flex: none;
+  width: 120px;
+  height: 120px;
 }
-/* A failed tile is the 64px box plus the reason beside it; the controls hang off the box. */
+/* Keep the failure reason beside the preview. */
 .attachment-tile.failed {
   display: flex;
   align-items: flex-start;
@@ -5048,7 +5051,6 @@ button.welcome-pill[aria-expanded="true"] {
   width: auto;
   max-width: 100%;
 }
-.attachment-picture { position: relative; flex: 0 0 auto; width: 64px; height: 64px; }
 .attachment-reason {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -5287,14 +5289,11 @@ button.welcome-pill[aria-expanded="true"] {
   mask-image: linear-gradient(to bottom, transparent, currentColor 12px);
 }
 #composer-bar {
+  margin-top: var(--space-1);
+  padding-inline: var(--space-2);
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  /* The row is a set of fixed controls plus one elastic thing — the model's
-     name. Without this the bar's own `min-width: auto` measures that name at
-     full length and the send button rides off the composer's right edge the
-     moment the column narrows — which is exactly what opening the browser
-     panel does to it. */
   min-width: 0;
   /* The query container for the model chip's collapse (see `#chip-runtime`).
      The bar's own width comes from the column above it, never from this row's
@@ -5303,6 +5302,7 @@ button.welcome-pill[aria-expanded="true"] {
 }
 .composer-spacer { flex: 1 1 auto; }
 #composer-attach {
+  grid-column: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -5317,11 +5317,13 @@ button.welcome-pill[aria-expanded="true"] {
   border-radius: var(--radius-pill);
   cursor: pointer;
 }
+#composer-attach .icon { width: 22px; height: 22px; }
 #composer-attach:hover { color: var(--text-primary); background: var(--surface-hover); }
 /* The permission-mode pill and its menu (design_guidance 六.4). The menu
    opens *upward*: the composer is anchored to the bottom of the canvas, so a
    downward menu would be off-screen. */
 #composer-permission { position: relative; display: inline-flex; flex: 0 0 auto; }
+#composer-permission .composer-menu { left: auto; right: 0; }
 /* Borderless at rest (design_guidance 六.4): two bordered capsules plus the
    composer's own hairline put three lines across the bottom of the input area.
    The border is kept in the box as `transparent` and only coloured on hover and
@@ -5953,6 +5955,7 @@ button.welcome-pill[aria-expanded="true"] {
 .chip-model-option.disabled { opacity: var(--opacity-disabled); cursor: default; }
 .chip-picker-empty { padding: var(--space-2); color: var(--text-tertiary); font-size: var(--type-meta); }
 #submit, #stop {
+  grid-column: 3;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -5973,8 +5976,8 @@ button.welcome-pill[aria-expanded="true"] {
    while a turn runs with nothing typed.
    `.idle` is "nothing typed yet", not "disabled": a disabled button would make
    `requestSubmit()` swallow the click. */
-#submit { background: var(--accent-brand-strong); color: var(--on-brand); }
-#submit.idle { background: var(--surface-hover); color: var(--text-secondary); }
+#submit { background: var(--accent-brand-strong); color: var(--on-brand); border-radius: var(--radius-row); }
+#submit.idle { background: transparent; color: var(--text-tertiary); }
 #submit:hover { filter: brightness(1.08); }
 #submit.idle:hover { filter: none; background: var(--surface-active); color: var(--text-primary); }
 #stop { background: transparent; color: var(--text-primary); }
@@ -6841,6 +6844,8 @@ button.welcome-pill[aria-expanded="true"] {
 /* Measure the space left after both side panels, including in a narrow
    thread or subagent view. The main window can stay the same width. */
 @container (max-width: 600px) {
+  .welcome-pills { position: relative; }
+  .welcome-branch-anchor { position: static; flex-shrink: 0; max-width: 50%; }
   .transcript .item.assistant { margin-bottom: 14px; }
   .transcript .item.user { max-width: 90%; }
   .assistant.md h1 { font-size: var(--type-section); }

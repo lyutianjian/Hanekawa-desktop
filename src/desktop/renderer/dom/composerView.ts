@@ -396,11 +396,12 @@ export function createComposerView(els: {
       return
     }
     attachSignature = signature
+    sendBlockNote = view.sendBlockNote
+    applySubmitState()
 
     replace(els.attachStrip)
     if (view.rows.length === 0 && paths.length === 0) {
       els.attachStrip.removeAttribute('aria-label')
-      setSendBlockNote(view.sendBlockNote)
       return
     }
     els.attachStrip.setAttribute('role', 'list')
@@ -413,13 +414,12 @@ export function createComposerView(els: {
     for (const row of view.rows) {
       els.attachStrip.appendChild(attachmentTileNode(row))
     }
-    setSendBlockNote(view.sendBlockNote)
   }
 
   /**
    * One square tile per draft.
    *
-   * The name is not drawn: at 64px a file name is either truncated to nothing
+   * The name is not drawn: a long file name is either truncated to nothing
    * or wider than the picture it labels, so it lives in the `title` and the
    * accessible name instead, where it is still one hover or one screen reader
    * away. An importing tile keeps the box — an import that finishes must not
@@ -430,12 +430,10 @@ export function createComposerView(els: {
   function attachmentTileNode(row: AttachmentStripView['rows'][number]): HTMLElement {
     const item = el('div', `attachment-tile ${row.state}`)
     item.setAttribute('role', 'listitem')
-    // The name and the state's own words, in the two places a 64px square can
-    // carry them: the hover tooltip and the accessible name.
     const described = row.detail === undefined ? row.label : `${row.label}（${row.detail}）`
     item.setAttribute('title', described)
     item.setAttribute('aria-label', described)
-    // The 64px square the controls hang off. A failed tile is wider than it (the
+    // The square the controls hang off. A failed tile is wider than it (the
     // reason sits beside it), so there it is a box of its own.
     const picture = row.state === 'failed' ? el('div', 'attachment-picture') : item
 

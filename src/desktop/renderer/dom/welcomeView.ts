@@ -19,9 +19,8 @@ import { finishPresenceWithin } from './presence.js'
 /**
  * The empty-state home page as DOM.
  *
- * Mounted inside the pane's own subtree rather than as a singleton panel, so it
- * is hidden with the rest of a backgrounded pane. Every decision is
- * `model/welcome.ts`'s, including whether this is visible at all.
+ * The pane owns both the page and the switchers it mounts below the shared
+ * editor while active. `model/welcome.ts` controls their visibility.
  *
  * The scaffolding — the title, the usage card, the pill row and the two pill
  * anchors — is built **once** and only its contents are replaced. The anchors
@@ -37,6 +36,7 @@ import { finishPresenceWithin } from './presence.js'
  */
 
 export interface WelcomeDom {
+  readonly pills: HTMLElement
   render(view: WelcomeView): void
   /** Puts focus in the branch popover, for the click that opened it. */
   focusBranchPicker(): void
@@ -167,6 +167,7 @@ export function createWelcomeView(
     )
   }
   return {
+    pills,
     dispose() {
       for (const stop of unregister) stop()
     },
@@ -199,7 +200,7 @@ export function createWelcomeView(
         return
       }
       if (!mounted) {
-        replace(container, head, usageSlot, pills)
+        replace(container, head, usageSlot)
         mounted = true
       }
       title.textContent = view.title

@@ -78,8 +78,7 @@
       <main id="canvas">
         <div id="transcript-area"></div>
         <!--
-          The anchored composite input: one capsule holding the textarea and an
-          inline action bar. `#chip-runtime` is a single status label carrying
+          The anchored composite input: an editor above the session controls. `#chip-runtime` is a single status label carrying
           the model *and* the effort level; it opens an effort slider with a
           second page for choosing the model.
         -->
@@ -129,39 +128,24 @@
                 empties it whenever there is nothing to show.
               -->
               <div id="composer-attachments"></div>
+              <button id="composer-attach" type="button"></button>
               <div id="composer-editor">
                 <div id="input" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="false" aria-label="消息" aria-autocomplete="list" aria-controls="suggestions" data-placeholder="随心输入，/ 调用命令，@ 引用文件或会话" data-compact-placeholder="随心输入，/ 命令，@ 引用"></div>
               </div>
-              <div id="composer-bar">
-                <button id="composer-attach" type="button"></button>
-                <!--
-                  The permission-mode pill. Its menu is built into this shell by
-                  `dom/composerView.ts`, which is why the shell is positioned and
-                  the trigger is not.
-                -->
-                <div id="composer-permission">
-                  <button id="chip-permission" type="button">…</button>
+              <button id="stop" type="button" hidden></button>
+              <button id="submit" type="submit"></button>
+            </div>
+            <div id="composer-bar">
+              <div id="composer-switchers"></div>
+              <span class="composer-spacer"></span>
+              <div id="composer-runtime">
+                <div id="composer-context" hidden></div>
+                <div id="composer-chip">
+                  <button id="chip-runtime" type="button">…</button>
                 </div>
-                <span class="composer-spacer"></span>
-                <!--
-                  The context indicator and the runtime chip are neighbours, not
-                  one control: the gauge reports the live budget while the chip
-                  opens the model and effort decisions.
-                -->
-                <div id="composer-runtime">
-                  <div id="composer-context" hidden></div>
-                  <!--
-                    One status label for both fields. Its menu is built into this
-                    shell by `dom/composerView.ts` — same construction as the
-                    permission pill, which is why the shell is positioned and the
-                    trigger is not.
-                  -->
-                  <div id="composer-chip">
-                    <button id="chip-runtime" type="button">…</button>
-                  </div>
-                </div>
-                <button id="stop" type="button" hidden></button>
-                <button id="submit" type="submit"></button>
+              </div>
+              <div id="composer-permission">
+                <button id="chip-permission" type="button">…</button>
               </div>
             </div>
             <div id="status">

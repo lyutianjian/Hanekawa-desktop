@@ -328,6 +328,7 @@ function depsOf(
     platform: 'win32',
     channel,
     mount,
+    switcherMount: document.createElement('div'),
     permissionRequest: views.permissionRequest,
     questionCard: { show: () => {}, focus: () => {} } satisfies QuestionCardView,
     planCard: { showEnter: () => {}, showExit: () => {} } satisfies PlanCardView,
@@ -458,7 +459,8 @@ test('startup can be awaited again before revealing the initialized project and 
   const stub = installDomStub()
   const views = stubViews()
   const remote = fakeChannel()
-  const pane = createPaneSession(depsOf('next', remote.channel, stub.createContainer(), views))
+  const deps = depsOf('next', remote.channel, stub.createContainer(), views)
+  const pane = createPaneSession(deps)
   t.after(() => { pane.dispose(); stub.uninstall() })
   let text = ''
   let commands: readonly WireCommandInfo[] = []
@@ -504,10 +506,12 @@ test('startup can be awaited again before revealing the initialized project and 
   assert.equal(pane.ownProjectRoot, '/next')
   assert.deepEqual(pane.draftInput(), draft)
   assert.deepEqual(commands.map((command) => command.name), ['review'])
-  const welcome = stub.inspect(pane.paneEl).children.find((node) => node.classes.includes('welcome'))
-  assert.ok(welcome?.text.includes('ssh密钥（重要！）'))
-  assert.ok(welcome?.text.includes('main'))
-  assert.equal(welcome?.text.includes('当前项目'), false, 'the first visible paint has the real project name')
+  const switchers = stub.inspect(deps.switcherMount)
+  assert.ok(switchers.text.includes('ssh密钥（重要！）'))
+  assert.ok(switchers.text.includes('main'))
+  assert.equal(switchers.text.includes('当前项目'), false, 'the first visible paint has the real project name')
+  pane.deactivate()
+  assert.equal(stub.inspect(deps.switcherMount).children.length, 0)
 })
 
 test('closing the active pane takes the shell singletons down with it', async (t) => {

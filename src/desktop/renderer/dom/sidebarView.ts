@@ -517,8 +517,10 @@ export function createSidebarView(
     node.setAttribute('aria-selected', String(row.active))
     node.draggable = true
     let dragged = false
+    node.addEventListener('pointerdown', () => { dragged = false })
     node.addEventListener('dragstart', (event) => {
-      if (!event.dataTransfer || row.confirmingDelete) { event.preventDefault(); return }
+      const fromActions = event.target instanceof Element && event.target.closest('.session-actions') !== null
+      if (!event.dataTransfer || row.confirmingDelete || fromActions) { event.preventDefault(); return }
       dragged = true
       const link = sessionReferenceMarkdown({ sessionId: row.sessionId, title: row.title })
       event.dataTransfer.setData(SESSION_REFERENCE_MIME, link)
@@ -635,8 +637,19 @@ export function createSidebarView(
       open.disabled = true
     } else {
       // Through the model so a click and Enter cannot disagree about "open or
-      // switch".
-      open.addEventListener('click', () => { if (!dragged) onIntent(activateRow(row)) })
+      // switch". The row itself owns the padding and hover surface, so clicks on
+      // that outer box activate the session just like `.session-open` does, while
+      // `.session-actions` stays excluded and `open` stops propagation so one
+      // click never fires twice.
+      const activate = (): void => { if (!dragged) onIntent(activateRow(row)) }
+      open.addEventListener('click', (event) => {
+        event.stopPropagation()
+        activate()
+      })
+      node.addEventListener('click', (event) => {
+        if (event.target instanceof Element && event.target.closest('.session-actions') !== null) return
+        activate()
+      })
     }
     node.appendChild(open)
 
@@ -755,10 +768,12 @@ export function createSidebarView(
         `项目「${entry.projectName}」的协调会话及其全部线程`,
       )
     }
-    const open = button('session-open', entry.projectName, '打开此项目的协调会话', () =>
-      onIntent({ kind: 'open-coordinator', projectRoot: entry.projectRoot }))
+    const openCoordinator = (): void => onIntent({ kind: 'open-coordinator', projectRoot: entry.projectRoot })
+    const open = button('session-open', entry.projectName, '打开此项目的协调会话', openCoordinator)
     if (trailing) open.appendChild(trailing)
-    return el('div', 'session-row', open)
+    const node = el('div', 'session-row', open)
+    node.addEventListener('click', openCoordinator)
+    return node
   }
 
   /**
@@ -826,16 +841,22 @@ export function createSidebarView(
       // own — a pane the user just created. It is the same "you are here" the
       // active session row wears, and the model guarantees only one of the two is
       // ever set.
+      const toggleProject = (): void => onIntent({ kind: 'toggle-project', projectRoot: group.projectRoot })
       const headingRow = el('div', group.active ? 'project-row active' : 'project-row')
       const heading = button(
         'project-heading',
         group.projectName,
         group.projectRoot,
-        () => onIntent({ kind: 'toggle-project', projectRoot: group.projectRoot }),
+        toggleProject,
         // A folder, open or closed with the group, for a project on disk; a clock
         // for the global workspace, which is not a directory the user opened.
         { icon: group.isGlobal ? 'clock' : group.collapsed ? 'folder' : 'folder-open' },
       )
+      headingRow.addEventListener('click', (event) => {
+        if (group.confirmingRemove) return
+        if (event.target instanceof Element && event.target.closest('.project-actions') !== null) return
+        toggleProject()
+      })
       heading.dataset.focusKey = `h:${group.projectRoot}`
       heading.setAttribute('aria-expanded', String(!group.collapsed))
       if (group.active) heading.setAttribute('aria-current', 'true')
