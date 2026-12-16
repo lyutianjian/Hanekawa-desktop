@@ -46,6 +46,16 @@ function readStoredCurrency(): DisplayCurrency {
   }
 }
 
+const RATE_TIME_KEY = 'hanekawa:usage-rate-updated-at'
+
+function readRateTime(): number {
+  try {
+    return Number(localStorage.getItem(RATE_TIME_KEY)) || 0
+  } catch {
+    return 0
+  }
+}
+
 function readStoredRate(): number {
   try {
     return normalizeRate(localStorage.getItem(USAGE_RATE_STORAGE_KEY), DEFAULT_USD_TO_CNY_RATE)
@@ -54,10 +64,11 @@ function readStoredRate(): number {
   }
 }
 
-function saveCurrencyPrefs(currency: DisplayCurrency, rate: number): void {
+function saveCurrencyPrefs(currency: DisplayCurrency, rate: number, updatedAt: number): void {
   try {
     localStorage.setItem(USAGE_CURRENCY_STORAGE_KEY, currency)
     localStorage.setItem(USAGE_RATE_STORAGE_KEY, String(rate))
+    localStorage.setItem(RATE_TIME_KEY, String(updatedAt))
   } catch {
     // Storage may be unavailable in restricted contexts; ignore silently.
   }
@@ -82,6 +93,7 @@ export function createUsageDashboardView(
   let error: string | undefined
   let loadSeq = 0
   let moreOpen = false
+  let rateUpdatedAt = readRateTime()
   let query: DashboardQuery = createDefaultDashboardQuery({
     currency: readStoredCurrency(),
     usdToCny: readStoredRate(),
@@ -106,7 +118,7 @@ export function createUsageDashboardView(
   function updateCurrency(next: DashboardQuery['currency']) {
     query = { ...query, currency: next }
     pricing.setCurrency(next)
-    saveCurrencyPrefs(next.currency, next.usdToCny)
+    saveCurrencyPrefs(next.currency, next.usdToCny, rateUpdatedAt)
     paint()
   }
 
@@ -130,6 +142,8 @@ export function createUsageDashboardView(
     const next = normalizeRate(rateInput.value, query.currency.usdToCny)
     rateInput.value = String(next)
     if (next !== query.currency.usdToCny) {
+      rateUpdatedAt = Date.now()
+      rateWrap.title = '手动汇率，下次汇率同步成功后更新'
       updateCurrency({ ...query.currency, usdToCny: next })
     }
   }
@@ -157,7 +171,17 @@ export function createUsageDashboardView(
   )
 
   const body = el('div', 'ud-body')
-  const pricing = createUsagePricingView(pricingRequest, query.currency)
+  const pricing = createUsagePricingView(pricingRequest, query.currency, ({ exchange }, action) => {
+    if (exchange && exchange.syncedAt >= rateUpdatedAt) {
+      rateWrap.title = 'Frankfurter · ' + exchange.date + ' 美元兑人民币参考汇率'
+      if (exchange.syncedAt > rateUpdatedAt) {
+        rateUpdatedAt = exchange.syncedAt
+        rateInput.value = String(exchange.rate)
+        updateCurrency({ ...query.currency, usdToCny: exchange.rate })
+      }
+    }
+    if (action.kind === 'manual' || action.kind === 'source' || action.kind === 'sync') void reloadDashboard()
+  })
   const element = el('div', 'ud-root', toolbar, pricing.element, body)
   element.setAttribute('data-usage-dashboard', '')
 
@@ -199,12 +223,12 @@ export function createUsageDashboardView(
     speedCard.appendChild(el('span', 'ud-hero-sub', `首字中位 ${hero.firstTokenText}`))
     speedCard.title = '汇总输出速度 = Σ输出 / Σ(耗时 − 首字)，仅统计输出 ≥ 100 token 的流式请求；首字为中位数'
 
-    const costNote = hero.hasUnpriced && hero.totalCost > 0 ? '含未定价模型' : undefined
+    const costNote = hero.hasUnpriced && hero.totalCost > 0 ? '部分未定价' : undefined
     const primaryRow = el(
       'div',
       'ud-hero-grid',
       metricCard('cost', '总成本', hero.costText, {
-        title: hero.costExact ? `精确金额 ${hero.costExact}${hero.hasUnpriced ? '（不含未定价模型）' : ''}` : undefined,
+        title: hero.costExact ? `金额 ${hero.costExact}${hero.hasUnpriced ? '（不含未定价模型）' : ''}` : undefined,
         note: costNote,
       }),
       metricCard('tokens', '消耗 Token', hero.tokensText, {
@@ -757,6 +781,10 @@ export function createUsageDashboardView(
 
   async function refresh(): Promise<void> {
     void pricing.refresh()
+    return reloadDashboard()
+  }
+
+  async function reloadDashboard(): Promise<void> {
     const seq = ++loadSeq
     loading = true
     error = undefined

@@ -125,6 +125,25 @@ test('a refused withdrawal preserves both the queued message and current draft',
   assert.match(errors[0]!, /消息正在发送/)
 })
 
+test('a pasted thumbnail keeps dropped files and folders visible in a textless draft', async (t) => {
+  const { views, remote, pane } = deliveryPane(t)
+  const paths = [{ kind: 'folder', path: '/tmp/docs' }, { kind: 'file', path: '/tmp/readme.txt' }] as const
+  let painted: Parameters<ComposerView['renderAttachments']> | undefined
+  views.composer.renderAttachments = (...args) => { painted = args }
+  pane.addDraftPaths(paths)
+  const importing = pane.importImagesFromFiles([new File(['image'], 'shot.png', { type: 'image/png' })])
+  await tick()
+  const request = remote.posted.find((entry) => entry.type === 'import-attachment')!
+  remote.deliver({ type: 'reply', id: request.id, result: { ok: true, attachment: { ref: makeImageAttachmentRef({ ownerSessionId: 's' }) } } })
+  await importing
+  const preview = remote.posted.find((entry) => entry.type === 'get-attachment-preview')!
+  const dataUrl = 'data:image/png;base64,AA'
+  remote.deliver({ type: 'reply', id: preview.id, result: { ok: true, dataUrl } })
+  await tick()
+  assert.equal(painted?.[0].rows[0]?.thumbUrl, dataUrl)
+  assert.deepEqual(painted?.[1], paths)
+})
+
 test('a staged image send can return to editing and a late import never sends it', async (t) => {
   const { stub, remote, pane, draft, text, attachments } = deliveryPane(t)
   draft('看这张图')

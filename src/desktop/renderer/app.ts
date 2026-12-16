@@ -1733,6 +1733,9 @@ let modelSetupOpened = false
 settingsState = { ...settingsState, themePref: themePreference }
 
 const usageDashboardView = createUsageDashboardView(() => shellClient.usageDashboard(), action => shellClient.usagePricing(action))
+shellClient.onPricingChanged = () => {
+  if (settingsState.open && settingsState.category === 'usage') void usageDashboardView.refresh()
+}
 
 const settingsView_ = createSettingsView(
   required('settings'),

@@ -46,7 +46,7 @@ import {
 import { TURN_COMPLETION_NOTIFICATIONS, type NotificationSettings } from '../config/notifications.js'
 import { DEFAULT_CONTEXT_MANAGEMENT, type ContextManagementConfig } from '../prompts/budget.js'
 import { coordinatedThreadSessionIds, deleteSessionArtifacts } from '../runtime/deleteSession.js'
-import type { ProviderConfigChangeScope } from '../runtime/providerRuntime.js'
+import type { ConfigRefresh, ProviderConfigChangeScope } from '../runtime/providerRuntime.js'
 import type { SessionMeta } from '../sessions/service.js'
 import { SessionStore } from '../sessions/service.js'
 import type { McpServerConfig } from '../services/mcp/index.js'
@@ -122,6 +122,8 @@ import {
   type WireEditor,
   type WireEditorTarget,
   type SettingsChange,
+  type SettingsEdit,
+  type ProviderEdit,
   type WireShellCoordinationOkResult,
   type WireShellNewCoordinatorProjectResult,
   type WireShellOpenCoordinatorResult,
@@ -183,11 +185,8 @@ export interface ShellLaneProject extends DirectoryProject {
    * `setFallbackModel` / `setCompactModel` / `removeRouting`: they do not exist,
    * which is why those two fields are read-only in the snapshot.
    *
-   * The project is the right seam. There is one `ConfigService` per project and
-   * up to N lanes over it, so reaching config through a lane's occupant would
-   * mean picking an arbitrary one — and the settings screen can be pointed at a
-   * project whose lanes you are not looking at. The occupant is only asked to
-   * *react* (`refreshAfterConfigChange`).
+   * The desktop shares this service across all projects. A provider edit only
+   * becomes visible to lanes after the entire transaction has committed.
    */
   readonly config: {
     get(): Config
@@ -209,7 +208,7 @@ export interface ShellLaneProject extends DirectoryProject {
     setCoordinationRouting(role: CoordinationRole, value: string): void
     resolveModel(name: string): ModelConfig | undefined
     getSaveTarget(): string
-    save(): Promise<void>
+    update<T>(edit: (draft: ShellLaneProject['config']) => T): Promise<T>
   }
   /**
    * The merged settings the runtime is *running on*, for the cards that read
@@ -224,7 +223,7 @@ export interface ShellLaneProject extends DirectoryProject {
   readonly mcp: McpConnectionStatus
   reloadMcpServers(): Promise<void>
   /** Re-reads the settings layers. Per *project*, so the shell calls it once per edit. */
-  reloadSettings(): Promise<{ needsRuntimeRebuild: boolean }>
+  reloadSettings(configCommitted?: boolean): Promise<{ needsRuntimeRebuild: boolean }>
   /** The scope type is opaque here: the shell mints it and hands it straight to `adopt`. */
   openScope(session: SessionMeta): Promise<unknown>
 }
@@ -265,11 +264,7 @@ export interface LaneOccupant {
    * and does nothing until the next launch, which is indistinguishable from
    * working.
    */
-  refreshAfterConfigChange(options: {
-    rebuild: boolean
-    scope: ProviderConfigChangeScope
-    refreshEffort?: boolean
-  }): void
+  refreshAfterConfigChange(options: ConfigRefresh): void
   /**
    * The model key this lane is mid-turn on, or `undefined` when it is idle.
    *
@@ -838,7 +833,10 @@ const SHELL_COMMAND_SCHEMAS = {
       type: z.literal('settings-change'),
       id: commandId,
       projectRoot: z.string(),
-      change: settingsChangeSchema,
+      change: z.union([
+        settingsChangeSchema,
+        z.array(settingsChangeSchema.refine((item): item is ProviderEdit => item.scope === 'provider')).min(1),
+      ]),
       skillsScope: z.literal('personal').optional(),
       permissionsScope: z.literal('personal').optional(),
     })
@@ -1143,6 +1141,7 @@ export class ShellHost<
   }
 
 
+  private readonly unwatchPricing = modelPrices.onAutoSync(() => this.post({ type: 'usage-pricing-changed' }))
   private unwatchTasks?: () => void
   private unwatchComputer?: () => void
   private unwatchComputerPreview?: () => void
@@ -1794,25 +1793,25 @@ export class ShellHost<
           modelPrices.validateSource(model, action.source)
         }
         await config.saveModelPricing(action.key, action.kind === 'manual' ? action.pricing : action.source)
-        for (const target of this.deps.directory.entries()) await target.project.reloadSettings()
       }
       return modelPrices.report(config.get().models)
     })
   }
 
   private async usageDashboard(): Promise<WireShellUsageDashboardResult> {
-    const [roots, modelToEndpoint] = await Promise.all([
+    const [roots, { endpoints, rates }] = await Promise.all([
       this.knownRoots(),
-      this.modelEndpointMap(),
+      this.usageModels(),
     ])
-    return this.usageScanner.scanDashboard(roots, modelToEndpoint)
+    return this.usageScanner.scanDashboard(roots, endpoints, new Date(), rates)
   }
 
   /** Maps API model id (and model key) -> endpoint name for historical records lacking an endpoint field. */
-  private async modelEndpointMap(): Promise<Map<string, string>> {
+  private async usageModels() {
     const map = new Map<string, string>()
     const root = await this.settingsRoot().catch(() => undefined)
-    if (!root) return map
+    const empty = { endpoints: map, rates: [] }
+    if (!root) return empty
     return this.withProjectEntry(root, async (entry) => {
       const models = entry.project.config.get().models
       const apiIdEndpoints = new Map<string, Set<string>>()
@@ -1829,8 +1828,11 @@ export class ShellHost<
           map.set(apiId, [...endpoints][0]!)
         }
       }
-      return map
-    }).catch(() => map)
+      const rates = Object.entries(models).map(([key, config]) => ({
+        key, model: config.model, endpoint: config.endpoint?.trim(), price: modelPrices.price(key, config),
+      }))
+      return { endpoints: map, rates }
+    }).catch(() => empty)
   }
 
   private async modelNames(): Promise<WireShellModelNamesResult> {
@@ -2109,38 +2111,14 @@ export class ShellHost<
     return this.deps.directory.entries()[0]?.root ?? projectRootKey(homedir())
   }
 
-  /**
-   * One settings edit. The order here is fixed and four steps of it are not
-   * obvious:
-   *
-   *  - **`save()` before `reloadSettings()`.** `reloadSettings` ends in
-   *    `config.load()` (`bootstrap.ts`), which re-reads the config
-   *    layers from disk. An in-memory mutation that has not been saved is
-   *    *destroyed* by it. Swapping these two lines silently discards the user's
-   *    edit while answering with a snapshot that looks right until the next pull.
-   *  - **`save()` only when the config was mutated.** `save()` writes the whole
-   *    merged `Config`, so calling it for a permissions or MCP edit would copy
-   *    every settings-declared model and endpoint into `config.json` as a side
-   *    effect of adding one rule.
-   *  - **`reloadSettings()` once per project, not per lane.** It is a
-   *    project-level call — N lanes over one project would re-read and
-   *    re-validate the settings files N times for one edit.
-   *  - **`afterReload` after it.** An MCP reconnect reads the settings the
-   *    runtime now holds, so it has to run once the reload has replaced them.
-   *
-   * The fan-out is per variant rather than unconditional: permission rules and
-   * the config layer are read live, and rebuilding a runtime for them would
-   * throw away the prompt cache for nothing. `needsRuntimeRebuild` is still not
-   * consulted — see `LaneOccupant.refreshAfterConfigChange`.
-   */
   private async applySettingsChange(
     projectRoot: string,
-    change: SettingsChange,
+    change: SettingsEdit,
     skillsScope?: 'personal',
     permissionsScope?: 'personal',
   ): Promise<WireShellSettingsChangeResult> {
     // Provider configuration is global, so a stale root must not block it.
-    const root = change.scope === 'provider' ? await this.settingsRoot(projectRoot) : projectRoot
+    const root = Array.isArray(change) || change.scope === 'provider' ? await this.settingsRoot(projectRoot) : projectRoot
     return this.withProjectEntry(root, (entry) => this.applySettingsChangeTo(entry, change, skillsScope, permissionsScope))
   }
 
@@ -2187,77 +2165,121 @@ export class ShellHost<
 
   private async applySettingsChangeTo(
     entry: ProjectEntry<P, W>,
-    change: SettingsChange,
+    change: SettingsEdit,
     skillsScope?: 'personal',
     permissionsScope?: 'personal',
   ): Promise<WireShellSettingsChangeResult> {
     if (isGlobalWorkspaceRoot(entry.cwd)) permissionsScope = 'personal'
-    // Before anything is mutated: a model a turn is *running on* cannot be
-    // deleted. Every other reference — the default model, a routing role, an
-    // endpoint's models — now repairs itself inside `ConfigService`, so this is
-    // the last refusal left, and it is one only the shell can make.
-    this.refuseIfModelIsInFlight(entry, change)
-
-    // `ConfigService` still owns the checks it can make on its own (a rename
-    // onto an existing key, a context number that cannot mean anything).
-    // Letting it throw keeps them in one place — and nothing has been saved
-    // yet, so a rejection leaves the config as it was.
-    if (change.kind === 'set-endpoint' && change.auth && this.deps.chatGptOAuth) {
-      const status = await this.deps.chatGptOAuth.getStatus()
-      const id = boundAccountId(change.auth, status)
-      const endpoints = entry.project.config.get().endpoints ?? {}
-      if (id && boundAccountId(endpoints[change.name]?.auth, status) !== id) {
-        const owner = Object.keys(endpoints).find(name => boundAccountId(endpoints[name]?.auth, status) === id)
-        if (owner) throw new Error(`该账号已绑定服务商「${owner}」，请使用其他账号。`)
-      }
-    }
-    const removedAuth = change.kind === 'remove-endpoint' ? entry.project.config.get().endpoints?.[change.name]?.auth : undefined
-    const effect = await applySettingsEffect(entry, change, {
-      ...(this.deps.onPickDirectory ? { pickDirectory: this.deps.onPickDirectory } : {}),
-      ...(this.deps.onConfirmSkillImport ? { confirmSkillImport: this.deps.onConfirmSkillImport } : {}),
-    }, skillsScope, permissionsScope)
-    if (effect.saveConfig) await entry.project.config.save()
+    const first = Array.isArray(change) ? change[0]! : change
+    const removedAuth = first.kind === 'remove-endpoint' ? entry.project.config.get().endpoints?.[first.name]?.auth : undefined
+    const effect = Array.isArray(change) || change.scope === 'provider'
+      ? await this.commitProviderChanges(entry, Array.isArray(change) ? change : [change])
+      : await applySettingsEffect(entry, change, {
+          ...(this.deps.onPickDirectory ? { pickDirectory: this.deps.onPickDirectory } : {}),
+          ...(this.deps.onConfirmSkillImport ? { confirmSkillImport: this.deps.onConfirmSkillImport } : {}),
+        }, skillsScope, permissionsScope)
     // Provider configuration and the startup permission mode are global. A
     // project opened before either was last edited must see the same saved
     // values as the project editing settings.
-    const affected = change.scope === 'provider' || effect.allProjects ? this.deps.directory.entries() : [entry]
-    for (const target of affected) await target.project.reloadSettings()
+    const affected = effect.allProjects ? this.deps.directory.entries() : [entry]
+    let warning: string | undefined
+    for (const target of affected) {
+      try {
+        await target.project.reloadSettings(effect.committed)
+      } catch (error) {
+        if (!effect.committed) throw error
+        warning = '配置已保存，部分项目未能刷新。'
+      }
+    }
     if (effect.reloadSkills) for (const target of affected) await target.project.reloadSkills()
     if (effect.afterReload) await effect.afterReload()
-    if (change.kind === 'set-prevent-sleep') this.deps.onPreventSleepChanged?.(change.enabled)
-    if (change.kind === 'set-turn-completion-notification' || change.kind === 'set-permission-notifications' || change.kind === 'set-question-notifications') {
+    if (first.kind === 'set-prevent-sleep') this.deps.onPreventSleepChanged?.(first.enabled)
+    if (first.kind === 'set-turn-completion-notification' || first.kind === 'set-permission-notifications' || first.kind === 'set-question-notifications') {
       this.deps.onNotificationsChanged?.(entry.project.getSettings().notifications ?? {})
     }
 
     let rebuiltLanes = 0
     if (effect.rebuild) {
+      const renames = (Array.isArray(change) ? change : [change])
+        .filter(item => item.kind === 'rename-model')
+        .map(({ from, to }) => ({ from, to }))
       for (const held of this.lanes.values()) {
         if (!affected.includes(held.project)) continue
         const role = held.pane.getSession().coordination?.role
         if (effect.onlyRoles && !(role && effect.onlyRoles.includes(role))) continue
-        held.occupant.refreshAfterConfigChange({
-          rebuild: true,
-          scope: effect.scope,
-          refreshEffort: effect.refreshEffort === true,
-        })
-        rebuiltLanes += 1
+        try {
+          held.occupant.refreshAfterConfigChange({
+            rebuild: true,
+            scope: effect.scope,
+            refreshEffort: effect.refreshEffort === true,
+            ...(renames.length ? { renames } : {}),
+          })
+          rebuiltLanes += 1
+        } catch (error) {
+          if (!effect.committed) throw error
+          warning = '配置已保存，部分会话未能刷新。'
+        }
       }
     }
     // Only remove the login named in the confirmation, after the save and
     // reload succeeded. Another provider may have claimed it in the meantime.
     const oauth = this.deps.chatGptOAuth
-    if (change.kind === 'remove-endpoint' && change.disconnectAccountId && removedAuth && oauth) {
-      const status = await oauth.getStatus()
-      const id = change.disconnectAccountId
-      const remaining = Object.values(entry.project.config.get().endpoints ?? {})
-      if (boundAccountId(removedAuth, status) === id && !remaining.some(endpoint => boundAccountId(endpoint.auth, status) === id)) {
-        await oauth.disconnect(id)
+    if (first.kind === 'remove-endpoint' && first.disconnectAccountId && removedAuth && oauth) {
+      try {
+        const status = await oauth.getStatus()
+        const id = first.disconnectAccountId
+        const remaining = Object.values(entry.project.config.get().endpoints ?? {})
+        if (boundAccountId(removedAuth, status) === id && !remaining.some(endpoint => boundAccountId(endpoint.auth, status) === id)) {
+          await oauth.disconnect(id)
+        }
+      } catch {
+        warning = '服务商已删除，未能断开 ChatGPT 账号。'
       }
     }
-    return {
-      settings: await this.describeSettings(entry, skillsScope, permissionsScope),
-      rebuiltLanes,
-    } satisfies WireShellSettingsChangeResult
+    try {
+      const settings = await this.describeSettings(entry, skillsScope, permissionsScope)
+      return { settings, rebuiltLanes, ...(warning ? { warning } : {}) }
+    } catch (error) {
+      if (!effect.committed) throw error
+      return { rebuiltLanes, warning: warning ?? '配置已保存，设置页未能刷新。' }
+    }
+  }
+
+  private async commitProviderChanges(
+    entry: ProjectEntry<P, W>,
+    changes: ProviderEdit[],
+  ): Promise<SettingsChangeEffect> {
+    const first = changes[0]!
+    if (changes.length > 1 && changes.some(item => item.kind === 'remove-endpoint' || item.kind.startsWith('set-coordination-'))) {
+      throw new Error('删除服务商和调度设置需要单独提交。')
+    }
+    const status = changes.some(item => item.kind === 'set-endpoint' && item.auth)
+      ? await this.deps.chatGptOAuth?.getStatus()
+      : undefined
+    return entry.project.config.update(draft => {
+      let scope: ProviderConfigChangeScope = 'models'
+      for (const change of changes) {
+        this.refuseIfModelIsInFlight(draft, change)
+        if (status && change.kind === 'set-endpoint' && change.auth) {
+          const id = boundAccountId(change.auth, status)
+          const endpoints = draft.get().endpoints ?? {}
+          if (id && boundAccountId(endpoints[change.name]?.auth, status) !== id) {
+            const owner = Object.keys(endpoints).find(name => boundAccountId(endpoints[name]?.auth, status) === id)
+            if (owner) throw new Error(`该账号已绑定服务商「${owner}」，请使用其他账号。`)
+          }
+        }
+        const changed = applyProviderChange(draft, change)
+        if (changed === 'routing' || scope === 'models') scope = changed
+      }
+      const effect: SettingsChangeEffect = {
+        committed: true, allProjects: true, scope, rebuild: first.kind !== 'set-coordination-days',
+      }
+      if (first.kind === 'set-coordination-model' || first.kind === 'set-coordination-effort') {
+        effect.onlyRoles = [first.role]
+        effect.refreshEffort = first.kind === 'set-coordination-effort'
+      }
+      return effect
+    })
   }
 
   /**
@@ -2270,12 +2292,12 @@ export class ShellHost<
    * click. Refusing *here*, before `applySettingsEffect`, is what keeps the
    * config untouched when it happens.
    */
-  private refuseIfModelIsInFlight(entry: ProjectEntry<P, W>, change: SettingsChange): void {
+  private refuseIfModelIsInFlight(config: ShellLaneProject['config'], change: ProviderEdit): void {
     const doomed =
       change.kind === 'remove-model'
         ? [change.key]
         : change.kind === 'remove-endpoint'
-          ? entry.project.config.modelsForEndpoint(change.name)
+          ? config.modelsForEndpoint(change.name)
           : []
     if (doomed.length === 0) return
     for (const held of this.lanes.values()) {
@@ -2638,6 +2660,7 @@ export class ShellHost<
 
   /** Drops the pending pushes; the window (and its renderer) is gone. */
   dispose(): void {
+    this.unwatchPricing()
     this.unwatchTasks?.()
     this.unwatchComputer?.()
     this.unwatchComputerPreview?.()
@@ -2856,8 +2879,8 @@ function describeMcpServer(
 
 /** What one edit costs beyond the mutation itself. */
 interface SettingsChangeEffect {
-  /** The in-memory `Config` was changed and has to be saved before the reload. */
-  saveConfig: boolean
+  /** The shared config is already durable. Only project-local state needs refreshing. */
+  committed?: boolean
   /** Every live lane of this project rebuilds its runtime after the reload. */
   rebuild: boolean
   /**
@@ -2894,18 +2917,10 @@ interface SettingsChangeEffect {
   afterReload?: () => Promise<void>
 }
 
-/**
- * Applies one edit and reports what the shell owes it afterwards.
- *
- * Split by scope rather than one flat switch because the two halves write to
- * different places: provider edits mutate the in-memory `Config` (and are saved
- * by the caller), while everything else writes a settings layer or performs an
- * action. Exhaustive by `assertNeverChange` either way, so a new variant cannot
- * reach production as a silent no-op.
- */
+/** Non-provider actions own their writes and report the remaining refresh work. */
 async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLaneWorkspace<PaneLike>>(
   entry: ProjectEntry<P, W>,
-  change: SettingsChange,
+  change: Exclude<SettingsChange, ProviderEdit>,
   // `import-skill` needs both. Passed in rather than reached for so this
   // stays Electron-free.
   dialogs: {
@@ -2916,33 +2931,6 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
   permissionsScope?: 'personal',
 ): Promise<SettingsChangeEffect> {
   const pickDirectory = dialogs.pickDirectory
-  if (change.scope === 'provider') {
-    // The coordination roles are part of the global model configuration, so
-    // they ride the same save-and-fan-out path as every other provider edit.
-    // Only the sessions that follow the changed role are rebuilt: an explicit
-    // session pick must not be disturbed by a global change, and a running turn
-    // is deferred by `refreshAfterConfigChange` either way.
-    if (change.kind === 'set-coordination-model') {
-      const scope = applyProviderChange(entry.project.config, change)
-      return { saveConfig: true, rebuild: true, scope, onlyRoles: [change.role] }
-    }
-    if (change.kind === 'set-coordination-effort') {
-      const scope = applyProviderChange(entry.project.config, change)
-      return { saveConfig: true, rebuild: true, scope, onlyRoles: [change.role], refreshEffort: true }
-    }
-    if (change.kind === 'set-coordination-days') {
-      // The day counts are read live by every lifecycle decision, so nothing
-      // needs rebuilding — and saving must not reset thread activity.
-      applyProviderChange(entry.project.config, change)
-      return { saveConfig: true, rebuild: false, scope: 'models' }
-    }
-    return {
-      saveConfig: true,
-      rebuild: true,
-      scope: applyProviderChange(entry.project.config, change),
-    }
-  }
-
   switch (change.kind) {
     case 'set-permission-entries':
       if (permissionsScope === 'personal') await setUserPermissionEntries(change.behavior, change.entries)
@@ -2950,7 +2938,7 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
       // No rebuild: `reloadSettings()` pushes the new rules into every open
       // scope's gate, and replacing a runtime would drop its prompt cache for
       // nothing.
-      return { saveConfig: false, rebuild: false, scope: 'models', allProjects: permissionsScope === 'personal' }
+      return { rebuild: false, scope: 'models', allProjects: permissionsScope === 'personal' }
     case 'set-startup-permission-mode':
       // One global value, like the composer pill's: every project's next session
       // starts in it, so the reload reaches all of them. Startup only, and
@@ -2958,44 +2946,43 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
       // open session keeps the mode it is in rather than fighting the user's
       // toggle.
       await saveStartupPermissionMode(change.mode)
-      return { saveConfig: false, rebuild: false, scope: 'models', allProjects: true }
+      return { rebuild: false, scope: 'models', allProjects: true }
     case 'set-cache-ttl':
       await setCacheTtl1hForUser(change.enabled)
       // `cacheRuntime` is captured at runtime construction, so this one does
       // need the rebuild — in every project, since the value is global now.
-      return { saveConfig: false, rebuild: true, scope: 'models', allProjects: true }
+      return { rebuild: true, scope: 'models', allProjects: true }
     case 'set-user-instructions':
       await writeUserInstructions(change.content)
       // No rebuild: each session snapshots the file when it starts, so the edit
       // reaches the next new session and an open one keeps its cached prefix.
-      return { saveConfig: false, rebuild: false, scope: 'models' }
+      return { rebuild: false, scope: 'models' }
     case 'set-thinking':
       await setThinkingForUser(change.enabled)
       // Same reason as the cache TTL: the loop is handed its thinking config
       // when the runtime is built, so only a rebuild reaches an open session.
-      return { saveConfig: false, rebuild: true, scope: 'models', allProjects: true }
+      return { rebuild: true, scope: 'models', allProjects: true }
     case 'set-prevent-sleep':
       await setPreventSleepForUser(change.enabled)
-      return { saveConfig: false, rebuild: false, scope: 'models', allProjects: true }
+      return { rebuild: false, scope: 'models', allProjects: true }
     case 'set-session-title-routing': {
-      const routing = entry.project.config.getRouting()
-      entry.project.config.setRouting({ ...routing, sessionTitle: change.value })
-      return { saveConfig: true, rebuild: false, scope: 'routing', allProjects: true }
+      await entry.project.config.update(draft => draft.setRouting({ ...draft.getRouting(), sessionTitle: change.value }))
+      return { committed: true, rebuild: false, scope: 'routing', allProjects: true }
     }
     case 'set-turn-completion-notification':
       await setNotificationsForUser({ turnCompletion: change.value })
-      return { saveConfig: false, rebuild: false, scope: 'models', allProjects: true }
+      return { rebuild: false, scope: 'models', allProjects: true }
     case 'set-permission-notifications':
       await setNotificationsForUser({ permissions: change.enabled })
-      return { saveConfig: false, rebuild: false, scope: 'models', allProjects: true }
+      return { rebuild: false, scope: 'models', allProjects: true }
     case 'set-question-notifications':
       await setNotificationsForUser({ questions: change.enabled })
-      return { saveConfig: false, rebuild: false, scope: 'models', allProjects: true }
+      return { rebuild: false, scope: 'models', allProjects: true }
     case 'set-context-management':
-      entry.project.config.setContextManagement({ [change.field]: change.value })
+      await entry.project.config.update(draft => draft.setContextManagement({ [change.field]: change.value }))
       // No rebuild, because a rebuild would not help: the numbers are snapshotted
       // into the session scope at bootstrap, which is why the rows say so.
-      return { saveConfig: true, rebuild: false, scope: 'models' }
+      return { committed: true, rebuild: false, scope: 'models' }
     case 'set-skill-enabled':
       if (skillsScope === 'personal') await setSkillEnabledForUser(change.name, change.enabled)
       else await setSkillEnabledLocally(entry.cwd, change.name, change.enabled)
@@ -3004,7 +2991,6 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
       // same reason the agent reload needs one — a runtime is handed the skill
       // list it was built with.
       return {
-        saveConfig: false,
         rebuild: true,
         scope: 'models',
         reloadSkills: true,
@@ -3012,7 +2998,6 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
       }
     case 'reload-skills':
       return {
-        saveConfig: false,
         rebuild: true,
         scope: 'models',
         reloadSkills: true,
@@ -3031,18 +3016,17 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
       })
       // Cancelling is a no-op, not an error — the same rule the project picker
       // follows. The reload still runs and answers with an unchanged snapshot.
-      if (!sourceDir) return { saveConfig: false, rebuild: false, scope: 'models' }
+      if (!sourceDir) return { rebuild: false, scope: 'models' }
       const imported = await importSkill(entry.cwd, sourceDir, {
         target,
         ...(dialogs.confirmSkillImport ? { confirm: dialogs.confirmSkillImport } : {}),
       })
       // Declined at the confirmation: nothing was copied or written, so nothing
       // has to be reloaded either.
-      if (imported.cancelled) return { saveConfig: false, rebuild: false, scope: 'models' }
+      if (imported.cancelled) return { rebuild: false, scope: 'models' }
       // Rebuild for the reason `set-skill-enabled` needs one: a runtime is handed
       // the skill list it was built with.
       return {
-        saveConfig: false,
         rebuild: true,
         scope: 'models',
         reloadSkills: true,
@@ -3055,7 +3039,6 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
       // command, not come back as a snapshot that looks like it worked.
       await removeSkill(entry.cwd, change.name, skillsScope)
       return {
-        saveConfig: false,
         rebuild: true,
         scope: 'models',
         reloadSkills: true,
@@ -3064,7 +3047,6 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
     case 'set-mcp-trust':
       await setMcpServerTrustLocally(entry.cwd, change.name, change.trusted)
       return {
-        saveConfig: false,
         rebuild: false,
         scope: 'models',
         afterReload: () => entry.project.reloadMcpServers(),
@@ -3083,7 +3065,6 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
         trusted,
       })
       return {
-        saveConfig: false,
         rebuild: false,
         scope: 'models',
         afterReload: () => entry.project.reloadMcpServers(),
@@ -3092,14 +3073,12 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
     case 'remove-mcp-server':
       await removeMcpServerLocally(entry.cwd, change.name)
       return {
-        saveConfig: false,
         rebuild: false,
         scope: 'models',
         afterReload: () => entry.project.reloadMcpServers(),
       }
     case 'reconnect-mcp':
       return {
-        saveConfig: false,
         rebuild: false,
         scope: 'models',
         afterReload: () => entry.project.reloadMcpServers(),
@@ -3109,20 +3088,10 @@ async function applySettingsEffect<P extends ShellLaneProject, W extends ShellLa
   }
 }
 
-/**
- * Applies one provider edit to the config **in memory** and reports which
- * routing scope the runtimes must be re-resolved against.
- *
- * Nothing here saves: `applySettingsChange` owns the save/reload ordering, and
- * keeping the mutation separate is what lets a rejected reference check leave
- * the on-disk config untouched.
- *
- * Exhaustive by `assertNeverChange`, so a variant added to `SettingsChange`
- * cannot reach production as a silent no-op.
- */
+/** Mutate only the transaction draft. The batch determines the final refresh scope. */
 function applyProviderChange(
   config: ShellLaneProject['config'],
-  change: Extract<SettingsChange, { scope: 'provider' }>,
+  change: ProviderEdit,
 ): ProviderConfigChangeScope {
   switch (change.kind) {
     case 'set-endpoint': {

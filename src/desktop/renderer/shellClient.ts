@@ -22,7 +22,7 @@ import type {
   CodexQuota,
   WireShellChatGptOAuthCancelResult,
   WireShellPickImagesResult,
-  SettingsChange,
+  SettingsEdit,
   WireShellOpenProjectResult,
   WireShellRemoveProjectResult,
   WireShellOpenSessionResult,
@@ -193,6 +193,7 @@ export class ShellClient {
     }) as Promise<WireShellSessionsResult>
   }
 
+  onPricingChanged?: () => void
   onTasksChanged?: () => void
 
   async taskCatalog(): Promise<TaskCatalog> {
@@ -251,7 +252,7 @@ export class ShellClient {
    */
   async changeSettings(
     projectRoot: string,
-    change: SettingsChange,
+    change: SettingsEdit,
     skillsScope?: 'personal',
     permissionsScope?: 'personal',
   ): Promise<WireShellSettingsChangeResult> {
@@ -637,6 +638,9 @@ export class ShellClient {
         return
       case 'menu-action':
         for (const listener of [...this.menuListeners]) listener(event.action)
+        return
+      case 'usage-pricing-changed':
+        this.onPricingChanged?.()
         return
       case 'scheduled-tasks-changed':
         this.onTasksChanged?.()

@@ -5,6 +5,7 @@ import {
   USER_INSTRUCTIONS_MAX_CHARS,
   type SettingsCategory,
   type SettingsChange,
+  type SettingsEdit,
   type WireContextManagementField,
   type WireEndpointInfo,
   type McpServerConfig,
@@ -610,6 +611,7 @@ export interface SettingsModelRowView {
 export interface SettingsFormStatus {
   /** Esc or the backdrop hit an edited form; the footer asks before discarding. */
   readonly confirmDiscard: boolean
+  readonly unchanged: boolean
   /** Sent and unanswered: the dialog waits for the reply before closing. */
   readonly submitting: boolean
 }
@@ -1238,6 +1240,7 @@ export function settingsView(state: SettingsState): SettingsViewModel {
           form: {
             ...draftForm(state.draft, projected, state.probe, state),
             confirmDiscard: state.discardArmed === true,
+            unchanged: state.draft.kind === 'endpoint' && providerUnchanged(state.draft, state.snapshot),
             submitting: state.draftSubmit !== undefined,
           },
         }
@@ -2784,7 +2787,7 @@ export function draftToChanges(
       endpointChanges.push({ scope: 'provider', kind: 'rename-endpoint', from: draft.originalName, to: name })
     }
     const baseUrl = isOAuth ? CHATGPT_OAUTH_API_BASE_URL : draft.baseUrl.trim()
-    const apiKey = isOAuth ? undefined : typedKey(draft)
+    const typed = isOAuth ? undefined : typedKey(draft)
     const nextAuth: EndpointAuth | undefined = isOAuth
       ? {
           type: 'chatgpt-oauth',
@@ -2792,6 +2795,7 @@ export function draftToChanges(
         }
       : undefined
     const saved = snapshot.endpoints.find((endpoint) => endpoint.name === draft.originalName)
+    const apiKey = typed === saved?.apiKey ? undefined : typed
     const authChanged = (saved?.auth?.type ?? 'api-key') !== (draft.authMode ?? 'api-key')
       || (isOAuth && saved?.auth?.accountId !== nextAuth?.accountId)
     if (!saved || saved.provider !== effectiveProvider || (saved.baseUrl ?? '') !== baseUrl || apiKey !== undefined || authChanged) {
@@ -2827,13 +2831,20 @@ export function draftToChanges(
   const orderedRenames: SettingsChange[] = []
   while (renames.length > 0) {
     const free = renames.find((rename) => !renames.some((other) => other.from === rename.to))
-    if (!free) return { error: '有模型互换了名字，请分两次保存。' }
+    if (!free) {
+      // Break a cycle inside this transaction. The temporary key never reaches disk.
+      const move = renames[0]!
+      let spare = '__rename__'
+      while (taken.has(spare) || own.has(spare)) spare += '_'
+      orderedRenames.push({ scope: 'provider', kind: 'rename-model', from: move.from, to: spare })
+      move.from = spare
+      continue
+    }
     orderedRenames.push({ scope: 'provider', kind: 'rename-model', ...free })
     renames = renames.filter((rename) => rename !== free)
   }
 
-  // Only the rows that differ from what is saved: each write is a save, a
-  // reload and a rebuild of every open lane.
+  // A rename already carries the model. Send a replacement only for changed fields.
   const modelWrites = writes.filter(({ row, change }) => {
     const saved = snapshot.models.find((model) => model.key === row.originalKey)
     if (!saved) return true
@@ -2849,7 +2860,7 @@ export function draftToChanges(
     ...modelWrites,
     // Only when there is nothing to start from: a config that already names a
     // default must not have it moved by adding a provider.
-    ...(snapshot.defaultModel === undefined && first !== undefined
+    ...(draft.isNew && snapshot.defaultModel === undefined && first !== undefined
       ? [{ scope: 'provider', kind: 'set-default-model', key: first } as SettingsChange]
       : []),
   ]
@@ -2971,35 +2982,10 @@ function nextChatGptName(snapshot?: WireSettingsSnapshot): string {
 
 const PROBED_FIELDS: ReadonlySet<string> = new Set(['provider', 'authMode', 'accountId', 'baseUrl', 'apiKey'])
 
-/**
- * A provider batch that failed part-way: the endpoint may already exist, and
- * so may some of its models. The retry has to edit what landed rather than
- * collide with it, so the draft adopts every name the snapshot now holds.
- */
-function resumable(draft: SettingsDraft | undefined, snapshot: WireSettingsSnapshot | undefined): { draft?: SettingsDraft } {
-  if (draft?.kind !== 'endpoint' || !snapshot) return {}
-  const name = draft.name.trim()
-  const saved = (key: string): WireModelInfo | undefined => snapshot.models.find((model) => model.key === key)
-  const endpointLanded = !draft.unassigned
-    && snapshot.endpoints.some((endpoint) => endpoint.name === name)
-    && !snapshot.endpoints.some((endpoint) => endpoint.name === draft.originalName && endpoint.name !== name)
-  const models = draft.models.map((row) => {
-    const key = row.displayName.trim() || row.model.trim()
-    if (row.originalKey === key || !key) return row
-    const landed = saved(key)
-    const moved = row.originalKey === undefined
-      ? landed?.model === row.model.trim() && (draft.unassigned ? !landed.endpoint : landed.endpoint === name)
-      : landed !== undefined && !saved(row.originalKey)
-    return moved ? { ...row, originalKey: key } : row
-  })
-  return {
-    draft: {
-      ...draft,
-      ...(endpointLanded ? { isNew: false, originalName: name } : {}),
-      models,
-      removedKeys: draft.removedKeys.filter((key) => saved(key) !== undefined),
-    },
-  }
+function providerUnchanged(draft: EndpointDraft, snapshot: WireSettingsSnapshot): boolean {
+  if (draft.isNew && !draft.name.trim() && !draft.models.length) return true
+  const changes = draftToChanges(draft, snapshot)
+  return Array.isArray(changes) && changes.length === 0
 }
 
 /**
@@ -3809,13 +3795,10 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       }
     }
     case 'cancel-draft':
-      if (state.draftEdited && !state.discardArmed) {
+      if (state.draft?.kind !== 'endpoint' && state.draftEdited && !state.discardArmed) {
         return { state: { ...state, discardArmed: true, openMenu: undefined } }
       }
-      return {
-        state: { ...cleared, ...NO_DRAFT, chatGptOAuthBusy: undefined, chatGptOAuthError: undefined },
-        ...(state.chatGptOAuthBusy === 'login' ? { oauthAction: { kind: 'cancel' } } : {}),
-      }
+      // fall through
     case 'discard-draft':
       return {
         state: { ...cleared, ...NO_DRAFT, chatGptOAuthBusy: undefined, chatGptOAuthError: undefined },
@@ -3827,7 +3810,7 @@ function reduceSettingsIntent(state: SettingsState, intent: SettingsIntent): Set
       if (!state.draft || !state.snapshot || state.draftSubmit !== undefined || state.chatGptOAuthBusy) return { state }
       const changes = draftToChanges(state.draft, state.snapshot)
       if ('error' in changes) return { state: { ...state, error: changes.error, openMenu: undefined } }
-      if (changes.length === 0) return { state: { ...cleared, ...NO_DRAFT } }
+      if (changes.length === 0) return { state }
       // The draft stays: a refused change must not eat what the user typed.
       // `applySettingsIntent` mints this batch's ids from `pendingSeq`.
       return { state: { ...cleared, busy: true, draftSubmit: state.pendingSeq }, changes }
@@ -4122,7 +4105,7 @@ function withModelRow(
 /** Structural: a test passes a plain object, not a `ShellClient`. */
 export interface SettingsClient {
   getSettings(projectRoot?: string, skillsScope?: 'personal', permissionsScope?: 'personal'): Promise<WireShellSettingsResult>
-  changeSettings(projectRoot: string, change: SettingsChange, skillsScope?: 'personal', permissionsScope?: 'personal'): Promise<WireShellSettingsChangeResult>
+  changeSettings(projectRoot: string, change: SettingsEdit, skillsScope?: 'personal', permissionsScope?: 'personal'): Promise<WireShellSettingsChangeResult>
 }
 
 export async function loadSettings(
@@ -4154,14 +4137,7 @@ export async function loadSettings(
   }
 }
 
-/**
- * Runs a batch of changes in order, folding each reply's snapshot in.
- *
- * Sequential rather than concurrent: a rename followed by a `set-model` is the
- * batch this exists for, and the second depends on the first having landed.
- * A failure keeps the snapshot the screen is already drawing — blanking it
- * would replace a recoverable error with an empty screen.
- */
+/** One user action has one commit and one reply, including multi-row edits. */
 export async function runSettingsChanges(
   client: SettingsClient,
   state: SettingsState,
@@ -4181,35 +4157,34 @@ export async function runSettingsChanges(
   if (projectRoot === undefined) {
     return { ...retire(state), busy: false, error: '还没有选定项目' }
   }
-  let next = state
-  const finish = (failure?: { error: string; change: SettingsChange }): SettingsState => {
-    const latest = current()
-    if (latest.projectRoot !== projectRoot || latest.skillsScope !== state.skillsScope || latest.permissionsScope !== state.permissionsScope) return latest
-    // Only the snapshot and this batch's pending entries belong to the reply.
-    // Navigation, menus, focus intent and closing may have changed meanwhile.
-    const retired = retire(latest)
-    // The open form is this batch's only if it is still the one that sent it.
-    const submitted = latest.draftSubmit !== undefined && ids.has(latest.draftSubmit)
-    return {
-      ...retired,
-      snapshot: next.snapshot,
-      busy: retired.pending.length > 0,
-      error: failure?.error,
-      errorRows: failure ? errorRowsOf(failure.change) : undefined,
-      // A failure clears the receipt too: the screen's last word is the error.
-      savedRows: failure ? undefined : { seq: batch[0]?.id ?? 0, ids: [...pendingRowIds(batch)] },
-      ...(submitted ? (failure ? { draftSubmit: undefined, ...resumable(latest.draft, next.snapshot) } : NO_DRAFT) : {}),
+  const changes = batch.map(item => item.change)
+  const first = changes[0]
+  if (!first) return current()
+  let result: WireShellSettingsChangeResult | undefined
+  let failure: string | undefined
+  try {
+    let edit: SettingsEdit = first
+    if (changes.length > 1) {
+      if (!changes.every(change => change.scope === 'provider')) throw new Error('不能合并不同类型的设置。')
+      edit = changes
     }
+    result = await client.changeSettings(projectRoot, edit, state.skillsScope, state.permissionsScope)
+  } catch (error) {
+    failure = messageOf(error)
   }
-  for (const { change } of batch) {
-    try {
-      const result = await client.changeSettings(projectRoot, change, state.skillsScope, state.permissionsScope)
-      next = { ...next, snapshot: result.settings, error: undefined }
-    } catch (error) {
-      return finish({ error: messageOf(error), change })
-    }
+  const latest = current()
+  if (latest.projectRoot !== projectRoot || latest.skillsScope !== state.skillsScope || latest.permissionsScope !== state.permissionsScope) return latest
+  const retired = retire(latest)
+  const submitted = latest.draftSubmit !== undefined && ids.has(latest.draftSubmit)
+  return {
+    ...retired,
+    snapshot: result && latest.snapshot ? result.settings ?? projectSnapshot(latest.snapshot, batch) : latest.snapshot,
+    busy: retired.pending.length > 0,
+    error: failure ?? result?.warning,
+    errorRows: failure ? errorRowsOf(first) : undefined,
+    savedRows: result ? { seq: batch[0]!.id, ids: [...pendingRowIds(batch)] } : undefined,
+    ...(submitted ? (result ? NO_DRAFT : { draftSubmit: undefined }) : {}),
   }
-  return finish()
 }
 
 /** The rows a failed change is about: the ones it dimmed, or the row a removal took away. */

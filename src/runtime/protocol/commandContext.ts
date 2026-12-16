@@ -170,7 +170,7 @@ export function createHostCommandContext(deps: HostCommandContextDeps): CommandC
     // The full `/model` semantics, including the config write-back that the
     // `set-model` command deliberately omits. A coordination lane's pick is its
     // own, so there it is the live switch alone — the same rule as `setEffort`.
-    setModel: (input): SetModelResult =>
+    setModel: (input): Promise<SetModelResult> =>
       switchModel(modelSwitchDeps(), input, !sessionRoleOf(deps.getSession())),
     getEffort: () => runtimeSlot.getEffort(),
     setEffort: (level) => {

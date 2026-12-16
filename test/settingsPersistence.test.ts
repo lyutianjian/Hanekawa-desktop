@@ -671,3 +671,20 @@ test('coordination: the retired project group is ignored at runtime', async () =
     assert.equal(config.getRouting().thread, 'inherit')
   })
 })
+
+test('a failed atomic config replacement leaves the live model intact and retries without a reload', async (t) => {
+  await withProject(async (cwd, config) => {
+    await config.update(draft => draft.addModel('old', { provider: 'openai', model: 'fixture' }))
+    const before = await readFile(config.getSaveTarget(), 'utf8')
+    const rename = () => config.update(draft => draft.renameModel('old', 'new'))
+    const replace = t.mock.method(fs, 'rename', async () => {
+      throw Object.assign(new Error('fixture disk full'), { code: 'ENOSPC' })
+    })
+    await assert.rejects(rename(), /磁盘空间不足/)
+    assert.deepEqual(config.listModelKeys(), ['old'])
+    assert.equal(await readFile(config.getSaveTarget(), 'utf8'), before)
+    replace.mock.restore()
+    await rename()
+    assert.deepEqual((await reload(cwd)).listModelKeys(), ['new'])
+  })
+})

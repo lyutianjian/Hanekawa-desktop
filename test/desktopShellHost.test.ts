@@ -346,6 +346,15 @@ class FakeConfig {
     this.config.routing = { ...this.getRouting(), [role]: value }
   }
 
+  async update<T>(edit: (draft: FakeConfig) => T): Promise<T> {
+    const draft = new FakeConfig()
+    draft.config = structuredClone(this.config)
+    const result = edit(draft)
+    await this.save()
+    this.config = draft.config
+    return result
+  }
+
   async save(): Promise<void> {
     this.saves += 1
     this.log.push('config-save')
@@ -2281,6 +2290,7 @@ test('set-default-model with an unresolvable key is a no-op, as the service defi
     key: 'nope',
   })
 
+  assert.ok(result.settings)
   assert.equal(result.settings.defaultModel, 'big', 'the default did not move')
 })
 
@@ -2295,6 +2305,7 @@ test('rename-model carries the routing reference with it', async () => {
     to: 'huge',
   })
 
+  assert.ok(result.settings)
   assert.equal(result.settings.routing.main, 'huge')
   assert.ok(result.settings.models.some((model) => model.key === 'huge'))
 })
@@ -2382,6 +2393,7 @@ test('a permissions edit writes the local layer, saves no config and rebuilds no
     assert.equal(h.configRefreshes.length, 0)
     assert.equal(result.rebuiltLanes, 0)
 
+    assert.ok(result.settings)
     const allow = result.settings.permissions.groups.find((group) => group.behavior === 'allow')
     assert.deepEqual(allow, { behavior: 'allow', local: ['Bash(ls:*)'], inherited: ['Read'] })
     assert.match(result.settings.permissions.localPath, /settings\.local\.json$/)
@@ -2419,6 +2431,7 @@ test('personal permission rules are global, with project rules kept separate and
     assert.deepEqual(await readLocalLayer(cwd), {})
     assert.equal(beta.project.reloads, betaReloads + 1)
     assert.deepEqual(beta.project.settings.permissions?.allow, ['Grep'])
+    assert.ok(result.settings)
     assert.equal(result.settings.permissionsScope, 'personal')
     assert.equal(result.settings.permissions.localPath, path.join(getGlobalHanekawaDir(), 'settings.json'))
     assert.deepEqual(result.settings.permissions.groups[0], { behavior: 'allow', local: ['Grep'], inherited: [] })
@@ -2431,6 +2444,7 @@ test('personal permission rules are global, with project rules kept separate and
     const project = await h.client.changeSettings(h.entry.root, {
       scope: 'permissions', kind: 'set-permission-entries', behavior: 'allow', entries: ['Write'],
     })
+    assert.ok(project.settings)
     assert.equal(project.settings.permissionsScope, undefined)
     assert.deepEqual(project.settings.permissions.groups[0], { behavior: 'allow', local: ['Write'], inherited: ['Grep', 'Read'] })
     assert.deepEqual((await readUserLayer()).permissions, { allow: ['Grep'] })
@@ -2452,6 +2466,7 @@ test('the recent workspace always reads and writes personal permission rules', a
   const result = await h.client.changeSettings(h.entry.root, {
     scope: 'permissions', kind: 'set-permission-entries', behavior: 'deny', entries: ['Delete'],
   })
+  assert.ok(result.settings)
   assert.equal(result.settings.permissionsScope, 'personal')
   assert.deepEqual((await readUserLayer()).permissions, { deny: ['Delete'] })
   assert.equal(await readFile(localPath, 'utf8'), oldLocal, 'old recent-only settings are preserved')
@@ -2474,6 +2489,7 @@ test('a removal is a shorter group, and it really shortens the file', async () =
     const result = await write(['Delete'])
 
     assert.deepEqual((await readLocalLayer(cwd)).permissions, { ask: ['Delete'] })
+    assert.ok(result.settings)
     const ask = result.settings.permissions.groups.find((group) => group.behavior === 'ask')
     assert.deepEqual(ask?.local, ['Delete'])
   })
@@ -2495,6 +2511,7 @@ test('the startup mode is one global value, and a project layer cannot pin it', 
 
     assert.deepEqual((await readUserLayer()).permissions, { mode: 'auto' })
     assert.deepEqual(await readLocalLayer(cwd), {}, 'a global preference writes no project file')
+    assert.ok(result.settings)
     assert.equal(result.settings.permissions.mode, 'auto')
     assert.equal(h.project.config.saves, 0)
   })
@@ -2536,6 +2553,7 @@ test('coordination settings: local layer, inherit clears, strict validation', as
     // Global, not per project: the local layer is untouched and the config saves.
     const local = await readLocalLayer(cwd)
     assert.equal(local.coordination, undefined)
+    assert.ok(result.settings)
     assert.deepEqual(result.settings.coordination, {
       coordinatorModel: 'small', threadEffort: 'high', quietDays: 3, autoResolveDays: 0,
     })
@@ -2569,6 +2587,7 @@ test('coordination settings: local layer, inherit clears, strict validation', as
     const cleared = await h.client.changeSettings(h.entry.root, {
       scope: 'provider', kind: 'set-coordination-model', role: 'coordinator', value: 'inherit',
     })
+    assert.ok(cleared.settings)
     assert.equal(cleared.settings.coordination.coordinatorModel, undefined)
     await h.client.changeSettings(h.entry.root, {
       scope: 'provider', kind: 'set-coordination-effort', role: 'thread', value: 'inherit',
@@ -2595,6 +2614,7 @@ test('the cache toggle rebuilds the lanes; the context numbers do not', async ()
     })
     assert.deepEqual((await readUserLayer()).cache, { ttl1h: true })
     assert.deepEqual(await readLocalLayer(cwd), {}, 'global now: no per-project override is written')
+    assert.ok(cache.settings)
     assert.equal(cache.settings.general.cacheTtl1h, true)
     assert.equal(cache.rebuiltLanes, 1)
     assert.equal(h.project.config.saves, 0)
@@ -2610,6 +2630,7 @@ test('the cache toggle rebuilds the lanes; the context numbers do not', async ()
     })
     assert.equal(context.rebuiltLanes, 0)
     assert.equal(h.project.config.saves, 1, 'this one is config.json, so it does save')
+    assert.ok(context.settings)
     assert.equal(context.settings.contextManagement.contextWindow, 400_000)
     assert.equal(
       context.settings.contextManagement.summaryOutputTokens,
@@ -2630,6 +2651,7 @@ test('sleep prevention saves globally and applies after reload without rebuildin
         scope: 'general', kind: 'set-prevent-sleep', enabled,
       })
       assert.equal((await readUserLayer()).preventSleep, enabled)
+      assert.ok(result.settings)
       assert.equal(result.settings.general.preventSleep, enabled)
       assert.equal(other.project.getSettings().preventSleep, enabled)
       assert.equal(result.rebuiltLanes, 0)
@@ -2655,6 +2677,7 @@ test('notification settings apply globally after reload without rebuilding runni
     for (const change of edits) {
       const result = await h.client.changeSettings(h.entry.root, change)
       const saved = (await readUserLayer()).notifications
+      assert.ok(result.settings)
       assert.deepEqual(result.settings.general.notifications, saved)
       assert.deepEqual(other.project.getSettings().notifications, saved)
       assert.deepEqual(applied.at(-1), saved, 'native policy reads the reloaded preferences')
@@ -2702,6 +2725,7 @@ test('trusting a server writes the local layer and then reconnects, in that orde
       const reconnectAt = h.log.indexOf(`reload-mcp:${h.project.cwd}`)
       assert.ok(reloadAt >= 0 && reconnectAt >= 0, 'both ran')
       assert.ok(reloadAt < reconnectAt, 'the reconnect must see the new trust list')
+      assert.ok(result.settings)
       assert.equal(result.settings.mcpServers[0]?.trusted, true)
       assert.equal(result.settings.mcpServers[0]?.trustEditable, true)
     },
@@ -2891,6 +2915,7 @@ test('switching a skill off writes the local layer, reloads the skills and rebui
     // A runtime is handed the skill list it was built with, so without the
     // rebuild the switch would only reach the next session.
     assert.equal(result.rebuiltLanes, 1)
+    assert.ok(result.settings)
     assert.equal(result.settings.skills[0]?.enabled, false)
 
     const back = await h.client.changeSettings(h.entry.root, {
@@ -2900,6 +2925,7 @@ test('switching a skill off writes the local layer, reloads the skills and rebui
       enabled: true,
     })
     assert.deepEqual((await readLocalLayer(cwd)).skills, { disabled: [] })
+    assert.ok(back.settings)
     assert.equal(back.settings.skills[0]?.enabled, true)
   })
 })
@@ -2965,6 +2991,7 @@ test('personal skills ignore project shadows and overrides, and global switches 
     const switched = await h.client.changeSettings(h.entry.root, { scope: 'extensions', kind: 'set-skill-enabled', name: 'demo', enabled: false }, 'personal')
     assert.deepEqual((await readUserLayer()).skills, { disabled: ['demo'] })
     assert.deepEqual(await readLocalLayer(cwd), {})
+    assert.ok(switched.settings)
     assert.equal(switched.settings.skills[0]?.enabled, false)
     assert.equal(h.project.skillReloads, 1)
     assert.equal(other.project.skillReloads, 1)
@@ -3733,4 +3760,38 @@ test('usage pricing switches existing manual rates to auto and preserves them ac
   const saved = await h.client.usagePricing({ kind: 'manual', key: 'renamed', pricing: updated })
   assert.deepEqual(saved.rows.find(item => item.key === 'renamed')?.price, updated)
   assert.equal(h.project.config.config.models.renamed?.contextWindow, 123000)
+})
+
+test('an endpoint and its model edits commit together and refresh once', async () => {
+  const h = createHarness()
+  seedConfig(h.project)
+  const changes = [
+    { scope: 'provider', kind: 'rename-endpoint', from: 'main', to: 'new' },
+    { scope: 'provider', kind: 'rename-model', from: 'big', to: 'huge' },
+    { scope: 'provider', kind: 'set-model', key: 'huge', model: 'claude-big', endpoint: 'new', contextWindow: 300000 },
+  ] satisfies Extract<SettingsChange, { scope: 'provider' }>[]
+  const before = structuredClone(h.project.config.get())
+  await assert.rejects(h.client.changeSettings(h.entry.root, [
+    ...changes, { scope: 'provider', kind: 'rename-model', from: 'missing', to: 'x' },
+  ]), /missing/)
+  assert.deepEqual(h.project.config.get(), before)
+  assert.equal(h.project.config.saves, 0)
+  const result = await h.client.changeSettings(h.entry.root, changes)
+  assert.equal(h.project.config.saves, 1)
+  assert.equal(h.project.reloads, 1)
+  assert.ok(result.settings)
+  assert.equal(result.settings.routing.main, 'huge')
+  assert.equal(result.settings.models.find(model => model.key === 'huge')?.contextWindow, 300000)
+  assert.equal(result.settings.models.find(model => model.key === 'small')?.endpoint, 'new')
+})
+
+test('a post-commit reload failure does not invite another rename', async () => {
+  const h = createHarness()
+  seedConfig(h.project)
+  h.project.reloadSettings = async () => { throw new Error('reload failed') }
+  const result = await h.client.changeSettings(h.entry.root, { scope: 'provider', kind: 'rename-model', from: 'big', to: 'huge' })
+  assert.match(result.warning ?? '', /已保存/)
+  assert.ok(result.settings)
+  assert.ok(result.settings.models.some(model => model.key === 'huge'))
+  assert.equal(h.project.config.saves, 1)
 })

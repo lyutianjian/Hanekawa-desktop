@@ -998,15 +998,28 @@ test('Enter in a field submits; the backdrop dismisses; a press inside does not'
   assert.deepEqual(intents, [{ kind: 'cancel-draft' }])
 })
 
-test('an edited form asks before it is discarded, with the safe answer focused', (t) => {
-  const { view, apply, stub } = mount(t)
+test('the provider close button discards edits in one click', (t) => {
+  const { view, apply, stub, intents } = mount(t)
   apply({ kind: 'edit-endpoint', name: 'main' })
+  apply({ kind: 'draft-field', field: 'name', value: 'renamed' })
+  stub.click(findOne(dialogOf(view()), 'settings-dialog-close').node)
+  assert.deepEqual(intents, [{ kind: 'discard-draft' }])
+  apply(intents[0]!)
+  assert.equal(region(view(), 'settings-body').attributes.has('inert'), false)
+
+  apply({ kind: 'edit-endpoint', name: 'main' })
+  assert.equal(findOne(dialogOf(view()), 'settings-dialog-title').text, 'main')
+})
+
+test('provider save is disabled until edited and cancel closes directly', (t) => {
+  const { view, apply } = mount(t)
+  apply({ kind: 'edit-endpoint', name: 'main' })
+  const save = () => findAll(findOne(dialogOf(view()), 'settings-dialog-foot'), 'settings-btn').find(btn => btn.text === '保存')!.node as HTMLButtonElement
+  assert.equal(save().disabled, true)
   apply({ kind: 'draft-field', field: 'name', value: 'h' })
+  assert.equal(save().disabled, false)
   apply({ kind: 'cancel-draft' })
-  const foot = findOne(dialogOf(view()), 'settings-dialog-foot')
-  assert.match(foot.text, /放弃未保存的修改/)
-  const keep = findAll(foot, 'settings-btn').find((btn) => btn.text === '继续编辑')
-  assert.equal(stub.activeElement(), keep?.node)
+  assert.equal(region(view(), 'settings-body').attributes.has('inert'), false)
 })
 
 test('the key field is a password box with a show switch', (t) => {
@@ -1557,6 +1570,11 @@ test('model aliases are drafts, not duplicated IDs; expansion retains the inputs
   const toggle = () => findOne(first(), 'settings-model-expand')
   const fields = (row: StubView) => findAll(findOne(row, 'settings-model-line'), 'settings-input')
   const id = fields(first())[0]!
+  const input = id.node as HTMLInputElement
+  Object.defineProperties(input, {
+    clientWidth: { value: 260 },
+    scrollWidth: { get: () => Math.max(260, input.value.length * 8) },
+  })
   const alias = fields(first())[1]!.node as HTMLInputElement
   assert.equal(id.classes.includes('mono'), true)
   assert.equal(alias.value, '')
@@ -1570,8 +1588,12 @@ test('model aliases are drafts, not duplicated IDs; expansion retains the inputs
   assert.equal(stub.activeElement(), alias)
   assert.equal(toggle().attributes.get('aria-expanded'), 'true')
   assert.equal(findOne(first(), 'settings-model-full-id').text, prefix + 'A')
+  assert.equal(findOne(first(), 'settings-model-full-id').hidden, false)
   const copy = findOne(first(), 'settings-model-copy').node
+  apply({ kind: 'model-row-field', rowId: 'saved-0', field: 'model', value: 'short' })
+  assert.equal(findOne(first(), 'settings-model-full-id').hidden, true)
   apply({ kind: 'model-row-field', rowId: 'saved-0', field: 'model', value: prefix + 'C' })
+  assert.equal(findOne(first(), 'settings-model-full-id').hidden, false)
   assert.equal(findOne(first(), 'settings-model-copy').node, copy)
   stub.click(copy)
   await Promise.resolve()
@@ -1605,11 +1627,16 @@ test('usage resets on entry, keeps the range on refresh and offers pricing actio
   const stub = installDomStub()
   t.after(() => stub.uninstall())
   const actions: string[] = []
+  let loads = 0
   const dashboard = createUsageDashboardView(
-    async () => ({ slices: [], logs: [], scannedAt: Date.now() }),
+    async () => {
+      loads++
+      return { slices: [], logs: [], scannedAt: Date.now() }
+    },
     async action => {
       actions.push(action.kind)
-      return { auto: true, rows: [{ key: 'm', model: 'm', source: 'auto', choices: ['p/m'], price: { inputPerMillionTokens: 2, outputPerMillionTokens: 10, cacheReadInputPerMillionTokens: 0.1 } }] }
+      const exchange = action.kind === 'sync' ? { rate: 6.6887, syncedAt: Date.now() + 1, date: '2026-12-16' } : undefined
+      return { auto: true, exchange, rows: [{ key: 'm', model: 'm', source: 'auto', choices: ['p/m'], price: { inputPerMillionTokens: 2, outputPerMillionTokens: 10, cacheReadInputPerMillionTokens: 0.1 } }] }
     },
   )
   stub.createContainer('dashboard').appendChild(dashboard.element)
@@ -1640,7 +1667,12 @@ test('usage resets on entry, keeps the range on refresh and offers pricing actio
   stub.click(findAll(view(), 'settings-menu-item').find(item => item.text === 'USD $')!.node)
   assert.deepEqual(amounts(), ['$2', '$10', '$0.1', '$2'])
   assert.deepEqual(actions, ['read', 'read', 'read'])
+  const before = loads
+  assert.doesNotMatch(view().text, /补算历史未定价请求/)
   stub.click(findAll(view(), 'settings-btn').find(item => item.text === '立即同步')!.node)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(loads, before + 1)
+  assert.equal(rate.value, '6.6887')
   assert.equal(actions.at(-1), 'sync')
 })
 

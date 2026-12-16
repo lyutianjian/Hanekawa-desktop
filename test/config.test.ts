@@ -658,8 +658,8 @@ test('ConfigService renameEndpoint carries its models over instead of dropping t
     assert.equal(cfg.models.big?.endpoint, 'new')
     assert.equal(cfg.models.elsewhere?.endpoint, 'other')
 
-    assert.throws(() => service.renameEndpoint('missing', 'x'), /not found/)
-    assert.throws(() => service.renameEndpoint('new', 'other'), /already exists/)
+    assert.throws(() => service.renameEndpoint('missing', 'x'), /已被删除或改名/)
+    assert.throws(() => service.renameEndpoint('new', 'other'), /已存在/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -674,8 +674,8 @@ test('ConfigService renameModel throws on missing source or existing target', as
     service.addModel('a', { provider: 'anthropic', model: 'm1' })
     service.addModel('b', { provider: 'anthropic', model: 'm2' })
 
-    assert.throws(() => service.renameModel('missing', 'x'), /not found/)
-    assert.throws(() => service.renameModel('a', 'b'), /already exists/)
+    assert.throws(() => service.renameModel('missing', 'x'), /已被删除或改名/)
+    assert.throws(() => service.renameModel('a', 'b'), /已存在/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -2311,4 +2311,92 @@ test('pricing survives reload and an external edit cannot publish an unsaved rat
   await writeFile(service.getSaveTarget(), '{}')
   await assert.rejects(service.saveModelPricing('model', 'off'), /其他操作修改/)
   assert.equal(service.getModel('model')?.pricingSource, undefined)
+})
+
+test('a failed model rename never becomes visible and the same edit can be retried', async () => {
+  const config = new ConfigService(tmpdir())
+  await config.load()
+  const id = 'gpt-6.3-astra'
+  const name = 'GPT-6.3 Astra'
+  await config.update(draft => {
+    draft.setEndpoint('chatgpt', { provider: 'openai-responses', auth: { type: 'chatgpt-oauth', accountId: 'fixture' } })
+    draft.setModelConfig(id, { model: id, endpoint: 'chatgpt' })
+    draft.setDefaultModel(id)
+    draft.setRouting({ ...draft.getRouting(), main: id, subagent: { review: id } })
+  })
+  const file = config.getSaveTarget()
+  const saved = await readFile(file, 'utf8')
+  await writeFile(file, '{ broken')
+  const rename = () => config.update(draft => draft.renameModel(id, name))
+  await assert.rejects(rename(), /JSON/)
+  assert.deepEqual(config.listModelKeys(), [id])
+  assert.equal(config.get().defaultModel, id)
+  assert.equal(await readFile(file, 'utf8'), '{ broken')
+  await writeFile(file, saved)
+  await rename()
+  await config.load()
+  assert.deepEqual(config.listModelKeys(), [name])
+  assert.equal(config.get().defaultModel, name)
+  assert.equal(config.getRouting().subagent?.review, name)
+  assert.equal(config.get().models[name]?.model, id)
+})
+
+test('queued edits preserve pricing, last selection and references across a reload', async () => {
+  const config = new ConfigService(tmpdir())
+  await config.load()
+  await config.update(draft => {
+    for (const key of ['a', 'b']) draft.addModel(key, { provider: 'openai', model: key })
+  })
+  await Promise.all([
+    config.update(draft => draft.setDefaultModel('a')),
+    config.saveModelPricing('b', 'off'),
+    config.load(),
+    config.update(draft => draft.setDefaultModel('b')),
+    config.update(draft => draft.renameModel('b', 'B')),
+  ])
+  assert.equal(config.get().defaultModel, 'B')
+  assert.equal(config.get().models.B?.pricingSource, 'off')
+  const disk = JSON.parse(await readFile(config.getSaveTarget(), 'utf8'))
+  assert.equal(disk.defaultModel, 'B')
+  assert.deepEqual(disk.models, config.get().models)
+})
+
+test('independent fields merge under the file lock and competing writes preserve the disk value', async () => {
+  const config = new ConfigService(tmpdir())
+  await config.load()
+  await config.update(draft => draft.addModel('a', { provider: 'openai', model: 'a' }))
+  const external = new ConfigService(tmpdir())
+  await external.load()
+  await external.saveModelPricing('a', 'off')
+  await config.update(draft => draft.setModelConfig('a', { ...draft.get().models.a!, contextWindow: 300000 }))
+  assert.equal(config.get().models.a?.pricingSource, 'off')
+  await external.update(draft => draft.setModelConfig('a', { ...draft.get().models.a!, maxOutputTokens: 2048 }))
+  const file = config.getSaveTarget()
+  const saved = await readFile(file, 'utf8')
+  await assert.rejects(config.update(draft => {
+    draft.setModelConfig('a', { ...draft.get().models.a!, maxOutputTokens: 1024 })
+  }), /maxOutputTokens/)
+  assert.equal(await readFile(file, 'utf8'), saved)
+  await config.update(draft => draft.setContextManagement({ contextWindow: 100000 }))
+  assert.equal(config.get().models.a?.maxOutputTokens, 2048)
+  assert.equal(config.get().models.a?.contextWindow, 300000)
+})
+
+test('external selection and pricing follow a concurrent display name change', async () => {
+  const a = new ConfigService(tmpdir())
+  await a.load()
+  await a.update(draft => {
+    for (const key of ['first', 'astra']) draft.addModel(key, { provider: 'openai', model: key })
+    draft.setDefaultModel('first')
+  })
+  const b = new ConfigService(tmpdir())
+  await b.load()
+  await a.update(draft => draft.setDefaultModel('astra'))
+  await a.saveModelPricing('astra', 'off')
+  await b.update(draft => draft.renameModel('astra', 'Astra'))
+  assert.equal(b.get().defaultModel, 'Astra')
+  assert.equal(b.get().models.Astra?.pricingSource, 'off')
+  await a.load()
+  assert.deepEqual(a.listModelKeys(), ['first', 'Astra'])
+  assert.equal(a.get().defaultModel, 'Astra')
 })

@@ -1,7 +1,8 @@
 import { constants } from 'node:fs'
 import { copyFile, readdir, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { cacheCreationTokens, promptTokens, reportsCacheCreation } from '../harness/usage.js'
+import type { ModelPricing } from '../harness/types.js'
+import { cacheCreationTokens, calculateTokenCost, hasCompletePricing, promptTokens, reportsCacheCreation } from '../harness/usage.js'
 import { metricTokenUsage, type SessionMetric } from '../harness/metrics.js'
 import { getGlobalHanekawaDir, getSessionsDir } from '../utils/paths.js'
 import { parseJsonLines, readJsonFile, writeJsonFile } from '../utils/json.js'
@@ -17,6 +18,7 @@ const METRICS_SUFFIX = '.metrics.jsonl'
 const READ_CONCURRENCY = 16
 
 const HISTORY_VERSION = 3
+const PARSED_VERSION = 5
 const LOG_RETENTION_DAYS = 30
 const MAX_RETURNED_LOGS = 5_000
 const MAX_TTFT_SAMPLES_PER_FILE_SLICE = 64
@@ -31,6 +33,30 @@ export const SPEED_MAX_TPS = 10_000
 
 type FileDay = Omit<WireUsageDay, 'sessions'>
 
+interface ModelRate {
+  key: string
+  model: string
+  endpoint?: string
+  price?: ModelPricing
+}
+
+type CachedSlice = WireUsageSlice & { modelKey?: string }
+type CachedLog = WireUsageRequestLog & { modelKey?: string }
+
+function currentCost(row: CachedSlice | CachedLog, rates: ModelRate[]) {
+  const matches = rates.filter(rate => rate.model === row.model && (!row.endpoint || rate.endpoint === row.endpoint))
+  const match = matches.length === 1 ? matches[0] : matches.find(rate => rate.key === row.modelKey)
+  const price = match?.price
+  if (!hasCompletePricing(price)) return
+  const amount = calculateTokenCost({
+    inputTokens: row.inputTokens,
+    outputTokens: row.outputTokens,
+    cacheReadInputTokens: row.cacheReadTokens,
+    cacheCreationInputTokens: row.cacheCreationTokens,
+  }, price)
+  return { [price.currency ?? 'USD']: amount }
+}
+
 interface CachedFile {
   mtimeMs: number
   size: number
@@ -40,9 +66,9 @@ interface CachedFile {
   firstDay?: string
   days: FileDay[]
   /** Per-(day, endpoint, model) aggregates for the Settings usage dashboard. */
-  slices?: WireUsageSlice[]
+  slices?: CachedSlice[]
   /** Request-level entries retained within the 30-day window. */
-  logs?: WireUsageRequestLog[]
+  logs?: CachedLog[]
 }
 
 interface History {
@@ -97,8 +123,8 @@ function metricSource(metric: SessionMetric): string {
 
 function parseFile(content: string, mtimeMs: number, size: number, logCutoffMs: number): CachedFile {
   const days = new Map<string, FileDay>()
-  const slices = new Map<string, { slice: WireUsageSlice; ttftSeen: number }>()
-  const logs: WireUsageRequestLog[] = []
+  const slices = new Map<string, { slice: CachedSlice; ttftSeen: number }>()
+  const logs: CachedLog[] = []
   let firstDay: string | undefined
 
   for (const metric of parseJsonLines<SessionMetric>(content)) {
@@ -137,12 +163,14 @@ function parseFile(content: string, mtimeMs: number, size: number, logCutoffMs: 
     const hasCacheWrite = reportsCacheCreation(usage)
     const cacheWrites = cacheCreationTokens(usage)
 
-    const sliceKey = `${day}\0${endpoint}\0${model}`
+    const modelKey = metric.event === 'request_usage' ? metric.model_key : undefined
+    const sliceKey = `${day}\0${endpoint}\0${model}\0${modelKey ?? ''}`
     let holder = slices.get(sliceKey)
     if (!holder) {
       holder = {
         slice: {
           day,
+          modelKey,
           endpoint,
           model,
           requests: 0,
@@ -183,6 +211,7 @@ function parseFile(content: string, mtimeMs: number, size: number, logCutoffMs: 
       logs.push({
         createdAt: timestampMs,
         source: metricSource(metric),
+        modelKey,
         endpoint,
         model,
         inputTokens: usage.inputTokens,
@@ -277,10 +306,10 @@ export class UsageScanner {
         if (!info) continue
         const id = path.basename(file, METRICS_SUFFIX)
         const cached = this.files.get(id)
-        if (cached?.parsedVersion === HISTORY_VERSION && cached.path === file && cached.mtimeMs === info.mtimeMs && cached.size === info.size) continue
+        if (cached?.parsedVersion === PARSED_VERSION && cached.path === file && cached.mtimeMs === info.mtimeMs && cached.size === info.size) continue
         const content = await readFile(file, 'utf-8').catch(() => undefined)
         if (content === undefined) continue
-        this.files.set(id, { ...parseFile(content, info.mtimeMs, info.size, logCutoffMs), path: file, parsedVersion: HISTORY_VERSION })
+        this.files.set(id, { ...parseFile(content, info.mtimeMs, info.size, logCutoffMs), path: file, parsedVersion: PARSED_VERSION })
         changed = true
       }
     }
@@ -321,6 +350,7 @@ export class UsageScanner {
     roots: string[],
     modelToEndpoint: ReadonlyMap<string, string> = new Map(),
     now: Date = new Date(),
+    rates: ModelRate[] = [],
   ): Promise<WireShellUsageDashboardResult> {
     const nowMs = now.getTime()
     await this.refresh(roots, nowMs)
@@ -329,7 +359,7 @@ export class UsageScanner {
       endpoint || modelToEndpoint.get(model) || ''
 
     const merged = new Map<string, { slice: WireUsageSlice; ttftSeen: number }>()
-    const logs: WireUsageRequestLog[] = []
+    const recent: CachedLog[] = []
     const logCutoffMs = nowMs - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000
 
     for (const file of this.files.values()) {
@@ -364,8 +394,9 @@ export class UsageScanner {
         }
         slice.cacheReadTokens += raw.cacheReadTokens
         slice.outputTokens += raw.outputTokens
-        addCostAmounts(slice.costAmounts, raw.costAmounts)
-        if (raw.hasUnpriced) slice.hasUnpriced = true
+        const cost = currentCost(raw, rates)
+        addCostAmounts(slice.costAmounts, cost ?? raw.costAmounts)
+        if (!cost && raw.hasUnpriced) slice.hasUnpriced = true
         slice.speedOutputTokens += raw.speedOutputTokens
         slice.speedGenerationMs += raw.speedGenerationMs
         for (const sample of raw.firstTokenSamples) {
@@ -374,17 +405,20 @@ export class UsageScanner {
         }
       }
       for (const log of file.logs ?? []) {
-        if (log.createdAt < logCutoffMs) continue
-        const endpoint = resolveEndpoint(log.endpoint, log.model)
-        logs.push(endpoint === log.endpoint ? log : { ...log, endpoint })
+        if (log.createdAt >= logCutoffMs) recent.push(log)
       }
     }
 
     const slices = [...merged.values()]
       .map((holder) => holder.slice)
       .sort((a, b) => a.day.localeCompare(b.day) || a.endpoint.localeCompare(b.endpoint) || a.model.localeCompare(b.model))
-    logs.sort((a, b) => b.createdAt - a.createdAt)
-    if (logs.length > MAX_RETURNED_LOGS) logs.length = MAX_RETURNED_LOGS
+    recent.sort((a, b) => b.createdAt - a.createdAt)
+    const logs = recent.slice(0, MAX_RETURNED_LOGS).map(log => {
+      const endpoint = resolveEndpoint(log.endpoint, log.model)
+      const cost = currentCost(log, rates)
+      const { modelKey, unpriced, ...fields } = log
+      return cost ? { ...fields, endpoint, costAmounts: cost } : { ...fields, endpoint, unpriced }
+    })
 
     return { slices, logs, scannedAt: nowMs }
   }

@@ -180,7 +180,8 @@ export function turnActivity(entries: readonly TranscriptEntry[], input: Waiting
     ? last.run
     : undefined
   if (asking !== undefined) return { row: row(asking, { timing: 'immediate' }), mark: { body: 'default', state: 'blocked' } }
-  const mark = markSpecFor(run ?? latestRun(entries, input.turnId), input.draftCall)
+  const held = run ?? latestRun(entries, input.turnId)
+  const mark = markSpecFor(held, input.draftCall)
   const calls = run?.steps.filter(isRunningCall) ?? []
   const waiting = calls.filter((step) => step.tool.awaitingApproval === true).at(-1)
   if (waiting || input.awaitingApproval === true) {
@@ -205,7 +206,6 @@ export function turnActivity(entries: readonly TranscriptEntry[], input: Waiting
   }
   // Claude keeps the mark on the last tool through the gap before its successor.
   // A result is not the end of the turn; failures release the carrier immediately.
-  const held = run ?? latestRun(entries, input.turnId)
   const tail = held?.steps.at(-1)
   const interrupted = last?.kind === 'item' && (last.item.interrupt === true || last.item.kind === 'turn-failure' || last.item.kind === 'error')
   if (!interrupted && held && tail && (tail.kind === 'tool' || tail.kind === 'task') && tail.status === 'done') {
@@ -225,13 +225,13 @@ function draftLabel(draft: DraftCall): string {
   return path === undefined ? '正在编写文件' : `正在编写 ${path.split(/[\\/]/).pop()}`
 }
 
-/** The turn's newest run, for the mark to hold once text has followed it. */
+/** Visible prose ends the tool gap, even after the draft settles. */
 function latestRun(entries: readonly TranscriptEntry[], turnId: string | undefined): ActivityRun | undefined {
   if (turnId === undefined) return undefined
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!
     if (entry.kind === 'run') return entry.run.turnId === turnId && entry.run.status !== 'aborted' ? entry.run : undefined
-    if (entry.item.kind === 'user') return undefined
+    if (entry.item.kind === 'user' || (entry.item.kind === 'assistant' && entry.item.text.trim().length > 0)) return undefined
   }
   return undefined
 }

@@ -361,7 +361,11 @@ export function createSettingsView(
           )
         : titled(el('div', 'settings-dialog-title', form.title)),
       form.kind === 'mcp-server' ? docLinkNode(node(`${key}:doc`, 'a', 'mcp-form-doc-link')) : null,
-      keptButton(`${key}:close`, 'settings-dialog-close', '', { kind: 'cancel-draft' }, { title: '关闭（Esc）', icon: 'close' }),
+      keptButton(
+        `${key}:close`, 'settings-dialog-close', '',
+        { kind: form.kind === 'provider' ? 'discard-draft' : 'cancel-draft' },
+        { title: form.kind === 'provider' ? '关闭且不保存' : '关闭（Esc）', icon: 'close' },
+      ),
     ])
     const fieldContext = { node, keptInput, keptToggle, keptSelect, onIntent, submit, menus }
     const content = node(`${key}:body`, 'div', 'settings-dialog-body')
@@ -390,7 +394,7 @@ export function createSettingsView(
               'settings-btn primary',
               form.submitting ? '保存中…' : form.submitLabel,
               { kind: 'submit-draft' },
-              { title: `${form.submitLabel}（Enter）`, enabled: !form.submitting && !(form.kind === 'provider' && form.oauth?.busy) },
+              { title: `${form.submitLabel}（Enter）`, enabled: !form.submitting && !form.unchanged && !(form.kind === 'provider' && form.oauth?.busy) },
             ),
           ],
     )
@@ -484,6 +488,9 @@ export function createSettingsView(
       form.probe
         ? keptButton(`${key}:fetch`, 'settings-btn', running ? '获取中…' : '获取模型列表', { kind: 'test-endpoint' }, { enabled: !running && !form.oauth?.busy })
         : null,
+      form.canAddModel
+        ? keptButton(`${key}:add-model`, 'settings-btn', '添加模型', { kind: 'add-model-row' }, { icon: 'plus' })
+        : null,
     ])
     const table = node(`${key}:table`, 'div', 'settings-model-table')
     reconcile(table, [
@@ -493,8 +500,8 @@ export function createSettingsView(
             'settings-model-head',
             el('span'),
             el('span', undefined, '模型 ID'),
-            el('span', undefined, '上下文'),
             el('span', undefined, '显示名'),
+            el('span', 'settings-model-context', '上下文'),
             el('span'),
           )
         : el('div', 'settings-model-empty', '还没有模型'),
@@ -507,9 +514,6 @@ export function createSettingsView(
       form.probe ? probeNode(form.probe, key) : null,
       form.picker ? pickerNode(form.picker, key) : null,
       table,
-      form.canAddModel
-        ? keptButton(`${key}:add-model`, 'mcp-form-add-btn', '添加模型', { kind: 'add-model-row' }, { icon: 'plus' })
-        : null,
     ]
   }
 
@@ -557,6 +561,14 @@ export function createSettingsView(
     return box
   }
 
+  const expandedIds: Array<{ input: HTMLInputElement; fullId: HTMLElement }> = []
+  function updateIdOverflow(): void {
+    for (const { input, fullId } of expandedIds) {
+      fullId.hidden = !(input.scrollWidth > input.clientWidth)
+    }
+  }
+  if (typeof ResizeObserver === 'function') new ResizeObserver(updateIdOverflow).observe(dialog)
+
   /** One model: its table line and, opened, its switches, limits and levels. */
   function modelRowNode(row: SettingsModelRowView, formKey: string, position: number): HTMLElement {
     const key = `${formKey}:row:${row.rowId}`
@@ -596,11 +608,19 @@ export function createSettingsView(
       { title: row.expanded ? `收起 ${row.model || '模型'}` : `展开 ${row.model || '模型'}`, icon: 'chevron-right' },
     )
     expand.setAttribute('aria-expanded', String(row.expanded))
+    const id = field('model', row.model, '模型 ID', '模型 ID', true)
+    const identity = node(`${key}:identity`, 'div', 'settings-model-identity')
+    const copy = row.model.trim()
+      ? node(`${key}:copy`, 'span', 'settings-model-copy-slot', (slot) => {
+          slot.appendChild(copyButton('settings-model-copy', '复制模型 ID', () => copyText(id.value)))
+        })
+      : null
+    reconcile(identity, [id, copy])
     reconcile(line, [
       expand,
-      field('model', row.model, '模型 ID', '模型 ID', true),
-      el('span', 'settings-model-context', row.context),
+      identity,
       field('displayName', row.displayName, '显示名', row.displayPlaceholder),
+      el('span', 'settings-model-context', row.context),
       keptButton(`${key}:remove`, 'mcp-btn-trash', '', { kind: 'remove-model-row', rowId: row.rowId }, { title: `删除 ${row.model || '模型'}`, icon: 'trash' }),
     ])
     let detail: HTMLElement | null = null
@@ -639,15 +659,10 @@ export function createSettingsView(
             : []),
         ])
       }
-      let identity: HTMLElement | null = null
-      if (row.model.trim()) {
-        const fullId = node(`${key}:full-id`, 'code', 'settings-model-full-id')
+      const fullId = copy ? node(`${key}:full-id`, 'code', 'settings-model-full-id') : null
+      if (fullId) {
         if (fullId.textContent !== row.model) fullId.textContent = row.model
-        // The retained copy button must read the current draft, not its first paint.
-        identity = node(`${key}:identity`, 'div', 'settings-model-identity', (box) => {
-          box.appendChild(fullId)
-          box.appendChild(copyButton('settings-model-copy', '复制模型 ID', () => copyText(fullId.textContent ?? '')))
-        })
+        expandedIds.push({ input: id, fullId })
       }
       const thinking = node(`${key}:thinking-line`, 'div', 'settings-model-switch')
       reconcile(thinking, [
@@ -659,9 +674,9 @@ export function createSettingsView(
         }),
       ])
       reconcile(detail, [
-        identity,
-        thinking,
+        fullId,
         numbers,
+        thinking,
         levels,
       ])
     }
@@ -831,6 +846,7 @@ export function createSettingsView(
 
   return {
     render(view: SettingsViewModel): void {
+      expandedIds.length = 0
       presence.set(view.open)
       if (!view.open) {
         wasOpen = false
@@ -977,6 +993,7 @@ export function createSettingsView(
         else region.removeAttribute('inert')
       }
       dialogPresence.set(modalOpen)
+      updateIdOverflow()
       const firstField = (): HTMLElement | null =>
         dialog.querySelector('.settings-dialog-body')?.querySelector('input, select, button') as HTMLElement | null
       if (formKey !== undefined && lastFormKey === undefined) {
@@ -1466,6 +1483,7 @@ function fieldNodes(
   const { node, onIntent, menus } = context
   return form.fields.map((field) => {
     const wrapper = node(`${key}:field:${field.id}`, 'div', field.toggle ? 'settings-field switch' : 'settings-field')
+    wrapper.classList.toggle('full-width', field.id === 'baseUrl')
     const label = el('div', 'settings-field-label', field.label)
     const note = field.note ? el('div', 'settings-field-note', field.note) : null
     if (field.toggle) {

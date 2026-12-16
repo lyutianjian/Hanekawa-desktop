@@ -352,8 +352,12 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
       resolveModelReference: (reference: string | undefined) => reference,
       resolveModelKeyFor: (_role: unknown, options?: { currentModelKey?: string }) =>
         options?.currentModelKey ?? 'main',
-      setDefaultModel: (name: string) => { calls.defaultModels.push(name) },
-      save: async () => {},
+      update: async (edit: (draft: unknown) => void) => edit({
+        resolveModelInput: (name: string) => name,
+        setDefaultModel: (name: string) => { calls.defaultModels.push(name) },
+        getRouting: () => ({ main: 'inherit' }),
+        setModelReference: (_field: string, name: string) => { calls.defaultModels.push(name); return true },
+      }),
     },
     reloadAgentDefinitions: async () => 3,
     reloadSkills: async () => 4,
@@ -2893,4 +2897,14 @@ test('permission cancellation withdraws only its card and ignores late grants', 
   assert.deepEqual(harness.received.filter(event => event.type === 'ui-request-withdrawn'),
     [{ type: 'ui-request-withdrawn', requestId: one }])
   assert.equal(harness.host.state().pendingDialog, false)
+})
+
+test('a live selection follows the renamed model through a swap', async (t) => {
+  const harness = await createHarness()
+  t.after(() => harness.dispose())
+  const result = harness.host.refreshAfterConfigChange({
+    rebuild: true, scope: 'models',
+    renames: [{ from: 'main', to: 'temp' }, { from: 'fast', to: 'main' }, { from: 'temp', to: 'fast' }],
+  })
+  assert.equal(result.modelKey, 'fast')
 })

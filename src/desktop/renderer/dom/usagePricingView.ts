@@ -7,6 +7,7 @@ import { el, replace } from './dom.js'
 export function createUsagePricingView(
   request: (action: PricingAction) => Promise<PricingReport>,
   display: CurrencyConfig,
+  onReport?: (report: PricingReport, action: PricingAction) => void,
 ) {
   const amounts: { cell: HTMLTableCellElement; value: number; currency: string }[] = []
 
@@ -30,14 +31,14 @@ export function createUsagePricingView(
   expand.setAttribute('aria-expanded', 'false')
   const status = el('span', 'ud-section-meta')
   status.setAttribute('role', 'status')
-  const sync = button('settings-btn', '立即同步', '从 models.dev 同步价格', () => void run({ kind: 'sync' }))
+  const sync = button('settings-btn', '立即同步', '同步模型价格和美元兑人民币汇率', () => void run({ kind: 'sync' }))
   const autoOptions = {
-    ariaLabel: '启动时自动同步价格', value: false,
+    ariaLabel: '每 24 小时自动同步模型价格和汇率', value: false,
     onChange: (enabled: boolean) => void run({ kind: 'auto', enabled }),
   }
   const auto = toggleField(autoOptions)
   const element = el('section', 'ud-card ud-prices',
-    el('div', 'ud-price-head', expand, status, el('span', 'ud-section-meta', '启动时自动同步'), auto, sync),
+    el('div', 'ud-price-head', expand, status, el('span', 'ud-section-meta', '每 24 小时同步'), auto, sync),
     details,
   )
 
@@ -95,7 +96,7 @@ export function createUsagePricingView(
     details.inert = busy
     const last = report?.syncedAt ? new Date(report.syncedAt).toLocaleString() : '尚未同步'
     const error = failure || report?.error
-    status.textContent = busy ? '正在更新价格…' : 'models.dev · ' + last + (error ? ' · ' + error : '')
+    status.textContent = busy ? '正在更新价格和汇率…' : 'models.dev · ' + last + (error ? ' · ' + error : '')
     if (!report || busy) return
 
     amounts.length = 0
@@ -146,7 +147,7 @@ export function createUsagePricingView(
     }
     setCurrency(display)
     replace(details,
-      el('div', 'ud-section-meta', '单价按每百万 Token 计算。缓存单价留空时按输入计价，调整仅影响后续请求。'),
+      el('div', 'ud-section-meta', '用量统计按当前单价计算，每百万 Token 计价。缓存单价留空时按输入单价计算。'),
       report.rows.length
         ? el('div', 'md-table-scroll ud-table-scroll', el('table', 'ud-table', el('thead', undefined, head), body))
         : el('div', 'ud-section-meta', '请先在模型供应商中添加模型。'),
@@ -160,6 +161,7 @@ export function createUsagePricingView(
     paint()
     try {
       report = await request(action)
+      onReport?.(report, action)
       if (action.kind === 'manual' || !report.rows.some(row => row.key === editing?.key)) editing = undefined
     } catch (error) {
       failure = error instanceof Error ? error.message : String(error)

@@ -45,8 +45,17 @@ export async function updateConfigurationFile<T extends object>(
     const current = await readConfigurationFile<T>(target) ?? {} as T
     const next = await mutate(current)
     if (next === undefined) return
-    await writeTextFile(target, `${JSON.stringify(next, null, 2)}\n`, {
-      encoding: 'utf8', bom: false, lineEndings: 'LF',
-    })
+    try {
+      await writeTextFile(target, `${JSON.stringify(next, null, 2)}\n`, {
+        encoding: 'utf8', bom: false, lineEndings: 'LF',
+      })
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOSPC') throw new Error('磁盘空间不足，未保存配置。释放空间后可直接重试。', { cause: error })
+      if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+        throw new Error(`无法写入配置文件 ${target}，请检查写入权限后重试。`, { cause: error })
+      }
+      throw error
+    }
   }, { requireLock: true })
 }

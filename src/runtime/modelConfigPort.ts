@@ -30,17 +30,11 @@ async function writeModelReference(
 ): Promise<ModelReferenceWrite> {
   const modelKey = config.resolveModelInput(reference)
   if (!modelKey) return { ok: false, message: `model "${reference}" is not configured` }
-  const previous = config.getModelReference(field)
-  if (!config.setModelReference(field, modelKey)) {
-    return { ok: false, message: `model "${reference}" is not configured` }
-  }
   try {
-    await config.save()
+    await config.update(draft => {
+      if (!draft.setModelReference(field, modelKey)) throw new Error(`模型「${modelKey}」已不可用`)
+    })
   } catch (error) {
-    // Put the in-memory value back, so the session does not run on a reference
-    // that never reached the file.
-    if (previous === undefined) delete config.get()[field]
-    else config.setModelReference(field, previous)
     return { ok: false, message: error instanceof Error ? error.message : String(error) }
   }
   return { ok: true, effective: config.getModelReference(field) ?? modelKey }

@@ -1,4 +1,4 @@
-import type { ActivityStep, TaskOp } from './transcript.js'
+import type { ActivityStep } from './transcript.js'
 import { BROWSER_TOOL, browserRow } from './browserSteps.js'
 import { COMPUTER_TOOL, computerRow } from './computerSteps.js'
 import { isMemoryIndex, memoryOp, memorySlug, type MemoryOp } from './memoryOps.js'
@@ -34,10 +34,6 @@ const PHRASES: Record<string, { readonly verb: string; readonly target?: 'file' 
   SendMessage: { verb: '发送消息', target: 'text' },
   AskUserQuestion: { verb: '等待你回答' },
   TodoWrite: { verb: '更新任务' },
-  TaskCreate: { verb: '更新任务' },
-  TaskUpdate: { verb: '更新任务' },
-  TaskList: { verb: '查看任务' },
-  TaskGet: { verb: '查看任务' },
   EnterPlanMode: { verb: '进入计划模式' },
   ExitPlanMode: { verb: '提出计划' },
   Config: { verb: '修改设置' },
@@ -55,7 +51,6 @@ const TARGET_MAX = 40
  * a file inside it is named from there, one outside keeps the path it was given.
  */
 export function callParts(step: CallStep, fullPath = false, cwd?: string): { readonly verb: string; readonly target: string; readonly bare: boolean } {
-  if (step.tool.taskOps !== undefined) return { verb: taskPhrase(step.tool.taskOps), target: '', bare: false }
   const memory = memoryOp(step)
   if (memory !== undefined) return memoryParts(step, memory)
   if (step.toolName === 'ReadSession') {
@@ -121,23 +116,6 @@ function bashWord(step: CallStep, target: string): string {
   return rest.length > 0 ? `${word}…` : word
 }
 
-const TASK_VERBS = { start: '开始', complete: '完成', update: '更新', delete: '删除' } as const
-
-/**
- * What a row of task calls did: 「创建 5 个任务」, 「开始任务 1，完成任务 2」. A few ids
- * are named, more are counted; a row that only looked is 「查看任务」.
- */
-export function taskPhrase(ops: readonly TaskOp[]): string {
-  const created = ops.reduce((sum, op) => sum + (op.kind === 'create' ? op.count : 0), 0)
-  const parts = created > 0 ? [`创建 ${created} 个任务`] : []
-  for (const kind of ['start', 'complete', 'update', 'delete'] as const) {
-    const ids = [...new Set(ops.flatMap((op) => (op.kind === kind ? [op.id] : [])))]
-    if (ids.length === 0) continue
-    parts.push(ids.length <= 3 ? `${TASK_VERBS[kind]}任务 ${ids.join('、')}` : `${TASK_VERBS[kind]} ${ids.length} 个任务`)
-  }
-  return parts.join('，') || '查看任务'
-}
-
 /**
  * 「读取 waiting.ts」, for the live line: the target is clipped to one short phrase.
  * A command the model did not describe, and a tool with no phrase of its own, say
@@ -145,7 +123,7 @@ export function taskPhrase(ops: readonly TaskOp[]): string {
  */
 export function callPhrase(step: CallStep, approving = false): string {
   const generic = step.toolName === 'Bash' && !step.tool.description?.trim() ? '命令'
-    : step.tool.taskOps === undefined && (step.toolName === undefined || PHRASES[step.toolName] === undefined) ? '工具'
+    : step.toolName === undefined || PHRASES[step.toolName] === undefined ? '工具'
     : undefined
   if (generic !== undefined) return `${approving ? '' : '正在'}运行${generic}`
   const { verb, target, bare } = callParts(step)

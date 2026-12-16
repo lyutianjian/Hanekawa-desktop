@@ -612,7 +612,7 @@ test('a display name is the key: a rename travels as rename-model, before any wr
   assert.equal(changes[1]?.kind === 'set-model' && changes[1].key, 'huge')
 })
 
-test('a key already taken elsewhere asks for a display name, and a swap asks for two saves', () => {
+test('duplicate keys are rejected and a swap is one collision-free transaction', () => {
   const taken = draftToChanges(endpointDraft({ name: 'fresh', models: [modelRow({ model: 'big' })] }), snapshotOf())
   assert.deepEqual(taken, { error: '模型名「big」已被占用，请填写不同的显示名。' })
   const named = draftToChanges(endpointDraft({ name: 'fresh', models: [modelRow({ model: 'big', displayName: 'fresh-big' })] }), snapshotOf())
@@ -629,7 +629,16 @@ test('a key already taken elsewhere asks for a display name, and a swap asks for
     { kind: 'model-row-field', rowId: 'saved-0', field: 'displayName', value: 'b' },
     { kind: 'model-row-field', rowId: 'saved-1', field: 'displayName', value: 'a' },
   )
-  assert.deepEqual(draftToChanges(swapped.draft!, snapshot), { error: '有模型互换了名字，请分两次保存。' })
+  const changes = draftToChanges(swapped.draft!, snapshot)
+  assert.ok(Array.isArray(changes))
+  const models = new Map(snapshot.models.map(model => [model.key, model.model]))
+  for (const change of changes) {
+    assert.ok(change.kind === 'rename-model')
+    assert.ok(!models.has(change.to))
+    models.set(change.to, models.get(change.from)!)
+    models.delete(change.from)
+  }
+  assert.deepEqual(models, new Map([['b', 'm-a'], ['a', 'm-b']]))
 })
 
 test('deleting a saved row sends remove-model first, so its name is free again', () => {
@@ -666,10 +675,11 @@ test('the dialog for an existing endpoint is anchored by the name it was opened 
   assert.equal(form.modelCount, '1 个模型')
 })
 
-test('saving a dialog nobody changed sends nothing and closes it', () => {
-  const outcome = applySettingsIntent(editMain(), { kind: 'submit-draft' })
+test('Enter in an unchanged provider dialog does not submit or dismiss it', () => {
+  const opened = editMain()
+  const outcome = applySettingsIntent(opened, { kind: 'submit-draft' })
   assert.equal(outcome.changes, undefined)
-  assert.equal(outcome.state.draft, undefined)
+  assert.equal(outcome.state, opened)
 })
 
 test('a duplicate endpoint name is rejected on creation and on a rename onto it', () => {
@@ -1789,13 +1799,14 @@ test('a landed change leaves a 「已保存」 on its row; a failed one leaves o
   assert.equal(row(failed)?.savedSeq, undefined)
 })
 
-test('changes run in order and the last reply wins', async () => {
+test('the renderer sends an ordered provider batch in a single request', async () => {
   const sent: SettingsChange[] = []
   const state = await runSettingsChanges(
     fakeClient({
       changeSettings: async (_root, change) => {
-        sent.push(change)
-        return { settings: snapshotOf({ defaultModel: change.kind }), rebuiltLanes: 1 }
+        assert.ok(Array.isArray(change))
+        sent.push(...change)
+        return { settings: snapshotOf({ defaultModel: change.at(-1)!.kind }), rebuiltLanes: 1 }
       },
     }),
     openState(),
@@ -1865,24 +1876,15 @@ test('a submitted form stays open until the host answers, and a refusal keeps wh
   assert.equal(accepted.draftSubmit, undefined)
 })
 
-test('dismissing an edited form asks first; an untouched one just closes', () => {
+test('provider cancel and Escape discard in one step and restoring the original disables save', () => {
   const opened = editMain()
-  assert.equal(applySettingsIntent(opened, { kind: 'cancel-draft' }).state.draft, undefined)
-  // A row field committing its unchanged value on blur is not an edit either.
-  const blurred = apply(opened, { kind: 'model-row-field', rowId: 'saved-0', field: 'model', value: 'claude-big' })
-  assert.equal(applySettingsIntent(blurred, { kind: 'cancel-draft' }).state.draft, undefined)
-
+  assert.equal(settingsView(opened).form?.unchanged, true)
   const edited = apply(opened, { kind: 'model-row-field', rowId: 'saved-0', field: 'displayName', value: 'h' })
-  const asked = applySettingsIntent(edited, { kind: 'cancel-draft' }).state
-  assert.equal(asked.draft?.kind, 'endpoint')
-  assert.equal(asked.discardArmed, true)
-  assert.equal(settingsView(asked).form?.confirmDiscard, true)
-  assert.deepEqual(settingsKeyToIntent({ key: 'Escape' }, asked), { kind: 'keep-editing' })
-
-  const kept = applySettingsIntent(asked, { kind: 'keep-editing' }).state
-  assert.equal(kept.discardArmed, undefined)
-  assert.equal(kept.draft?.kind, 'endpoint')
-  assert.equal(applySettingsIntent(asked, { kind: 'discard-draft' }).state.draft, undefined)
+  assert.equal(settingsView(edited).form?.unchanged, false)
+  assert.equal(applySettingsIntent(edited, { kind: 'cancel-draft' }).state.draft, undefined)
+  assert.equal(applySettingsIntent(edited, settingsKeyToIntent({ key: 'Escape' }, edited)!).state.draft, undefined)
+  const reverted = apply(edited, { kind: 'model-row-field', rowId: 'saved-0', field: 'displayName', value: 'big' })
+  assert.equal(settingsView(reverted).form?.unchanged, true)
 })
 
 // --- the optimistic projection ------------------------------------------------
@@ -2184,31 +2186,24 @@ test('an endpoint being edited is tested with its saved key until a new one is t
   })
 })
 
-test('a provider batch that failed part-way retries as an edit of what it already made', async () => {
+test('a rejected provider batch keeps the entire draft for a single retry', async () => {
   let state = apply(openState({ snapshot: snapshotOf({ defaultModel: 'big' }) }), { kind: 'new-endpoint' }, { kind: 'draft-field', field: 'name', value: 'openai' })
   for (const [index, id] of ['b', 'a'].entries()) {
     state = apply(state, { kind: 'add-model-row' }, { kind: 'model-row-field', rowId: `new-${index}`, field: 'model', value: id })
   }
   const submitted = applySettingsIntent(state, { kind: 'submit-draft' })
   let current = submitted.state
-  let after = snapshotOf({ defaultModel: 'big' })
   const client = fakeClient({
-    changeSettings: async (_root, change) => {
-      if (change.kind === 'set-model' && change.model === 'a') throw new Error('写入失败')
-      if (change.kind === 'set-endpoint') after = { ...after, endpoints: [...after.endpoints, { name: change.name, provider: change.provider }] }
-      if (change.kind === 'set-model') after = { ...after, models: [...after.models, { key: change.key, model: change.model, endpoint: change.endpoint, resolves: true }] }
-      return { settings: after, rebuiltLanes: 0 } as WireShellSettingsChangeResult
+    changeSettings: async (_root, edit) => {
+      assert.deepEqual(edit, submitted.changes)
+      throw new Error('写入失败')
     },
   })
   current = await runSettingsChanges(client, current, submitted.pending!, () => current)
   assert.match(current.error ?? '', /写入失败/)
   assert.ok(current.draft?.kind === 'endpoint')
-  assert.equal(current.draft.originalName, 'openai')
-
-  const retry = draftToChanges(current.draft, current.snapshot!)
-  assert.ok(Array.isArray(retry), JSON.stringify(retry))
-  // The endpoint and `b` went in before `a` failed, so only `a` is left to send.
-  assert.deepEqual(retry.map((change) => change.kind === 'set-model' ? change.model : change.kind), ['a'])
+  assert.equal(current.draft.originalName, undefined)
+  assert.deepEqual(draftToChanges(current.draft, current.snapshot!), submitted.changes)
 })
 
 test('a field committing its unchanged value is not an edit', () => {
@@ -2603,4 +2598,15 @@ test('session title lives on the general page, matches routing model options, an
   assert.equal(offRow?.detail, '直接用首条消息作为标题，不调用模型')
   assert.ok(offRow?.control.kind === 'select')
   assert.equal(offRow.control.value, 'off')
+})
+
+test('a committed edit closes even when the host cannot refresh its settings snapshot', async () => {
+  const renamed = apply(editMain(), { kind: 'model-row-field', rowId: 'saved-0', field: 'displayName', value: 'huge' })
+  const submitted = applySettingsIntent(renamed, { kind: 'submit-draft' })
+  const saved = await runSettingsChanges(fakeClient({
+    changeSettings: async () => ({ rebuiltLanes: 0, warning: '配置已保存，设置页未能刷新。' }),
+  }), submitted.state, submitted.pending!)
+  assert.equal(saved.draft, undefined)
+  assert.ok(saved.snapshot?.models.some(model => model.key === 'huge'))
+  assert.match(saved.error ?? '', /已保存/)
 })

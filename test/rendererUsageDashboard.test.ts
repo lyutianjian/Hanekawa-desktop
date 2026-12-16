@@ -158,6 +158,7 @@ test('computeUsageDashboard filters by range/provider/model, computes hero/trend
   assert.equal(vm7d.hero.firstTokenText, '800 ms')
   assert.equal(vm7d.trend.granularity, 'day')
   assert.equal(vm7d.trend.points.length, 7)
+  assert.equal(vm7d.logs.rows[1]!.costText, '¥1.44')
   assert.equal(vm7d.logs.total, 3)
   assert.equal(vm7d.logs.rows[0]!.provider, 'Anthropic')
   assert.equal(vm7d.logs.rows[0]!.costText, '¥2.16')

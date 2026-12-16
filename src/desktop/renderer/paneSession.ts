@@ -1199,9 +1199,13 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
       previewDataUrl(previewCache, imageId))
   }
 
+  function paintAttachmentStrip(): void {
+    deps.composer.renderAttachments(attachmentsView(), draftPaths)
+  }
+
   function renderAttachments(): void {
     if (!active) return
-    deps.composer.renderAttachments(attachmentsView(), draftPaths)
+    paintAttachmentStrip()
     // Thumbnails arrive on demand: after the paint shows the row, each ready
     // row without a cached URL asks once. A turn streaming in the meantime
     // repaints the strip per snapshot tick, and `beginPreviewLoad` keeps the
@@ -1230,7 +1234,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
       }
       // Only the strip's own repaint; the row gained a thumbUrl, which is a
       // signature change even though the drafts did not move.
-      if (active) deps.composer.renderAttachments(attachmentsView())
+      if (active) paintAttachmentStrip()
     }
   }
 

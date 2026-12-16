@@ -224,10 +224,10 @@ test('a source corrupted after migration reads it is not replaced by cleanup', a
   const root = await projectRoot()
   const file = localSettingsPath(root)
   await writeSettings(file, { coordination: { quietDays: 2 } })
-  const save = config.save.bind(config)
+  const update = config.update.bind(config)
   const bytes = '{ "apiKey": "fake-secret-do-not-report", broken'
-  t.mock.method(config, 'save', async () => {
-    await save()
+  t.mock.method(config, 'update', async (edit: (draft: ConfigService) => void) => {
+    await update(edit)
     await writeFile(file, bytes)
   })
   const result = await migrateCoordinationSettings({ config, roots: [root] })

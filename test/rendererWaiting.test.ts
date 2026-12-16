@@ -68,7 +68,9 @@ test('what the status reads, by priority', () => {
     ['before the first step', '处理中', [USER], {}, true],
     ['a thought in progress', '先看看。', turn([THINKING])],
     ['between two tools', '跑测试', turn([DONE_BASH])],
-    ['after a paragraph', '跑测试', turn([DONE_BASH, said])],
+    ['before visible prose', '跑测试', turn([DONE_BASH, DRAFT('  ')])],
+    ['streaming after a tool', '正在输出', turn([DONE_BASH, DRAFT('测试通过了')])],
+    ['after a paragraph', '处理中', turn([DONE_BASH, said])],
     ['a finished thought', '处理中', turn([{ ...THINKING, pending: false }])],
     ['a running call, in words', '跑测试', turn([THINKING, RUNNING_BASH])],
     ['an undescribed command says only that a command runs', '正在运行命令', turn([bare])],
@@ -194,9 +196,9 @@ test('the working mark follows what the status is about', () => {
   assert.equal(activity([USER, DONE_BASH], false).mark, undefined)
   assert.deepEqual(activity([USER, DRAFT('好的')], true, undefined).mark, plain)
   assert.deepEqual(activity([USER], true, undefined).mark, plain)
-  // The last call holds the mark through the gap and the text after it.
+  // The last call holds the mark through the gap until visible prose arrives.
   assert.deepEqual(activity(turn([DONE_BASH])).mark, code)
-  assert.deepEqual(activity(turn([DONE_BASH, DRAFT('测试通过了')])).mark, code)
+  assert.deepEqual(activity(turn([DONE_BASH, DRAFT('测试通过了')])).mark, plain)
   assert.deepEqual(activity(turn([THINKING])).mark, think)
   assert.deepEqual(activity(turn([THINKING, RUNNING_BASH])).mark, code)
   assert.deepEqual(activity(turn([asking, RUNNING_BASH])).mark, { body: 'write', state: 'blocked' })
@@ -249,7 +251,7 @@ test('the carrier follows the running step, holds through results, and releases 
   const current = activity(state)
   assert.deepEqual(current.carrier, { runId: 'run:call-1', stepId: 'r' })
   assert.deepEqual(activity(turn([DONE_BASH])).carrier, { runId: 'run:call-1', stepId: 'call-1' })
-  assert.deepEqual(activity(turn([DONE_BASH, said])).carrier, { runId: 'run:call-1', stepId: 'call-1' })
+  assert.equal(activity(turn([DONE_BASH, said])).carrier, undefined)
   assert.equal(activity(state, true, TURN, { awaitingApproval: true }).carrier, undefined)
   assert.equal(activity(state, true, TURN, { asking: '选一个' }).carrier, undefined)
   assert.equal(activity(state, true, TURN, { phase: { kind: 'compacting' } }).carrier, undefined)

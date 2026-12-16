@@ -1614,7 +1614,7 @@ const TOOL_ERROR_LABELS: Record<ToolErrorCode, string> = {
   stale_file: '文件已被外部修改',
   not_found: '未找到',
   timeout: '超时',
-  command_failed: '命令失败（非零退出）',
+  command_failed: '命令失败',
   execution_failed: '执行出错',
   aborted: '已中断',
 }

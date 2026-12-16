@@ -43,6 +43,7 @@ export const modelCommand: CommandDefinition = {
       return
     }
 
+    if (result?.warning) context.writeLine(result.warning, 'error')
     context.clearCachedSections?.()
     // No confirmation line. Both shells carry the live model in a persistent
     // readout — the TUI's status line, the desktop composer's chip — so a

@@ -135,7 +135,7 @@ test('bash reports nonzero exits as command_failed', async () => {
     const result = await bashTool.execute({ command: 'exit 7' }, context(dir))
     assert.equal(result.ok, false)
     assert.equal(result.errorCode, 'command_failed')
-    assert.equal(result.metadata?.display?.summary, '退出码 7')
+    assert.equal(result.metadata?.display, undefined)
     assert.deepEqual((result.errorDetails as { exitCode?: number }).exitCode, 7)
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -1347,7 +1347,7 @@ test('bash allows non-sleep commands normally', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-tools-'))
   try {
     const result = await bashTool.execute({ command: 'echo hello' }, context(dir))
-    assert.equal(result.metadata?.display?.summary, '退出码 0')
+    assert.equal(result.metadata?.display, undefined)
     assert.equal(result.ok, true)
     assert.match(result.content, /hello/)
   } finally {

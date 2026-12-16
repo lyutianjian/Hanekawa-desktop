@@ -169,7 +169,7 @@ export type ShellCommand =
    * command apiece, and every one of them would repeat the same
    * project-lookup / save / reload / fan-out choreography.
    */
-  | { type: 'settings-change'; id: string; projectRoot: string; change: SettingsChange; skillsScope?: 'personal'; permissionsScope?: 'personal' }
+  | { type: 'settings-change'; id: string; projectRoot: string; change: SettingsEdit; skillsScope?: 'personal'; permissionsScope?: 'personal' }
   /**
    * Lists an endpoint's models — the settings screen's connection test. With
    * `endpointName` and no `apiKey` the key saved for that endpoint is used.
@@ -680,6 +680,9 @@ export interface WireSettingsSnapshot {
  * than `apiKey: null`, because an optional field cannot distinguish "the user
  * did not touch this" from "the user emptied it".
  */
+export type ProviderEdit = Extract<SettingsChange, { scope: 'provider' }>
+export type SettingsEdit = SettingsChange | ProviderEdit[]
+
 export type SettingsChange =
   | { scope: 'provider'; kind: 'set-endpoint'; name: string; provider: string; baseUrl?: string; apiKey?: string; auth?: EndpointAuth }
   | { scope: 'provider'; kind: 'clear-endpoint-key'; name: string }
@@ -804,6 +807,7 @@ export type ShellEvent =
    * The window gained or lost focus. The renderer dims its title bar and
    * sidebar headings while inactive, which both platforms' own apps do.
    */
+  | { type: 'usage-pricing-changed' }
   | { type: 'scheduled-tasks-changed' }
   | { type: 'window-focus'; focused: boolean }
   | { type: 'reply'; id: string; result: unknown }
@@ -966,6 +970,7 @@ export type ManualPricing = ModelPricing & {
 }
 
 export interface PricingReport {
+  exchange?: { rate: number; date: string; syncedAt: number }
   auto: boolean
   syncedAt?: number
   error?: string
@@ -1014,8 +1019,10 @@ export interface WireShellSettingsResult {
 }
 
 export interface WireShellSettingsChangeResult {
-  /** A fresh snapshot. The renderer never re-derives one from the change. */
-  settings: WireSettingsSnapshot
+  /** A committed edit must never be retried because a runtime failed to refresh. */
+  warning?: string
+  /** Absent only when the commit succeeded but rebuilding the snapshot failed. */
+  settings?: WireSettingsSnapshot
   /** How many live lanes of that project rebuilt their runtime. */
   rebuiltLanes: number
 }

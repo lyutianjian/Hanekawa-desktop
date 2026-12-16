@@ -32,7 +32,7 @@ export interface CommandModelInfo {
 }
 
 export type SetModelResult =
-  | { ok: true; model: CommandModelInfo }
+  | { ok: true; model: CommandModelInfo; warning?: string }
   | { ok: false; message: string; availableModels?: string[] }
 
 export interface CommandSubagentDetails {

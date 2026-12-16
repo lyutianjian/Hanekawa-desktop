@@ -70,6 +70,10 @@ function createDeps(overrides: {
     setDefaultModel: (name: string) => { calls.defaultModels.push(name) },
     getRouting: () => routing,
     setRouting: (next: Routing) => { routing = next; calls.routings.push(next) },
+    update: async (edit: (draft: ConfigService) => void) => {
+      edit(config)
+      await config.save()
+    },
     save: async () => { calls.saves += 1 },
   } as unknown as ConfigService
 
@@ -131,12 +135,12 @@ test('activateModelKey turns a construction failure into a message, not a throw'
   assert.deepEqual(calls.replaced, [])
 })
 
-test('switchModel persists the resolved model key, not the raw input', () => {
+test('switchModel persists the resolved model key, not the raw input', async () => {
   const { deps, calls } = createDeps({
     resolveModelInput: (input) => (input === 'Other' ? 'other' : input),
   })
 
-  const result = switchModel(deps, 'Other')
+  const result = await switchModel(deps, 'Other')
 
   assert.ok(result.ok)
   assert.equal(result.model.key, 'other')
@@ -144,28 +148,28 @@ test('switchModel persists the resolved model key, not the raw input', () => {
   assert.equal(calls.saves, 1)
 })
 
-test('switchModel persists every successful switch', () => {
+test('switchModel persists every successful switch', async () => {
   const { deps, calls } = createDeps()
 
-  assert.ok(switchModel(deps, 'other').ok)
+  assert.ok((await switchModel(deps, 'other')).ok)
   // With no tiers there is no "belongs to no tier" case left: naming a model is
   // always a preference worth remembering.
   assert.deepEqual(calls.defaultModels, ['other'])
   assert.equal(calls.saves, 1)
 })
 
-test('switchModel does not persist a model for a switch that failed', () => {
+test('switchModel does not persist a model for a switch that failed', async () => {
   const { deps, calls } = createDeps({ createRuntimeThrows: 'boom' })
 
-  assert.equal(switchModel(deps, 'other').ok, false)
+  assert.equal((await switchModel(deps, 'other')).ok, false)
   assert.deepEqual(calls.defaultModels, [], 'persisting here would leave config pointing at a model that failed')
   assert.equal(calls.saves, 0)
 })
 
-test('switchModel releases a main routing that would outrank the pick', () => {
+test('switchModel releases a main routing that would outrank the pick', async () => {
   const { deps, calls } = createDeps({ routing: { main: 'current' } })
 
-  assert.ok(switchModel(deps, 'other').ok)
+  assert.ok((await switchModel(deps, 'other')).ok)
 
   // `routing.main` outranks `defaultModel`, so a pick that left it pointing at
   // another model would change the live session and nothing else — the settings
@@ -174,20 +178,20 @@ test('switchModel releases a main routing that would outrank the pick', () => {
   assert.deepEqual(calls.defaultModels, ['other'])
 })
 
-test('switchModel leaves a main routing that already follows the default alone', () => {
+test('switchModel leaves a main routing that already follows the default alone', async () => {
   const inherited = createDeps({ routing: { main: 'inherit' } })
-  assert.ok(switchModel(inherited.deps, 'other').ok)
+  assert.ok((await switchModel(inherited.deps, 'other')).ok)
   assert.deepEqual(inherited.calls.routings, [], 'nothing to release')
 
   const picked = createDeps({ routing: { main: 'other' } })
-  assert.ok(switchModel(picked.deps, 'other').ok)
+  assert.ok((await switchModel(picked.deps, 'other')).ok)
   assert.deepEqual(picked.calls.routings, [], 'the role already names this model')
 })
 
-test('switchModel with persist off is the live switch alone', () => {
+test('switchModel with persist off is the live switch alone', async () => {
   const { deps, calls } = createDeps({ routing: { main: 'current' } })
 
-  assert.ok(switchModel(deps, 'other', false).ok)
+  assert.ok((await switchModel(deps, 'other', false)).ok)
 
   // A coordination lane's model is its own `modelOverride`; remembered globally
   // it would retarget every project's next main session.
@@ -197,14 +201,14 @@ test('switchModel with persist off is the live switch alone', () => {
   assert.equal(calls.saves, 0)
 })
 
-test('switchModel explains inherit rather than calling it unknown', () => {
+test('switchModel explains inherit rather than calling it unknown', async () => {
   const { deps } = createDeps({ resolveModelInput: () => undefined })
 
-  const result = switchModel(deps, 'inherit')
+  const result = await switchModel(deps, 'inherit')
   assert.equal(result.ok, false)
   assert.ok(!result.ok && result.message.includes('only valid in routing/subagent settings'))
 
-  const other = switchModel(deps, 'sonnet-9')
+  const other = await switchModel(deps, 'sonnet-9')
   assert.ok(!other.ok && other.message.includes('未知模型：sonnet-9'))
 })
 
@@ -241,7 +245,8 @@ test('a failed config save does not turn a live switch into a failure', async ()
 
   // The slot already took the change; a preference that did not persist is not
   // a failed switch, and the rejection must not surface as an unhandled one.
-  assert.ok(switchModel(deps, 'other').ok)
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  const result = await switchModel(deps, 'other')
+  assert.ok(result.ok)
+  assert.match(result.warning ?? '', /默认模型保存失败/)
   assert.equal(calls.saves, 1)
 })

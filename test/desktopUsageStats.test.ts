@@ -292,3 +292,44 @@ test('deleting before the first scan retains usage without diagnostics or a sess
     await cleanup()
   }
 })
+
+test('dashboard applies current rates to all matching usage without rewriting history', async t => {
+  const { root, dir, history, cleanup } = await scratchRoot()
+  t.after(cleanup)
+  const file = path.join(dir, 's.metrics.jsonl')
+  const request = (over = {}, cost: object = { amounts: {}, unpriced: true }) => JSON.stringify({
+    event: 'request_usage', model: 'm', source: 'foreground', created_at: new Date().toISOString(),
+    usage: { input_tokens: 100, cache_creation_tokens: 50, cache_read_tokens: 100, response_tokens: 10, cost },
+    ...over,
+  }) + '\n'
+  const original = request() + request({ created_at: '2020-01-01T00:00:00Z' })
+    + request({}, { amounts: { CNY: 2 } }) + request({ endpoint: 'other' })
+  await writeFile(file, original)
+  const scanner = new UsageScanner(history)
+  await scanner.scan([root])
+  const rate = { key: 'one', model: 'm', endpoint: 'main', price: {
+    inputPerMillionTokens: 2, outputPerMillionTokens: 10, cacheReadInputPerMillionTokens: 1,
+  } }
+  const now = new Date()
+  const ambiguous = await scanner.scanDashboard([root], new Map(), now, [rate, { ...rate, key: 'two' }])
+  assert.equal(ambiguous.logs.filter(log => log.unpriced).length, 2)
+  const initial = await scanner.scanDashboard([root], new Map(), now, [rate])
+  assert.equal(initial.slices[0]?.costAmounts.USD!.toFixed(4), '0.0005')
+  const amounts = initial.logs.filter(log => !log.endpoint).map(log => log.costAmounts.USD!.toFixed(4))
+  assert.deepEqual(amounts, ['0.0005', '0.0005'])
+  const updated = { ...rate, price: { ...rate.price, inputPerMillionTokens: 4 } }
+  const cache = await readFile(history, 'utf8')
+  const next = new UsageScanner(history)
+  const after = await next.scanDashboard([root], new Map(), now, [updated])
+  assert.equal(after.logs.filter(log => log.unpriced).length, 1)
+  const slice = after.slices.find(item => item.requests === 2)!
+  assert.equal(slice.costAmounts.CNY, undefined)
+  assert.equal(slice.costAmounts.USD!.toFixed(4), '0.0016')
+  assert.equal(after.logs.reduce((sum, log) => sum + (log.costAmounts.USD ?? 0), 0), slice.costAmounts.USD)
+  assert.equal(slice.hasUnpriced, undefined)
+  const withoutRates = await next.scanDashboard([root])
+  assert.equal(withoutRates.logs.filter(log => log.unpriced).length, 2)
+  assert.ok(withoutRates.logs.some(log => log.costAmounts.CNY === 2))
+  assert.equal(await readFile(file, 'utf8'), original)
+  assert.equal(await readFile(history, 'utf8'), cache)
+})

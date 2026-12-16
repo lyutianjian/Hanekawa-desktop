@@ -6817,6 +6817,9 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
    up down the block, and a wrapped `+`/`-` line loses the alignment that is what
    makes a diff readable at all. Kept honest by `rendererStyleTokens.test.ts`. */
 .diff {
+  /* Stretch every row's background across the full scrollable width. */
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   margin: var(--space-2) 0;
@@ -8073,6 +8076,7 @@ body.projects-open #browser-resizer,
 /* --- the provider dialog ---
    Wider than the other forms: it holds the model table. */
 .settings-dialog.wide { width: min(680px, 100%); }
+.settings-dialog.wide .settings-dialog-body { gap: var(--space-3); }
 
 .settings-provider-identity {
   display: flex;
@@ -8120,13 +8124,17 @@ body.projects-open #browser-resizer,
   gap: var(--space-3) var(--space-4);
 }
 
-.settings-secret {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-}
+.settings-provider-fields > .full-width { grid-column: 1 / -1; }
+.settings-provider-fields .settings-pill { border-color: var(--border-strong); }
 
-.settings-secret > .settings-input { flex: 1 1 auto; }
+.settings-secret { position: relative; }
+.settings-secret > .settings-input { padding-right: calc(var(--control-md) + var(--space-2)); }
+.settings-secret-toggle {
+  position: absolute;
+  right: 1px;
+  top: 50%;
+  transform: translateY(-50%);
+}
 
 .settings-secret-toggle,
 .settings-model-expand {
@@ -8171,34 +8179,43 @@ body.projects-open #browser-resizer,
 }
 
 .settings-model-table {
-  display: flex;
+  display: grid;
+  --action-gutter: calc(var(--control-md) + var(--space-2));
+  grid-template-columns: var(--action-gutter) minmax(0, 1fr) minmax(0, .75fr) minmax(52px, .25fr) var(--action-gutter);
+  column-gap: var(--space-2);
   /* The dialog body scrolls; the table must not shrink into a scroller of its own. */
   flex: 0 0 auto;
-  flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
 }
 
-/* One grid for the header and every line, so the columns agree. */
+/* The expanded fields span the two inputs, leaving both action gutters clear. */
 .settings-model-head,
+.settings-model-item,
 .settings-model-line {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1.4fr) 52px minmax(0, 1fr) 28px;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 0 var(--space-2);
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  padding-inline: var(--space-2);
 }
 
+.settings-model-head,
+.settings-model-line { align-items: center; }
+
 .settings-model-head {
-  height: 30px;
-  color: var(--text-tertiary);
+  height: 32px;
+  background: var(--surface-base);
+  color: var(--text-secondary);
   font-size: var(--type-meta);
 }
 
-.settings-model-item { border-top: 1px solid var(--border-subtle); }
-.settings-model-line { padding-top: 6px; padding-bottom: 6px; }
+.settings-model-table > .settings-model-empty { grid-column: 1 / -1; }
 
+.settings-model-item { border-top: 1px solid var(--border-subtle); padding-inline: 0; }
+.settings-model-line { padding-block: var(--space-2); }
+
+.settings-model-identity > .settings-input,
 .settings-model-line > .settings-input,
 .settings-model-number > .settings-input {
   width: 100%;
@@ -8207,6 +8224,7 @@ body.projects-open #browser-resizer,
 }
 
 .settings-model-context {
+  text-align: center;
   color: var(--text-tertiary);
   font-size: var(--type-meta);
   font-variant-numeric: tabular-nums;
@@ -8217,26 +8235,30 @@ body.projects-open #browser-resizer,
 .settings-model-expand.open > svg,
 .settings-levels-trigger.open > svg { transform: rotate(90deg); }
 
-/* Indented to the model id's column: the detail belongs to the line above. */
-.settings-model-item > .settings-row-warning { padding: 0 var(--space-2) 6px 44px; }
+.settings-model-item > .settings-row-warning,
+.settings-model-detail { grid-column: 2 / -2; }
+
+.settings-model-item > .settings-row-warning { padding-bottom: var(--space-2); }
 
 .settings-model-detail {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-1) var(--space-3) var(--space-3) 44px;
+  display: grid;
+  grid-template-columns: subgrid;
+  row-gap: var(--space-2);
+  padding-bottom: var(--space-3);
 }
 
-.settings-model-identity {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
+.settings-model-detail > * { grid-column: 1 / -1; }
+
+.settings-model-identity { position: relative; }
+.settings-model-identity:has(.settings-model-copy-slot) > .settings-input {
+  padding-right: calc(var(--control-md) + var(--space-2));
 }
+.settings-model-copy-slot { position: absolute; right: 1px; top: 1px; }
+
 .settings-model-full-id {
-  flex: 1;
-  min-width: 0;
   overflow-wrap: anywhere;
   user-select: text;
+  color: var(--text-secondary);
   font: var(--type-code)/var(--leading-ui) var(--font-mono);
 }
 .settings-model-copy {
@@ -8268,9 +8290,10 @@ body.projects-open #browser-resizer,
 
 .settings-model-numbers {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-3);
+  grid-template-columns: subgrid;
 }
+
+.settings-model-number:last-child { grid-column: 2 / -1; }
 
 .settings-model-number {
   display: flex;
@@ -8283,9 +8306,7 @@ body.projects-open #browser-resizer,
 .settings-model-levels {
   display: flex;
   flex-direction: column;
-  padding: 0 var(--space-3);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .settings-levels-trigger {
@@ -10172,7 +10193,7 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
 }
 
 .ud-rate-input {
-  width: 38px;
+  width: 8ch;
   padding: 0;
   border: 0;
   background: none;

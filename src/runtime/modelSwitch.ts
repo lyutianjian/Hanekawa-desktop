@@ -81,15 +81,11 @@ export function activateModelKey(deps: ModelSwitchDeps, modelKey: string): SetMo
  * exactly what the settings screen's 「默认模型」 control does. Without it,
  * picking a model here would change the live session and nothing else.
  *
- * The config save is fire-and-forget on purpose: the switch has already taken
- * effect in the live slot, and failing to persist a preference must not read as
- * a failed switch.
- *
  * `persist` is false for a coordination lane, whose model is its own
  * `modelOverride`: remembering that pick would retarget every project's next
  * main session.
  */
-export function switchModel(deps: ModelSwitchDeps, input: string, persist = true): SetModelResult {
+export async function switchModel(deps: ModelSwitchDeps, input: string, persist = true): Promise<SetModelResult> {
   const modelKey = deps.config.resolveModelInput(input)
   if (!modelKey) {
     return {
@@ -101,13 +97,19 @@ export function switchModel(deps: ModelSwitchDeps, input: string, persist = true
     }
   }
   const result = activateModelKey(deps, modelKey)
-  if (result.ok && persist) {
-    deps.config.setDefaultModel(modelKey)
-    const routing = deps.config.getRouting()
-    if (routing.main !== undefined && routing.main !== 'inherit' && routing.main !== modelKey) {
-      deps.config.setRouting({ ...routing, main: 'inherit' })
-    }
-    void deps.config.save().catch(() => {})
+  if (!result.ok || !persist) return result
+  try {
+    await deps.config.update(draft => {
+      if (!draft.resolveModelInput(modelKey)) throw new Error('模型已被删除或改名')
+      draft.setDefaultModel(modelKey)
+      const routing = draft.getRouting()
+      if (routing.main !== undefined && routing.main !== 'inherit' && routing.main !== modelKey) {
+        draft.setRouting({ ...routing, main: 'inherit' })
+      }
+    })
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return { ...result, warning: `当前会话已切换模型，但默认模型保存失败。${detail}` }
   }
   return result
 }

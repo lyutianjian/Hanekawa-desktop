@@ -24,7 +24,7 @@ import type { ToolDisplayDto } from '../src/runtime/protocol/wire.js'
 import type { SessionRecord, ToolErrorCode } from '../src/harness/types.js'
 import type { SessionEvent } from '../src/runtime/sessionController.js'
 import { wrapInSystemReminder } from '../src/harness/systemReminder.js'
-import { taskPhrase } from '../src/desktop/renderer/model/toolPhrases.js'
+import { taskListState } from '../src/desktop/renderer/model/tasks.js'
 import { summarizeRun } from '../src/desktop/renderer/model/thinking.js'
 import { subagentEntries } from '../src/desktop/renderer/model/subagentPanel.js'
 
@@ -474,6 +474,24 @@ test('a failed tool result is marked failed', () => {
 
   assert.equal(state.items[0]?.failed, true)
   assert.match(state.items[0]?.text ?? '', /Bash 失败：command not found/)
+})
+
+test('Bash replay hides legacy exit summaries while retaining output and background notices', () => {
+  for (const summary of ['退出码 0', '退出码 7', 'background shell abc started']) {
+    const { state } = fold([
+      { type: 'record', record: {
+        type: 'tool_use', id: 'tu1', tool: 'Bash', input: { command: 'npm test' },
+        riskLevel: 'dangerous', createdAt: 'now',
+      } },
+      { type: 'record', record: {
+        type: 'tool_result', id: 'tr1', toolUseId: 'tu1', tool: 'Bash', ok: summary !== '退出码 7',
+        content: '退出码 0', display: { summary }, createdAt: 'later',
+      } },
+    ])
+    const tool = state.items[0]?.tool
+    assert.equal(tool?.resultSummary, summary.startsWith('background') ? summary : undefined)
+    assert.equal(tool?.content, '退出码 0')
+  }
 })
 
 test('a failed result carries its error code; a successful one carries none', () => {
@@ -1219,29 +1237,41 @@ test('a thought with no tool is a run of its own, and a sub-agent run is a step'
   assert.deepEqual(withRun.steps.map((step) => step.kind), ['tool', 'subagent'])
 })
 
-test('consecutive task calls fold into one row that says what they did', () => {
-  const call = (id: string, tool: string, input: Record<string, unknown>): SessionRecord[] => [
-    { type: 'tool_use', id, tool, input, riskLevel: 'safe', createdAt: '2026-01-01T00:00:01.000Z', turnId: 't1' },
-    { type: 'tool_result', id: `${id}-r`, toolUseId: id, tool, ok: true, content: 'ok', display: { summary: id, detail: `list after ${id}` }, createdAt: '2026-01-01T00:00:02.000Z', turnId: 't1' },
-  ]
-  const entries = groupsOf([
-    stamped(message('u1', 'user', 'go'), 't1', '2026-01-01T00:00:00.000Z'),
-    ...call('c1', 'TaskCreate', { tasks: [{ subject: 'a', description: 'a' }, { subject: 'b', description: 'b' }] }),
-    ...call('c2', 'TaskCreate', { subject: 'c', description: 'c' }),
-    ...call('u2', 'TaskUpdate', { taskId: '1', status: 'in_progress' }),
-    ...call('u3', 'TaskUpdate', { taskId: '2', status: 'completed' }),
-    toolUse('r1', 't1', '2026-01-01T00:00:03.000Z'),
-    toolResult('r1', 't1', '2026-01-01T00:00:04.000Z'),
-  ])
+test('task calls stay out of live and replayed transcripts while their snapshots feed the task panel', () => {
+  const stamp = { turnId: 't1', createdAt: '2026-01-01T00:00:01.000Z' }
+  const records: SessionRecord[] = []
+  for (const tool of ['TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet']) {
+    records.push(
+      { ...stamp, type: 'tool_use', id: tool, tool, input: {}, riskLevel: 'safe' },
+      {
+        ...stamp, type: 'tool_result', id: `${tool}-r`, toolUseId: tool, tool, ok: tool !== 'TaskGet',
+        content: tool === 'TaskGet' ? 'not found' : 'ok',
+        display: tool === 'TaskList' ? {
+          summary: '1 task',
+          taskSnapshot: {
+            tasks: [{ id: '1', subject: 'review', description: '', status: 'in_progress', blocks: [], blockedBy: [] }],
+            counts: { total: 1, remaining: 1, pending: 0, inProgress: 1, completed: 0 },
+          },
+        } : undefined,
+      },
+    )
+  }
 
-  const run = runAt(entries, 1)
-  assert.deepEqual(run.steps.map((step) => step.id), ['c1', 'r1'], 'the fold keeps the first call\'s id')
-  const folded = run.steps[0]!
-  assert.ok(folded.kind === 'tool')
-  assert.equal(taskPhrase(folded.tool.taskOps!), '创建 3 个任务，开始任务 1，完成任务 2')
-  assert.equal(folded.tool.detail, 'list after u3', 'the body is the list as the last call left it')
-  assert.equal(taskPhrase([{ kind: 'view' }]), '查看任务')
-  assert.equal(taskPhrase(['1', '2', '3', '4'].map((id) => ({ kind: 'complete' as const, id }))), '完成 4 个任务')
+  let state = createTranscriptState()
+  for (const record of records) {
+    state = applySessionEvent(state, { type: 'record', record }).state
+    assert.deepEqual(state.items, [], record.id)
+  }
+  assert.equal(taskListState(records)?.tasks[0]?.label, 'review')
+
+  const entries = groupsOf([
+    stamped(message('u1', 'user', 'go'), 't1', stamp.createdAt),
+    toolUse('r1', 't1', stamp.createdAt),
+    ...records,
+    toolResult('r1', 't1', stamp.createdAt),
+  ])
+  assert.equal(toolStep(entries, 1).id, 'r1')
+  assert.deepEqual(stepStatuses(entries, 1), ['done'])
 })
 
 test('a run record no call claims keeps a row of its own, without erroring', () => {

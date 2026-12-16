@@ -31,7 +31,7 @@ import { readGitBranch } from '../gitBranch.js'
 import { listGitBranches, switchGitBranch } from '../gitBranches.js'
 import { applyPermissionModeTransition } from '../permissionMode.js'
 import { buildModelPickerOptions } from '../modelPicker.js'
-import { refreshRuntimeSlot, resolveRuntimeSelectionAfterConfigChange, type ProviderConfigChangeScope } from '../providerRuntime.js'
+import { refreshRuntimeSlot, resolveRuntimeSelectionAfterConfigChange, type ConfigRefresh } from '../providerRuntime.js'
 import { logSessionSelection } from '../sessionSelection.js'
 import { MISSING_MODEL_ISSUE } from '../errors.js'
 import { canPumpQueue, canWakeForNotifications, handOffQueuedMessage, notificationInput } from '../queuePump.js'
@@ -380,7 +380,7 @@ export class SessionHost implements CoordinationLaneControl {
    * The queued message the runtime refused, and the runtime that refused it.
    */
   private queueBlock: { messageId: string; session: AgentSession | undefined } | undefined
-  private pendingConfigScope: ProviderConfigChangeScope | undefined
+  private pendingConfigRefresh: ConfigRefresh | undefined
   /** A wake turn's text, waiting for the pump to let it through. See `requestWake`. */
   private pendingWake: Array<{ text: string; onDiscard?: (reason: WakeDiscardReason) => void }> = []
   private readonly stateListeners = new Set<() => void>()
@@ -492,10 +492,10 @@ export class SessionHost implements CoordinationLaneControl {
   }
 
   private postSnapshot = (): void => {
-    if (this.pendingConfigScope && !this.controller.getSnapshot().isStreaming) {
-      const scope = this.pendingConfigScope
-      this.pendingConfigScope = undefined
-      this.refreshAfterConfigChange({ rebuild: true, scope })
+    if (this.pendingConfigRefresh && !this.controller.getSnapshot().isStreaming) {
+      const refresh = this.pendingConfigRefresh
+      this.pendingConfigRefresh = undefined
+      this.refreshAfterConfigChange(refresh)
     }
     // Also the pump's main trigger: this fires when `streaming` flips back to
     // false, which is the moment a queued message becomes sendable.
@@ -1165,8 +1165,9 @@ export class SessionHost implements CoordinationLaneControl {
       }
 
       case 'set-default-model': {
-        this.project.config.setDefaultModel(command.reference)
-        await this.project.config.save()
+        await this.project.config.update(draft => {
+          if (!draft.setModelReference('defaultModel', command.reference)) throw new Error('该模型已不可用')
+        })
         return this.buildModelsResult()
       }
 
@@ -1837,25 +1838,30 @@ export class SessionHost implements CoordinationLaneControl {
    * (`# Environment` embeds the model name), then install the new runtime
    * before disposing the old, then re-apply the effort the slot owns.
    */
-  refreshAfterConfigChange(options: {
-    rebuild: boolean
-    scope: ProviderConfigChangeScope
-    /** Re-apply the session's resolved effort (a coordination role's setting changed). */
-    refreshEffort?: boolean
-  }): { rebuilt: boolean; modelKey: string | undefined } {
+  refreshAfterConfigChange(options: ConfigRefresh): { rebuilt: boolean; modelKey: string | undefined } {
     const currentKey = this.runtimeSlot.current?.modelKey
     if (!options.rebuild) return { rebuilt: false, modelKey: currentKey }
     if (this.controller.getSnapshot().isStreaming) {
       // A routing change must still take precedence if another edit follows it
       // during the same turn. Other edits retain the lane's selected model.
-      if (this.pendingConfigScope !== 'routing') this.pendingConfigScope = options.scope
+      const pending = this.pendingConfigRefresh
+      this.pendingConfigRefresh = {
+        ...options,
+        scope: pending?.scope === 'routing' ? 'routing' : options.scope,
+        refreshEffort: pending?.refreshEffort || options.refreshEffort,
+        renames: [...(pending?.renames ?? []), ...(options.renames ?? [])],
+      }
       return { rebuilt: false, modelKey: currentKey }
     }
     // Rebuilt here rather than asked of the client: that hooks are captured
     // at runtime-construction time is host trivia a renderer should not know.
+    let currentModelKey = currentKey
+    for (const rename of options.renames ?? []) {
+      if (currentModelKey === rename.from) currentModelKey = rename.to
+    }
     const selection = resolveRuntimeSelectionAfterConfigChange({
       config: this.project.config,
-      currentModelKey: currentKey,
+      currentModelKey,
       scope: options.scope,
       session: this.session,
       defaultEffort: this.project.initialEffort ?? this.project.configuredEffortLevel,

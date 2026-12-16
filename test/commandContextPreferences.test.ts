@@ -83,6 +83,10 @@ function createContext(options: {
     setDefaultModel: (name: string) => { calls.defaultModels.push(name) },
     getRouting: () => ({ main: 'inherit' }),
     setRouting: () => {},
+    update: async (edit: (draft: ConfigService) => void) => {
+      edit(config)
+      await config.save()
+    },
     save: async () => {},
   } as unknown as ConfigService
 
@@ -111,10 +115,8 @@ function createContext(options: {
   return { context: createHostCommandContext(deps), calls }
 }
 
-function setModelResult(context: CommandContext, input: string): SetModelResult {
-  const result = context.setModel!(input)
-  // A promise only appears for a shell that made the member async; the host
-  // factory is synchronous, and a test that awaited one would hide a change.
+async function setModelResult(context: CommandContext, input: string): Promise<SetModelResult> {
+  const result = await context.setModel!(input)
   assert.ok(result && typeof result === 'object' && 'ok' in result)
   return result
 }
@@ -144,24 +146,24 @@ test('a raw numeric budget is not a level, so nothing is remembered', async () =
   assert.equal(existsSync(userSettingsFile()), false)
 })
 
-test('a model pick in an ordinary session becomes the global default', () => {
+test('a model pick in an ordinary session becomes the global default', async () => {
   const { context, calls } = createContext({
     session: normalSession(),
     modelKeys: ['current', 'other'],
   })
 
-  assert.ok(setModelResult(context, 'other').ok)
+  assert.ok((await setModelResult(context, 'other')).ok)
 
   assert.deepEqual(calls.defaultModels, ['other'])
 })
 
-test('a model pick in a coordination lane does not rewrite the global default', () => {
+test('a model pick in a coordination lane does not rewrite the global default', async () => {
   const { context, calls } = createContext({
     session: threadSession(),
     modelKeys: ['current', 'other'],
   })
 
-  assert.ok(setModelResult(context, 'other').ok)
+  assert.ok((await setModelResult(context, 'other')).ok)
 
   assert.deepEqual(calls.defaultModels, [])
 })

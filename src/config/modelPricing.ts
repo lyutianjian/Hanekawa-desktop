@@ -5,6 +5,10 @@ import { readJsonFile, writeJsonFile } from '../utils/json.js'
 import { getGlobalHanekawaDir } from '../utils/paths.js'
 import type { ModelConfig } from './service.js'
 
+const SYNC_INTERVAL = 24 * 3600_000
+const exchangeQuote = z.object({
+  base: z.literal('USD'), quote: z.literal('CNY'), rate: z.number().finite().positive().lt(1000), date: z.string().date(),
+})
 const rate = z.number().finite().nonnegative()
 const cost = z.object({
   input: rate, output: rate, cache_read: rate.optional(), cache_write: rate.optional(),
@@ -13,6 +17,8 @@ const entry = z.object({ provider: z.string(), id: z.string(), cost })
 const stateSchema = z.object({
   auto: z.boolean().default(true),
   syncedAt: z.number().optional(),
+  checkedAt: z.number().optional(),
+  exchange: exchangeQuote.pick({ rate: true, date: true }).extend({ syncedAt: z.number() }).optional(),
   entries: z.array(entry).default([]),
   sources: z.record(z.string()).default({}),
 })
@@ -70,6 +76,12 @@ function automaticSource(model: Model, candidates: Entry[]): Entry | undefined {
     ?? (pool.length === 1 ? pool[0] : undefined)
 }
 
+async function downloadExchange(): Promise<unknown> {
+  const response = await fetch('https://api.frankfurter.dev/v2/rate/USD/CNY', { signal: AbortSignal.timeout(10_000) })
+  if (!response.ok) throw new Error('HTTP ' + response.status)
+  return response.json()
+}
+
 async function download(): Promise<unknown> {
   const response = await fetch('https://models.dev/api.json', { signal: AbortSignal.timeout(20_000) })
   if (!response.ok) throw new Error('models.dev HTTP ' + response.status)
@@ -82,7 +94,26 @@ export class ModelPrices {
   private error?: string
   private pending?: Promise<void>
 
-  constructor(private readonly file: string, private readonly fetchCatalog = download) {}
+  private timer?: NodeJS.Timeout
+  private readonly listeners = new Set<() => void>()
+
+  constructor(
+    private readonly file: string,
+    private readonly fetchCatalog = download,
+    private readonly fetchExchange = downloadExchange,
+  ) {}
+
+  onAutoSync(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  private schedule(): void {
+    clearTimeout(this.timer)
+    if (!this.state.auto) return
+    const due = (this.state.checkedAt ?? 0) + SYNC_INTERVAL
+    this.timer = setTimeout(() => void this.sync(), Math.max(0, due - Date.now())).unref()
+  }
 
   private install(state: State): void {
     this.state = state
@@ -106,24 +137,52 @@ export class ModelPrices {
 
   sync(force = false): Promise<void> {
     if (this.pending) return this.pending
-    if (!force && (!this.state.auto || Date.now() - (this.state.syncedAt ?? 0) < 6 * 3600_000)) return Promise.resolve()
-    this.pending = this.update().finally(() => { this.pending = undefined })
+    if (!force && (!this.state.auto || Date.now() - (this.state.checkedAt ?? 0) < SYNC_INTERVAL)) {
+      this.schedule()
+      return Promise.resolve()
+    }
+    clearTimeout(this.timer)
+    this.pending = this.update().finally(() => {
+      this.pending = undefined
+      this.schedule()
+      if (!force) for (const listener of this.listeners) listener()
+    })
     return this.pending
   }
 
   private async update(): Promise<void> {
+    const [catalog, exchange] = await Promise.allSettled([
+      this.fetchCatalog().then(parsePriceCatalog),
+      this.fetchExchange().then(data => exchangeQuote.parse(data)),
+    ])
+    const checkedAt = Date.now()
+    const state = { ...this.state, checkedAt }
+    const errors: string[] = []
+    if (catalog.status === 'fulfilled') {
+      state.entries = catalog.value
+      state.syncedAt = checkedAt
+    } else errors.push('模型价格同步失败')
+    if (exchange.status === 'fulfilled') {
+      const { rate, date } = exchange.value
+      state.exchange = { rate, date, syncedAt: checkedAt }
+    } else errors.push('汇率同步失败')
     try {
-      const entries = parsePriceCatalog(await this.fetchCatalog())
-      await this.save({ ...this.state, entries, syncedAt: Date.now() })
-      this.error = undefined
+      await this.save(state)
     } catch (error) {
-      this.error = error instanceof Error ? error.message : String(error)
+      this.state.checkedAt = checkedAt
+      errors.push(error instanceof Error ? error.message : String(error))
     }
+    this.error = errors.join(' · ') || undefined
   }
 
   async setAuto(auto: boolean): Promise<void> {
     await this.pending
-    await this.save({ ...this.state, auto })
+    clearTimeout(this.timer)
+    try {
+      await this.save({ ...this.state, auto })
+    } finally {
+      this.schedule()
+    }
   }
 
   validateSource(model: Model, source: string): void {
@@ -164,7 +223,7 @@ export class ModelPrices {
   async report(models: Record<string, ModelConfig>) {
     await this.pending
     return {
-      auto: this.state.auto, syncedAt: this.state.syncedAt, error: this.error,
+      auto: this.state.auto, syncedAt: this.state.syncedAt, exchange: this.state.exchange, error: this.error,
       rows: Object.entries(models).map(([key, model]) => {
         const selected = this.selected(key, model)
         return {

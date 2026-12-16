@@ -1,3 +1,4 @@
+import { mergeConfigEdit } from './configMerge.js'
 import { isDeepStrictEqual } from 'node:util'
 import { readConfigurationFile, updateConfigurationFile } from './file.js'
 import { getGlobalConfigPath } from '../utils/paths.js'
@@ -144,6 +145,12 @@ const DEFAULT_CONFIG: Config = {
   },
 }
 
+interface ConfigMove {
+  kind: 'model' | 'endpoint'
+  from: string
+  to: string
+}
+
 export interface ConfigServiceOptions {
   /**
    * Absolute path to the one config layer. Defaults to
@@ -192,36 +199,54 @@ export class ConfigService {
   /** Human-readable notes about tier-era config found by the last `load()`. */
   private legacyModelFindings: string[] = []
 
-  /**
-   * `cwd` is kept in the signature although nothing here reads it: every caller
-   * constructs one service per project, and the parameter is what makes the
-   * "one config for all of them" rule visible at the call site.
-   */
+  private pending: Promise<void> = Promise.resolve()
+  /** Only drafts track moves. Replaying them aligns references before merging an external edit. */
+  private moves?: ConfigMove[]
+
+  /** Reads and edits share one queue so a slow reload cannot undo a later commit. */
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.pending.then(operation)
+    this.pending = result.then(() => undefined, () => undefined)
+    return result
+  }
+
   constructor(_cwd: string, options?: ConfigServiceOptions) {
     this.configPath = options?.configPath ?? getGlobalConfigPath()
     this.getDynamicSecrets = options?.getDynamicSecrets
     this.config = structuredClone(DEFAULT_CONFIG)
   }
 
-  async load(): Promise<void> {
-    const previous = this.config
-    try {
-      const loaded = await readConfigurationFile<Partial<Config>>(this.configPath) ?? {}
-      const persisted = structuredClone(loaded)
-      const userSettings = await loadUserSettings()
-      const settingsConfig = configFromSettings(userSettings)
-      this.apiKeyRedactor.rememberConfig(settingsConfig)
-      this.apiKeyRedactor.rememberConfig(loaded)
-      this.config = deepMergeConfig(deepMergeConfig(DEFAULT_CONFIG, settingsConfig), loaded)
-      this.migrateMaxEffort()
-      this.legacyModelFindings = this.migrateLegacyTiers([userSettings, loaded])
-      this.persistedConfig = persisted
-      this.loadFailure = undefined
-    } catch (error) {
-      this.config = previous
-      this.loadFailure = error
-      throw error
-    }
+  load(): Promise<void> {
+    return this.enqueue(async () => {
+      try {
+        const loaded = await readConfigurationFile<Partial<Config>>(this.configPath) ?? {}
+        const normalized = await this.normalize(loaded)
+        this.config = normalized.config
+        this.legacyModelFindings = normalized.legacyModelFindings
+        this.persistedConfig = loaded
+        this.loadFailure = undefined
+      } catch (error) {
+        this.loadFailure = error
+        throw error
+      }
+    })
+  }
+
+  private draft(config: Config): ConfigService {
+    const draft = new ConfigService('', { configPath: this.configPath })
+    draft.config = structuredClone(config)
+    return draft
+  }
+
+  private async normalize(loaded: Partial<Config>): Promise<ConfigService> {
+    const userSettings = await loadUserSettings()
+    const settingsConfig = configFromSettings(userSettings)
+    this.apiKeyRedactor.rememberConfig(settingsConfig)
+    this.apiKeyRedactor.rememberConfig(loaded)
+    const draft = this.draft(deepMergeConfig(deepMergeConfig(DEFAULT_CONFIG, settingsConfig), loaded))
+    draft.migrateMaxEffort()
+    draft.legacyModelFindings = draft.migrateLegacyTiers([userSettings, loaded])
+    return draft
   }
 
   /**
@@ -334,44 +359,72 @@ export class ConfigService {
     return this.configPath
   }
 
+  /** Whole-document saves require an exact baseline. Live edits use update(). */
   save(): Promise<void> {
-    return this.persist(this.config)
-  }
-
-  /** Publish a live rate only after the global config write succeeds. */
-  async saveModelPricing(key: string, choice: ModelPricing | string): Promise<void> {
-    const current = this.config.models[key]
-    if (!current) throw new Error('模型已删除，请刷新后重试')
-    const model = { ...current }
-    if (typeof choice === 'string') {
-      model.pricingSource = choice
-    } else {
-      model.pricing = choice
-      delete model.pricingSource
-    }
-    await this.persist({ ...this.config, models: { ...this.config.models, [key]: model } })
-    this.config.models[key] = model
-  }
-
-  private async persist(next: Config): Promise<void> {
-    if (this.loadFailure !== undefined) throw this.loadFailure
+    const snapshot = structuredClone(this.config)
     const expected = this.persistedConfig
-    const config = JSON.parse(JSON.stringify(next)) as Config
-    let saved: Partial<Config> | undefined
-    try {
-      await updateConfigurationFile<Partial<Config>>(this.getSaveTarget(), (current) => {
-        if (!isDeepStrictEqual(current, expected)) {
-          throw new Error('配置文件已被其他操作修改，请重新加载后再保存。')
-        }
-        for (const key of ['endpoints', 'models', 'routing', 'defaultModel', 'fallbackModel', 'compactModel', 'agent'] as const) delete current[key]
-        saved = { ...current, ...config }
-        return saved
-      })
-      this.persistedConfig = saved!
-    } catch (error) {
-      this.loadFailure = error
-      throw error
+    return this.enqueue(async () => {
+      if (this.loadFailure !== undefined) throw this.loadFailure
+      await this.persist(snapshot, expected)
+    })
+  }
+
+  /** The draft never escapes to live readers before the atomic replace succeeds. */
+  update<T>(edit: (draft: ConfigService) => T): Promise<T> {
+    return this.enqueue(async () => {
+      const draft = this.draft(this.config)
+      draft.moves = []
+      const result = await edit(draft)
+      await this.persist(draft.config, this.persistedConfig, draft.moves)
+      return result
+    })
+  }
+
+  saveModelPricing(key: string, choice: ModelPricing | string): Promise<void> {
+    return this.update(draft => {
+      const model = draft.config.models[key]
+      if (!model) throw new Error('模型已删除，请刷新后重试')
+      if (typeof choice === 'string') model.pricingSource = choice
+      else {
+        model.pricing = choice
+        delete model.pricingSource
+      }
+    })
+  }
+
+  private async mergeExternalEdit(next: Config, moves: ConfigMove[], current: Partial<Config>): Promise<Config> {
+    const base = this.draft(this.config)
+    const disk = await this.normalize(current)
+    for (const { kind, from, to } of moves) {
+      const rename = kind === 'model' ? 'renameModel' : 'renameEndpoint'
+      const existing = kind === 'model' ? base.config.models : base.config.endpoints
+      // A preceding deletion can free a name. In that case merge the replacement as a whole.
+      if (existing?.[to]) continue
+      const original = existing?.[from]
+      base[rename](from, to)
+      const entries = kind === 'model' ? disk.config.models : disk.config.endpoints
+      if (!entries?.[from] && isDeepStrictEqual(entries?.[to], original)) continue
+      disk[rename](from, to)
     }
+    return mergeConfigEdit(base.config, next, disk.config)
+  }
+
+  private async persist(next: Config, expected: Partial<Config>, moves?: ConfigMove[]): Promise<void> {
+    let saved: Partial<Config> = expected
+    await updateConfigurationFile<Partial<Config>>(this.configPath, async current => {
+      if (!isDeepStrictEqual(current, expected)) {
+        if (!moves) throw new Error('配置文件已被其他操作修改，请重新加载后再保存。')
+        next = await this.mergeExternalEdit(next, moves, current)
+      }
+      const extra = { ...current }
+      for (const key of ['endpoints', 'models', 'routing', 'defaultModel', 'fallbackModel', 'compactModel', 'agent'] as const) delete extra[key]
+      saved = JSON.parse(JSON.stringify({ ...extra, ...next })) as Config
+      return isDeepStrictEqual(saved, current) ? undefined : saved
+    })
+    this.persistedConfig = saved
+    if (moves) this.config = next
+    this.apiKeyRedactor.rememberConfig(next)
+    this.loadFailure = undefined
   }
 
   get(): Config {
@@ -554,9 +607,10 @@ export class ConfigService {
     if (oldName === newName) return
     const endpoints = this.config.endpoints ?? {}
     const endpoint = endpoints[oldName]
-    if (!endpoint) throw new Error(`Endpoint "${oldName}" not found.`)
-    if (endpoints[newName]) throw new Error(`Endpoint "${newName}" already exists.`)
+    if (!endpoint) throw new Error(`服务商「${oldName}」已被删除或改名。`)
+    if (endpoints[newName]) throw new Error(`服务商「${newName}」已存在。`)
 
+    this.moves?.push({ kind: 'endpoint', from: oldName, to: newName })
     const { [oldName]: _renamed, ...rest } = endpoints
     this.config.endpoints = { ...rest, [newName]: endpoint }
     for (const key of this.modelsForEndpoint(oldName)) {
@@ -608,9 +662,10 @@ export class ConfigService {
   renameModel(oldKey: string, newKey: string): void {
     if (oldKey === newKey) return
     const model = this.config.models[oldKey]
-    if (!model) throw new Error(`Model "${oldKey}" not found.`)
-    if (this.config.models[newKey]) throw new Error(`Model "${newKey}" already exists.`)
+    if (!model) throw new Error(`模型「${oldKey}」已被删除或改名。`)
+    if (this.config.models[newKey]) throw new Error(`模型「${newKey}」已存在。`)
 
+    this.moves?.push({ kind: 'model', from: oldKey, to: newKey })
     this.setModelConfig(newKey, model)
     delete this.config.models[oldKey]
 

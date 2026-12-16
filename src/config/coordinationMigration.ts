@@ -133,14 +133,18 @@ export async function migrateCoordinationSettings(input: {
       continue
     }
 
-    writeGlobal(config, field, distinct[0]!.value)
     migrated[field] = distinct[0]!.value
     targets[field] = distinct[0]!.value
   }
 
   if (Object.keys(migrated).length > 0) {
     await backupFile(input.config.getSaveTarget())
-    await input.config.save()
+    await config.update(draft => {
+      for (const field of ALL_FIELDS) {
+        const value = migrated[field]
+        if (value !== undefined) writeGlobal(draft, field, value)
+      }
+    })
   }
 
   for (const source of sources) {

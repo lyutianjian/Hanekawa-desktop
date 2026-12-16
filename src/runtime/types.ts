@@ -48,6 +48,8 @@ export interface McpConnectionStatus {
 }
 
 export interface BootstrapOptions {
+  /** Desktop projects share the account configuration and its write queue. */
+  globalConfig?: ConfigService
   /** Applies to the bootstrap session only. */
   scheduledMode?: TaskInput['mode']
   cwd: string
@@ -155,7 +157,7 @@ export interface ProjectRuntime {
    * runtime construction, so `needsRuntimeRebuild` tells the caller when to
    * replace the runtime.
    */
-  reloadSettings(): Promise<{ needsRuntimeRebuild: boolean }>
+  reloadSettings(configCommitted?: boolean): Promise<{ needsRuntimeRebuild: boolean }>
   /** Stops background tasks and MCP clients, and disposes every open scope. */
   shutdown(reason: string): Promise<void>
 }

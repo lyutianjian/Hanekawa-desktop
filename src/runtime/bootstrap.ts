@@ -130,7 +130,7 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
   const configuredEffortLevel = (): EffortLevel => settings.effortLevel ?? 'high'
   // Report legacy repository config without importing an untrusted source.
   const migrationFindings = await migrateProjectConfig(cwd)
-  const config = new ConfigService(cwd, options.oauthTokenProvider
+  const config = options.globalConfig ?? new ConfigService(cwd, options.oauthTokenProvider
     ? { getDynamicSecrets: () => options.oauthTokenProvider!.getActiveSecrets() }
     : undefined)
   await config.load()
@@ -234,7 +234,7 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
    * its own `PermissionGate`, so reaching only one would leave the other tabs
    * enforcing the rules the process started with.
    */
-  const reloadSettings = async (): Promise<{ needsRuntimeRebuild: boolean }> => {
+  const reloadSettings = async (configCommitted = false): Promise<{ needsRuntimeRebuild: boolean }> => {
     const next = await loadMergedSettings(cwd)
     const validation = validateShellSettings(next)
     if (!validation.valid) {
@@ -246,7 +246,7 @@ export async function bootstrap(options: BootstrapOptions): Promise<RuntimeHost>
 
     const hooksChanged = JSON.stringify(next.hooks) !== JSON.stringify(settings.hooks)
     const previousConfig = JSON.stringify(config.get())
-    await config.load()
+    if (!configCommitted) await config.load()
     settings = next
     const configChanged = previousConfig !== JSON.stringify(config.get())
 

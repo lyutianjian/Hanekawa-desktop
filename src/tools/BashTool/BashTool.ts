@@ -620,11 +620,13 @@ export function createBashTool(backgroundTasks: BackgroundTaskRegistry = default
             finish({ ok: false, content, errorCode: 'timeout', errorDetails: { timeoutMs: timeout, signal } })
             return
           }
-          const summary = code === null ? `终止信号 ${signal}` : `退出码 ${code}`
           finish({
             ok: code === 0,
             content,
-            metadata: { display: { summary }, ...(truncated || incomplete ? { outputTruncated: true } : {}) },
+            metadata: {
+              ...(code === null ? { display: { summary: `终止信号 ${signal}` } } : {}),
+              ...(truncated || incomplete ? { outputTruncated: true } : {}),
+            },
             ...(code === 0 ? {} : { errorCode: 'command_failed', errorDetails: { exitCode: code, signal } }),
           })
         })

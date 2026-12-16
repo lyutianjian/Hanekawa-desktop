@@ -10,6 +10,13 @@ import type { AgentSession } from './types.js'
 
 export type ProviderConfigChangeScope = 'endpoints' | 'models' | 'routing'
 
+export interface ConfigRefresh {
+  rebuild: boolean
+  scope: ProviderConfigChangeScope
+  refreshEffort?: boolean
+  renames?: readonly { from: string; to: string }[]
+}
+
 /**
  * Resolve the model that should back the live runtime after /provider changes.
  *

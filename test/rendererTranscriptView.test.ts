@@ -908,6 +908,28 @@ test('a single tool holds its live status through the request gap, then settles 
   assert.equal(findView(view.column(), 'line-mark'), undefined)
 })
 
+test('visible prose moves the live status from the completed tool to the transcript tail', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const view = mount(t)
+  const activity = { ...RUNNING_T1, startedAt: Date.now() - 3_000, outputTokens: 123 }
+  const items = turnItems()
+  view.render(transcript(items), NO_DISCLOSURE, activity)
+  const mark = findView(rowOf(view), 'mark')!.node
+  const draft: TranscriptItem = { id: '__draft__', kind: 'assistant', turnId: 't1', pending: true, text: '读完了' }
+  view.render(transcript([...items, draft]), NO_DISCLOSURE, activity)
+  assert.ok(!findView(runOf(view), 'activity-line'))
+  const tail = view.items().at(-1)!
+  assert.ok(tail.classes.includes('waiting'))
+  assert.equal(findView(tail, 'mark')!.node, mark)
+  assert.deepEqual(statusText(tail), { label: '正在输出', meta: ['3 秒', '·', '123 token'] })
+
+  const settled = transcript([...items, { ...draft, pending: false }])
+  view.render(settled, NO_DISCLOSURE, activity)
+  assert.equal(findView(runOf(view), 'mark'), undefined)
+  view.render(settled, NO_DISCLOSURE, IDLE_ACTIVITY)
+  assert.equal(findView(view.column(), 'mark'), undefined)
+})
+
 test('the thinking status itself unfolds its body, with no separate thinking entry above it', (t) => {
   const view = mount(t)
   const user: TranscriptItem = { id: 'u1', kind: 'user', text: 'go', turnId: 't1' }
@@ -1405,7 +1427,7 @@ test('a failed Bash step names its error code on its own line and reddens the wh
   const body = step?.children[1]
   assert.deepEqual(
     parts(body).map((child) => [child.className, child.text]),
-    [['step-error', '命令失败（非零退出）'], ['step-terminal', 'ok 42 passed\n3 failed']],
+    [['step-error', '命令失败'], ['step-terminal', 'ok 42 passed\n3 failed']],
   )
 })
 
@@ -1419,7 +1441,7 @@ test('a failed Bash step with no output is one line, not an empty terminal', (t)
   const body = rowOf(view)?.children[1]
   assert.deepEqual(
     parts(body).map((child) => [child.className, child.text]),
-    [['step-error', '命令失败（非零退出），无输出']],
+    [['step-error', '命令失败，无输出']],
   )
 })
 

@@ -353,14 +353,6 @@ const computerTool = createComputerTool(computerHost)
 let unwatchComputerDesktop: (() => void) | undefined
 let unwatchComputerStatus: (() => void) | undefined
 
-/**
- * The global config, as the coordination path reads it.
- *
- * Loaded once at startup, and used as the fallback when no project is open;
- * with a project open its own `ConfigService` is already the fresher copy, so a
- * settings edit is visible to the next lifecycle decision without a reload
- * here.
- */
 const chatGptCipher: SecretCipher = {
   get isAvailable() {
     return safeStorage.isEncryptionAvailable()
@@ -376,12 +368,12 @@ const chatGptOAuth = new ChatGptOAuthService({
   },
 })
 
-const settingsConfig = new ConfigService(userHome())
+// All project runtimes, including the global workspace, use the same write queue.
+const settingsConfig = new ConfigService(userHome(), { getDynamicSecrets: () => chatGptOAuth.getActiveSecrets() })
 
 /** The two day counts every project shares. */
 function coordinationDays(): CoordinationDays {
-  const [entry] = directory.entries()
-  return (entry ? entry.project.config : settingsConfig).getCoordination()
+  return settingsConfig.getCoordination()
 }
 
 /** What the retired per-project values could not settle; shown in 线程调度. */
@@ -931,6 +923,7 @@ async function bootstrapProject(
     store,
     session,
     scheduledMode: options.task?.mode,
+    globalConfig: settingsConfig,
     oauthTokenProvider: chatGptOAuth,
     confirmMcpTrust: promptTrustMcpServer,
     listSessionProjectRoots: async () => [...await loadRecentProjects(), ...directory.entries().map((entry) => entry.cwd)],

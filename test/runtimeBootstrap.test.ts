@@ -1159,3 +1159,20 @@ for (const titleRoute of ['C', 'inherit', 'missing', 'off']) {
     }
   })
 }
+
+test('two desktop projects share a model pick and a subsequent display name edit', async (t) => {
+  const first = await createProject()
+  const second = await createProject({ config: null })
+  const a = await bootstrap({ ...first, confirmMcpTrust: denyTrust })
+  t.after(() => a.shutdown('test over'))
+  const b = await bootstrap({ ...second, globalConfig: a.config, confirmMcpTrust: denyTrust })
+  t.after(() => b.shutdown('test over'))
+  await a.config.update(draft => {
+    draft.addModel('other', { provider: 'anthropic', model: 'claude-other' })
+    draft.setDefaultModel('other')
+  })
+  assert.equal(b.initialModelKey, 'other')
+  await b.config.update(draft => draft.renameModel('other', 'Display'))
+  assert.equal(a.initialModelKey, 'Display')
+  assert.equal(a.config.getDefaultModel()?.model, 'claude-other')
+})
