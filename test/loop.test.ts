@@ -4952,3 +4952,74 @@ test('manual compact respects the selected provider even when model names match'
   await loop.compact()
   assert.deepEqual(routes, ['compact'])
 })
+
+test('a rebuilt request establishes its own baseline rather than paying to compact again', async () => {
+  const records: SessionRecord[] = [
+    { type: 'message', role: 'user', id: 'old', content: 'initial task', createdAt: new Date().toISOString() },
+  ]
+  let summaries = 0
+  const loop = new AgentLoop({
+    provider: { name: 'fake', async createMessage(request) {
+      if (displayCacheSource(request.cacheSource!) === 'compact') {
+        summaries++
+        return { content: 'done so far', toolCalls: [] }
+      }
+      return { content: 'ok', toolCalls: [], thinkingBlocks: [{ type: 'thinking', thinking: 'x'.repeat(60000) }],
+        usage: { inputTokens: 5000, cacheReadInputTokens: 0, outputTokens: 300 } }
+    } },
+    model: 'fake-model', tools: [], contextBuilder: cheapContextBuilder(),
+    toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async record => { records.push(record) } }),
+    toolContext: { cwd: process.cwd(), sessionId: 'rebuilt-baseline', readFiles: new Set() },
+    contextWindow: 20000, contextManagement: { contextWindow: 20000, summaryOutputTokens: 0, autoCompactReserveRatio: 0.2 },
+    recordStream: recordStreamFor(records),
+  })
+  await loop.run({ text: 'first' }, undefined, undefined, { compactBeforeSend: true })
+  assert.equal(summaries, 1)
+  await loop.run({ text: 'second' })
+  assert.equal(summaries, 1)
+})
+
+test('cold cross-protocol recovery retries a failed restore without another summary or duplicate spend', async () => {
+  const records: SessionRecord[] = []
+  const metrics: Array<Record<string, unknown>> = []
+  const sent: ModelRequest[] = []
+  const open = (name: string, failRestore = false) => {
+    const stream = recordStreamFor(records, metrics)
+    if (failRestore) stream.update = async () => { throw new Error('disk unavailable') }
+    return new AgentLoop({
+      provider: { name, async createMessage(request) {
+        const compact = displayCacheSource(request.cacheSource!) === 'compact'
+        if (!compact) sent.push(request)
+        return {
+          content: compact ? '<summary>progress marker</summary>' : 'done', toolCalls: [],
+          usage: { inputTokens: compact ? 9000 : 1200, outputTokens: 10, cacheReadInputTokens: 0 },
+        }
+      } },
+      model: 'same-label', tools: [], contextBuilder: new ContextBuilder(),
+      toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async record => { records.push(record) } }),
+      toolContext: { cwd: process.cwd(), sessionId: 'cross-protocol-restore', readFiles: new Set() },
+      coordinationRestore: async () => 'BOARD: running task',
+      recordStream: stream,
+    })
+  }
+  const responses = open('openai-responses')
+  await responses.run({ text: 'only backend' })
+  await responses.run({ text: 'settings allowed; leave DB alone' })
+  assert.equal((await responses.compact()).compacted, true)
+  assert.equal((await responses.compact()).compacted, false)
+  const boundary = () => records.find(record => record.type === 'compact_boundary')
+  await open('anthropic', true).run({ text: 'resume messages' })
+  assert.equal(boundary()?.postCompactRestore, 'pending')
+  assert.equal(sent.at(-1)?.contextItems?.some(item => item.kind === 'message' && item.responsesPolicy), false)
+  await open('openai-responses').run({ text: 'resume responses' })
+  assert.equal(boundary()?.postCompactRestore, 'consumed')
+  for (const request of sent.slice(2)) {
+    const text = request.messages.map(message => message.content).join('\n')
+    assert.match(text, /only backend[\s\S]*settings allowed; leave DB alone[\s\S]*progress marker/)
+    assert.equal(text.match(/settings allowed; leave DB alone/g)?.length, 1)
+    assert.equal(text.match(/BOARD: running task/g)?.length, 1)
+  }
+  assert.deepEqual(metrics.filter(m => m.event === 'request_usage').map(m => m.source),
+    ['foreground', 'foreground', 'compact', 'foreground', 'foreground'])
+  assert.equal(metrics.filter(m => m.event === 'compact').length, 1)
+})

@@ -688,6 +688,7 @@ export class SessionController {
     const loaded = await this.store.loadRecordsWithDiagnostics(this.session.id)
     logDiagnostics(loaded.diagnostics)
     const summary = summarizeDiagnosticsForTui(loaded.diagnostics)
+    this.contextUsedMemo = undefined
     this.ledger.rebase(loaded.records)
     this.taskSnapshot = findLatestTaskSnapshot(loaded.records)
     this.publish()
@@ -717,6 +718,7 @@ export class SessionController {
     this.subagentActivity.clear()
     this.usage = createEmptySessionUsage()
     this.usageAnchorRecordId = undefined
+    this.contextUsedMemo = undefined
     this.ledger.rebase(records)
     this.seedUsageFromMetrics(session.id)
     this.refreshFixedContext()
@@ -920,9 +922,15 @@ export class SessionController {
       let anchorIndex = -1
       if (anchor !== undefined) {
         for (let i = records.length - 1; i >= 0; i--) {
-          if (records[i]?.id === anchor) { anchorIndex = i; break }
-          // A request that ended before a compaction counted the context it replaced.
-          if (records[i]?.type === 'compact_boundary') break
+          const record = records[i]!
+          if (record.id === anchor) { anchorIndex = i; break }
+          if (record.type === 'compact_boundary') {
+            // The unsent suffix precedes the boundary on disk but follows it
+            // in the rebuilt request. Only its last ID can be that request's
+            // anchor; every earlier, already-sent count is stale.
+            if (record.pendingInputIds?.at(-1) === anchor) anchorIndex = i
+            break
+          }
         }
       }
       const estimated = base === undefined || anchorIndex < 0
@@ -1186,6 +1194,7 @@ export class SessionController {
       if (this.session.id !== sessionId) return false
 
       this.getSession().loop.invalidateRecordsCache()
+      this.contextUsedMemo = undefined
       this.ledger.rebase(records)
       this.taskSnapshot = findLatestTaskSnapshot(records)
       this.publish()

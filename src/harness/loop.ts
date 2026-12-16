@@ -36,6 +36,7 @@ import { FallbackTriggeredError } from '../config/retry.js'
 import type { EffortLevel } from '../config/effort.js'
 import {
   MAX_OUTPUT_TOKENS_FOR_SUMMARY,
+  countContextItemTokens,
   countMessageTokens,
   countSessionRecordTokens,
   countSessionRecordsTokens,
@@ -873,10 +874,9 @@ export class AgentLoop {
         logDiagnostics([{
           code: 'context_compacted',
           severity: 'info',
-          // Whether compaction fired, and — when it did — the token movement
-          // that justifies it. Never the summary text: that is session content.
+          // postTokens counts summary text, not the whole rebuilt window.
           message: compactResult.compacted
-            ? `compacted model=${this.activeModel.model} ${compactResult.metrics?.preTokens ?? '?'}->${compactResult.metrics?.postTokens ?? '?'}`
+            ? `compacted model=${this.activeModel.model} pre=${compactResult.metrics?.preTokens ?? '?'} summary=${compactResult.metrics?.postTokens ?? '?'}`
             : `skipped model=${this.activeModel.model}`,
         }])
         if (compactResult.compacted) {
@@ -910,11 +910,10 @@ export class AgentLoop {
         permissionMode: this.options.permissionMode?.(),
         transientUserContext,
       })
-      let compactedThisStep = compactResult.compacted
       const needsFullRequestCompact = built.selection.overflowTokens > 0
         || built.selection.trimmed.count > 0
         || (this.responseBaseline === undefined && built.inputTokens >= getAutoCompactThreshold(this.activeContextManagement))
-      if (needsFullRequestCompact && !compactedThisStep && !compactResult.attempted) {
+      if (needsFullRequestCompact && !compactResult.compacted && !compactResult.attempted) {
         const overflowCompact = await this.runCompaction(autoCompactIfNeeded, recordsBeforeCompact, turnId, userMessage.id, cacheSource, {
           pendingInputId,
           fixedOverheadTokens: built.overhead.total,
@@ -924,7 +923,6 @@ export class AgentLoop {
           force: true,
         }, signal)
         usage = addTokenUsage(usage, overflowCompact.usage)
-        compactedThisStep = overflowCompact.compacted
         if (overflowCompact.compacted) {
           this.responseBaseline = undefined
           records = await this.materializePostCompactRestore(await this.loadPreparedRecords(turnId, userMessage.id))
@@ -959,7 +957,12 @@ export class AgentLoop {
       }
       const baseRequest = built.request
       const requestRecordCount = records.length
-      const canReuseResponseTokenEstimate = !compactedThisStep
+      // Compaction invalidates the previous count, not the answer to the
+      // rebuilt request. A trimmed request did not send the full local plan.
+      const canReuseResponseTokenEstimate = built.selection.trimmed.count === 0
+      if (records[0]?.type === 'compact_boundary' && process.env.HANEKAWA_DEBUG_PROVIDER === '1') {
+        this.logRebuiltWindow(records[0], built.selection, built.overhead, built.reads.savings)
+      }
       pendingAssistantStreamContent = ''
 
       const modelRequest: ModelRequest = {
@@ -1847,6 +1850,26 @@ export class AgentLoop {
         `trimmed=${count}`,
         ...(ids.length > 0 ? [`dropped=${ids.join(',')}`] : []),
       ].join(' '),
+    }])
+  }
+
+  /** Estimate the selected foreground window, not the pre-trim candidate or summary call. */
+  private logRebuiltWindow(boundary: CompactBoundaryRecord, selection: ContextSelectionPlan, overhead: RequestOverhead, readSavings: number): void {
+    const strategy = resolveImageTokenStrategy(this.activeModel.providerName)
+    let total = overhead.total - readSavings
+    let retained = 0
+    let files = 0
+    for (const item of selection.items) {
+      const cost = countContextItemTokens(item, strategy)
+      total += cost
+      if (item.kind !== 'message') continue
+      if (item.retainedInstruction || item.message.id === boundary.id + ':latest') retained += cost
+      if (item.restoredFiles) files += cost
+    }
+    logDiagnostics([{
+      code: 'compact_window',
+      severity: 'info',
+      message: `summary=${countTextTokens(boundary.summary)} retained=${retained} restored_files=${files} estimated_request=${total}`,
     }])
   }
 

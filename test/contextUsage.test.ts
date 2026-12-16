@@ -204,3 +204,28 @@ test('a streaming response moves the readout before its records land', async () 
   const afterToolUse = used(controller) ?? 0
   assert.ok(afterToolUse >= 102_900 && afterToolUse <= 103_200, `counted once, got ${afterToolUse}`)
 })
+
+test('the first reported request after automatic compaction can end on the restored pending input', async () => {
+  const { controller, proxy } = await createHarness()
+  proxy.onRecord(toolResult('old', 1000))
+  proxy.onRequestUsage({ inputTokens: 12000, cacheReadInputTokens: 0, outputTokens: 0 }, 'old')
+  proxy.onRecord({ type: 'message', id: 'pending', role: 'user', content: 'new work', createdAt: new Date().toISOString() })
+  proxy.onRecord({
+    type: 'compact_boundary', id: 'boundary', summary: 'prior work', preTokens: 12000,
+    pendingInputIds: ['pending'], createdAt: new Date().toISOString(),
+  })
+  assert.equal((await controller.getContextBreakdown())?.estimated, true)
+  proxy.onAuxUsage({ inputTokens: 30000, cacheReadInputTokens: 0, outputTokens: 10 })
+  proxy.onRequestUsage({ inputTokens: 950, cacheReadInputTokens: 50, outputTokens: 1 }, 'pending')
+  assert.equal(used(controller), 1000)
+  assert.equal((await controller.getContextBreakdown())?.estimated, false)
+  proxy.onRecord(toolResult('new', 900))
+  assert.ok(used(controller)! > 1200 && used(controller)! < 1400)
+})
+
+test('retargeting an equally long session discards the previous context estimate', async () => {
+  const { controller, store } = await createHarness([toolResult('old', 9000)])
+  const next = await store.create('new session')
+  controller.retarget(next, [toolResult('new', 30)])
+  assert.ok(used(controller)! < 100)
+})
