@@ -84,6 +84,8 @@ export class ResponsesProvider implements ModelProvider {
     const reasoning = wantsThinking(request, this.thinkingOff)
     const codex = this.isChatGptOAuth
     const key = `${this.client.baseURL}\0${request.model}`
+    // A field fallback or a transport retry still belongs to this request.
+    const refresh = { used: false }
     return withRetry(
       (attempt) => sendWithResponsesFallback(key, request, { codex, reasoning }, (fields) => this.sendMessage(request, attempt, {
         codex,
@@ -91,7 +93,7 @@ export class ResponsesProvider implements ModelProvider {
         cacheBreakpoints: fields.cacheBreakpoints,
         thinking: fields.reasoning ? 'on' : 'off',
         include: fields.include,
-      })),
+      }, refresh)),
       {
         maxRetries: request.retry?.maxRetries,
         callerKind: request.retry?.callerKind ?? 'interactive',
@@ -115,10 +117,11 @@ export class ResponsesProvider implements ModelProvider {
     request: ModelRequest,
     attempt: number,
     options: ResponsesPayloadOptions,
-    refreshedAfter401 = false,
+    refresh: { used: boolean },
+    forceRefresh = false,
   ): Promise<ModelResponse> {
     request.retry?.signal?.throwIfAborted()
-    const auth = await this.resolveAuthorization(refreshedAfter401, request.retry?.signal)
+    const auth = await this.resolveAuthorization(forceRefresh, request.retry?.signal)
     const responseSource = createHash('sha256').update(JSON.stringify([
       this.name, this.client.baseURL.replace(/\/+$/, ''), this.isChatGptOAuth, this.replayScope, auth?.workspaceId,
     ])).digest('hex')
@@ -179,9 +182,10 @@ export class ResponsesProvider implements ModelProvider {
       return { ...response, ...(response.responseItems?.length ? { responseSource } : {}), ...(cacheBreak ? { cacheBreak } : {}) }
     } catch (error) {
       const status = (error as { status?: unknown }).status
-      if (this.isChatGptOAuth && !refreshedAfter401 && status === 401 && !request.retry?.signal?.aborted) {
+      if (this.isChatGptOAuth && !refresh.used && status === 401 && !request.retry?.signal?.aborted) {
+        refresh.used = true
         retryingAfter401 = true
-        return this.sendMessage(request, attempt, options, true)
+        return this.sendMessage(request, attempt, options, refresh, true)
       }
       if (auth && error instanceof OpenAI.APIError) {
         if (error.headers) this.oauthTokenProvider?.observeQuota?.(auth.accessToken, error.headers)

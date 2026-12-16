@@ -648,6 +648,59 @@ describe('ResponsesProvider & probeEndpoint with ChatGPT OAuth', () => {
     assert.equal(classifyTurnFailure({ code: 'usage_limit_reached', status: 429, error: 'Plan limit' }), 'quota')
   })
 
+  it('shares one OAuth refresh across the field fallback of a logical request', async (t) => {
+    const refreshes: boolean[] = []
+    const requests: Array<{ include: boolean; authorization: string | null }> = []
+    const statuses = [401, 400, 401, 401, 200]
+    let tokenVersion = 0
+    t.mock.method(globalThis, 'fetch', async (_input: string | URL, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      requests.push({ include: Object.hasOwn(body, 'include'), authorization: new Headers(init.headers).get('authorization') })
+      const status = statuses.shift()
+      assert.ok(status !== undefined, 'no unexpected SDK request')
+      if (status === 200) {
+        const event = { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } }
+        return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, {
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      }
+      return Response.json({ error: status === 400
+        ? { message: 'Unsupported parameter: include', param: 'include', type: 'invalid_request_error' }
+        : { message: 'unauthorized', type: 'invalid_request_error' },
+      }, { status })
+    })
+    const model = 'oauth-field-refresh-limit'
+    const provider = new ResponsesProvider({
+      provider: 'openai-responses', model, auth: { type: 'chatgpt-oauth', accountId: 'fixture' },
+    }, {
+      oauthTokenProvider: {
+        getAuthorization: async (options) => {
+          refreshes.push(!!options?.forceRefresh)
+          if (options?.forceRefresh) tokenVersion++
+          return { accessToken: `fixture-${tokenVersion}`, workspaceId: 'fixture' }
+        },
+        getActiveSecrets: () => [],
+      },
+    })
+    const request = { model, messages: [], cacheSource: 'agent:oauth-field-refresh-limit' as const, retry: { maxRetries: 0 } }
+    await assert.rejects(provider.createMessage(request), { status: 401 })
+    assert.deepEqual(refreshes, [false, true, false])
+    assert.deepEqual(requests, [
+      { include: true, authorization: 'Bearer fixture-0' },
+      { include: true, authorization: 'Bearer fixture-1' },
+      { include: false, authorization: 'Bearer fixture-1' },
+    ])
+
+    // A new logical request gets its own refresh budget, and the failed
+    // fallback did not suppress include on that request.
+    await provider.createMessage(request)
+    assert.deepEqual(refreshes.slice(3), [false, true])
+    assert.deepEqual(requests.slice(3), [
+      { include: true, authorization: 'Bearer fixture-1' },
+      { include: true, authorization: 'Bearer fixture-2' },
+    ])
+  })
+
   it('sends Codex conversation headers and refreshes once on 401', async () => {
     const seenHeaders: Array<Record<string, string> | undefined> = []
     let tokenVersion = 1
