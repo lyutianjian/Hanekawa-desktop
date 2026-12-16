@@ -5160,6 +5160,38 @@ test('manual compact respects the selected provider even when model names match'
   assert.deepEqual(routes, ['compact'])
 })
 
+test('manual compact enforces the same next-input limit with and without a reopened loop', async () => {
+  for (const reopen of [false, true]) {
+    const records: SessionRecord[] = []
+    const foregroundRequests: ModelRequest[] = []
+    const open = () => new AgentLoop({
+      provider: { name: 'fake', async createMessage(request) {
+        if (displayCacheSource(request.cacheSource!) === 'compact') {
+          return { content: 'summary', toolCalls: [] }
+        }
+        foregroundRequests.push(request)
+        return { content: 'x'.repeat(19_500), toolCalls: [],
+          usage: { inputTokens: 1750, cacheReadInputTokens: 0, outputTokens: 1000 } }
+      } },
+      model: 'fake', tools: [], contextBuilder: new ContextBuilder(),
+      toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async () => {} }),
+      toolContext: { cwd: process.cwd(), sessionId: 'manual-compact-baseline', readFiles: new Set() },
+      contextWindow: 20_000,
+      contextManagement: { contextWindow: 20_000, summaryOutputTokens: 1000, autoCompactReserveRatio: 0.2 },
+      recordStream: recordStreamFor(records),
+    })
+    const existing = open()
+    await existing.run({ text: 'first' })
+    assert.equal((await existing.compact()).compacted, true)
+    const next = reopen ? open() : existing
+    // The prior response's estimate understated the old window. That drift
+    // must not make the newly installed window appear large enough to send.
+    await assert.rejects(next.run({ text: 'Y'.repeat(58_000) }), ContextOverflowError,
+      reopen ? 'reopened loop must reject' : 'warm loop must reject')
+    assert.equal(foregroundRequests.length, 1)
+  }
+})
+
 test('a rebuilt request establishes its own baseline rather than paying to compact again', async () => {
   const records: SessionRecord[] = [
     { type: 'message', role: 'user', id: 'old', content: 'initial task', createdAt: new Date().toISOString() },

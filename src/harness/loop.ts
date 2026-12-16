@@ -437,6 +437,11 @@ export class AgentLoop {
 
   noteRecordAppended(record: SessionRecord): void {
     this.recordsCache?.push(record)
+    if (record.type === 'compact_boundary') {
+      // The last foreground count described the window this boundary replaced.
+      // Estimate the new window locally until it has a foreground count of its own.
+      this.responseBaseline = undefined
+    }
     if (record.type === 'subagent_transcript') {
       this.pendingSubagentTranscriptUsage = addTokenUsage(this.pendingSubagentTranscriptUsage, record.usage)
       // Counted the moment the transcript lands: a background agent finishes
@@ -881,8 +886,6 @@ export class AgentLoop {
             : `skipped model=${this.activeModel.model}`,
         }])
         if (compactResult.compacted) {
-          // The count described a context this compaction just replaced.
-          this.responseBaseline = undefined
           recordsBeforeCompact = await this.loadPreparedRecords(turnId, userMessage.id)
         }
 
@@ -926,7 +929,6 @@ export class AgentLoop {
         }, signal)
         usage = addTokenUsage(usage, overflowCompact.usage)
         if (overflowCompact.compacted) {
-          this.responseBaseline = undefined
           records = await this.materializePostCompactRestore(await this.loadPreparedRecords(turnId, userMessage.id))
           built = await this.buildModelRequest(records, turnId, userMessage.id, cacheSource, {
             firstSubmission,
