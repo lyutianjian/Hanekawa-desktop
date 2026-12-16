@@ -24,11 +24,6 @@ export const USAGE_CURRENCY_STORAGE_KEY = 'hanekawa:usage-currency'
 export const USAGE_RATE_STORAGE_KEY = 'hanekawa:usage-usd-cny-rate'
 export const UNASSIGNED_ENDPOINT_LABEL = '未分组'
 
-/** Thresholds aligned with `UsageScanner` and cc-switch speed filtering. */
-export const SPEED_MIN_OUTPUT_TOKENS = 100
-export const SPEED_MIN_GENERATION_MS = 100
-export const SPEED_MAX_TPS = 10_000
-
 export const DASHBOARD_RANGES: readonly { readonly id: DashboardRange; readonly label: string }[] = [
   { id: 'today', label: '今天' },
   { id: '7d', label: '近 7 天' },
@@ -208,20 +203,13 @@ export function formatDurationMs(ms: number | null | undefined): string {
 
 // --- speed & median math -----------------------------------------------------
 
-export function logSpeedTps(log: Pick<WireUsageRequestLog, 'outputTokens' | 'durationMs' | 'firstTokenMs' | 'incomplete'>): number | null {
-  if (log.incomplete) return null
-  if (log.outputTokens < SPEED_MIN_OUTPUT_TOKENS) return null
-  if (log.durationMs === undefined || log.firstTokenMs === undefined || log.firstTokenMs < 0) return null
-  const generationMs = log.durationMs - log.firstTokenMs
-  if (generationMs < SPEED_MIN_GENERATION_MS) return null
-  if (log.outputTokens * 1000 > SPEED_MAX_TPS * generationMs) return null
-  const tps = log.outputTokens / (generationMs / 1000)
-  return Number.isFinite(tps) && tps > 0 ? tps : null
+export function logSpeedTps({ streamSpeed }: Pick<WireUsageRequestLog, 'streamSpeed'>): number | null {
+  return streamSpeed ? aggregateSpeedTps(streamSpeed.tokens, streamSpeed.durationMs) : null
 }
 
-export function aggregateSpeedTps(outputTokens: number, generationMs: number): number | null {
-  if (outputTokens <= 0 || generationMs <= 0) return null
-  const tps = outputTokens / (generationMs / 1000)
+export function aggregateSpeedTps(outputTokens: number, durationMs: number): number | null {
+  if (outputTokens <= 0 || durationMs <= 0) return null
+  const tps = outputTokens / (durationMs / 1000)
   return Number.isFinite(tps) && tps > 0 ? tps : null
 }
 
@@ -426,7 +414,7 @@ interface Accumulator {
   cost: number
   hasUnpriced: boolean
   speedOutputTokens: number
-  speedGenerationMs: number
+  speedDurationMs: number
   firstTokenSamples: number[]
 }
 
@@ -440,7 +428,7 @@ function emptyAccumulator(): Accumulator {
     cost: 0,
     hasUnpriced: false,
     speedOutputTokens: 0,
-    speedGenerationMs: 0,
+    speedDurationMs: 0,
     firstTokenSamples: [],
   }
 }
@@ -456,7 +444,7 @@ function addSliceToAccumulator(acc: Accumulator, slice: WireUsageSlice, currency
   acc.cost += convertCostAmounts(slice.costAmounts, currency)
   if (slice.hasUnpriced) acc.hasUnpriced = true
   acc.speedOutputTokens += slice.speedOutputTokens
-  acc.speedGenerationMs += slice.speedGenerationMs
+  acc.speedDurationMs += slice.speedDurationMs
   for (const sample of slice.firstTokenSamples) acc.firstTokenSamples.push(sample)
 }
 
@@ -788,7 +776,7 @@ function buildGroupRows(
     const tokens = accTotalTokens(acc)
     const hitRate = accHitRate(acc)
     const cacheable = accCacheableInput(acc)
-    const tps = aggregateSpeedTps(acc.speedOutputTokens, acc.speedGenerationMs)
+    const tps = aggregateSpeedTps(acc.speedOutputTokens, acc.speedDurationMs)
     const firstTokenMedianMs = median(acc.firstTokenSamples)
     const avgCost = acc.requests > 0 ? acc.cost / acc.requests : 0
     return {
@@ -919,7 +907,7 @@ export function computeUsageDashboard(
 
   const totalTokens = accTotalTokens(heroAcc)
   const hitRate = accHitRate(heroAcc)
-  const tps = aggregateSpeedTps(heroAcc.speedOutputTokens, heroAcc.speedGenerationMs)
+  const tps = aggregateSpeedTps(heroAcc.speedOutputTokens, heroAcc.speedDurationMs)
   const firstTokenMedianMs = median(heroAcc.firstTokenSamples)
   const hasData = heroAcc.requests > 0
 
@@ -967,6 +955,9 @@ export function computeUsageDashboard(
       ...(log.cacheCreationTokens !== undefined ? [`缓存写入 ${formatExactInt(log.cacheCreationTokens)}`] : []),
     ]
     const speedParts = [
+      log.streamSpeed
+        ? `${log.streamSpeed.source === 'local' ? '本地分词' : '接口计数'} · 首块后 ${formatExactInt(log.streamSpeed.tokens)} token / ${formatDurationMs(log.streamSpeed.durationMs)}`
+        : '无有效流式测速样本',
       ...(log.durationMs !== undefined ? [`总耗时 ${formatDurationMs(log.durationMs)}`] : []),
       ...(log.firstTokenMs !== undefined ? [`首字 ${formatFirstTokenMs(log.firstTokenMs)}`] : []),
     ]

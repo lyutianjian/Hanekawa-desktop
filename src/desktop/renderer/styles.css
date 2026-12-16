@@ -7282,6 +7282,7 @@ body.projects-open #browser-resizer,
 
 .settings-row-desc {
   margin-top: 2px;
+  white-space: pre-line;
   color: var(--text-secondary);
   font-size: var(--type-dense);
   line-height: var(--leading-dense);

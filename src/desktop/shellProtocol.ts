@@ -1,5 +1,5 @@
 import type { SessionMeta } from '../sessions/service.js'
-import type { ModelPricing, SessionRecord } from '../harness/types.js'
+import type { ModelPricing, SessionRecord, StreamSpeed } from '../harness/types.js'
 import type { ModelRoutingRole, ToolDisplays, WirePaneInfo } from '../runtime/protocol/wire.js'
 import type { McpServerConfig } from '../services/mcp/types.js'
 import type { EffortLevel } from '../config/effort.js'
@@ -930,10 +930,10 @@ export interface WireUsageSlice {
   costAmounts: Record<string, number>
   /** At least one request in this slice had no pricing configured. */
   hasUnpriced?: true
-  /** Output tokens from speed-eligible requests (`Σoutput`). */
+  /** Streamed tokens after the first chunk of each eligible request. */
   speedOutputTokens: number
-  /** Generation time (`Σ(duration - firstToken)`) in ms from speed-eligible requests. */
-  speedGenerationMs: number
+  /** Sum of first-to-last output chunk intervals in ms. */
+  speedDurationMs: number
   /** Sampled TTFT values in ms from eligible requests, for median computation. */
   firstTokenSamples: number[]
 }
@@ -954,6 +954,7 @@ export interface WireUsageRequestLog {
   incomplete?: true
   durationMs?: number
   firstTokenMs?: number
+  streamSpeed?: StreamSpeed
 }
 
 export type PricingAction =

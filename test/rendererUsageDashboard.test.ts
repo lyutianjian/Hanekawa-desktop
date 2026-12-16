@@ -27,16 +27,9 @@ test('currency conversion unifies USD and CNY cleanly in both directions', () =>
   assert.equal(formatMoney(0.0042, 'USD', 'table'), '$0.0042')
 })
 
-test('speed (TPS), TTFT median, and cache hit rate match cc-switch thresholds', () => {
-  assert.equal(logSpeedTps({ outputTokens: 200, durationMs: 3200, firstTokenMs: 1200 }), 100)
-  // Short output (< 100) excluded
-  assert.equal(logSpeedTps({ outputTokens: 99, durationMs: 3200, firstTokenMs: 1200 }), null)
-  // Short generation window (< 100ms) excluded
-  assert.equal(logSpeedTps({ outputTokens: 200, durationMs: 1050, firstTokenMs: 1000 }), null)
-  // > 10,000 tok/s burst excluded
-  assert.equal(logSpeedTps({ outputTokens: 2000, durationMs: 1100, firstTokenMs: 1000 }), null)
-  // Incomplete request excluded
-  assert.equal(logSpeedTps({ outputTokens: 200, durationMs: 3200, firstTokenMs: 1200, incomplete: true }), null)
+test('speed uses only measured stream samples, independent of billing and TTFT', () => {
+  assert.equal(logSpeedTps({}), null)
+  assert.equal(logSpeedTps({ streamSpeed: { tokens: 80, durationMs: 1600, chunks: 10, source: 'local' } }), 50)
 
   assert.equal(aggregateSpeedTps(500, 10_000), 50)
   assert.equal(formatTps(50.4), '50 tok/s')
@@ -72,7 +65,7 @@ test('computeUsageDashboard filters by range/provider/model, computes hero/trend
         outputTokens: 500,
         costAmounts: { USD: 0.5 },
         speedOutputTokens: 400,
-        speedGenerationMs: 8000, // 50 tok/s
+        speedDurationMs: 8000, // 50 tok/s
         firstTokenSamples: [800, 1200],
       },
       {
@@ -85,7 +78,7 @@ test('computeUsageDashboard filters by range/provider/model, computes hero/trend
         outputTokens: 300,
         costAmounts: { CNY: 3.6 },
         speedOutputTokens: 300,
-        speedGenerationMs: 3000, // 100 tok/s
+        speedDurationMs: 3000, // 100 tok/s
         firstTokenSamples: [600],
       },
       {
@@ -99,7 +92,7 @@ test('computeUsageDashboard filters by range/provider/model, computes hero/trend
         costAmounts: {},
         hasUnpriced: true,
         speedOutputTokens: 0,
-        speedGenerationMs: 0,
+        speedDurationMs: 0,
         firstTokenSamples: [],
       },
     ],
@@ -114,7 +107,8 @@ test('computeUsageDashboard filters by range/provider/model, computes hero/trend
         cacheReadTokens: 900,
         outputTokens: 400,
         costAmounts: { USD: 0.3 },
-        durationMs: 9200,
+        durationMs: 9500,
+        streamSpeed: { tokens: 400, durationMs: 8000, chunks: 100, source: 'local' },
         firstTokenMs: 1200,
       },
       {
@@ -163,6 +157,8 @@ test('computeUsageDashboard filters by range/provider/model, computes hero/trend
   assert.equal(vm7d.logs.rows[0]!.provider, 'Anthropic')
   assert.equal(vm7d.logs.rows[0]!.costText, '¥2.16')
   assert.equal(vm7d.logs.rows[0]!.tpsText, '50 tok/s')
+  assert.match(vm7d.logs.rows[0]!.speedTitle, /本地分词/)
+  assert.equal(vm7d.logs.rows[1]!.tpsText, '—')
   assert.equal(vm7d.logs.rows[0]!.firstTokenText, '1.2 秒')
 
   // Today uses hourly granularity (24 points)

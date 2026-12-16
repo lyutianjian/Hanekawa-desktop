@@ -1483,11 +1483,13 @@ function providersCard(snapshot: WireSettingsSnapshot): SettingsCard {
     const warning = isOAuth && !oauth
       ? snapshot.chatGptOAuth?.error ?? '绑定的账号未连接，请编辑服务商并选择账号'
       : oauth?.needsLogin ? '请编辑服务商，重新登录 Codex' : baseWarning.warning
-    const limits = quotaWindows(oauth?.quota).map(window => window.label)
+    const limits = quotaWindows(oauth?.quota)
+      .map(({ label, reset }) => reset ? `${label}（${reset}）` : label)
+      .join(' · ')
     return {
       id: `endpoint:${endpoint.name}`,
       label: endpoint.name,
-      detail: [oauthTag, `${models.length} 个模型`, ...limits].join(' · '),
+      detail: `${oauthTag} · ${models.length} 个模型${limits ? `\n${limits}` : ''}`,
       ...(warning ? { warning } : {}),
       control: {
         kind: 'buttons',
@@ -2448,12 +2450,21 @@ function quotaTime(timestamp: number): string {
   })
 }
 
+function quotaResetLabel(resetsAt: number): string {
+  const minutes = Math.ceil((resetsAt - Date.now()) / 60_000)
+  if (minutes <= 0) return '待刷新'
+  if (minutes < 60) return `${minutes} 分钟后重置`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours} 小时${minutes % 60 ? ` ${minutes % 60} 分钟` : ''}后重置`
+  return `${Math.floor(hours / 24)} 天${hours % 24 ? ` ${hours % 24} 小时` : ''}后重置`
+}
+
 function quotaWindows(quota?: CodexQuota) {
   return (quota?.windows ?? []).map(({ minutes, usedPercent, resetsAt }) => {
     const duration = minutes === 10080 ? '每周' : minutes % 1440 === 0 ? `${minutes / 1440} 天`
       : minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`
     const remaining = Math.max(0, Math.round(100 - usedPercent))
-    return { remaining, label: `${duration}剩余 ${remaining}%`, reset: resetsAt ? `${quotaTime(resetsAt)} 重置` : '' }
+    return { remaining, label: `${duration}剩余 ${remaining}%`, reset: resetsAt ? quotaResetLabel(resetsAt) : '' }
   })
 }
 

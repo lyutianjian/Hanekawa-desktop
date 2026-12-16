@@ -1072,7 +1072,15 @@ export interface ContextToolResult {
 
 export type ModelContextItem = ContextChatMessage | ContextToolUse | ContextToolResult
 
+export interface StreamSpeed {
+  tokens: number
+  durationMs: number
+  chunks: number
+  source: 'api' | 'local'
+}
+
 export interface RequestUsageMeta {
+  streamSpeed?: StreamSpeed
   /** Total request duration from send to stream completion, in milliseconds. */
   durationMs?: number
   /** Time from send to the first real output delta (TTFT), in milliseconds. */

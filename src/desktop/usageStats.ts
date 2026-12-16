@@ -13,23 +13,17 @@ import type {
   WireUsageRequestLog,
   WireUsageSlice,
 } from './shellProtocol.js'
+import { validStreamSpeed } from '../harness/streamSpeed.js'
 
 const METRICS_SUFFIX = '.metrics.jsonl'
 const READ_CONCURRENCY = 16
 
 const HISTORY_VERSION = 3
-const PARSED_VERSION = 5
+const PARSED_VERSION = 6
 const LOG_RETENTION_DAYS = 30
 const MAX_RETURNED_LOGS = 5_000
 const MAX_TTFT_SAMPLES_PER_FILE_SLICE = 64
 const MAX_TTFT_SAMPLES_PER_MERGED_SLICE = 256
-
-/** Minimum output tokens to count a request toward TPS (short tool calls skew speed). */
-export const SPEED_MIN_OUTPUT_TOKENS = 100
-/** Minimum generation duration (`duration - firstToken`) in ms to filter buffered bursts. */
-export const SPEED_MIN_GENERATION_MS = 100
-/** Upper bound on plausible tok/s; above this indicates proxy buffering / timing anomaly. */
-export const SPEED_MAX_TPS = 10_000
 
 type FileDay = Omit<WireUsageDay, 'sessions'>
 
@@ -100,22 +94,6 @@ function appendSample(samples: number[], value: number, seenCount: number, cap: 
   samples[slot] = value
 }
 
-function isSpeedEligible(
-  outputTokens: number,
-  durationMs: number | undefined,
-  firstTokenMs: number | undefined,
-  incomplete: boolean | undefined,
-): number | undefined {
-  if (incomplete) return undefined
-  if (outputTokens < SPEED_MIN_OUTPUT_TOKENS) return undefined
-  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs)) return undefined
-  if (typeof firstTokenMs !== 'number' || !Number.isFinite(firstTokenMs) || firstTokenMs < 0) return undefined
-  const generationMs = durationMs - firstTokenMs
-  if (generationMs < SPEED_MIN_GENERATION_MS) return undefined
-  if (outputTokens * 1000 > SPEED_MAX_TPS * generationMs) return undefined
-  return generationMs
-}
-
 function metricSource(metric: SessionMetric): string {
   if (metric.event === 'request_usage' || metric.event === 'aux_usage') return metric.source
   return metric.event
@@ -179,7 +157,7 @@ function parseFile(content: string, mtimeMs: number, size: number, logCutoffMs: 
           outputTokens: 0,
           costAmounts: {},
           speedOutputTokens: 0,
-          speedGenerationMs: 0,
+          speedDurationMs: 0,
           firstTokenSamples: [],
         },
         ttftSeen: 0,
@@ -195,10 +173,11 @@ function parseFile(content: string, mtimeMs: number, size: number, logCutoffMs: 
     addCostAmounts(slice.costAmounts, usage.cost?.amounts)
     if (unpriced) slice.hasUnpriced = true
 
-    const generationMs = isSpeedEligible(usage.outputTokens, durationMs, firstTokenMs, incomplete)
-    if (generationMs !== undefined) {
-      slice.speedOutputTokens += usage.outputTokens
-      slice.speedGenerationMs += generationMs
+    const streamSpeed = metric.event === 'request_usage' && !incomplete && validStreamSpeed(metric.stream_speed)
+      ? metric.stream_speed : undefined
+    if (streamSpeed) {
+      slice.speedOutputTokens += streamSpeed.tokens
+      slice.speedDurationMs += streamSpeed.durationMs
     }
     if (!incomplete && firstTokenMs !== undefined) {
       appendSample(slice.firstTokenSamples, firstTokenMs, holder.ttftSeen, MAX_TTFT_SAMPLES_PER_FILE_SLICE)
@@ -221,6 +200,7 @@ function parseFile(content: string, mtimeMs: number, size: number, logCutoffMs: 
         costAmounts,
         ...(unpriced ? { unpriced: true as const } : {}),
         ...(incomplete ? { incomplete: true as const } : {}),
+        ...(streamSpeed ? { streamSpeed } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
       })
@@ -379,7 +359,7 @@ export class UsageScanner {
               outputTokens: 0,
               costAmounts: {},
               speedOutputTokens: 0,
-              speedGenerationMs: 0,
+              speedDurationMs: 0,
               firstTokenSamples: [],
             },
             ttftSeen: 0,
@@ -397,8 +377,11 @@ export class UsageScanner {
         const cost = currentCost(raw, rates)
         addCostAmounts(slice.costAmounts, cost ?? raw.costAmounts)
         if (!cost && raw.hasUnpriced) slice.hasUnpriced = true
-        slice.speedOutputTokens += raw.speedOutputTokens
-        slice.speedGenerationMs += raw.speedGenerationMs
+        // Deleted sessions may only have legacy totals based on billed output.
+        if (file.parsedVersion === PARSED_VERSION) {
+          slice.speedOutputTokens += raw.speedOutputTokens
+          slice.speedDurationMs += raw.speedDurationMs
+        }
         for (const sample of raw.firstTokenSamples) {
           appendSample(slice.firstTokenSamples, sample, holder.ttftSeen, MAX_TTFT_SAMPLES_PER_MERGED_SLICE)
           holder.ttftSeen += 1

@@ -4,6 +4,8 @@ import { EventEmitter } from 'node:events'
 import { streamWithTimeout } from '../src/config/providers/anthropicProvider.js'
 import { ChatStreamCollector } from '../src/config/providers/openaiProvider.js'
 import { ResponsesStreamCollector } from '../src/config/providers/responsesProvider.js'
+import { StreamTiming } from '../src/config/providers/streamTiming.js'
+import { toRequestMetricMeta } from '../src/harness/metrics.js'
 import { withPricing } from '../src/runtime/createRuntime.js'
 import { agentCacheSource } from '../src/harness/cacheBreakDetection.js'
 import type { ModelProvider, RequestUsageMeta, TokenUsage } from '../src/harness/types.js'
@@ -59,6 +61,62 @@ test('OpenAI ResponsesStreamCollector skips item-added events and fires onFirstT
 
   collector.add({ type: 'response.output_text.delta', output_index: 0, delta: 'hello' } as never)
   assert.equal(firstTokenCount, 1)
+})
+
+test('Responses measures only streamed content after the first chunk, excluding usage delay and hidden reasoning', async t => {
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const timing = new StreamTiming('gpt-6.3')
+  const collector = new ResponsesStreamCollector({}, timing.output)
+  now = 8400
+  collector.add({ type: 'response.reasoning_summary_text.delta', delta: ' first'.repeat(90) } as never)
+  now += 500
+  collector.add({ type: 'response.output_text.delta', delta: ' hello'.repeat(25) } as never)
+  now += 500
+  collector.add({ type: 'response.function_call_arguments.delta', delta: ' world'.repeat(25) } as never)
+  now += 2000
+  collector.add({ type: 'response.completed', response: {
+    status: 'completed', usage: { output_tokens: 900, output_tokens_details: { reasoning_tokens: 700 } },
+  } } as never)
+  assert.equal(collector.getUsage()?.outputTokens, 900)
+  assert.deepEqual(toRequestMetricMeta(await timing.finish(collector.completed)), {
+    duration_ms: 11400, first_token_ms: 8400,
+    stream_speed: { tokens: 50, durationMs: 1000, chunks: 3, source: 'local' },
+  })
+})
+
+test('Chat counts one chunk per delta, prefers token details, and skips unreliable samples', async t => {
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const timing = new StreamTiming('gpt-5')
+  const chat = new ChatStreamCollector({}, timing.output)
+  now = 8400
+  chat.add({ choices: [{ delta: { tool_calls: [{ function: { name: 'Read' } }] } }] } as never)
+  chat.add({ choices: [{ delta: { content: 'start', reasoning: 'think' } }] } as never)
+  const chunk = (n: number) => chat.add({ choices: [{ delta: { content: 'x' }, logprobs: { content: Array(n) } }] } as never)
+  now += 100
+  chunk(100)
+  now += 166
+  chunk(136)
+  assert.equal((await timing.finish(true)).streamSpeed, undefined)
+  now += 734
+  chunk(1)
+  assert.equal((await timing.finish(false)).streamSpeed, undefined)
+  assert.deepEqual((await timing.finish(true)).streamSpeed, { tokens: 237, durationMs: 1000, chunks: 4, source: 'api' })
+  const unknown = new StreamTiming('unknown')
+  unknown.output('start')
+  now += 1200
+  unknown.output(' hello'.repeat(100), 100)
+  assert.equal((await unknown.finish(true)).streamSpeed, undefined)
+  unknown.output('end')
+  assert.equal((await unknown.finish(true)).streamSpeed, undefined)
+  const short = new StreamTiming('gpt-5')
+  short.output('first')
+  now += 500
+  short.output(' hello'.repeat(25))
+  now += 500
+  short.output(' world'.repeat(24))
+  assert.equal((await short.finish(true)).streamSpeed, undefined)
 })
 
 test('withPricing merges endpoint and modelKey identity with provider timing metadata', async () => {

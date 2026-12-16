@@ -2532,6 +2532,7 @@ document.addEventListener('visibilitychange', syncMotion)
 const timeTicker = setInterval(() => {
   if (document.hidden) return
   activePane()?.refreshTimes()
+  if (settingsState.open && settingsState.category === 'provider') renderSettings()
   if (canvasPage === 'scheduled') scheduledPage.refreshTimes()
   else if (canvasPage === 'projects') renderCanvasPage()
   else renderSubagents()

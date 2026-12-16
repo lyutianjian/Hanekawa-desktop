@@ -221,7 +221,7 @@ export function createUsageDashboardView(
     speedCard.appendChild(el('span', 'ud-hero-label', '速度 / 首字'))
     speedCard.appendChild(el('span', 'ud-hero-value', hero.tpsText))
     speedCard.appendChild(el('span', 'ud-hero-sub', `首字中位 ${hero.firstTokenText}`))
-    speedCard.title = '汇总输出速度 = Σ输出 / Σ(耗时 − 首字)，仅统计输出 ≥ 100 token 的流式请求；首字为中位数'
+    speedCard.title = 'TPS = 首块后的流式 token 总数 ÷ 首末块之间的总秒数。仅统计至少 3 块、持续至少 1 秒且首块后至少 50 token 的完整请求。首字为中位数。'
 
     const costNote = hero.hasUnpriced && hero.totalCost > 0 ? '部分未定价' : undefined
     const primaryRow = el(

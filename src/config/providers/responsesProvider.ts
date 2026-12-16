@@ -28,6 +28,7 @@ import {
   assertRequestImageCapability,
   resolveImageRequestGuardLimits,
 } from './imageRequestGuard.js'
+import { StreamTiming } from './streamTiming.js'
 import { normalizeResponsesUsage, reportProviderUsage } from './usage.js'
 
 const REPLAYED_ITEM_TYPES = new Set(['reasoning', 'message', 'function_call'])
@@ -152,11 +153,8 @@ export class ResponsesProvider implements ModelProvider {
     debugProviderPayload('openai-responses', payload, request)
 
     request.retry?.signal?.throwIfAborted()
-    const startedAt = performance.now()
-    let firstTokenMs: number | undefined
-    const collector = new ResponsesStreamCollector(request, () => {
-      if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Math.round(performance.now() - startedAt))
-    })
+    const timing = new StreamTiming(request.model)
+    const collector = new ResponsesStreamCollector(request, timing.output)
     let failure: unknown
     let retryingAfter401 = false
     try {
@@ -207,11 +205,7 @@ export class ResponsesProvider implements ModelProvider {
       throw error
     } finally {
       if (!retryingAfter401) {
-        const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
-        reportProviderUsage(request, collector.getUsage(), failure, {
-          durationMs,
-          ...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
-        })
+        reportProviderUsage(request, collector.getUsage(), failure, await timing.finish(!failure && collector.completed))
       }
     }
   }
@@ -229,12 +223,14 @@ export class ResponsesStreamCollector {
 
   constructor(
     private readonly request: Pick<ModelRequest, 'onStreamEvent' | 'onTextDelta'>,
-    private readonly onFirstToken?: () => void,
+    private readonly onOutput?: (text: string, tokens?: number) => void,
   ) {}
 
   private emit(event: ModelStreamEvent): void {
     this.request.onStreamEvent?.(event)
   }
+
+  completed = false
 
   add(event: OpenAI.Responses.ResponseStreamEvent): void {
     if (!this.started) {
@@ -252,7 +248,7 @@ export class ResponsesStreamCollector {
       case 'response.reasoning_summary_text.delta':
       case 'response.reasoning_text.delta':
         if (event.delta) {
-          this.onFirstToken?.()
+          this.onOutput?.(event.delta)
           this.emit({ type: 'thinking_delta', index: event.output_index, thinking: event.delta })
         }
         return
@@ -261,18 +257,19 @@ export class ResponsesStreamCollector {
         return
       case 'response.output_text.delta':
         if (!event.delta) return
-        this.onFirstToken?.()
+        this.onOutput?.(event.delta, event.logprobs?.length)
         this.request.onTextDelta?.(event.delta)
         this.emit({ type: 'text_delta', index: event.output_index, text: event.delta })
         return
       case 'response.function_call_arguments.delta': {
-        if (event.delta) this.onFirstToken?.()
+        if (event.delta) this.onOutput?.(event.delta)
         const name = this.toolNames.get(event.output_index)
         this.emit({ type: 'tool_input_delta', index: event.output_index, ...(name ? { name } : {}), partialJson: event.delta })
         return
       }
       case 'response.completed':
       case 'response.incomplete':
+        this.completed = event.type === 'response.completed' && event.response.status !== 'incomplete'
         this.final = event.response
         return
       case 'response.failed': {

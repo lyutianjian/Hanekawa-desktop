@@ -179,18 +179,16 @@ test('scanDashboard aggregates slices, filters TPS outliers, retains 30d logs, a
     await writeFile(
       path.join(a.dir, 's1.metrics.jsonl'),
       [
-        // Valid speed-eligible request: 200 output / (3200 - 1200)ms = 100 tok/s, TTFT = 1200ms
-        req(recent),
-        // Short output (< 100): excluded from TPS, still included in TTFT & tokens & logs
+        req(recent, { stream_speed: { tokens: 90, durationMs: 1500, chunks: 12, source: 'api' } }),
         req(new Date(2026, 9, 15, 10, 35), {
           duration_ms: 900,
           first_token_ms: 800,
           usage: { input_tokens: 50, cache_read_tokens: 50, response_tokens: 20, cost: { amounts: { USD: 0.002 } } },
         }),
-        // Buffered burst (generationMs = 5ms < 100ms): excluded from TPS
+        // Legacy timing alone must not produce a speed.
         req(new Date(2026, 9, 15, 10, 40), {
-          duration_ms: 505,
-          first_token_ms: 500,
+          duration_ms: 8666,
+          first_token_ms: 8400,
           usage: { input_tokens: 10, cache_read_tokens: 0, response_tokens: 300, cost: { amounts: { USD: 0.005 } } },
         }),
         // Historical record without endpoint (> 30d old): stays in slices, omitted from recent logs, falls back to endpoint map
@@ -208,7 +206,9 @@ test('scanDashboard aggregates slices, filters TPS outliers, retains 30d logs, a
     const dashboard = await new UsageScanner(a.history).scanDashboard([a.root], fallbackEndpoints, now)
 
     assert.equal(dashboard.logs.length, 3)
-    assert.equal(dashboard.logs[0]!.firstTokenMs, 500)
+    assert.equal(dashboard.logs[0]!.firstTokenMs, 8400)
+    assert.equal(dashboard.logs[0]!.streamSpeed, undefined)
+    assert.equal(dashboard.logs[2]!.streamSpeed?.tokens, 90)
     assert.equal(dashboard.slices.length, 2)
 
     const oldSlice = dashboard.slices.find((s) => s.model === 'deepseek-chat')!
@@ -219,9 +219,10 @@ test('scanDashboard aggregates slices, filters TPS outliers, retains 30d logs, a
     const todaySlice = dashboard.slices.find((s) => s.model === 'claude-sonnet-4-6')!
     assert.equal(todaySlice.endpoint, 'Anthropic')
     assert.equal(todaySlice.requests, 3)
-    assert.equal(todaySlice.speedOutputTokens, 200)
-    assert.equal(todaySlice.speedGenerationMs, 2000)
-    assert.deepEqual(todaySlice.firstTokenSamples, [1200, 800, 500])
+    assert.equal(todaySlice.outputTokens, 520)
+    assert.equal(todaySlice.speedOutputTokens, 90)
+    assert.equal(todaySlice.speedDurationMs, 1500)
+    assert.deepEqual(todaySlice.firstTokenSamples, [1200, 800, 8400])
   } finally {
     await a.cleanup()
   }

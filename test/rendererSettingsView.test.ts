@@ -1035,12 +1035,16 @@ test('the key field is a password box with a show switch', (t) => {
 })
 
 test('ChatGPT shows the bound account, affected providers and locks the selection during login', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 16, 16, 15) })
   const snapshot: WireSettingsSnapshot = {
     ...snapshotOf(),
     chatGptOAuth: { accounts: [
       { accountId: 'alice', email: 'alice@example.com', expiresAt: 123 },
       { accountId: 'bob', email: 'bob@example.com', expiresAt: 456, quota: {
-        observedAt: 123456, windows: [{ minutes: 300, usedPercent: 32 }, { minutes: 10080, usedPercent: 90 }],
+        observedAt: 123456, windows: [
+          { minutes: 300, usedPercent: 32, resetsAt: new Date(2026, 11, 16, 18, 30).getTime() },
+          { minutes: 10080, usedPercent: 90, resetsAt: new Date(2026, 11, 20, 9, 15).getTime() },
+        ],
       } },
     ] },
     endpoints: ['one', 'two'].map(name => ({
@@ -1050,12 +1054,15 @@ test('ChatGPT shows the bound account, affected providers and locks the selectio
   const { view, apply, stub, intents } = mount(t, stateOf({ category: 'provider', snapshot }))
   assert.ok(findAll(view(), 'settings-btn').some(button => button.text === '添加服务商'))
   assert.ok(!findAll(view(), 'settings-btn').some(button => button.text === '添加 ChatGPT 服务商'))
+  const summary = findAll(view(), 'settings-row-desc').find(row => row.text.includes('bob@example.com'))!
+  assert.match(summary.text, /\n5 小时剩余 68%（2 小时 15 分钟后重置） · 每周剩余 10%（3 天 17 小时后重置）/)
+  t.mock.timers.tick(120 * 60_000)
   apply({ kind: 'edit-endpoint', name: 'one' })
   const dialog = () => dialogOf(view())
   const button = (text: string) => findAll(dialog(), 'settings-btn').find(button => button.text === text)!
   assert.match(findOne(dialog(), 'settings-oauth-summary').text, /bob@example.com/)
   assert.match(findOne(dialog(), 'settings-oauth-detail').text, /2 个服务商：one、two/)
-  assert.match(findOne(dialog(), 'settings-quota').text, /5 小时剩余 68%/)
+  assert.match(findOne(dialog(), 'settings-quota').text, /5 小时剩余 68%15 分钟后重置/)
   assert.match(findOne(dialog(), 'settings-quota').text, /每周剩余 10%/)
   stub.click(button('刷新额度').node)
   assert.deepEqual(intents.at(-1), { kind: 'refresh-codex-quota', accountId: 'bob' })

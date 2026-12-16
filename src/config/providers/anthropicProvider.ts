@@ -17,6 +17,7 @@ import {
   resolveImageRequestGuardLimits,
 } from './imageRequestGuard.js'
 import { debugProviderPayload, debugProviderResponse, debugProviderSummary } from './debug.js'
+import { StreamTiming } from './streamTiming.js'
 import { normalizeAnthropicUsage, reportProviderUsage } from './usage.js'
 import { isExperimentalToolSearchBetaDisabled } from '../../utils/toolSearch.js'
 import { getPromptCachingEnabled } from '../../harness/cacheControl.js'
@@ -190,11 +191,7 @@ export class AnthropicProvider implements ModelProvider {
     debugProviderPayload('anthropic', payload, request)
 
     request.retry?.signal?.throwIfAborted()
-    const startedAt = performance.now()
-    let firstTokenMs: number | undefined
-    const markFirstToken = () => {
-      if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Math.round(performance.now() - startedAt))
-    }
+    const timing = new StreamTiming(request.model)
     const stream = this.client.messages.stream(
       payload as unknown as Anthropic.Messages.MessageStreamParams,
       betas.length > 0
@@ -203,6 +200,7 @@ export class AnthropicProvider implements ModelProvider {
     )
     let reported: unknown
     let complete = false
+    let stopReason: Anthropic.Messages.Message['stop_reason'] = null
     let failure: unknown
     try {
       const response = await streamWithTimeout(
@@ -213,9 +211,10 @@ export class AnthropicProvider implements ModelProvider {
         request.onStreamEvent,
         STREAM_IDLE_WARNING_MS,
         (usage) => { reported = usage },
-        markFirstToken,
+        timing.output,
       )
       reported = response.usage
+      stopReason = response.stop_reason
       complete = true
 
       debugProviderResponse('anthropic', response)
@@ -235,7 +234,6 @@ export class AnthropicProvider implements ModelProvider {
       failure = error
       throw error
     } finally {
-      const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
       const usage = reported ? normalizeAnthropicUsage(reported) : undefined
       reportProviderUsage(
         request,
@@ -243,7 +241,7 @@ export class AnthropicProvider implements ModelProvider {
           ? { ...usage, cost: { amounts: {}, incomplete: true } }
           : usage,
         failure,
-        { durationMs, ...(firstTokenMs !== undefined ? { firstTokenMs } : {}) },
+        await timing.finish(!failure && (stopReason === 'end_turn' || stopReason === 'tool_use' || stopReason === 'stop_sequence')),
       )
     }
   }
@@ -306,7 +304,7 @@ export async function streamWithTimeout(
   onStreamEvent?: (event: ModelStreamEvent) => void,
   idleWarningMs = STREAM_IDLE_WARNING_MS,
   onUsage?: (usage: Record<string, unknown>) => void,
-  onFirstToken?: () => void,
+  onOutput?: (text: string) => void,
 ): Promise<Anthropic.Messages.Message> {
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined
   let warningTimer: ReturnType<typeof setTimeout> | undefined
@@ -339,13 +337,9 @@ export async function streamWithTimeout(
       onUsage?.(partialUsage)
     }
     for (const modelEvent of extractModelStreamEvents(event, blockTypes, toolNames)) {
-      if (
-        modelEvent.type === 'text_delta'
-        || modelEvent.type === 'thinking_delta'
-        || modelEvent.type === 'tool_input_delta'
-      ) {
-        onFirstToken?.()
-      }
+      if (modelEvent.type === 'text_delta') onOutput?.(modelEvent.text)
+      if (modelEvent.type === 'thinking_delta') onOutput?.(modelEvent.thinking)
+      if (modelEvent.type === 'tool_input_delta') onOutput?.(modelEvent.partialJson)
       if (modelEvent.type === 'text_delta') onTextDelta?.(modelEvent.text)
       onStreamEventCallback?.(modelEvent)
     }

@@ -26,6 +26,7 @@ export type SessionMetric =
       duration_ms?: number
       /** Time to first real output delta in milliseconds; absent when non-streaming or historical. */
       first_token_ms?: number
+      stream_speed?: RequestUsageMeta['streamSpeed']
       /** Configured endpoint (provider) name; absent on inline models or historical records. */
       endpoint?: string
       /** Configured model key; absent on historical records. */
@@ -148,6 +149,7 @@ export type SessionMetricInput =
 export function toRequestMetricMeta(meta?: RequestUsageMeta): {
   duration_ms?: number
   first_token_ms?: number
+  stream_speed?: RequestUsageMeta['streamSpeed']
   endpoint?: string
   model_key?: string
 } {
@@ -159,6 +161,7 @@ export function toRequestMetricMeta(meta?: RequestUsageMeta): {
     ...(typeof meta.firstTokenMs === 'number' && Number.isFinite(meta.firstTokenMs) && meta.firstTokenMs >= 0
       ? { first_token_ms: Math.round(meta.firstTokenMs) }
       : {}),
+    ...(meta.streamSpeed ? { stream_speed: meta.streamSpeed } : {}),
     ...(meta.endpoint ? { endpoint: meta.endpoint } : {}),
     ...(meta.modelKey ? { model_key: meta.modelKey } : {}),
   }

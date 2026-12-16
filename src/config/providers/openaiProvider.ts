@@ -19,6 +19,7 @@ import {
   redactImageBytesFromText,
   resolveImageRequestGuardLimits,
 } from './imageRequestGuard.js'
+import { StreamTiming } from './streamTiming.js'
 import { normalizeOpenAIUsage, reportProviderUsage } from './usage.js'
 
 export class OpenAIProvider implements ModelProvider {
@@ -96,11 +97,8 @@ export class OpenAIProvider implements ModelProvider {
     debugProviderPayload('openai', payload, request)
 
     request.retry?.signal?.throwIfAborted()
-    const startedAt = performance.now()
-    let firstTokenMs: number | undefined
-    const collector = new ChatStreamCollector(request, () => {
-      if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Math.round(performance.now() - startedAt))
-    })
+    const timing = new StreamTiming(request.model)
+    const collector = new ChatStreamCollector(request, timing.output)
     let failure: unknown
     try {
       const stream = await this.client.chat.completions.create(
@@ -124,11 +122,7 @@ export class OpenAIProvider implements ModelProvider {
       failure = error
       throw augmentImageEndpointRejection(error, request, this.client.baseURL)
     } finally {
-      const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
-      reportProviderUsage(request, collector.getUsage(), failure, {
-        durationMs,
-        ...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
-      })
+      reportProviderUsage(request, collector.getUsage(), failure, await timing.finish(!failure && collector.completed))
     }
   }
 }
@@ -175,11 +169,15 @@ export class ChatStreamCollector {
 
   constructor(
     private readonly request: Pick<ModelRequest, 'onStreamEvent' | 'onTextDelta'>,
-    private readonly onFirstToken?: () => void,
+    private readonly onOutput?: (text: string, tokens?: number) => void,
   ) {}
 
   private emit(event: ModelStreamEvent): void {
     this.request.onStreamEvent?.(event)
+  }
+
+  get completed(): boolean {
+    return this.finishReason === 'stop' || this.finishReason === 'tool_calls'
   }
 
   private closeThinking(): void {
@@ -214,8 +212,13 @@ export class ChatStreamCollector {
     // Reasoning before content: a proxy can fold both into one delta.
     const reasoning = [delta.reasoning_content, delta.reasoning, delta.reasoning_text]
       .find((value): value is string => typeof value === 'string' && value.length > 0)
+    if (this.onOutput) {
+      const args = (delta.tool_calls ?? []).map(call => call.function?.arguments).join('')
+      const content = typeof delta.content === 'string' ? delta.content : ''
+      const text = (reasoning ?? '') + content + args
+      if (text) this.onOutput(text, reasoning || args ? undefined : choice.logprobs?.content?.length)
+    }
     if (reasoning) {
-      this.onFirstToken?.()
       if (!this.thinkingOpen) {
         this.thinkingOpen = true
         this.emit({ type: 'thinking_start', index: 0, redacted: false })
@@ -230,7 +233,6 @@ export class ChatStreamCollector {
     }
 
     if (typeof delta.content === 'string' && delta.content.length > 0) {
-      this.onFirstToken?.()
       this.closeThinking()
       this.text += delta.content
       this.request.onTextDelta?.(delta.content)
@@ -253,11 +255,9 @@ export class ChatStreamCollector {
       if (!call.id && toolDelta.id) call.id = toolDelta.id
       if (!call.name && toolDelta.function?.name) {
         call.name = toolDelta.function.name
-        this.onFirstToken?.()
       }
       const args = toolDelta.function?.arguments
       if (args) {
-        this.onFirstToken?.()
         call.arguments += args
         this.emit({ type: 'tool_input_delta', index: 2 + index, ...(call.name ? { name: call.name } : {}), partialJson: args })
       }
