@@ -242,6 +242,10 @@ export interface ResponsesContextRecord {
   createdAt: string
   turnId: string
   date?: string
+  /** Only a runtime mode can generate developer text. Keep permission for older readers. */
+  permissionMode?: PermissionMode
+  /** First submission of a new input; the transcript itself remains append-only. */
+  userMessageId?: string
   permission?: string
   skills?: string
   addedTools?: string[]
@@ -1019,6 +1023,8 @@ export interface AgentRunResult {
 
 export interface ContextChatMessage {
   kind: 'message'
+  /** Request-only provenance; never inferred from the message text or ID. */
+  responsesPolicy?: boolean
   message: ChatMessage
   /**
    * Load-bearing context — a compaction summary, the continuation restored with

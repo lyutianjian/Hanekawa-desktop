@@ -1,4 +1,4 @@
-import { responsesContextText } from '../utils/responsesContext.js'
+import { responsesContextItems } from '../utils/responsesContext.js'
 import type { ImageAttachmentRef } from '../media/types.js'
 import type { SessionRecord, Tool } from './types.js'
 import {
@@ -422,7 +422,9 @@ export function estimateRequestTextBytes(
   let bytes = Buffer.byteLength(options.system ?? '', 'utf8')
   for (const record of records) {
     if (record.type === 'responses_context') {
-      bytes += 256 + Buffer.byteLength(JSON.stringify(responsesContextText(record)), 'utf8')
+      for (const item of responsesContextItems(record)) {
+        bytes += 256 + Buffer.byteLength(JSON.stringify(item.message.content), 'utf8')
+      }
       continue
     }
     const parts: unknown[] = record.type === 'message'

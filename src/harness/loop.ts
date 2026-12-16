@@ -894,7 +894,9 @@ export class AgentLoop {
       const transientUserContext = () => tailContext ??=
         [this.options.planModeManager?.getActivePlanAttachment(), interruptionContext]
           .filter((item): item is string => Boolean(item))
+      const firstSubmission = iteration === 0 && !retrying
       let built = await this.buildModelRequest(records, turnId, userMessage.id, cacheSource, {
+        firstSubmission,
         includeUserContext: true,
         permissionMode: this.options.permissionMode?.(),
         transientUserContext,
@@ -917,6 +919,7 @@ export class AgentLoop {
           this.responseBaseline = undefined
           records = await this.materializePostCompactRestore(await this.loadPreparedRecords(turnId, userMessage.id))
           built = await this.buildModelRequest(records, turnId, userMessage.id, cacheSource, {
+            firstSubmission,
             includeUserContext: true,
             permissionMode: this.options.permissionMode?.(),
             transientUserContext,
@@ -1737,7 +1740,7 @@ export class AgentLoop {
     turnId: string,
     userMessageId: string,
     cacheSource: CacheBreakSource,
-    tail: { includeUserContext: boolean; permissionMode?: PermissionMode; transientUserContext?: () => string[] },
+    tail: { includeUserContext: boolean; firstSubmission?: boolean; permissionMode?: PermissionMode; transientUserContext?: () => string[] },
   ): Promise<{
     request: ModelRequest
     contextUpdate?: Extract<SessionRecord, { type: 'responses_context' }>
@@ -1765,6 +1768,7 @@ export class AgentLoop {
       : undefined
     const contextUpdate = changes ? {
       type: 'responses_context' as const, id: randomUUID(), turnId, createdAt: new Date().toISOString(), ...changes,
+      ...(tail.firstSubmission ? { userMessageId } : {}),
     } : undefined
     const built = await this.options.contextBuilder.build({
       ...context,

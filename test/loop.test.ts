@@ -108,6 +108,19 @@ test('Responses preserves the full input across resume and sends only changed co
   assert.doesNotMatch(JSON.stringify(opening.slice(0, 2)), /Primary working directory|project text/)
   const updates = records.filter(record => record.type === 'responses_context')
   assert.equal(updates.length, 2)
+  const userIds = records.flatMap(record => record.type === 'message' && record.role === 'user' ? [record.id] : [])
+  assert.deepEqual(updates.map(update => update.userMessageId), [userIds[0], userIds[3]])
+  assert.deepEqual(updates.map(update => update.permissionMode), ['auto', 'default'])
+  assert.equal(opening[2]?.role, 'developer')
+  assert.match(JSON.stringify(opening[2]), /ask when needed/)
+  assert.match(JSON.stringify(opening[3]), /project text/)
+  assert.deepEqual(inputs[0]!.at(-1), { role: 'user', content: 'one' })
+  const last = inputs[3]!.slice(-3) as { role: string; content: unknown }[]
+  assert.deepEqual(last.map(item => item.role), ['developer', 'user', 'user'])
+  assert.match(JSON.stringify(last[0]), /No additional mode instructions/)
+  assert.doesNotMatch(JSON.stringify(last[0]), /First|Second/)
+  assert.match(JSON.stringify(last[1]), /Second/)
+  assert.equal(last[2]?.content, 'four')
   assert.deepEqual(updates[0]?.addedTools, ['First'])
   assert.deepEqual(updates[1]?.removedTools, ['First'])
   assert.deepEqual(updates[1]?.addedTools, ['Second'])
@@ -115,6 +128,38 @@ test('Responses preserves the full input across resume and sends only changed co
   assert.equal(updates[1]?.date, undefined)
   assert.equal(JSON.stringify(inputs[2]).match(/# currentDate/g)?.length, 1)
   assert.equal(JSON.stringify(inputs[2]).match(/<available-deferred-tools>/g)?.length, 1)
+})
+
+test('Responses reuses the submitted prefix on retry, then appends policy after completed tools', async () => {
+  const records: SessionRecord[] = []
+  const inputs: unknown[][] = []
+  let mode: PermissionMode = 'auto'
+  const tools = [testTool('Inspect', { execute: async () => {
+    mode = 'default'
+    return { ok: true, content: 'inspection complete' }
+  } })]
+  const provider: ModelProvider = {
+    name: 'openai-responses',
+    async createMessage(request) {
+      inputs.push(buildResponsesPayload(request, { codex: true }).input)
+      if (inputs.length === 1) throw new Error('interrupted')
+      return { content: 'ok', toolCalls: inputs.length === 2 ? [{ id: 'call', name: 'Inspect', input: {} }] : [] }
+    },
+  }
+  const loop = new AgentLoop({
+    provider, model: 'gpt-test', tools, permissionMode: () => mode, contextBuilder: new ContextBuilder(),
+    toolRunner: new ToolRunner(tools, new PermissionGate(async () => true), { onRecord: async record => { records.push(record) } }),
+    toolContext: { cwd: process.cwd(), sessionId: 'responses-retry', readFiles: new Set() },
+    recordStream: recordStreamFor(records),
+  })
+  await assert.rejects(loop.run({ text: 'inspect' }, undefined, 'u'), /interrupted/)
+  await loop.retry({ id: 'failed', userMessageId: 'u' })
+  assert.equal(inputs.length, 3)
+  assert.deepEqual(inputs[0], inputs[1])
+  assert.deepEqual(inputs[2]!.slice(0, inputs[1]!.length), inputs[1])
+  const updates = records.filter(record => record.type === 'responses_context')
+  assert.deepEqual(updates.map(record => record.userMessageId), ['u', undefined])
+  assert.match(JSON.stringify(inputs[2]), /function_call_output.*inspection complete.*No additional mode instructions/)
 })
 
 test('five simultaneous run and runTool calls reserve a serial tail even after rejection', async () => {

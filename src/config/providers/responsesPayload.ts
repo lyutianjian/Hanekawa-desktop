@@ -55,6 +55,10 @@ export function buildResponsesInput(request: ModelRequest, cacheBreakpoints = fa
     if (item.kind === 'message') {
       replayedCalls.clear()
       const { message } = item
+      if (item.responsesPolicy) {
+        input.push({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: message.content }] })
+        continue
+      }
       if (message.role === 'user') {
         const urls = imageDataUrls(message.images, request.imageBytes)
         input.push({

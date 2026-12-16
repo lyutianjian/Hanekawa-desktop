@@ -21,7 +21,7 @@ import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from './cacheControl.js'
 import { SystemPromptSectionCache } from './sections.js'
 import { captureReadFileStateFromStat, readFileAndRemember } from '../tools/fileState.js'
 import type { SkillDefinition } from '../services/skills/skillsService.js'
-import { responsesContextChanges, responsesContextText } from '../utils/responsesContext.js'
+import { permissionModeReminder, responsesContextChanges, responsesContextItems } from '../utils/responsesContext.js'
 import { wrapInSystemReminder } from './systemReminder.js'
 
 const require = createRequire(import.meta.url)
@@ -184,12 +184,6 @@ Don't create planning or analysis documents unless the user asks.
 # Session-specific guidance
  - When the user types \`/<skill-name>\`, invoke it via Skill. Only use skills listed in the user-invocable skills section.`.trim()
 
-const PLAN_MODE_SYSTEM_REMINDER = 'Plan mode is active. The user indicated that they do not want you to execute yet -- you MUST NOT make any edits (with the exception of the plan file), run any non-readonly tools (including changing configs or making commits), or otherwise make any changes to the system. The harness refuses every file write except the plan file, and asks the user before any other call that is not read-only. This supercedes any other instructions you have received. To take action you must first present the plan to the user via ExitPlanMode. Your turn must end only by using AskUserQuestion for unresolved requirements, or by calling ExitPlanMode when the plan is ready for approval. Do NOT ask about plan approval via text or AskUserQuestion — always use ExitPlanMode.'
-
-const AUTO_MODE_REMINDER = 'Permission mode is "ask when needed": most tool calls run without asking. Calls the harness judges risky (irreversible or wide-reaching, such as force pushes, publishing, or writes outside the workspace) or plainly dangerous still ask the user first.'
-
-const BYPASS_MODE_REMINDER = 'Permission mode is bypass: the user will not be asked about any tool call. Only deleting a root, home or workspace directory, or a recursive delete whose target is only known at runtime, is refused; the user\'s deny rules still apply. Everything else runs, flagged calls included, and you are responsible for the consequences: before anything irreversible or visible outside this machine (force pushes, publishing, deploys, deleting data), confirm with the user through AskUserQuestion first.'
-
 function systemPromptSection(
   sections: SystemPromptSectionCache,
   key: SectionKey,
@@ -296,7 +290,7 @@ export class ContextBuilder {
 
   async build(input: BuildContextInput): Promise<BuiltContext> {
     const { system, systemBlocks, responsesDeveloperMessages, environmentContext, skillsSection } = this.buildSystemPrompt(input)
-    const { items, costs } = this.history(input.records, input.imageTokenStrategy, input.responsesContext)
+    const { items, costs, openingPolicy } = this.history(input.records, input.imageTokenStrategy, input.responsesContext)
     // Responses already has date, skills, permissions and tool updates in history.
     // One-shot attachments stay transient for every provider.
     const now = input.now ?? new Date()
@@ -333,6 +327,11 @@ export class ContextBuilder {
       knownRequestTokens: this.knownRequestTokensFor(input.usageBaseline, inputTokens),
     })
 
+    // The opening policy has already been counted and pinned. Move only that
+    // exact fragment, never a later update exposed by trimming older messages.
+    const contextItems = openingPolicy
+      ? [openingPolicy, ...opening, ...built.contextItems.filter(item => item !== openingPolicy)]
+      : [...opening, ...built.contextItems]
     return {
       inputTokens,
       system,
@@ -340,8 +339,10 @@ export class ContextBuilder {
       responsesDeveloperMessages,
       skillsSection,
       environmentContext: environment?.message.content,
-      messages: [...opening.map(item => item.message), ...built.messages],
-      contextItems: [...opening, ...built.contextItems],
+      messages: openingPolicy
+        ? contextItems.flatMap(item => item.kind === 'message' ? [item.message] : [])
+        : [...opening.map(item => item.message), ...built.messages],
+      contextItems,
       selection: built.selection,
       overhead,
     }
@@ -410,10 +411,36 @@ export class ContextBuilder {
       }
     }
 
+    let openingPolicy: ModelContextItem | undefined
+    let inputGroup: { id: string; index: number; opening: boolean } | undefined
     const pending = new Map<string, { record: SessionRecord; fragment: HistoryFragment }>()
     for (let i = start; i < records.length; i++) {
       const record = records[i]!
-      if (record.type === 'responses_context' && !responsesContext) continue
+      if (record.type === 'responses_context') {
+        if (!responsesContext) continue
+        const fragments = responsesContextItems(record)
+        // Only cross the target input and its own references. A missing anchor,
+        // intervening tool group or old window must never reorder history.
+        const anchor = inputGroup && inputGroup.id === record.userMessageId ? inputGroup : undefined
+        const index = anchor?.index ?? items.length
+        if (anchor?.opening && fragments[0]?.responsesPolicy) openingPolicy = fragments[0]
+        items.splice(index, 0, ...fragments)
+        costs.splice(index, 0, ...fragments.map(item => countContextItemTokens(item, strategy)))
+        inputGroup = undefined
+        continue
+      }
+      if (responsesContext) {
+        if (record.type === 'message' && record.role === 'user') {
+          inputGroup = {
+            id: record.id,
+            index: items.length,
+            opening: items.length === 0 || (i === start + 1 && records[start]?.type === 'compact_boundary'),
+          }
+        } else if ((record.type !== 'session_reference_context' && record.type !== 'at_mention_context')
+          || record.userMessageId !== inputGroup?.id) {
+          inputGroup = undefined
+        }
+      }
       if (record.type === 'compact_boundary') {
         for (const item of compactItems(record)) {
           items.push(item)
@@ -439,11 +466,12 @@ export class ContextBuilder {
       }
       const { item, textTokens } = fragment
       const pin = record.id === latestUserId ||
-        (record.type === 'session_reference_context' && record.userMessageId === latestUserId)
+        ((record.type === 'session_reference_context' || (responsesContext && record.type === 'at_mention_context'))
+          && record.userMessageId === latestUserId)
       items.push(pin && item.kind === 'message' ? { ...item, pinned: true } : item)
       costs.push(textTokens + contextItemImageTokens(item, strategy))
     }
-    return { items, costs }
+    return { items, costs, openingPolicy }
   }
 
   private buildSystemPrompt(input: BuildContextInput) {
@@ -521,7 +549,7 @@ export class ContextBuilder {
     const skills = matchFileSkills(input.skills ?? [], input.toolContext)
     return responsesContextChanges(input.records, findLastCompactIndex(input.records), {
       date: this.currentDate(input.now ?? new Date()),
-      permission: permissionModeReminder(input.permissionMode) ?? '',
+      permissionMode: input.permissionMode ?? 'default',
       skills: this.buildActiveSkillUserContext(skills, true) ?? '',
       catalog,
     })
@@ -631,14 +659,6 @@ export class ContextBuilder {
 
 const RESTORE_FILE_TOKENS = 50_000
 const RESTORE_SKILL_TOKENS = 25_000
-
-// Wrap the reminder once, either with the Responses update or as a transient message.
-function permissionModeReminder(permissionMode: PermissionMode | undefined): string | undefined {
-  if (permissionMode === 'plan') return PLAN_MODE_SYSTEM_REMINDER
-  if (permissionMode === 'auto') return AUTO_MODE_REMINDER
-  if (permissionMode === 'bypass') return BYPASS_MODE_REMINDER
-  return undefined
-}
 
 interface ActiveSkill {
   name: string
@@ -819,20 +839,6 @@ function recordItem(record: SessionRecord): ModelContextItem | undefined {
       ...(record.discoveredTools ? { discoveredTools: record.discoveredTools } : {}),
       ...(record.apiResultBlock ? { apiResultBlock: record.apiResultBlock } : {}),
       ...(record.images ? { images: record.images } : {}),
-    }
-  }
-
-  if (record.type === 'responses_context') {
-    return {
-      kind: 'message',
-      pinned: true,
-      message: {
-        id: record.id,
-        role: 'user',
-        content: wrapInSystemReminder(responsesContextText(record)),
-        createdAt: record.createdAt,
-        turnId: record.turnId,
-      },
     }
   }
 

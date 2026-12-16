@@ -360,10 +360,11 @@ for (const endpoint of ['native', 'proxy', 'beta-off', 'chat', 'responses'] as c
     assert.equal(replay.serialized.split('SCHEMA_MARKER').length, 2)
     assert.doesNotMatch(more.serialized, /<functions>|untrusted hint/)
     for (const result of [first, miss, hit, replay, more]) {
-      const catalog = endpoint === 'responses' ? first.messages.at(-1) : result.messages.at(-1)
+      const catalog = endpoint === 'responses' ? first.messages.at(-2) : result.messages.at(-1)
       assert.equal(catalog.role, 'user')
       assert.match(JSON.stringify(catalog), /D: select document.*mcp__alpha__do_it/)
       if (endpoint === 'responses') {
+        assert.match(JSON.stringify(first.messages.at(-1)), /"text":"go"/)
         assert.match(JSON.stringify(catalog), /prompt_cache_breakpoint/)
         assert.deepEqual(result.messages.slice(0, first.messages.length), first.messages)
         assert.equal(JSON.stringify(result.messages).match(/<available-deferred-tools>/g)?.length, 1)
