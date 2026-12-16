@@ -3,16 +3,12 @@ import assert from 'node:assert/strict'
 
 import {
   NO_DISCLOSURE,
-  THINKING_DONE_FALLBACK,
-  THINKING_LIVE_LABEL,
   failureLabel,
   isExpanded,
   pruneDisclosure,
   runHasTools,
   summarizeRun,
-  thoughtFirstSentence,
-  thoughtLabel,
-  thoughtRest,
+  thoughtParts,
   toggleDisclosure,
 } from '../src/desktop/renderer/model/thinking.js'
 import type { DisclosureState } from '../src/desktop/renderer/model/thinking.js'
@@ -27,23 +23,22 @@ import type {
  * What an activity line says and which of them are open, as pure decisions.
  */
 
-test('a sealed thought reads as its first sentence, or the fallback when empty', () => {
-  const text = '先确认目录是否为空。再看本机有哪些运行时，然后定技术栈。\n设计上只用一个强调色。'
-  assert.equal(thoughtFirstSentence(text), '先确认目录是否为空。')
-  assert.equal(thoughtLabel(text), '先确认目录是否为空。')
-  assert.equal(THINKING_LIVE_LABEL, '思考')
-  // A dot inside a name is not a sentence end; one before a space is.
-  assert.equal(thoughtFirstSentence('open design-directions.md first. Then read'), 'open design-directions.md first.')
-  // Nothing said yet.
-  assert.equal(thoughtLabel(''), THINKING_DONE_FALLBACK)
-  assert.equal(thoughtLabel('  \n'), THINKING_DONE_FALLBACK)
+test('a thought keeps a single line intact and splits longer notes after the first sentence', () => {
+  assert.deepEqual(thoughtParts('  \n'), { label: '', rest: '' })
+  assert.deepEqual(thoughtParts('先确认目录。再看运行时。'), { label: '先确认目录。再看运行时。', rest: '' })
+  assert.deepEqual(thoughtParts('open design.md first. Then read\nmore'), { label: 'open design.md first.', rest: 'Then read\nmore' })
+  assert.deepEqual(thoughtParts('先确认目录。再看运行时。\n\n**设计**上只用一色。'), {
+    label: '先确认目录。', rest: '再看运行时。\n\n**设计**上只用一色。',
+  })
 })
 
-test('an open thought\'s body is what follows the first sentence', () => {
-  assert.equal(thoughtRest('先确认目录。再看运行时。\n\n**设计**上只用一色。'), '再看运行时。\n\n**设计**上只用一色。')
-  assert.equal(thoughtRest('open design.md first. Then read'), 'Then read')
-  assert.equal(thoughtRest('标题\n正文'), '正文')
-  assert.equal(thoughtRest('只有一句'), '')
+test('only complete, standalone bold lines are unwrapped outside code', () => {
+  assert.deepEqual(thoughtParts('**标题。**\r\n正文\n**再检查**'), { label: '标题。', rest: '正文\n再检查' })
+  for (const text of ['**未完成', '**未完成*', '**a** 和 **b**', '分析 **逻辑**', 'a ** b', 'src/**/*.ts',
+    '*斜体*', '***混合***', '## 标题', '__标题__', '** a **', '**a\\**']) {
+    assert.equal(thoughtParts(text).label, text)
+  }
+  assert.equal(thoughtParts('标题\n~~~\n**literal**\n~~~\n**结束**').rest, '~~~\n**literal**\n~~~\n结束')
 })
 
 const tool = (id: string, toolName: string, extra: Partial<Extract<ActivityStep, { kind: 'tool' }>> & { useSummary?: string; detail?: string } = {}): ActivityStep => {

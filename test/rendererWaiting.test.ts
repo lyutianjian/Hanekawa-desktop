@@ -65,7 +65,7 @@ test('an idle session says nothing at all', () => {
 test('what the status reads, by priority', () => {
   const cases: Array<[string, string | undefined, readonly TranscriptItem[], Partial<WaitingInput>?, boolean?]> = [
     ['before the first step', '处理中', [USER], {}, true],
-    ['a thought in progress', '先看看。', turn([THINKING])],
+    ['a thought in progress', '先看看。再读文件', turn([THINKING])],
     ['between two tools', '处理中', turn([DONE_BASH])],
     ['before visible prose', '等待响应', turn([DONE_BASH, DRAFT('  ')]), { activity: { kind: 'requesting' } }],
     ['streaming after a tool', '', turn([DONE_BASH, DRAFT('测试通过了')]), { activity: { kind: 'responding' } }],
@@ -321,8 +321,8 @@ test('with a checklist on screen the activity still describes the current work',
   }
 })
 
-test('thinking status follows only the current segment’s first sentence as it arrives', () => {
-  for (const [text, label] of [['先', '先'], ['先看看。第二句话。', '先看看。'], ['First sentence. Next sentence.', 'First sentence.'], ['第一行\n第二行', '第一行']]) {
+test('thinking status follows the current segment’s cleaned label as it arrives', () => {
+  for (const [text, label] of [['先', '先'], ['先看看。第二句话。', '先看看。第二句话。'], ['**Checking**', 'Checking'], ['第一行\n第二行', '第一行']]) {
     const current = activity(turn([{ ...THINKING, text }]))
     assert.equal(current.row?.label, label)
     assert.equal(current.row?.thinkingSince, undefined)

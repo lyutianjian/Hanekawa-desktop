@@ -8,7 +8,7 @@ import {
   type TurnPhase,
 } from './transcript.js'
 import { batchPhrase, callPhrase, type CallStep } from './toolPhrases.js'
-import { EDIT_TOOLS, runHasTools, thoughtFirstSentence } from './thinking.js'
+import { EDIT_TOOLS, runHasTools, thoughtParts } from './thinking.js'
 import { drawnSteps } from './memoryOps.js'
 import { markSpecFor, peekField, type MarkSpec } from './workingMark.js'
 import type { TaskCard } from './tasks.js'
@@ -153,10 +153,10 @@ export function turnActivity(entries: readonly TranscriptEntry[], input: Waiting
   const step = run?.steps.at(-1)
   const thought = step?.kind === 'thinking' && step.pending ? step : undefined
   if (activity?.kind === 'thinking' || thought) {
-    const first = thought && thoughtFirstSentence(thought.text)
+    const label = thought && thoughtParts(thought.text).label
     const since = activity?.kind === 'thinking' ? activity.startedAt : thought?.startedAt
     return {
-      row: { ...row(first || WAITING_LABEL), thinkingSince: first ? undefined : since ?? startedAt },
+      row: { ...row(label || WAITING_LABEL), thinkingSince: label ? undefined : since ?? startedAt },
       mark: { body: 'think', state: 'working' },
       carrier: run && thought ? { runId: run.id, stepId: thought.id } : undefined,
     }

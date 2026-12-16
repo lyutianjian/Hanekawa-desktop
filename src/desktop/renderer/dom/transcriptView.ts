@@ -9,9 +9,9 @@ import {
   isExpanded,
   runHasTools,
   summarizeRun,
+  THINKING_DONE_FALLBACK,
   THINKING_LIVE_LABEL,
-  thoughtLabel,
-  thoughtRest,
+  thoughtParts,
   type DisclosureState,
   type RunSummary,
 } from '../model/thinking.js'
@@ -273,7 +273,7 @@ export function createTranscriptView(
   let find: ReturnType<typeof openTranscriptFind> | undefined
   let match: string | undefined
   const entryNodes = new Map<string, HTMLElement>()
-  const observedBubbles = new Set<HTMLElement>()
+  const overflowChecks = new Map<Element, () => void>()
   const viewport = new TranscriptWindow(scrollHost, () => {
     if (refreshFrame !== undefined || !observing || !viewport.active || document.hidden) return
     refreshFrame = requestAnimationFrame(() => {
@@ -690,11 +690,9 @@ export function createTranscriptView(
       } else if (policy === 'preserve-anchor') keepReadingPosition(guardedPosition ?? readingPosition)
       syncJump()
     }) : undefined
-  // A clamped user bubble only knows it overflows after layout, and the answer changes with the column's width.
+  // Both clamped bubbles and thought labels depend on the width after layout.
   const overflowObserver = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => {
-    for (const { target } of entries) {
-      target.parentElement?.classList.toggle('overflow', target.scrollHeight > target.clientHeight + 1)
-    }
+    for (const { target } of entries) overflowChecks.get(target)?.()
   }) : undefined
   let observing = false
   let taskFlash: ReturnType<typeof setTimeout> | undefined
@@ -757,7 +755,7 @@ export function createTranscriptView(
     dispose() {
       stopMotion()
       viewport.reset()
-      observedBubbles.clear()
+      overflowChecks.clear()
       entryNodes.clear()
       currentTurns = []
       repaint = undefined
@@ -800,7 +798,7 @@ export function createTranscriptView(
         anchorId = undefined
         find?.close()
         viewport.reset()
-        observedBubbles.clear()
+        overflowChecks.clear()
         if (generation !== undefined) {
           overflowObserver?.disconnect()
           following = true
@@ -889,8 +887,14 @@ export function createTranscriptView(
         keepMark: (host) => { markHost = host },
         locateTaskCard,
         afterPaint: (run) => afterPaint.push(run),
-        observeOverflow(node) {
-          observedBubbles.add(node)
+        observeOverflow(node, check) {
+          // A new label can overflow without changing the size of its flex box.
+          if (overflowChecks.has(node)) overflowObserver?.unobserve(node)
+          if (!check) {
+            overflowChecks.delete(node)
+            return
+          }
+          overflowChecks.set(node, check)
           overflowObserver?.observe(node)
         },
       })
@@ -938,10 +942,10 @@ export function createTranscriptView(
       })
       painter.prune()
       reconcile(column, [header, ...viewport.place(groups), ...nodes.slice(index), trailer])
-      for (const node of observedBubbles) {
+      for (const node of overflowChecks.keys()) {
         if (column.contains(node)) continue
         overflowObserver?.unobserve(node)
-        observedBubbles.delete(node)
+        overflowChecks.delete(node)
       }
       entryNodes.clear()
       entries.forEach((entry, i) => entryNodes.set(entry.kind === 'item' ? entry.item.id : entry.run.id, nodes[i]!))
@@ -1167,7 +1171,7 @@ interface LivePaint {
   /** A task row was clicked: point at the task card, if one is drawn. */
   locateTaskCard(): void
   afterPaint(run: () => void): void
-  observeOverflow(node: HTMLElement): void
+  observeOverflow(node: HTMLElement, check: (() => void) | undefined): void
 }
 
 interface Painter extends TranscriptHandlers, LivePaint {
@@ -1426,7 +1430,7 @@ function diffStat(added: number, deleted: number): Child[] {
 }
 
 /**
- * The live thinking status uses its first sentence as the disclosure label.
+ * The live thinking status doubles as the disclosure label.
  * Its body starts folded and continues below that same head without repeating
  * the sentence. Streaming text stays plain; sealing typesets it as markdown.
  */
@@ -1441,9 +1445,8 @@ function thinkingLine(
   const headKey = `thinking-head:${step.id}`
   const ref = painter.ref(headKey, expanded)
   const active = activityPieces(painter, step.id, headKey, '')
-  const label = active ? painter.activityLabel!
-    : step.pending === true && !step.text.trim() ? THINKING_LIVE_LABEL : thoughtLabel(step.text)
-  const rest = thoughtRest(step.text)
+  const { label: summary, rest } = thoughtParts(step.text)
+  const label = active ? painter.activityLabel! : summary || (step.pending ? THINKING_LIVE_LABEL : THINKING_DONE_FALLBACK)
   const head = painter.node(
     headKey,
     active ? 'run-line activity-line' : 'run-line',
@@ -1451,13 +1454,34 @@ function thinkingLine(
     (node) => {
       node.title = label
       node.setAttribute('aria-label', label)
-      node.setAttribute('aria-expanded', expanded ? 'true' : 'false')
-      return [...(active ?? [lineText(painter, headKey, label, true, true)]), rest !== '' ? icon('chevron-right') : undefined]
+      const text = active ? active[1]! : lineText(painter, headKey, label, true, true)
+      const head = node as HTMLButtonElement
+      if (rest) {
+        painter.observeOverflow(text, undefined)
+        setThoughtDisclosure(head, expanded, true)
+      } else {
+        painter.observeOverflow(text, () => {
+          // The outgoing span can still be fading beside the current one.
+          const current = text.firstElementChild
+          if (!current) return
+          const clipped = expanded
+            ? current.clientHeight > parseFloat(getComputedStyle(current).lineHeight) + 1
+            : current.scrollWidth > current.clientWidth
+          setThoughtDisclosure(head, expanded, clipped)
+        })
+      }
+      return [...(active ?? [text]), rest ? icon('chevron-right') : undefined]
     },
     () => button('run-line', '', label, () => painter.onToggle(step.id, ref.expanded)),
   )
   const body = thinkingBody(painter, step, expanded, head, rest)
   return painter.node(`step:${step.id}`, classes.join(' '), [head, body], () => [head, body])
+}
+
+function setThoughtDisclosure(head: HTMLButtonElement, expanded: boolean, enabled: boolean): void {
+  head.disabled = !enabled
+  if (enabled) head.setAttribute('aria-expanded', String(expanded))
+  else head.removeAttribute('aria-expanded')
 }
 
 function thinkingBody(
@@ -2571,7 +2595,9 @@ function userBubble(
   const label = expanded ? '收起' : '显示更多'
   const more = button('user-more', label, label, () => painter.onToggle(id, expanded))
   const bubble = el('div', expanded ? 'user-bubble' : 'user-bubble clamped', text, more)
-  if (!expanded) painter.observeOverflow(text)
+  if (!expanded) painter.observeOverflow(text, () => {
+    bubble.classList.toggle('overflow', text.scrollHeight > text.clientHeight + 1)
+  })
   return bubble
 }
 

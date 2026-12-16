@@ -70,25 +70,30 @@ export const EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'MultiEdit', 'Wr
 /** Where a thought's sentences end: after 。！？, after `.!?` and a space, and at line breaks. */
 const SENTENCE_BREAK = /(?<=[。！？])|(?<=[.!?])\s+|\n+/
 
-function sentences(text: string): string[] {
-  return text.split(SENTENCE_BREAK).map((part) => part.trim()).filter((part) => part.length > 0)
+/** Only unwrap a whole bold line. Leave mixed emphasis, paths and code blocks alone. */
+function cleanThought(text: string): string {
+  if (!text.includes('**')) return text
+  let fence = ''
+  return text.replace(/^.*$/gm, (line) => {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = ''
+      return line
+    }
+    if (marker) fence = marker
+    return line.replace(/^( {0,3})\*\*(?!\s)([^*]+?)(?<![\s\\])\*\*([ \t]*)$/, '$1$2$3')
+  })
 }
 
-/** The first sentence of a thought — what its sealed line says. */
-export function thoughtFirstSentence(text: string): string {
-  return sentences(text)[0] ?? ''
-}
-
-/** What follows the first sentence: an open thought's body, under the line that says the first. */
-export function thoughtRest(text: string): string {
-  const trimmed = text.trimStart()
-  const boundary = SENTENCE_BREAK.exec(trimmed)
-  return boundary === null ? '' : trimmed.slice(boundary.index + boundary[0].length).trim()
-}
-
-/** The sealed line: the first sentence, or the generic name when nothing was said. */
-export function thoughtLabel(text: string): string {
-  return thoughtFirstSentence(text) || THINKING_DONE_FALLBACK
+/** A single logical line can fit in full, even with several sentences. */
+export function thoughtParts(text: string): { label: string; rest: string } {
+  const display = cleanThought(text).trim()
+  const boundary = display.includes('\n') ? SENTENCE_BREAK.exec(display) : null
+  if (!boundary) return { label: display, rest: '' }
+  return {
+    label: display.slice(0, boundary.index).trimEnd(),
+    rest: display.slice(boundary.index + boundary[0].length).trimStart(),
+  }
 }
 
 // --- run summary -------------------------------------------------------------

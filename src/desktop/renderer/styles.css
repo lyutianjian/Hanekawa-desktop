@@ -3299,8 +3299,9 @@ body.resizing #browser-resizer::after { opacity: 1; }
   font-size: var(--type-dense);
   font-variant-numeric: tabular-nums;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
 }
+.run-line:enabled { cursor: pointer; }
 .run-line:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: var(--radius-sm); }
 .waiting {
   flex-wrap: wrap;
@@ -3346,7 +3347,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
 .thinking-run > .thinking:last-child { margin-bottom: 0; }
 /* Open, the line is the first sentence of the body below it: whole, in the body's
    colour, at the folded line's size so the toggle does not reflow it. */
-.thinking.open > .run-line { align-items: flex-start; color: var(--text-secondary); }
+.thinking.open > .run-line:enabled { align-items: flex-start; color: var(--text-secondary); }
 .thinking.open > .run-line > .icon { margin-top: calc((1lh - 13px) / 2); }
 /* The open line wraps while it carries the live mark, so the mark is pinned to the
    first line — the one its sentence starts on — instead of the paragraph's middle. */
@@ -3357,8 +3358,8 @@ body.resizing #browser-resizer::after { opacity: 1; }
   overflow-wrap: anywhere;
   text-overflow: clip;
 }
-.run-line:hover,
-.thinking.open > .run-line:hover { color: var(--text-primary); }
+.run-line:enabled:hover,
+.thinking.open > .run-line:enabled:hover { color: var(--text-primary); }
 .transcript .item.compaction.pending .line-text {
   background: linear-gradient(90deg, var(--text-tertiary) 35%, var(--text-primary) 50%, var(--text-tertiary) 65%);
   background-size: 200% 100%;

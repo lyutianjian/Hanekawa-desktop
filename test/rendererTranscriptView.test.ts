@@ -330,6 +330,50 @@ test('a live thought keeps its first sentence and plain remaining text until sea
   assert.equal(runOf(view).children[0]!.children[0]!.children[0]!.text, '第一行。')
 })
 
+test('thought disclosure follows the current label width through streaming, resizing and sealing', (t) => {
+  const previous = globalThis.ResizeObserver
+  const resize = new Map<Element, () => void>()
+  globalThis.ResizeObserver = class {
+    constructor(private readonly callback: ResizeObserverCallback) {}
+    observe(target: Element) {
+      resize.set(target, () => this.callback([{ target } as ResizeObserverEntry], this))
+    }
+    unobserve(target: Element) { resize.delete(target) }
+    disconnect() { resize.clear() }
+  }
+  t.after(() => { globalThis.ResizeObserver = previous })
+  const view = mount(t)
+  const paint = (text: string, pending = true): void => {
+    view.render(transcript([{ id: 's', kind: 'thinking', text, pending, turnId: 't1' }]), NO_DISCLOSURE, pending ? RUNNING_T1 : IDLE_ACTIVITY)
+  }
+  const head = (): StubView => runOf(view).children[0]!.children[0]!
+  paint('**Checking**')
+  const host = findView(head(), 'line-text')!.node as HTMLElement
+  const measure = (width: number): void => {
+    Object.assign(host.firstElementChild!, { clientWidth: width, scrollWidth: 80 })
+    resize.get(host)!()
+  }
+  measure(80)
+  assert.equal(head().attributes.get('aria-label'), 'Checking')
+  assert.ok(findView(head(), 'mark'))
+  assert.equal(head().disabled, true)
+  assert.equal(head().attributes.has('aria-expanded'), false)
+  measure(60)
+  assert.equal(head().disabled, false)
+  assert.equal(head().attributes.get('aria-expanded'), 'false')
+  view.stub.click(head().node)
+  assert.deepEqual(view.toggled, [['s', false]])
+  measure(100)
+  assert.equal(head().disabled, true)
+  paint('**Checking**\nMore')
+  assert.equal(resize.has(host), false)
+  assert.equal(head().disabled, false)
+  paint('**Checking**', false)
+  measure(80)
+  assert.equal(head().disabled, true)
+  assert.equal(head().text, 'Checking')
+})
+
 test('a folded thought keeps its first sentence when duration arrives', (t) => {
   const view = mount(t)
   const head = (): StubView => runOf(view).children[0]!.children[0]!
@@ -350,7 +394,7 @@ test('a folded thought keeps its first sentence when duration arrives', (t) => {
 
 test('an earlier pending thought also keeps its first sentence and remaining body', (t) => {
   const view = mount(t)
-  const item: TranscriptItem = { id: 's', kind: 'thinking', text: '先读目录。再读文件。', pending: true }
+  const item: TranscriptItem = { id: 's', kind: 'thinking', text: '先读目录。\n再读文件。', pending: true }
   view.render(transcript([item]), new Map([['s', true]]))
   const line = runOf(view).children[0]!
   assert.equal(line.children[0]!.attributes.get('aria-label'), '先读目录。')
@@ -730,7 +774,7 @@ test('a duration made from a streaming turn’s records is not drawn until the t
 // --- the thinking line -------------------------------------------------------
 
 const sealedThinking: TranscriptItem = {
-  id: 'thinking-0', kind: 'thinking', text: '推理。然后呢。', durationMs: 458_000,
+  id: 'thinking-0', kind: 'thinking', text: '推理。\n然后呢。', durationMs: 458_000,
 }
 
 test('a thought with no tool has a separate folded entry', (t) => {
@@ -941,7 +985,7 @@ test('prose keeps the mark and clock, shows a silent gap and resumes without rem
 test('the thinking status itself unfolds its body, with no separate thinking entry above it', (t) => {
   const view = mount(t)
   const user: TranscriptItem = { id: 'u1', kind: 'user', text: 'go', turnId: 't1' }
-  const thought: TranscriptItem = { id: 'th1', kind: 'thinking', text: '先看看。下一句。', turnId: 't1', pending: true }
+  const thought: TranscriptItem = { id: 'th1', kind: 'thinking', text: '先看看。\n下一句。', turnId: 't1', pending: true }
   const input = { ...RUNNING_T1, startedAt: Date.now() - 6_000, outputTokens: 1_234 }
   view.render(transcript([user, thought]), NO_DISCLOSURE, input)
   assert.deepEqual(view.items().map((entry) => entry.classes.join(' ')), ['item user', 'run thinking-run'])
@@ -971,7 +1015,7 @@ test('the thinking status itself unfolds its body, with no separate thinking ent
   const next = { ...thought, pending: false }
   const current = { ...thought, id: 'th2', text: '再核对接口。其余细节。' }
   view.render(transcript([user, next, current]), NO_DISCLOSURE, input)
-  assert.equal(statusText(view.items().at(-1)!).label, '再核对接口。', 'a new segment immediately replaces the previous sentence')
+  assert.equal(statusText(view.items().at(-1)!).label, '再核对接口。其余细节。', 'a new segment immediately replaces the previous label')
   assert.equal(findView(view.column(), 'thinking-body'), undefined)
   assert.equal(findView(view.column(), 'waiting'), undefined)
 })
@@ -2743,7 +2787,7 @@ test('a kept thought row reports the disclosure it is showing, both ways', (t) =
   // that opened but would not close.
   const view = mount(t)
   const disclosure = new Map<string, boolean>()
-  const items: TranscriptItem[] = [{ id: 'th1', kind: 'thinking', text: '先看看这个文件。', turnId: 't1', pending: true }]
+  const items: TranscriptItem[] = [{ id: 'th1', kind: 'thinking', text: '先看看这个文件。\n下一步', turnId: 't1', pending: true }]
   const paint = (): void => view.render(transcript(items), disclosure, RUNNING_T1)
   const head = (): StubView => {
     const found = runOf(view).children[0]?.children[0]
