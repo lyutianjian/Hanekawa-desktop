@@ -89,7 +89,7 @@ export interface UsageBreakdownRow {
 
 export interface StatusUsageView {
   /**
-   * Empty while nothing has been counted, so `#status` collapses to no height.
+   * Empty while nothing has been counted, so the readout takes no space.
    * The chips the view draws; the numbers are never a single string on screen.
    */
   readonly metrics: readonly UsageMetric[]

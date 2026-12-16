@@ -53,8 +53,6 @@ test('token counts abbreviate without losing the leading digits', () => {
 })
 
 test('an untouched session leaves the status line empty', () => {
-  // `#status` reserves its line height, so an empty string draws nothing
-  // rather than a row of zeros under the composer.
   for (const view of [statusUsageView(usage()), statusUsageView(undefined)]) {
     assert.deepEqual(view.metrics, [])
     assert.equal(view.rate, undefined)

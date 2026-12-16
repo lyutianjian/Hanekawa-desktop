@@ -85,10 +85,7 @@
         <form id="input-row">
           <!--
             The composer shares the transcript's reading column, so a message and
-            the answer to it sit on one axis. The status line hangs under it
-            (5g): usage, cost and "生成中" are metadata about the turn being
-            typed, and a strip across the top of the canvas is the one thing the
-            reference builds never have.
+            the answer to it sit on one axis.
           -->
           <div class="composer-column">
             <!--
@@ -137,6 +134,7 @@
             </div>
             <div id="composer-bar">
               <div id="composer-switchers"></div>
+              <span id="status-usage"></span>
               <span class="composer-spacer"></span>
               <div id="composer-runtime">
                 <div id="composer-context" hidden></div>
@@ -147,14 +145,6 @@
               <div id="composer-permission">
                 <button id="chip-permission" type="button">…</button>
               </div>
-            </div>
-            <div id="status">
-              <!--
-                No 生成中 label: the transcript above already shows a turn
-                running, and the strip is for what the session spent; its
-                hover carries the cost. It updates per completed request.
-              -->
-              <span id="status-usage"></span>
             </div>
           </div>
         </form>

@@ -999,47 +999,6 @@ body.resizing #frame::after { transition: none; }
 }
 .canvas-open-location:hover { color: var(--text-primary); background: var(--surface-hover); }
 
-/* --- status line ---
-   Under the composer, right-aligned, and empty while nothing is happening. It
-   used to be a strip across the top of the canvas that permanently read「空闲」—
-   a label for the absence of news, in the one place the design reserves for the
-   session's identity (design_guidance 六.1). Everything it carries is metadata
-   about the turn being typed, so it belongs beside the thing typing it. */
-#status {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-2);
-  /* Centred, not baseline-aligned: the readout is glyphs and rings beside its
-     figures now, and a baseline hangs a 11px icon off the text's descender. */
-  align-items: center;
-  padding: 2px 8px 0;
-  /* The line's height is reserved from the start: `statusView` writes empty
-     strings on a fresh session, and a strip that only grew once the first turn
-     reported usage pushed the whole composer up by its height mid-session. The
-     line height is pinned too, so a filled line is exactly as tall as the
-     reservation — 16px of line plus the 2px top padding. */
-  min-height: 18px;
-  box-sizing: border-box;
-  color: var(--text-tertiary);
-  font-size: var(--type-meta);
-  line-height: 16px;
-  /* Usage and cost are rewritten on every usage event while a turn streams, and
-     proportional figures make the line's tail jump horizontally on each one.
-     Tabular figures hold the column still (design_guidance 三.3). */
-  font-variant-numeric: tabular-nums;
-}
-/* The token readout: a cylinder, the session's total, and the hit rate —
-   「▤ 53.4M tok · 缓存命中 99.7%」. It was three chips for a while, one per
-   direction, which is three figures to add up before the line answers what it
-   is actually asked. The split moved to the hover. */
-#status-usage {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  /* The hover card with the unabbreviated split is an absolutely positioned
-     child of this readout, so the readout is what it is measured from. */
-  position: relative;
-}
 .usage-metric {
   display: inline-flex;
   align-items: center;
@@ -5304,6 +5263,39 @@ button.welcome-pill[aria-expanded="true"] {
      contents, so making it a container costs no layout. */
   container: composer-bar / inline-size;
 }
+/* The welcome controls and session usage share the left side of the bar. */
+#composer-switchers:has(.welcome-pill) + #status-usage,
+#status-usage:empty { display: none; }
+#status-usage {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: var(--space-1);
+  padding-inline-start: var(--space-2);
+  color: var(--text-tertiary);
+  font-size: var(--type-meta);
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Keep the full breakdown reachable from the glyph on narrow canvases. */
+@container composer-bar (inline-size < 480px) {
+  #status-usage > .usage-separator,
+  #status-usage > .rate { display: none; }
+}
+@container composer-bar (inline-size < 340px) {
+  #status-usage .total .usage-value { display: none; }
+}
+/* A wide side panel can leave less room than the icon controls need. */
+@container (max-width: 260px) {
+  #composer-bar {
+    padding-inline: 0;
+    gap: var(--space-1);
+    flex-wrap: wrap;
+  }
+  #status-usage { padding-inline-start: 0; }
+}
 .composer-spacer { flex: 1 1 auto; }
 #composer-attach {
   grid-column: 1;
@@ -5515,13 +5507,13 @@ button.welcome-pill[aria-expanded="true"] {
   line-height: var(--leading-ui);
   font-variant-numeric: tabular-nums;
 }
-/* The status readout's right edge is where the statistics line below the card
-   ends, and the card's figures are what sit above it. Hung flush, the card's
-   border lands on that edge and its figures 12px short of it — the padding —
-   so the whole card rides out by exactly that padding and the two right ends
-   meet. Only this card: the context ring's tooltip hangs off a 14px gauge. */
 .hover-card.usage-card {
-  right: calc(-1 * var(--canvas-shift) - var(--space-3));
+  left: var(--canvas-shift);
+  right: auto;
+  min-width: 0;
+  width: min(18rem, 100cqw);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .hover-card-note {
   margin: var(--space-2) 0 0;
@@ -5878,43 +5870,64 @@ button.welcome-pill[aria-expanded="true"] {
   margin-top: var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--surface-active);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-strong) 45%, transparent);
   cursor: pointer;
 }
 .chip-effort-fill {
   position: absolute;
   inset: 0 auto 0 0;
   width: calc(12px + (100% - 24px) * var(--effort-ratio));
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-pill) 0 0 var(--radius-pill);
   background: var(--accent-brand-strong);
-  transition: width var(--motion-release) var(--ease-out);
+  transition: width var(--motion-release) var(--ease-out),
+              opacity var(--motion-reveal) var(--ease-out);
 }
+.chip-effort-slider.at-start .chip-effort-fill { opacity: 0; }
 .chip-effort-ticks {
   position: absolute;
   inset: 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  pointer-events: none;
 }
 .chip-effort-tick {
   width: 4px;
   height: 4px;
   border-radius: var(--radius-pill);
-  background: var(--text-tertiary);
+  background: color-mix(in srgb, var(--text-tertiary) 45%, transparent);
   transition: background-color var(--motion-release) var(--ease-out);
 }
-.chip-effort-tick.filled { background: var(--surface-knob); }
-.chip-effort-slider.custom-budget .chip-effort-tick { background: var(--text-tertiary); }
+.chip-effort-tick.filled { background: color-mix(in srgb, var(--surface-knob) 48%, transparent); }
+.chip-effort-slider.custom-budget .chip-effort-tick {
+  background: color-mix(in srgb, var(--text-tertiary) 45%, transparent);
+}
 .chip-effort-knob {
   position: absolute;
-  top: -1px;
-  left: calc((100% - 24px) * var(--effort-ratio));
-  width: 24px;
+  top: 50%;
+  left: calc(12px + (100% - 24px) * var(--effort-ratio));
+  width: 26px;
   height: 26px;
+  transform: translate(-50%, -50%) scale(1);
   background: var(--surface-knob);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 70%, transparent);
   border-radius: var(--radius-pill);
-  box-shadow: var(--shadow-float);
-  transition: left var(--motion-release) var(--ease-out);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--surface-scrim) 35%, transparent);
+  pointer-events: none;
+  transition: left var(--motion-release) var(--ease-out),
+              transform var(--motion-reveal) var(--ease-out),
+              box-shadow var(--motion-reveal) var(--ease-out),
+              border-color var(--motion-reveal) var(--ease-out);
+}
+.chip-effort-slider:has(.chip-effort-range:enabled):hover .chip-effort-knob {
+  border-color: var(--border-strong);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--surface-scrim) 42%, transparent);
+}
+.chip-effort-slider:has(.chip-effort-range:enabled:active) .chip-effort-knob {
+  transform: translate(-50%, -50%) scale(1.09);
+  border-color: var(--border-strong);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--surface-scrim) 55%, transparent),
+              0 1px 3px color-mix(in srgb, var(--surface-scrim) 30%, transparent);
 }
 .chip-effort-range {
   position: absolute;
@@ -6980,11 +6993,7 @@ button.step-path:hover, button.step-code-line:hover, .md .md-file:hover {
    can cover it. Nothing here spells a colour — every value is a token, which is
    what `test/rendererStyleTokens.test.ts` checks. */
 
-/* `#status` is not listed: it moved inside `#input-row` in 5g, so hiding the
-   composer hides it too. Nor are `#surface` / `#suggestions`, for
-   the same reason since S9 — they hang off `.composer-column`. Which is also
-   what keeps `probes.surface()` honest: it reports "open" from
-   `getClientRects()`, not from the `hidden` attribute. */
+/* The composer column also hides `#surface` and `#suggestions` with the input. */
 body.projects-open #canvas-header,
 body.projects-open #browser-panel,
 body.projects-open #browser-resizer,

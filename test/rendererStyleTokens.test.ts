@@ -174,6 +174,9 @@ test('the stylesheet parses exactly, so nothing below can pass vacuously', () =>
     [
       '@container (max-width: 620px) {',
       '@media (max-height: 700px) {',
+      '@container composer-bar (inline-size < 480px) {',
+      '@container composer-bar (inline-size < 340px) {',
+      '@container (max-width: 260px) {',
       '@container composer-bar (inline-size < 320px) {',
       '@container (max-width: 600px) {',
       '@container (max-width: 435px) {',
@@ -1781,6 +1784,14 @@ test('the search box and the permission pill are grooves at rest, and the model 
   )
 })
 
+test('a narrow composer keeps the usage glyph and makes room for the remaining controls', () => {
+  const rate = blockIn('@container composer-bar (inline-size < 480px) {', '#status-usage > .usage-separator, #status-usage > .rate')
+  const count = blockIn('@container composer-bar (inline-size < 340px) {', '#status-usage .total .usage-value')
+  assert.ok(declares(rate, 'display', 'none'))
+  assert.ok(declares(count, 'display', 'none'))
+  assert.ok(declares(blockIn('@container (max-width: 260px) {', '#composer-bar'), 'flex-wrap', 'wrap'))
+})
+
 test('a composer row too narrow for the model name swaps it for an icon, not for half a glyph', () => {
   const CONDITION = '@container composer-bar (inline-size < 320px) {'
   assert.ok(
@@ -1857,14 +1868,11 @@ test('the readouts draw their own rounded hover card with measured typography', 
     declares(value, 'font-variant-numeric', 'tabular-nums'),
     'aligned figures keep the key-value rows readable',
   )
-  // The figures are the card's rightmost content, and the readout's right edge is
-  // where the statistics line beneath it ends. Hung flush, the card's border
-  // lands on that edge and its figures one padding short of it, so this card
-  // rides out by exactly that padding. Any other card keeps the plain anchor.
-  assert.ok(
-    declares(blockFor('.hover-card.usage-card'), 'right', 'calc(-1 * var(--canvas-shift) - var(--space-3))'),
-    'the token card hangs out by its own padding so its figures end on the readout edge',
-  )
+  const usageCard = blockFor('.hover-card.usage-card')
+  assert.ok(declares(usageCard, 'left', 'var(--canvas-shift)'), 'usage opens from the left of the bar')
+  assert.ok(declares(usageCard, 'right', 'auto'))
+  assert.ok(declares(usageCard, 'min-width', '0'))
+  assert.ok(declares(usageCard, 'width', 'min(18rem, 100cqw)'), 'the breakdown fits inside the composer bar')
   assert.ok(
     declares(blockFor('.hover-card-note'), 'font-size', 'var(--type-meta)'),
     'the reserve note stays metadata-sized — meta, not micro: it is a Chinese sentence',

@@ -745,6 +745,7 @@ test('slider input previews the level; release persists it once through the comm
   const filledTicks = () => Array.from(slider.parentElement!.querySelectorAll('.chip-effort-tick'))
     .map((tick) => tick.classList.contains('filled'))
   assert.deepEqual(filledTicks(), [true, true, true, false, false])
+  assert.equal(slider.parentElement!.classList.contains('at-start'), false)
   for (const value of ['1', '3', '0']) {
     slider.value = value
     r.stub.dispatch(slider, 'input')
@@ -752,6 +753,7 @@ test('slider input previews the level; release persists it once through the comm
   assert.deepEqual(r.ran, [])
   assert.equal(r.stub.inspect(slider).attributes.get('aria-valuetext'), EFFORT_LABELS.low)
   assert.deepEqual(filledTicks(), [true, false, false, false, false])
+  assert.equal(slider.parentElement!.classList.contains('at-start'), true)
   r.stub.dispatch(slider, 'change')
   assert.deepEqual(r.ran, [{ kind: 'run-command', line: '/effort low' }])
   assert.equal(r.view('chipRuntime').attributes.get('aria-expanded'), 'true')
@@ -759,6 +761,7 @@ test('slider input previews the level; release persists it once through the comm
   slider.value = '2'
   r.stub.dispatch(slider, 'input')
   assert.deepEqual(filledTicks(), [true, true, true, false, false])
+  assert.equal(slider.parentElement!.classList.contains('at-start'), false)
   r.stub.dispatch(slider, 'change')
   r.stub.dispatch(slider, 'change')
   assert.deepEqual(r.ran, [
@@ -1195,23 +1198,22 @@ test('the glyph names what is being asked for, and comes off the input block', (
   assert.equal(permissionGlyphFor('none'), 'shield')
 })
 
-test('the capsule holds the card, and the page still has somewhere to put it', () => {
-  // Asserted against the page for the reason the composer popovers are: `app.ts`
-  // finds both by `getElementById`, so nothing in the renderer would notice the
-  // card drifting out of the capsule — only the shape on screen would.
+test('the permission card precedes the input inside the capsule and usage shares the action bar', () => {
+  // The renderer looks up these mounts by id. Their positions matter to the
+  // sibling selectors that hide the bar during a request and usage on welcome.
   const html = readFileSync(path.join(RENDERER, 'index.html'), 'utf8')
   const start = html.indexOf('<div id="composer">')
   assert.ok(start !== -1, 'the page still has the composer capsule')
-  const end = html.indexOf('<div id="status">', start)
-  assert.ok(end !== -1, 'the status line still follows the capsule')
-  const capsule = html.slice(start, end)
+  const bar = html.indexOf('<div id="composer-bar">', start)
+  assert.ok(bar !== -1, 'the action bar follows the capsule')
+  const capsule = html.slice(start, bar)
 
   const request = capsule.indexOf('id="composer-request"')
   assert.ok(request !== -1, 'the request card left the capsule')
   // Before the textarea it replaces, so the request reads top-down where the
   // message being typed used to be.
   assert.ok(request < capsule.indexOf('id="input"'))
-  assert.ok(request < capsule.indexOf('id="composer-bar"'))
+  assert.match(html.slice(bar), /^<div id="composer-bar">\s*<div id="composer-switchers"><\/div>\s*<span id="status-usage">/)
 })
 
 test('an unchanged runtime snapshot rebuilds neither the chip nor the pill', (t) => {

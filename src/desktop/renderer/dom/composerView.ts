@@ -831,9 +831,11 @@ export function createComposerView(els: {
     range.title = choices.map((row) => row.label).join(' · ')
     effortRange = range
     const paintSlider = (): void => {
-      slider.style.setProperty('--effort-ratio', String(Number(range.value) / Number(range.max)))
+      const valueIndex = Number(range.value)
+      slider.style.setProperty('--effort-ratio', String(valueIndex / Number(range.max)))
+      slider.classList.toggle('at-start', valueIndex === 0)
       Array.from(ticks.children).forEach((tick, index) => {
-        tick.classList.toggle('filled', index <= Number(range.value))
+        tick.classList.toggle('filled', index <= valueIndex)
       })
     }
     paintSlider()
