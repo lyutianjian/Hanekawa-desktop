@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { historicalInstruction, retainedInstructions } from './compactWindow.js'
-import type { ChatMessage, RetainedInstruction, CompactBoundaryRecord, ModelProvider, ModelRequest, RequestUsageMeta, SessionRecord, Tool, TokenUsage } from './types.js'
+import type { ChatMessage, RetainedInstruction, CompactBoundaryRecord, ModelProvider, ModelRequest, ModelResponse, RequestUsageMeta, SessionRecord, Tool, TokenUsage } from './types.js'
 import type { ActiveModelRuntime } from './loop.js'
 import { EMPTY_TOKEN_USAGE, addTokenUsage } from './usage.js'
 import { requestModel } from './requestUsage.js'
@@ -79,10 +79,10 @@ export interface CompactCheckInput {
    * Sends `prompt` as the last message of the conversation's own request, so
    * the summary reads the main cached prefix. Absent when the compact model
    * differs from the active one — then the prefix cannot be shared and the
-   * conversation goes out as text. A failure or an empty answer falls back to
+   * conversation goes out as text. A failure or an unusable answer falls back to
    * that text path.
    */
-  summarizeWithSharedPrefix?(prompt: string, onUsage: NonNullable<CompactCheckInput['onUsage']>, records: SessionRecord[]): Promise<{ content: string; usage?: TokenUsage }>
+  summarizeWithSharedPrefix?(prompt: string, onUsage: NonNullable<CompactCheckInput['onUsage']>, records: SessionRecord[]): Promise<Pick<ModelResponse, 'content' | 'stopReason' | 'usage'>>
   /** Cancels the entire summary chain, including fallback and retry waits. */
   signal?: AbortSignal
   appendRecord(record: SessionRecord): Promise<void>
@@ -309,8 +309,7 @@ async function summarizeForAutoCompact(
         sharedUsage = response.usage
         input.onUsage?.(response.usage, input.model)
       }
-      const content = formatCompactSummary(response.content.trim())
-      if (isUsableSummary(content)) return { content, usage: sharedUsage, preTokens: tokenCount }
+      return { content: formatSummaryForCompaction(response), usage: sharedUsage, preTokens: tokenCount }
     } catch (error) {
       if (isCancelled(input.signal, error)) throw error
       if (process.env.HANEKAWA_DEBUG_PROVIDER === '1') {
@@ -335,15 +334,19 @@ async function summarizeForAutoCompact(
     signal: input.signal,
     onUsage: input.onUsage,
   })
-  if (!isUsableSummary(summary.content)) throw new Error('No valid compact summary was produced.')
   return sharedUsage ? { ...summary, usage: addTokenUsage(sharedUsage, summary.usage) } : summary
 }
 
 const EMPTY_SUMMARY = '(No compact summary was produced.)'
 
-function isUsableSummary(content: string): boolean {
+function formatSummaryForCompaction(response: Pick<ModelResponse, 'content' | 'stopReason'>): string {
+  if (response.stopReason === 'max_tokens') {
+    throw new Error('The compact summary was truncated at the output limit.')
+  }
+  const content = formatCompactSummary(response.content.trim())
   const body = content.replace(/^Summary:\s*/, '').trim()
-  return body !== '' && body !== EMPTY_SUMMARY
+  if (!body || body === EMPTY_SUMMARY) throw new Error('No valid compact summary was produced.')
+  return content
 }
 
 async function runBeforeCompactHook(input: CompactCheckInput, event: CompactHookEvent): Promise<void> {
@@ -554,7 +557,9 @@ export async function summarizeRecordsForContinuation(input: ContinuationSummary
 
   throwIfCancelled(input.signal)
   return {
-    content: formatCompactSummary(response.content.trim()) || EMPTY_SUMMARY,
+    content: config
+      ? formatSummaryForCompaction(response)
+      : formatCompactSummary(response.content.trim()) || EMPTY_SUMMARY,
     usage,
     preTokens: tokenCount,
   }

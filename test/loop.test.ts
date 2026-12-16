@@ -3040,6 +3040,67 @@ test('auto-compaction sends the conversation\'s own request with the compact pro
   assert.match(boundary?.type === 'compact_boundary' ? boundary.summary : '', /shared summary/)
 })
 
+test('compact rejects output-limit partial summaries and settles each request once', async t => {
+  for (const mode of ['fallback succeeds', 'manual failure', 'auto failure'] as const) {
+    await t.test(mode, async () => {
+      const records: SessionRecord[] = [
+        { type: 'message', id: 'u', role: 'user', content: 'original instruction', createdAt: '' },
+        { type: 'message', id: 'a', role: 'assistant', content: 'original answer', createdAt: '' },
+      ]
+      const calls: string[] = []
+      const spent: number[] = []
+      const loop = new AgentLoop({
+        provider: { name: 'fake', async createMessage(request) {
+          if (displayCacheSource(request.cacheSource!) !== 'compact') {
+            calls.push('foreground')
+            assert.ok(request.messages.some(message => message.content === 'original answer'))
+            return { content: 'continued', toolCalls: [] }
+          }
+          const shared = request.messages.at(-1)?.transient === true
+          calls.push(shared ? 'shared' : 'independent')
+          const usage = { inputTokens: shared ? 10 : 20, cacheReadInputTokens: 0, outputTokens: 2 }
+          // Shared reports attempts as they happen; independent uses returned usage.
+          if (shared) request.onUsage?.(usage)
+          if (!shared && mode === 'fallback succeeds') {
+            return { content: '<summary>complete fallback</summary>', toolCalls: [], usage, stopReason: 'stop' }
+          }
+          // Even perfectly formatted text is not authoritative if the provider
+          // reports that the generated response hit its output limit.
+          return { content: '<summary>partial draft</summary>', toolCalls: [], usage, stopReason: 'max_tokens' }
+        } },
+        model: 'fake', tools: [], contextBuilder: cheapContextBuilder(),
+        toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async () => {} }),
+        toolContext: { cwd: process.cwd(), sessionId: `compact-truncated-${mode}`, readFiles: new Set() },
+        recordStream: recordStreamFor(records),
+        onAuxUsage: usage => spent.push(usage.inputTokens),
+      })
+
+      if (mode === 'fallback succeeds') {
+        const result = await loop.compact()
+        assert.equal(result.compacted, true)
+        assert.equal(result.usage.inputTokens, 30)
+        const boundaries = records.filter(record => record.type === 'compact_boundary')
+        assert.deepEqual(boundaries.map(record => record.summary), ['Summary:\ncomplete fallback'])
+      } else {
+        if (mode === 'manual failure') {
+          await assert.rejects(loop.compact(), /compact summary.*output limit/i)
+        } else {
+          const result = await loop.run({ text: 'next request' }, undefined, undefined, { compactBeforeSend: true })
+          assert.equal(result.content, 'continued')
+          assert.equal(result.usage.inputTokens, 30)
+          const failures = records.filter(record => record.type === 'compact_attempt_failed')
+          assert.equal(failures.length, 1)
+          assert.match(failures[0]!.error, /compact summary.*output limit/i)
+        }
+        assert.ok(!records.some(record => record.type === 'compact_boundary'))
+      }
+      assert.deepEqual(calls, mode === 'auto failure'
+        ? ['shared', 'independent', 'foreground'] : ['shared', 'independent'])
+      assert.deepEqual(spent, [10, 20])
+    })
+  }
+})
+
 test('agent loop includes compact summary on the next user turn after compaction', async () => {
   const records: SessionRecord[] = [
     {
