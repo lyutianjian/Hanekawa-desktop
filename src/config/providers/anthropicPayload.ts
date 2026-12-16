@@ -106,7 +106,7 @@ function anthropicSystemWithCache(request: ModelRequest, enableCaching: boolean)
  * The opaque replay blocks this request may carry, and nothing else.
  *
  * A thinking signature is bound to the model that produced it: replaying one to
- * a different model or endpoint may be rejected. Both model and the provider's
+ * a different model, endpoint, or account may be rejected. Both model and the provider's
  * opaque source identity must match; a model alias alone cannot prove origin.
  * Missing provenance is not evidence — an unknown source is treated like a
  * different one and the blocks are dropped.

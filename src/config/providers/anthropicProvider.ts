@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { parseToolArguments } from './toolArguments.js'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import type { ModelConfig } from '../service.js'
 import type { PromptCachingMode } from '../routing.js'
 import type { ModelProvider, ModelRequest, ModelResponse, ModelStreamEvent, ThinkingBlock } from '../../harness/types.js'
@@ -63,6 +63,7 @@ export class AnthropicProvider implements ModelProvider {
   private client: Anthropic
   /** Captured up front: tests replace `client` with a stub that has no `baseURL`. */
   private readonly endpoint: string
+  private readonly replayScope: string | undefined
   private maxOutputTokens: number | undefined
   private readonly nativeToolSearch: boolean
   private readonly promptCaching: PromptCachingMode
@@ -79,6 +80,13 @@ export class AnthropicProvider implements ModelProvider {
       defaultHeaders: { 'User-Agent': USER_AGENT },
     })
     this.endpoint = this.client.baseURL
+    // Include the SDK's resolved static credentials, including environment
+    // defaults. If it discovers credentials later, their identity is unknown
+    // here and signed replay stays disabled. Never persist the credentials.
+    const { apiKey, authToken } = this.client
+    this.replayScope = apiKey || authToken
+      ? createHmac('sha256', JSON.stringify([apiKey, authToken])).update('hanekawa:anthropic-thinking-replay').digest('hex')
+      : undefined
     this.maxOutputTokens = config.maxOutputTokens
     this.nativeToolSearch = isOfficialAnthropicEndpoint(this.endpoint)
     this.promptCaching = config.promptCaching ?? 'auto'
@@ -138,9 +146,11 @@ export class AnthropicProvider implements ModelProvider {
   }
 
   private async sendMessage(request: ModelRequest, attempt: number, enableCaching: boolean): Promise<ModelResponse> {
-    const thinkingSource = createHash('sha256').update(JSON.stringify([
-      this.name, this.endpoint.replace(/\/+$/, ''), request.model,
-    ])).digest('hex')
+    const thinkingSource = this.replayScope
+      ? createHash('sha256').update(JSON.stringify([
+          this.name, this.endpoint.replace(/\/+$/, ''), request.model, this.replayScope,
+        ])).digest('hex')
+      : undefined
     request = { ...request, thinkingSource }
     const dynamicToolSearch = this.supportsDynamicToolSearch()
     const payload = buildAnthropicPayload(request, this.maxOutputTokens, {
@@ -210,7 +220,7 @@ export class AnthropicProvider implements ModelProvider {
         : null
       return {
         ...parsed,
-        ...(parsed.thinkingBlocks?.length ? { thinkingSource } : {}),
+        ...(parsed.thinkingBlocks?.length && thinkingSource ? { thinkingSource } : {}),
         ...(cacheBreak ? { cacheBreak } : {}),
       }
     } catch (error) {

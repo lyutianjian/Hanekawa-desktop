@@ -1,6 +1,7 @@
 import test, { afterEach, beforeEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { z } from 'zod/v3'
+import { createHash } from 'node:crypto'
 import { AnthropicProvider, resetRejectedPromptCaching, streamWithTimeout } from '../src/config/providers/anthropicProvider.js'
 import { buildAnthropicPayload } from '../src/config/providers.js'
 import { collectCacheControlTelemetry } from '../src/config/providers/cacheControlTelemetry.js'
@@ -11,7 +12,7 @@ import type { ChatMessage, ModelContextItem, ModelRequest, RequestImageBytes, To
 import type { ImageAttachmentRef, ImageMimeType } from '../src/media/types.js'
 
 const cacheEnvironment = new Map(
-  ['HANEKAWA_DISABLE_PROMPT_CACHING', 'HANEKAWA_DEBUG_PROVIDER', 'HANEKAWA_MAX_OUTPUT_TOKENS'].map((key) => [key, process.env[key]]),
+  ['HANEKAWA_DISABLE_PROMPT_CACHING', 'HANEKAWA_DEBUG_PROVIDER', 'HANEKAWA_MAX_OUTPUT_TOKENS', 'ANTHROPIC_AUTH_TOKEN'].map((key) => [key, process.env[key]]),
 )
 
 beforeEach(() => {
@@ -504,11 +505,12 @@ test('Anthropic provider preserves final thinking blocks in the model response',
   assert.match(response.thinkingSource ?? '', /^[a-f0-9]{64}$/)
 })
 
-test('a resumed or forked same-name model replays thinking only through its original endpoint', async () => {
+test('a resumed or forked same-name model replays thinking only through its original endpoint, model and credentials', async () => {
   const signed = { type: 'thinking', thinking: 'private reasoning', signature: 'source-signature' }
   const redacted = { type: 'redacted_thinking', data: 'source-redacted' }
-  const create = (baseUrl: string, apiKey = 'test-key') => {
+  const create = (baseUrl: string, apiKey = 'test-key', authToken?: string) => {
     const payloads: Record<string, unknown>[] = []
+    if (authToken) process.env.ANTHROPIC_AUTH_TOKEN = authToken
     const provider = new AnthropicProvider({ provider: 'anthropic', model: 'claude-sonnet', apiKey, baseUrl })
     ;(provider as unknown as { client: { messages: { stream: (payload: Record<string, unknown>) => FakeAnthropicStream } } }).client = {
       messages: { stream: (payload) => {
@@ -527,12 +529,14 @@ test('a resumed or forked same-name model replays thinking only through its orig
     thinkingBlocks: response.thinkingBlocks, thinkingSource: response.thinkingSource,
   }))
   assert.doesNotMatch(JSON.stringify(history), /test-key|https:/, 'source metadata does not persist keys or URLs')
-  for (const [baseUrl, model, keep] of [
-    ['https://source-a.example/', 'claude-sonnet', true],
-    ['https://source-b.example', 'claude-sonnet', false],
-    ['https://source-a.example', 'different-model', false],
+  for (const [baseUrl, model, keep, apiKey, authToken] of [
+    ['https://source-a.example/', 'claude-sonnet', true, 'test-key'],
+    ['https://source-b.example', 'claude-sonnet', false, 'test-key'],
+    ['https://source-a.example', 'different-model', false, 'test-key'],
+    ['https://source-a.example', 'claude-sonnet', false, 'rotated-key'],
+    ['https://source-a.example', 'claude-sonnet', false, 'test-key', 'changed-bearer'],
   ] as const) {
-    const { provider, payloads } = create(baseUrl, 'rotated-key')
+    const { provider, payloads } = create(baseUrl, apiKey, authToken)
     await provider.createMessage(cacheRequest({
       model, messages: [history],
       thinkingSource: response.thinkingSource,
@@ -548,6 +552,17 @@ test('a resumed or forked same-name model replays thinking only through its orig
     assert.ok(blocks.some((block) => block.type === 'text' && block.text === 'answer'))
     assert.ok(blocks.some((block) => block.type === 'tool_use' && block.id === 'call'))
     assert.ok(blocks.some((block) => block.type === 'tool_result' && block.tool_use_id === 'call'))
+  }
+  delete process.env.ANTHROPIC_AUTH_TOKEN
+  const same = create('https://source-a.example')
+  const legacySource = createHash('sha256').update(JSON.stringify([
+    'anthropic', 'https://source-a.example', 'claude-sonnet',
+  ])).digest('hex')
+  for (const thinkingSource of [undefined, legacySource]) {
+    await same.provider.createMessage(cacheRequest({ messages: [{ ...history, thinkingSource }] }))
+    const serialized = JSON.stringify(same.payloads.at(-1))
+    assert.doesNotMatch(serialized, /source-signature|source-redacted/)
+    assert.match(serialized, /answer/)
   }
   assert.deepEqual(history.thinkingBlocks, [signed, redacted], 'changing the request never rewrites history')
 })
@@ -1230,9 +1245,13 @@ test('Messages compaction checks the SDK output limit and reuses only durable ca
       { headers: { 'Content-Type': 'text/event-stream' } })
   })
 
-  const setup = (contextWindow: number, maxOutputTokens?: number) => {
-    const recordStream = new MemoryRecordStream()
-    const provider = new AnthropicProvider({ model, apiKey: 'fixture', baseUrl: 'https://test.invalid', maxOutputTokens })
+  const setup = (
+    contextWindow: number,
+    maxOutputTokens?: number,
+    recordStream = new MemoryRecordStream(),
+    apiKey = 'fixture',
+  ) => {
+    const provider = new AnthropicProvider({ model, apiKey, baseUrl: 'https://test.invalid', maxOutputTokens })
     const tools = cacheRequest().tools!
     return new AgentLoop({
       provider, model, tools, contextBuilder: new ContextBuilder(), recordStream, contextWindow,
@@ -1258,6 +1277,13 @@ test('Messages compaction checks the SDK output limit and reuses only durable ca
   const count = sent.length
   await assert.rejects(capped.compact(), /exceeds the model context window/)
   assert.equal(sent.length, count, 'even the independent route cannot fit the configured output limit')
+
+  const switchedRecords = new MemoryRecordStream()
+  await setup(64_000, undefined, switchedRecords, 'fixture-a').run({ text: 'resume this task' })
+  await setup(64_000, undefined, switchedRecords, 'fixture-b').compact()
+  const switched = JSON.stringify(sent.at(-1)!.messages)
+  assert.match(switched, /resume this task.*fixture answer/)
+  assert.doesNotMatch(switched, /fixture-signature|fixture-redacted|fixture reasoning/)
 
   const roomy = setup(64_000)
   await roomy.run({ text: 'keep this task' })
