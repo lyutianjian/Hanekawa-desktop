@@ -1651,3 +1651,31 @@ test('turn projection reuses completed answers and regroups late records like fu
   items.push({ id: 'time', kind: 'duration', turnId: 'a', text: 'elapsed', durationMs: 4200 })
   assert.deepEqual(history.update(items).flatMap(turn => turn.entries), groupTranscript(items))
 })
+
+test('model switches emit a marker only once a request actually runs on a different model', () => {
+  const records: SessionRecord[] = [
+    { type: 'message', id: 'u1', role: 'user', content: 'q1', turnId: 't1', createdAt: '2026-10-10T00:00:00.000Z' },
+    { type: 'message', id: 'a1', role: 'assistant', content: 'r1', model: 'model-a', turnId: 't1', createdAt: '2026-10-10T00:00:01.000Z' },
+    { type: 'message', id: 'u2', role: 'user', content: 'q2', turnId: 't2', createdAt: '2026-10-10T00:00:02.000Z' },
+    { type: 'message', id: 'a2', role: 'assistant', content: 'r2', model: 'model-a', turnId: 't2', createdAt: '2026-10-10T00:00:03.000Z' },
+    { type: 'message', id: 'u3', role: 'user', content: 'q3', turnId: 't3', createdAt: '2026-10-10T00:00:04.000Z' },
+    { type: 'message', id: 'a3', role: 'assistant', content: '', model: 'model-b', turnId: 't3', createdAt: '2026-10-10T00:00:05.000Z' },
+    { type: 'tool_use', id: 'tool1', tool: 'Read', input: { file_path: 'a.ts' }, riskLevel: 'safe', turnId: 't3', createdAt: '2026-10-10T00:00:05.100Z' },
+    { type: 'tool_result', id: 'res1', toolUseId: 'tool1', tool: 'Read', ok: true, content: 'ok', turnId: 't3', createdAt: '2026-10-10T00:00:05.200Z' },
+    { type: 'message', id: 'a4', role: 'assistant', content: 'r3', model: 'model-b', turnId: 't3', createdAt: '2026-10-10T00:00:06.000Z' },
+  ]
+  const state = createTranscriptState(records)
+  const history = new TranscriptTurns()
+  const turnEntries = history.update(state.items).flatMap((turn) => turn.entries)
+  const grouped = groupTranscript(state.items)
+  assert.deepEqual(turnEntries, grouped)
+  const switches = turnEntries.filter((entry) => entry.kind === 'item' && entry.item.kind === 'model-switch')
+  assert.equal(switches.length, 1)
+  assert.deepEqual(switches[0]?.kind === 'item' ? switches[0].item.modelSwitch : undefined, { from: 'model-a', to: 'model-b' })
+  // Switch lands before the tool run of the new model, right after u3.
+  const u3Index = turnEntries.findIndex((entry) => entry.kind === 'item' && entry.item.id === 'u3')
+  const switchIndex = turnEntries.findIndex((entry) => entry.kind === 'item' && entry.item.kind === 'model-switch')
+  const runIndex = turnEntries.findIndex((entry) => entry.kind === 'run')
+  assert.equal(switchIndex, u3Index + 1)
+  assert.equal(runIndex, switchIndex + 1)
+})

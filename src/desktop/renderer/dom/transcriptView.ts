@@ -1806,7 +1806,7 @@ function toolRow(painter: Painter, step: ToolLike): HTMLElement {
     const headClass = (agent ? 'step-head agent-ran' : toggles ? 'step-head' : 'step-head static') + (active ? ' activity-line' : '')
     const head = painter.node(headKey, headClass, [name, detail, step.text, expanded, selected, thumbUrl], (node) => {
       if (agent) {
-        if (!active) return [el('span', 'step-label', ...agentRow(painter, step, status, name, painter.carrierId === undefined))]
+        if (!active) return [el('span', 'step-label', ...agentRow(painter, step, status, name))]
         const open = painter.onOpenSubagent
         return open ? [...active, button('agent-description', '查看子代理', name, () => open(step.id))] : active
       }
@@ -1869,14 +1869,13 @@ function agentName(step: ToolLike): string {
 /**
  * The Agent row's words: a quiet verb and state, then the short description as
  * the link into the run. The row itself is prose — pressing the verb opens
- * nothing — and a live run turns the same spinner the status line does.
+ * nothing.
  */
-function agentRow(painter: Painter, step: ToolLike, status: string, name: string, showMark: boolean): Child[] {
+function agentRow(painter: Painter, step: ToolLike, status: string, name: string): Child[] {
   const open = painter.onOpenSubagent
   const live = status === 'running' || status === 'awaiting-approval'
   const suffix = status === 'failed' ? ' 失败' : status === 'interrupted' ? ' 已中断' : undefined
   return [
-    live && showMark ? el('span', 'agent-mark', icon(status === 'running' ? 'spinner' : 'agent')) : undefined,
     el('span', 'agent-verb', live ? '正在运行子 agent ' : '已运行子 agent '),
     open
       ? button('agent-description', agentName(step), name, () => open(step.id))
@@ -2267,7 +2266,7 @@ function itemNode(painter: Painter, item: TranscriptItem, footer: TurnFooter | u
   // just a code block whose end has not arrived, and the parse cache means the
   // cost is one parse of the draft rather than one of every settled message.
   if (item.kind === 'assistant') {
-    return painter.node(key, `${classes.join(' ')} md`, [item.text, item.model === undefined ? undefined : modelName(item.model), item.createdAt, footer?.durationMs, footer?.tokens, footer && relativeTime(item.createdAt, Date.now()), card], (node) => [
+    return painter.node(key, `${classes.join(' ')} md`, [item.text, item.createdAt, footer?.durationMs, footer?.tokens, footer && relativeTime(item.createdAt, Date.now()), card], (node) => [
       ...markdownChildren(item.text, node),
       card,
       inTurn && footer === undefined ? undefined : metaRow(painter, item, footer),
@@ -2278,6 +2277,10 @@ function itemNode(painter: Painter, item: TranscriptItem, footer: TurnFooter | u
   if (item.kind === 'turn-failure' && item.failure) return turnFailureNode(painter, item.failure, classes, key)
   if (item.kind === 'compaction') {
     return painter.node(key, classes.join(' '), [item.text], () => [icon('fold-vertical'), el('span', 'line-text', item.text)])
+  }
+  if (item.kind === 'model-switch' && item.modelSwitch) {
+    const text = `由 ${modelName(item.modelSwitch.from)} 切换到 ${modelName(item.modelSwitch.to)}`
+    return painter.node(key, classes.join(' '), [text], () => [icon('model'), el('span', 'notice-text', text)])
   }
   if (item.kind === 'user') {
     // The item is the *column* here, not the bubble: the bubble is its own node,
@@ -2445,31 +2448,21 @@ function itemCopyButton(painter: Painter, item: TranscriptItem): HTMLButtonEleme
 }
 
 /**
- * A message's meta row: 复制 · which model wrote it · when it settled.
- *
- * One row rather than three affordances, and one order on both sides of the
- * conversation — copy first because it is the only *control* here, then the two
- * facts, with the time at the end where a reader scanning down the column finds
- * a column of times rather than a ragged one.
- *
- * The model name used to be a line of its own in the stream: a `Switched to …`
- * notice the controller emitted at the end of *every* turn, whether or not
- * anything had switched. It rides on the message now.
+ * A message's meta row: 复制 · when it settled · turn duration / tokens.
  *
  * Absent, not empty, when there is nothing to say — a streaming draft has no
- * record yet, so it has neither model nor stamp, and an empty row would still
- * reserve its height under a message that is still growing.
+ * record yet, so it has no stamp, and an empty row would still reserve its
+ * height under a message that is still growing.
  *
- * The two labels are `aria-hidden` (like the group head's visible label and the
- * beads): the transcript is `aria-live="polite"`, and neither is what a reader
- * asked to have read out alongside the answer. The button is not hidden — it is
- * the row's only real control, and it names itself.
+ * The labels are `aria-hidden` (like the group head's visible label): the
+ * transcript is `aria-live="polite"`, and they are not what a reader asked to
+ * have read out alongside the answer. The button is not hidden — it is the
+ * row's only real control, and it names itself.
  */
 function metaRow(painter: Painter, item: TranscriptItem, footer?: TurnFooter): HTMLElement | undefined {
   const time = relativeTime(item.createdAt, Date.now())
-  const model = item.kind === 'assistant' && item.model !== undefined ? modelName(item.model) : undefined
   // A draft has no stamp of its own; copying half a sentence is not the offer.
-  if (time === undefined && model === undefined) return undefined
+  if (time === undefined && footer === undefined) return undefined
   const staged = item.delivery === 'staged'
   const copy = staged ? undefined : itemCopyButton(painter, item)
   const onRewind = painter.onRewind
@@ -2494,7 +2487,6 @@ function metaRow(painter: Painter, item: TranscriptItem, footer?: TurnFooter): H
     'div',
     'item-meta',
     copy,
-    model === undefined ? undefined : quiet('item-model', model),
     timeLabel,
     ...(footer ? footerFacts(footer).map((fact) => quiet('item-fact', fact)) : []),
   )

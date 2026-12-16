@@ -585,8 +585,7 @@ class SubagentSession implements AgentContinuation {
   }
 
   resume = async (message: string, parentContext: ToolContext, stopSignal: AbortSignal): Promise<ToolResult> => {
-    const signal = parentContext.abortSignal ? AbortSignal.any([stopSignal, parentContext.abortSignal]) : stopSignal
-    const turn = await this.runTurn(message, parentContext, signal)
+    const turn = await this.runTurn(message, parentContext, stopSignal)
     await parentContext.appendRecord?.(turn.transcriptRecord)
     return this.toToolResult(turn)
   }

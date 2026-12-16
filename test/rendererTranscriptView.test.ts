@@ -1838,24 +1838,19 @@ test('a running Agent step is one row of prose, its mark turning, and only the d
   const label = head?.children[0]
   assert.deepEqual(
     label?.children.map((part) => [part.className, part.text]),
-    [['agent-mark', ''], ['agent-verb', '正在运行子 agent '], ['agent-description', '扫一遍 tools/']],
+    [['agent-verb', '正在运行子 agent '], ['agent-description', '扫一遍 tools/']],
   )
 
   // The row is prose, not a button: only the description is the link.
   view.stub.click(head!.node)
   assert.deepEqual(view.openedSubagents, [])
-  view.stub.click(label!.children[2]!.node)
+  view.stub.click(label!.children[1]!.node)
   assert.deepEqual(view.openedSubagents, ['agent-1'])
-  assert.equal(label?.children[2]?.attributes.get('aria-label'), 'explore · 扫一遍 tools/ · 执行中')
+  assert.equal(label?.children[1]?.attributes.get('aria-label'), 'explore · 扫一遍 tools/ · 执行中')
 
-  // The mark is the spinner — the thread list's own shape, turned by the sheet off
-  // the step's own `running` class, so 「still going」 looks the same in both places.
+  // No inline spinner icon in the transcript's subagent row.
   assert.ok(step?.classes.includes('running'))
-  assert.deepEqual(
-    [label?.children[0]?.children[0]?.children[0]?.attributes.get('d'), label?.children[0]?.children[0]?.children[0]?.tagName],
-    [pathOf(icon('spinner')), 'path'],
-  )
-  assert.notEqual(label?.children[0]?.children[0]?.children[0]?.attributes.get('d'), pathOf(icon('agent')))
+  assert.equal(findView(step!, 'agent-mark'), undefined)
 })
 
 test('an Agent step is a link to the side panel, with the run in the head', (t) => {
@@ -2237,7 +2232,7 @@ test('unsent bubbles offer withdrawal and only accepted messages display a read 
   assert.equal(has('item-retract'), null)
 })
 
-test('a message carries a meta row: 复制, its model, its time — and a draft carries none', async (t) => {
+test('a message carries a meta row: 复制 and time without model — and a draft carries none', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { render, items, copied, rewound, stub } = mount(t)
   const meta = (item: StubView): StubView | undefined =>
@@ -2246,9 +2241,8 @@ test('a message carries a meta row: 复制, its model, its time — and a draft 
   // up for the first hour.
   const at = new Date(Date.now() - 5 * 60_000).toISOString()
 
-  // The streaming draft has neither a model nor a stamp, so there is no row at
-  // all — an empty one would reserve height under a message that is still
-  // growing.
+  // The streaming draft has no stamp, so there is no row at all — an empty one
+  // would reserve height under a message that is still growing.
   render(transcript([{ id: 'draft', kind: 'assistant', text: 'part', pending: true }]))
   assert.equal(meta(items()[0]!), undefined)
 
@@ -2257,14 +2251,13 @@ test('a message carries a meta row: 复制, its model, its time — and a draft 
   assert.ok(row, 'the committed answer draws its meta row')
   assert.deepEqual(
     row.children.map((child) => [child.classes.join(' '), child.text]),
-    [['item-copy', ''], ['item-model', 'glm-5.3'], ['item-time', '5 分钟前']],
-    '复制 first, the model in the middle, the time last',
+    [['item-copy', ''], ['item-time', '5 分钟前']],
+    '复制 first, the time after, and no model name under each reply',
   )
-  // The transcript is `aria-live="polite"`: the labels are not what a reader
+  // The transcript is `aria-live="polite"`: the time label is not what a reader
   // asked to have read out alongside the answer. The button is a real control
   // and names itself.
   assert.equal(row.children[1]!.attributes.get('aria-hidden'), 'true')
-  assert.equal(row.children[2]!.attributes.get('aria-hidden'), 'true')
   assert.equal(row.children[0]!.attributes.get('aria-hidden'), undefined)
   assert.equal(row.children[0]!.attributes.get('aria-label'), '复制')
 
@@ -2302,6 +2295,22 @@ test('a message carries a meta row: 复制, its model, its time — and a draft 
   // 回退 addresses the checkpoint by the user record's id.
   stub.click(userRow.children[3]!.node)
   assert.deepEqual(rewound, ['u1'])
+})
+
+test('switching models shows a notice only at the point where a request runs on the new model', (t) => {
+  const { render, items } = mount(t)
+  const at = '2026-10-10T00:00:00.000Z'
+  render(transcript([
+    { id: 'u1', kind: 'user', text: 'first', turnId: 't1', createdAt: at },
+    { id: 'a1', kind: 'assistant', text: 'reply 1', model: 'model-a', turnId: 't1', createdAt: at },
+    { id: 'u2', kind: 'user', text: 'second', turnId: 't2', createdAt: at },
+    { id: 'a2', kind: 'assistant', text: 'reply 2', model: 'model-b', turnId: 't2', createdAt: at },
+  ]))
+  const kinds = items().map((item) => item.classes.find((c) => ['user', 'assistant', 'model-switch'].includes(c)))
+  assert.deepEqual(kinds, ['user', 'assistant', 'user', 'model-switch', 'assistant'])
+  assert.equal(items()[3]?.text, '由 model-a 切换到 model-b')
+  assert.equal(findView(items()[1]!, 'item-model'), undefined)
+  assert.equal(findView(items()[4]!, 'item-model'), undefined)
 })
 
 test('copying a user message copies their words, not the attached-paths block', async (t) => {

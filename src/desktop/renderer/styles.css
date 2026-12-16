@@ -3177,8 +3177,9 @@ body.resizing #browser-resizer::after { opacity: 1; }
    dragged over the answer. */
 .transcript .item .item-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2);
+  gap: 2px var(--space-2);
   margin-top: var(--space-1);
   color: var(--text-tertiary);
   font-size: var(--type-meta);
@@ -3192,8 +3193,9 @@ body.resizing #browser-resizer::after { opacity: 1; }
 /* The tail under a turn that did not end in an answer: it has no message to hang on, so it follows the entry and shows with it. */
 .transcript .turn-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2);
+  gap: 2px var(--space-2);
   margin: calc(-1 * var(--space-1)) 0 var(--space-4);
   color: var(--text-tertiary);
   font-size: var(--type-meta);
@@ -3207,9 +3209,11 @@ body.resizing #browser-resizer::after { opacity: 1; }
 .transcript-turn > :focus-within + .turn-foot,
 .transcript-column > :hover + .turn-foot,
 .transcript-column > :focus-within + .turn-foot { opacity: 1; }
-.item-meta .item-fact::before,
-.item-meta .item-model + .item-time::before { content: '·'; margin-right: var(--space-2); }
-.item-meta > :first-child.item-fact::before { content: none; }
+.item-meta .item-time,
+.item-meta .item-fact { white-space: nowrap; }
+.item-meta .item-fact::before { content: '·'; margin-right: var(--space-2); }
+.item-meta > :first-child.item-fact::before,
+.item-meta .item-copy + .item-fact::before { content: none; }
 .item-copy,
 .item-retract,
 .item-rewind {
@@ -3586,12 +3590,6 @@ body.resizing #browser-resizer::after { opacity: 1; }
    the row itself is not a button. It sits in a run card like any other step. */
 .step-head.agent-ran { cursor: default; }
 .step-head.agent-ran:hover { background: none; color: var(--text-secondary); }
-/* A running sub-agent turns its own mark — the spinner of the status line and the
-   thread list — so liveness is one shape. Its last command is not drawn under the
-   head: the turn's status line already says what the run is doing. */
-.agent-mark { display: inline-flex; vertical-align: -2px; margin-right: var(--space-1); color: var(--text-tertiary); }
-.agent-mark .icon { width: 12px; height: 12px; }
-.step.running .agent-mark .icon { animation: spin var(--motion-running) linear infinite; }
 .agent-verb { color: var(--text-tertiary); font-weight: 400; }
 .agent-description {
   padding: 0;
@@ -4069,6 +4067,18 @@ button.agent-description:hover { color: var(--text-primary); text-decoration: un
   user-select: none;
 }
 .transcript .item.compaction > .icon { flex: none; width: 14px; height: 14px; }
+/* Where the active model actually changed for a subsequent request. */
+.transcript .item.model-switch {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+  font-size: var(--type-meta);
+  line-height: var(--leading-dense);
+  color: var(--text-tertiary);
+  user-select: none;
+}
+.transcript .item.model-switch > .icon { flex: none; width: 14px; height: 14px; margin-top: 2px; }
 .transcript .item.error { color: var(--text-danger); }
 /* A turn that ended on a provider error: the reason is the card's title, the
    provider's own message sits under it clamped. */
@@ -7351,6 +7361,54 @@ body.projects-open #browser-resizer,
   line-height: var(--leading-dense);
 }
 
+.settings-row-subdetail {
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: var(--type-dense);
+  line-height: var(--leading-dense);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-xs);
+  height: var(--control-xs);
+  margin-left: var(--space-1);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  vertical-align: -4px;
+  cursor: pointer;
+}
+
+.settings-inline-btn:hover:enabled {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.settings-inline-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.settings-inline-btn:disabled {
+  opacity: var(--opacity-disabled);
+  cursor: default;
+}
+
+.settings-inline-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.settings-inline-btn.spinning .icon {
+  animation: spin var(--motion-running) linear infinite;
+}
+
 /* A line whose hover text holds the path or fine print behind it. */
 .settings-card-note.has-hint,
 .settings-subtitle.has-hint,
@@ -8728,7 +8786,7 @@ body.projects-open #browser-resizer,
     .sidebar-help, .mcp-btn-trash, .titlebar-menu-trigger, .canvas-open-location,
     .browser-nav, .browser-tab-close, .browser-tab-new, .project-new, .project-more,
     .session-delete, .thread-detail-icon, .subagent-back, .step-output-copy,
-    .failure-copy, .scroll-bottom, .usage-retry, .settings-close, .settings-project-clear,
+    .failure-copy, .scroll-bottom, .usage-retry, .settings-close, .settings-project-clear, .settings-inline-btn,
     .canvas-back-coordinator, .canvas-stop-thread, .overview-stop-all, .thread-detail-retry,
     .load-retry, .merge-bar-merge, .merge-bar-resolve, .merge-bar-dismiss, .toast-action,
     .thread-note-open, .projects-new, .startup-failure-retry):active:enabled {

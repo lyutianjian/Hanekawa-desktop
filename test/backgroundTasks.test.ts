@@ -34,13 +34,19 @@ test('running work excludes Monitor and terminal history across every session', 
   assert.equal(registry.hasRunningWork(), true)
   registry.completeAgent('other', 'a', 'completed')
   assert.equal(registry.hasRunningWork(), false)
+  let finishResume!: () => void
+  const resumeGate = new Promise<void>((resolve) => { finishResume = resolve })
   registry.setAgentContinuation('other', 'a', {
     resume: async () => {
       assert.equal(registry.hasRunningWork(), true)
+      await resumeGate
       return { ok: true, content: 'done' }
     },
   })
   await registry.sendAgentMessage('other', 'a', 'continue', { cwd: '/tmp/registry-activity', sessionId: 'other', readFiles: new Set() })
+  assert.equal(registry.hasRunningWork(), true)
+  finishResume()
+  await waitFor(() => registry.getTask('other', agent.id)?.status === 'completed')
   assert.equal(registry.hasRunningWork(), false)
   registry.finishShell('monitor', monitor.id, 0, null)
   assert.equal(registry.hasRunningWork(), false)

@@ -35,7 +35,7 @@ function find(view: StubView, name: string): StubView | undefined {
   return undefined
 }
 
-test('agent previews show tokens, while the detail shows status, model and duration without the type', () => {
+test('agent previews show tokens, while the detail shows status and model without a header timer', () => {
   const stub = installDomStub()
   try {
     const container = stub.createContainer('subagents')
@@ -51,7 +51,8 @@ test('agent previews show tokens, while the detail shows status, model and durat
     assert.equal(find(stub.inspect(container), 'subagent-time'), undefined)
     view.render({ entries: [run], selected: run.id })
     assert.equal(find(stub.inspect(container), 'subagent-name')?.text, '核对工具权限')
-    assert.equal(find(stub.inspect(container), 'subagent-meta')?.text, '完成 · deepseek · 41 秒')
+    assert.equal(find(stub.inspect(container), 'subagent-meta')?.text, '完成 · deepseek')
+    assert.equal(find(stub.inspect(container), 'subagent-time'), undefined)
     assert.equal(find(stub.inspect(container), 'subagent-page-body')?.text.includes('全部任务'), false, 'the back button is outside the scrolling body')
     // Stopping belongs to the task list's rows, not to the run's own page.
     assert.equal(find(stub.inspect(container), 'subagent-stop'), undefined)
@@ -148,7 +149,7 @@ test('a hidden page stops reading and stops its clock, and comes back in one rea
   t.mock.timers.tick(1000)
   await flush()
   assert.equal(reads, 2, 'and once a second while it runs')
-  assert.equal(text(stub.inspect(container), 'subagent-time'), '1 秒')
+  assert.equal(find(stub.inspect(container), 'subagent-time'), undefined)
 
   const body = find(stub.inspect(container), 'subagent-page-body')!
   stub.setMetrics(body.node, { scrollTop: 120 })
@@ -156,12 +157,10 @@ test('a hidden page stops reading and stops its clock, and comes back in one rea
   t.mock.timers.tick(5000)
   await flush()
   assert.equal(reads, 2, 'nothing is read for a page nobody can see')
-  assert.equal(text(stub.inspect(container), 'subagent-time'), '1 秒', 'the clock stops too')
 
   view.setVisible(true)
   await flush()
   assert.equal(reads, 3, 'showing again catches up in one read, not five')
-  assert.equal(text(stub.inspect(container), 'subagent-time'), '6 秒', 'and the clock reads the time that passed')
   assert.equal(find(stub.inspect(container), 'subagent-page-body')?.scrollTop, 120, 'and the reader is left where they were')
 
   for (let second = 0; second < 3; second++) {
@@ -326,7 +325,7 @@ test('a running tool carries the agent mark in its step, then settling removes i
   assert.equal(find(column, 'waiting'), undefined, 'there is no duplicate bottom status')
   view.render({ entries: [{ ...running, finished: true, status: 'done', durationMs: 42_000 }], selected: running.id })
   assert.equal(find(stub.inspect(container), 'waiting'), undefined)
-  assert.equal(find(stub.inspect(container), 'subagent-time')?.text, '42 秒')
+  assert.equal(find(stub.inspect(container), 'subagent-time'), undefined)
 })
 
 test('a subagent replay does not expose nested plans or agents as false actions', async (t) => {

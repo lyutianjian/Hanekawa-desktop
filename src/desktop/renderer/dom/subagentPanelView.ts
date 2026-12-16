@@ -4,8 +4,8 @@
  *
  * Rebuilt only when what it shows changed: the pane repaints on every stream
  * delta, and a page rebuilt under the reader would drop their selection. A
- * running agent's clock ticks in place, and its transcript is re-read once a
- * second into the same timeline, which keeps its own nodes across reads.
+ * running agent's transcript is re-read once a second into the same timeline,
+ * which keeps its own nodes across reads.
  */
 
 import { button } from './controls.js'
@@ -17,7 +17,7 @@ import { TONE_ICON } from './threadPanelView.js'
 import { createTranscriptView, isScrolledToBottom, type TranscriptView } from './transcriptView.js'
 import type { SessionRecord } from '../../../harness/types.js'
 import { subagentTone, type SubagentEntry } from '../model/subagentPanel.js'
-import { createTranscriptState, formatWorkedDuration, toolStatusLabel, type TranscriptState } from '../model/transcript.js'
+import { createTranscriptState, toolStatusLabel, type TranscriptState } from '../model/transcript.js'
 import { modelName } from '../model/modelNames.js'
 import { replayActivity } from '../model/waiting.js'
 import { formatTokens } from '../model/usage.js'
@@ -47,8 +47,8 @@ export interface SubagentPanelView {
    * run's transcript every second, for as long as the user stayed anywhere else
    * in the app — and kept ticking clocks nobody could see. The panel cannot tell
    * a hidden body from an unchanged one, so the screen state that knows
-   * (`renderSubagents`) says so: hiding stops both timers and invalidates what
-   * is in flight, showing refreshes once and restarts exactly one of each.
+   * (`renderSubagents`) says so: hiding stops the poll and invalidates what
+   * is in flight, showing refreshes once and restarts exactly one poll.
    */
   setVisible(visible: boolean): void
 }
@@ -57,8 +57,6 @@ const POLL_MS = 1000
 
 export function createSubagentPanelView(container: HTMLElement, handlers: SubagentPanelHandlers): SubagentPanelView {
   let drawn: string | undefined
-  let clocks: Array<{ node: HTMLElement; startedAt: number }> = []
-  let clockTimer: ReturnType<typeof setInterval> | undefined
 
   // --- the detail page, kept while one run is on screen ---------------------------
   const pageHead = el('div', 'subagent-page-head')
@@ -89,29 +87,14 @@ export function createSubagentPanelView(container: HTMLElement, handlers: Subage
   /** The epoch whose read is still on the wire; one read at a time. */
   let inFlight: number | undefined
 
-  function tick(): void {
-    for (const clock of clocks) clock.node.textContent = formatWorkedDuration(Date.now() - clock.startedAt)
-  }
-
-  /** The run's time: fixed once it has one, counting while it runs. */
-  function duration(entry: SubagentEntry): HTMLElement | undefined {
-    if (entry.durationMs !== undefined) return el('span', 'subagent-time', formatWorkedDuration(entry.durationMs))
-    if (entry.status !== 'running' || entry.startedAt === undefined) return undefined
-    const node = el('span', 'subagent-time')
-    clocks.push({ node, startedAt: entry.startedAt })
-    return node
-  }
-
-  /** The list shows token usage; the detail shows status, model and elapsed time. */
+  /** The list shows model and token usage; the detail shows status and model. */
   function meta(entry: SubagentEntry, detail: boolean): HTMLElement {
     const facts = [
       detail ? toolStatusLabel(entry.status) : undefined,
       entry.model === undefined ? undefined : modelName(entry.model),
       !detail && entry.tokens !== undefined ? `${formatTokens(entry.tokens)} token` : undefined,
     ].filter((part) => part !== undefined && part.length > 0)
-    const time = detail ? duration(entry) : undefined
-    const lead = facts.length === 0 ? undefined : time === undefined ? facts.join(' · ') : `${facts.join(' · ')} · `
-    return el('div', 'subagent-meta', lead, time)
+    return el('div', 'subagent-meta', facts.join(' · '))
   }
 
   /**
@@ -211,21 +194,15 @@ export function createSubagentPanelView(container: HTMLElement, handlers: Subage
   }
 
   /**
-   * The timers this panel runs, and nothing else: the poll while a live run is on
-   * a page the user can see, and the clocks of every running run. One of each,
-   * and only while visible — `??=` is what keeps a redraw of an unchanged page
-   * from stacking a second interval on the first.
+   * The poll this panel runs while a live run is on a page the user can see,
+   * and only while visible — `??=` keeps a redraw of an unchanged page from
+   * stacking a second interval on the first.
    */
   function syncTimers(): void {
     if (visible && polling) pollTimer ??= setInterval(fetchRecords, POLL_MS)
     else if (pollTimer !== undefined) {
       clearInterval(pollTimer)
       pollTimer = undefined
-    }
-    if (visible && clocks.length > 0) clockTimer ??= setInterval(tick, 1000)
-    else if (clockTimer !== undefined) {
-      clearInterval(clockTimer)
-      clockTimer = undefined
     }
   }
 
@@ -317,7 +294,6 @@ export function createSubagentPanelView(container: HTMLElement, handlers: Subage
     const signature = JSON.stringify(entry ?? model.entries)
     if (signature === drawn) return
     drawn = signature
-    clocks = []
     if (entry !== undefined) renderDetail(entry)
     else {
       const wasPage = page !== undefined
@@ -326,7 +302,6 @@ export function createSubagentPanelView(container: HTMLElement, handlers: Subage
       else replace(container, ...model.entries.map(row))
       if (wasPage) container.scrollTop = 0
     }
-    tick()
     syncTimers()
   }
 
@@ -340,10 +315,8 @@ export function createSubagentPanelView(container: HTMLElement, handlers: Subage
       syncTimers()
       return
     }
-    // Back on screen: the clocks read the time that passed while they were off,
-    // and the transcript catches up in one read rather than one per hidden
-    // second. `fetchRecords` drops it instead if the page changed meanwhile.
-    tick()
+    // Back on screen: the transcript catches up in one read rather than one per
+    // hidden second. `fetchRecords` drops it instead if the page changed meanwhile.
     fetchRecords()
     syncTimers()
   }

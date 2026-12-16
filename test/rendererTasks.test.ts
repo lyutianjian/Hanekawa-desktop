@@ -179,11 +179,25 @@ function list(count: number, running: number): TaskListState {
   return taskListState([todoWrite('r1', snapshot(tasks))])!
 }
 
-test('the card is drawn only while a turn runs', () => {
+test('the card stays visible while unfinished tasks remain, and hides once all done after the turn', () => {
   const state = taskListState([todoWrite('r1', THREE_OF_SIX)])
-  assert.equal(taskCard(state, false), undefined)
   assert.equal(taskCard(undefined, true), undefined)
+  assert.equal(taskCard(undefined, false), undefined)
   assert.deepEqual(taskCard(state, true), { rows: state!.tasks, hiddenBefore: 0, openAfter: 0 })
+  assert.deepEqual(
+    taskCard(state, false)!.rows.map((row) => row.status),
+    ['completed', 'completed', 'completed', 'paused', 'pending', 'pending'],
+    'while idle, unfinished tasks stay visible and an in-progress row is shown paused',
+  )
+  const pendingOnly = taskListState([todoWrite('r1', snapshot([task('1', 'completed', 'Done'), task('2', 'pending', 'Next')]))])
+  assert.deepEqual(
+    taskCard(pendingOnly, false)!.rows.map((row) => row.status),
+    ['completed', 'pending'],
+    'while idle, a pending row is not promoted to running or paused',
+  )
+  const done = taskListState([todoWrite('r1', snapshot([task('1', 'completed', 'Done')]))])
+  assert.ok(taskCard(done, true), 'a finished list stays until the turn settles')
+  assert.equal(taskCard(done, false), undefined, 'once all tasks are done and the turn is idle, the card hides')
 })
 
 test('a long list opens its window one row before the current one', () => {

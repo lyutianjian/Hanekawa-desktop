@@ -47,9 +47,9 @@ export function createSendMessageTool(
           }
         }
         return {
-          ...delivery.result,
+          ok: true,
+          content: `Message sent to sub-agent ${delivery.agentId}; it is running in the background and you will be notified when it replies.`,
           metadata: {
-            ...delivery.result.metadata,
             agentId: delivery.agentId,
             delivery: 'resumed',
           },

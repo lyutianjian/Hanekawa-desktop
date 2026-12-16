@@ -22,12 +22,15 @@ function context(sessionId = 'parent', records: SessionRecord[] = []): ToolConte
   }
 }
 
-test('SendMessage resumes a completed explore agent with its prior context', async () => {
+test('SendMessage resumes a completed explore agent in the background and notifies the parent', async () => {
   const requests: ModelRequest[] = []
+  let releaseSecond!: () => void
+  const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve })
   const provider: ModelProvider = {
     name: 'fake',
     async createMessage(request) {
       requests.push(request)
+      if (requests.length === 2) await secondGate
       return { content: requests.length === 1 ? 'first finding' : 'follow-up finding', toolCalls: [] }
     },
   }
@@ -52,22 +55,28 @@ test('SendMessage resumes a completed explore agent with its prior context', asy
   assert.equal(first.ok, true)
   assert.match(first.content, /Agent ID: explore-1/)
 
+  // SendMessage returns immediately while the resumed sub-agent is still running.
   const second = await sendMessage.execute(
     { agent_id: 'explore-1', message: 'check the related tests too' },
     { ...context('parent', parentRecords), currentToolUseId: 'send-call', currentTurnId: 'turn-2' },
   )
   assert.equal(second.ok, true)
-  assert.match(second.content, /follow-up finding/)
+  assert.match(second.content, /running in the background/)
+  assert.equal(registry.getSnapshot('parent').find((task) => task.agentId === 'explore-1')?.status, 'running')
+
+  releaseSecond()
+  await waitFor(() => registry.getSnapshot('parent').some((task) => task.agentId === 'explore-1' && task.status === 'completed'))
+  const notices = registry.consumeParentNotifications('parent')
+  assert.equal(notices.length, 1)
+  assert.match(notices[0]!, /Sub-agent explore-1 replied[\s\S]*follow-up finding/)
   assert.ok(requests[1]?.messages.some((message) => message.role === 'assistant' && message.content === 'first finding'))
   assert.ok(requests[1]?.messages.some((message) => message.role === 'user' && message.content === 'check the related tests too'))
   const transcripts = parentRecords.filter((record) => record.type === 'subagent_transcript')
   assert.equal(transcripts.length, 2)
   assert.ok(transcripts.every((record) => record.agentId === 'explore-1'))
   assert.equal(transcripts[1]?.parentToolUseId, 'send-call')
-  // A resumed turn records and reports exactly what a first run does.
+  // A resumed turn records the same shape as a first run.
   assert.deepEqual(Object.keys(transcripts[1]!).sort(), Object.keys(transcripts[0]!).sort())
-  assert.deepEqual(Object.keys(second.metadata?.subagent ?? {}).sort(), Object.keys(first.metadata?.subagent ?? {}).sort())
-  assert.equal(typeof (second.metadata?.subagent as { durationMs?: unknown }).durationMs, 'number')
   // Counted per turn: the second holds only its own records.
   assert.ok(transcripts[1]!.type === 'subagent_transcript' && transcripts[1].messageCount === 2)
 })
@@ -194,7 +203,7 @@ test('replies to messages queued while an agent ran reach the parent as notices'
   assert.deepEqual(registry.consumeParentNotifications('session-1'), [])
 })
 
-test('stopping an agent mid-reply returns a stop result, not an abort', async () => {
+test('stopping a resumed background agent kills it without notifying the parent', async () => {
   const registry = new BackgroundTaskRegistry()
   registry.registerAgent({ sessionId: 'session-1', agentId: 'general-1', agentType: 'general', description: 'bg' })
   registry.setAgentContinuation('session-1', 'general-1', {
@@ -204,13 +213,13 @@ test('stopping an agent mid-reply returns a stop result, not an abort', async ()
   })
   registry.completeAgent('session-1', 'general-1', 'completed')
 
-  const reply = registry.sendAgentMessage('session-1', 'general-1', 'go on', context('session-1'))
-  await registry.stopAgent('session-1', 'general-1', 'Stopped by user')
-  const delivery = await reply
-
+  const delivery = await registry.sendAgentMessage('session-1', 'general-1', 'go on', context('session-1'))
   assert.equal(delivery.kind, 'resumed')
-  assert.equal(delivery.kind === 'resumed' ? delivery.result.errorCode : undefined, 'execution_failed')
+  assert.equal(registry.getSnapshot('session-1')[0]?.status, 'running')
+  await registry.stopAgent('session-1', 'general-1', 'Stopped by user')
+
   assert.equal(registry.getSnapshot('session-1')[0]?.status, 'killed')
+  assert.deepEqual(registry.consumeParentNotifications('session-1'), [])
 })
 
 test('SendMessage rejects ambiguous prefixes and non-completed terminal agents', async () => {

@@ -83,6 +83,7 @@ export type TranscriptItemKind =
   | 'receipt'
   | 'turn-failure'
   | 'compaction'
+  | 'model-switch'
 
 /**
  * How the host captions a `tool_use` record, by record id.
@@ -285,6 +286,8 @@ export interface TranscriptItem {
   readonly receipt?: Receipt
   /** On a `turn-failure` item: the error card's words and whether it offers 重试. */
   readonly failure?: TurnFailureCard
+  /** On a `model-switch` item: the previous and new API model ids once a request ran on the new one. */
+  readonly modelSwitch?: { readonly from: string; readonly to: string }
 }
 
 /** One step inside an activity run. `text` is the body; heads are the view's job. */
@@ -1120,6 +1123,9 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
         if (threadNotes?.opening) return []
         if (threadNotes) return [{ id: record.id, kind: 'thread-notes', text: messageText(record), threadNotes, ...stamp }]
       }
+      const model = record.role !== 'user' && typeof record.model === 'string' && record.model.length > 0
+        ? record.model
+        : undefined
       const text: TranscriptItem = {
         id: record.id,
         kind: record.role === 'user' ? 'user' : 'assistant',
@@ -1132,16 +1138,14 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
           : {}),
         // Who wrote it. Only the assistant side: the user's own message has no
         // model, and an old record that predates the field simply has none.
-        ...(record.role !== 'user' && typeof record.model === 'string' && record.model.length > 0
-          ? { model: record.model }
-          : {}),
+        ...(model ? { model } : {}),
         ...(record.role === 'user' && record.sourceQueuedMessageId ? { queuedMessageId: record.sourceQueuedMessageId } : {}),
         ...stamp,
       }
       // One model request = one thinking segment ahead of its text (§4.2). Old
       // sessions have no `thinkingBlocks`, and that degrades silently (§10).
       const thinking = replayedThinking(record)
-      return thinking ? [{ ...thinking, ...stamp }, text] : [text]
+      return thinking ? [{ ...thinking, ...(model ? { model } : {}), ...stamp }, text] : [text]
     }
 
     case 'tool_use': {
@@ -1470,7 +1474,7 @@ function mergeAdjacentThinking(items: readonly TranscriptItem[]): TranscriptItem
   for (const item of items) {
     const previous = item.kind === 'thinking' && item.pending !== true ? lastVisible(merged) : -1
     const target = previous === -1 ? undefined : merged[previous]!
-    if (target && target.kind === 'thinking' && target.pending !== true && target.turnId === item.turnId) {
+    if (target && target.kind === 'thinking' && target.pending !== true && target.turnId === item.turnId && target.model === item.model) {
       // A sum only when both were timed: half a measurement would understate it.
       const { durationMs: _durationMs, ...rest } = target
       merged[previous] = target.durationMs !== undefined && item.durationMs !== undefined
@@ -1600,6 +1604,8 @@ export interface TranscriptTurn {
   readonly id: string
   readonly items: readonly TranscriptItem[]
   readonly entries: readonly TranscriptEntry[]
+  readonly initialModel?: string
+  readonly lastModel?: string
 }
 
 /**
@@ -1627,7 +1633,7 @@ export class TranscriptTurns {
       if (i === items.length - 1) {
         if (last !== prior) {
           this.turns = this.turns.slice()
-          this.turns[this.turns.length - 1] = transcriptTurn(items.slice(-tail.items.length))
+          this.turns[this.turns.length - 1] = transcriptTurn(items.slice(-tail.items.length), tail.initialModel)
         }
         return this.turns
       }
@@ -1642,10 +1648,17 @@ export class TranscriptTurns {
     const turns: TranscriptTurn[] = []
     let start = 0
     let through = -1
+    let previousModel: string | undefined
     const flush = (end: number) => {
       const cached = old.get(items[start]!.id)
-      turns.push(cached && cached.items.length === end - start && cached.items.every((item, i) => item === items[start + i])
-        ? cached : transcriptTurn(items.slice(start, end)))
+      const turn = cached
+        && cached.initialModel === previousModel
+        && cached.items.length === end - start
+        && cached.items.every((item, i) => item === items[start + i])
+        ? cached
+        : transcriptTurn(items.slice(start, end), previousModel)
+      turns.push(turn)
+      previousModel = turn.lastModel ?? previousModel
       start = end
     }
     items.forEach((item, i) => {
@@ -1658,20 +1671,35 @@ export class TranscriptTurns {
   }
 }
 
-function transcriptTurn(items: readonly TranscriptItem[]): TranscriptTurn {
-  return { id: items[0]!.id, items, entries: buildTranscriptEntries(items) }
+function transcriptTurn(items: readonly TranscriptItem[], initialModel?: string): TranscriptTurn {
+  const { entries, lastModel } = buildTranscriptEntriesWithModel(items, initialModel)
+  return {
+    id: items[0]!.id,
+    items,
+    entries,
+    ...(initialModel === undefined ? {} : { initialModel }),
+    ...(lastModel === undefined ? {} : { lastModel }),
+  }
 }
 
 function isRunItem(item: TranscriptItem): boolean {
   return item.kind === 'thinking' || item.kind === 'tool' || item.kind === 'subagent'
 }
 
-function buildTranscriptEntries(input: readonly TranscriptItem[]): TranscriptEntry[] {
+function buildTranscriptEntries(input: readonly TranscriptItem[], initialModel?: string): TranscriptEntry[] {
+  return buildTranscriptEntriesWithModel(input, initialModel).entries
+}
+
+function buildTranscriptEntriesWithModel(
+  input: readonly TranscriptItem[],
+  initialModel?: string,
+): { readonly entries: TranscriptEntry[]; readonly lastModel?: string } {
   const items = hoistDurations(input)
   const entries: TranscriptEntry[] = []
   const interruptedTurns = new Set(items.filter((item) => item.interrupt === true).map((item) => item.turnId))
   let segment: TranscriptItem[] = []
   let turn: { id: string; first: number; last: number; settled: boolean } | undefined
+  let activeModel: string | undefined = initialModel
 
   const flush = (aborted: boolean): void => {
     if (segment.length > 0) entries.push({ kind: 'run', run: makeRun(segment, aborted, interruptedTurns) })
@@ -1702,6 +1730,23 @@ function buildTranscriptEntries(input: readonly TranscriptItem[]): TranscriptEnt
       }
     }
     if (turn && (item.kind === 'duration' || item.interrupt === true)) turn.settled = true
+    if (item.model !== undefined) {
+      if (activeModel !== undefined && activeModel !== item.model) {
+        flush(false)
+        entries.push({
+          kind: 'item',
+          item: {
+            id: `model-switch:${item.id}`,
+            kind: 'model-switch',
+            text: '',
+            modelSwitch: { from: activeModel, to: item.model },
+            ...(item.turnId === undefined ? {} : { turnId: item.turnId }),
+            ...(item.createdAt === undefined ? {} : { createdAt: item.createdAt }),
+          },
+        })
+      }
+      activeModel = item.model
+    }
     // An empty assistant record is the shape of a tool-only request: no bubble,
     // and no reason to end the run around it.
     if (item.kind === 'assistant' && item.text.trim().length === 0) continue
@@ -1733,7 +1778,7 @@ function buildTranscriptEntries(input: readonly TranscriptItem[]): TranscriptEnt
   }
   flush(false)
   closeTurn()
-  return entries
+  return { entries, ...(activeModel === undefined ? {} : { lastModel: activeModel }) }
 }
 
 function makeRun(items: readonly TranscriptItem[], cutByInterrupt: boolean, interruptedTurns: ReadonlySet<string | undefined>): ActivityRun {

@@ -9,6 +9,7 @@ import {
   createSettingsState,
   settingsKeyToIntent,
   settingsView,
+  withCodexQuota,
   type SettingsIntent,
   type SettingsState,
   type SettingsViewModel,
@@ -1051,11 +1052,28 @@ test('ChatGPT shows the bound account, affected providers and locks the selectio
       name, provider: 'openai-responses', auth: { type: 'chatgpt-oauth', accountId: 'bob' },
     })),
   }
-  const { view, apply, stub, intents } = mount(t, stateOf({ category: 'provider', snapshot }))
+  const initial = stateOf({ category: 'provider', snapshot })
+  const { view, apply, render, stub, intents } = mount(t, initial)
   assert.ok(findAll(view(), 'settings-btn').some(button => button.text === '添加服务商'))
   assert.ok(!findAll(view(), 'settings-btn').some(button => button.text === '添加 ChatGPT 服务商'))
   const summary = findAll(view(), 'settings-row-desc').find(row => row.text.includes('bob@example.com'))!
-  assert.match(summary.text, /\n5 小时剩余 68%（2 小时 15 分钟后重置） · 每周剩余 10%（3 天 17 小时后重置）/)
+  assert.match(summary.text, /Codex OAuth（bob@example\.com） · 0 个模型/)
+  const subdetail = findAll(view(), 'settings-row-subdetail')[0]!
+  assert.equal(subdetail.text, '5 小时剩余 68%（2 小时 15 分钟后重置） · 每周剩余 10%（3 天 17 小时后重置）')
+  const rowRefresh = findOne(subdetail, 'settings-inline-btn')
+  assert.equal(rowRefresh.text, '')
+  assert.match(rowRefresh.attributes.get('aria-label') ?? '', /^刷新额度/)
+  stub.click(rowRefresh.node)
+  assert.deepEqual(intents.at(-1), { kind: 'refresh-codex-quota', accountId: 'bob' })
+  render(withCodexQuota(initial, 'bob', 'loading'))
+  const loadingRefresh = findOne(findAll(view(), 'settings-row-subdetail')[0]!, 'settings-inline-btn')
+  assert.ok(loadingRefresh.disabled)
+  assert.ok(loadingRefresh.classes.includes('spinning'))
+  render(withCodexQuota(initial, 'bob', 'failed'))
+  const failedSubdetail = findAll(view(), 'settings-row-subdetail')[0]!
+  assert.match(failedSubdetail.text, /5 小时剩余 68%.*刷新失败/)
+  assert.ok(!findOne(failedSubdetail, 'settings-inline-btn').disabled)
+  render(initial)
   t.mock.timers.tick(120 * 60_000)
   apply({ kind: 'edit-endpoint', name: 'one' })
   const dialog = () => dialogOf(view())

@@ -105,6 +105,7 @@ const COUNTS_AS_CONVERSATION = {
   receipt: true,
   'turn-failure': true,
   compaction: true,
+  'model-switch': false,
   notice: false,
   error: false,
 } as const satisfies Record<TranscriptItemKind, boolean>

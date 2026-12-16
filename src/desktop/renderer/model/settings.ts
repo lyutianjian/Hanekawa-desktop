@@ -415,6 +415,17 @@ export interface SettingsButton {
   readonly pending?: boolean
 }
 
+export interface SettingsRowSubdetail {
+  readonly text: string
+  readonly action?: {
+    readonly title: string
+    readonly icon: 'rotate-cw'
+    readonly intent: SettingsIntent
+    readonly spinning?: boolean
+    readonly disabled?: boolean
+  }
+}
+
 export interface SettingsRow {
   readonly id: string
   readonly label: string
@@ -430,6 +441,8 @@ export interface SettingsRow {
   readonly detail?: string
   /** The detail's hover text, for the technical footnote the detail leaves out. */
   readonly detailHint?: string
+  /** Secondary status line under `detail`, optionally paired with an inline icon action. */
+  readonly subdetail?: SettingsRowSubdetail
   /** Drawn in the accent-warning colour: the row is configured but unusable. */
   readonly warning?: string
   readonly control: SettingsControl
@@ -771,7 +784,7 @@ function filterCards(
       kept.push(card)
       continue
     }
-    const rows = card.rows.filter((row) => matchesQuery(query, row.label, row.detail))
+    const rows = card.rows.filter((row) => matchesQuery(query, row.label, row.detail, row.subdetail?.text))
     if (rows.length > 0) kept.push({ ...card, rows })
   }
   if (kept.length > 0) return { cards: kept }
@@ -1195,7 +1208,7 @@ export function settingsView(state: SettingsState): SettingsViewModel {
   const projected = projectSnapshot(state.snapshot, state.pending)
   const cards = markSaved(
     markPending(
-      cardsFor(state.category, projected, state.skillDetail, state.macOSPermissions),
+      cardsFor(state.category, projected, state.skillDetail, state.macOSPermissions, state.quotaRequests),
       pendingRowIds(state.pending),
       pendingKinds(state.pending),
     ),
@@ -1364,10 +1377,11 @@ function cardsFor(
   snapshot: WireSettingsSnapshot,
   skillDetail?: string,
   macOSPermissions?: WireMacOSPermissions,
+  quotaRequests?: SettingsState['quotaRequests'],
 ): SettingsCard[] {
   switch (category) {
     case 'provider':
-      return providerCards(snapshot)
+      return providerCards(snapshot, quotaRequests)
     case 'extensions':
       return extensionsCards(snapshot, skillDetail)
     case 'permissions':
@@ -1456,8 +1470,11 @@ function confirmAnchor(target: RemoveTarget): SettingsAnchor {
 const SAVED_GLOBAL = '保存在全局配置，所有项目共用。'
 const SAVED_LOCAL = '保存在本项目。'
 
-function providerCards(snapshot: WireSettingsSnapshot): SettingsCard[] {
-  return [providersCard(snapshot), routingCard(snapshot), coordinationCard(snapshot)]
+function providerCards(
+  snapshot: WireSettingsSnapshot,
+  quotaRequests?: SettingsState['quotaRequests'],
+): SettingsCard[] {
+  return [providersCard(snapshot, quotaRequests), routingCard(snapshot), coordinationCard(snapshot)]
 }
 
 /** The row for hand-written models that name no endpoint. */
@@ -1468,7 +1485,10 @@ function isUnassigned(model: WireModelInfo, snapshot: WireSettingsSnapshot): boo
   return !snapshot.endpoints.some((endpoint) => endpoint.name === model.endpoint)
 }
 
-function providersCard(snapshot: WireSettingsSnapshot): SettingsCard {
+function providersCard(
+  snapshot: WireSettingsSnapshot,
+  quotaRequests?: SettingsState['quotaRequests'],
+): SettingsCard {
   const unassigned = snapshot.models.filter((model) => isUnassigned(model, snapshot))
   const rows: SettingsRow[] = snapshot.endpoints.map((endpoint) => {
     const models = snapshot.models.filter((model) => model.endpoint === endpoint.name)
@@ -1486,10 +1506,37 @@ function providersCard(snapshot: WireSettingsSnapshot): SettingsCard {
     const limits = quotaWindows(oauth?.quota)
       .map(({ label, reset }) => reset ? `${label}（${reset}）` : label)
       .join(' · ')
+    const quotaRequest = oauth ? quotaRequests?.get(oauth.accountId) : undefined
+    const quotaText = oauth && !oauth.needsLogin
+      ? limits
+        ? quotaRequest === 'failed' ? `${limits} · 刷新失败` : limits
+        : oauth.quota?.credits !== undefined
+          ? quotaRequest === 'failed' ? `积分余额 ${oauth.quota.credits} · 刷新失败` : `积分余额 ${oauth.quota.credits}`
+          : quotaRequest === 'loading' ? '正在获取额度…'
+          : quotaRequest === 'failed' ? '额度获取失败'
+          : 'Codex 额度'
+      : undefined
+    const quotaTitle = quotaRequest === 'loading'
+      ? '正在刷新额度…'
+      : quotaRequest === 'failed'
+        ? '额度刷新失败，点击重试'
+        : oauth?.quota ? `刷新额度（${quotaTime(oauth.quota.observedAt)} 更新）` : '刷新额度'
     return {
       id: `endpoint:${endpoint.name}`,
       label: endpoint.name,
-      detail: `${oauthTag} · ${models.length} 个模型${limits ? `\n${limits}` : ''}`,
+      detail: `${oauthTag} · ${models.length} 个模型`,
+      ...(quotaText && oauth ? {
+        subdetail: {
+          text: quotaText,
+          action: {
+            title: quotaTitle,
+            icon: 'rotate-cw' as const,
+            intent: { kind: 'refresh-codex-quota', accountId: oauth.accountId },
+            spinning: quotaRequest === 'loading',
+            disabled: quotaRequest === 'loading',
+          },
+        },
+      } : {}),
       ...(warning ? { warning } : {}),
       control: {
         kind: 'buttons',

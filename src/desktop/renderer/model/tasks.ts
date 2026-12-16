@@ -99,22 +99,27 @@ export function staleTaskList(current: TaskListState | undefined): TaskListState
 }
 
 /**
- * The card, only while a turn runs: between turns the checklist is history, and
- * the transcript's own task rows are where it is read.
+ * The card, shown while a turn runs or whenever unfinished tasks remain: once
+ * every task is completed and the turn has settled, the checklist retires.
  *
  * The current row is the one marked running, else the first unfinished one —
  * models often skip `in_progress` and mark a step done straight from pending, and
- * there is always a gap before the first update. It is drawn running, or paused
- * on a plan a new request has superseded until the model writes the list again.
+ * there is always a gap before the first update. While streaming it is drawn
+ * running, or paused on a plan a new request has superseded until the model
+ * writes the list again; when idle, any in-progress step is drawn paused so the
+ * card stays visible without implying active execution.
  * The window opens one row before it, so the step just finished stays in view.
  */
 export function taskCard(state: TaskListState | undefined, isStreaming: boolean): TaskCard | undefined {
-  if (!state || !isStreaming) return undefined
+  if (!state || (!isStreaming && state.allDone)) return undefined
   const running = state.tasks.findIndex((task) => task.status === 'in_progress')
   const current = running >= 0 ? running : state.tasks.findIndex((task) => task.status !== 'completed')
-  const active: TaskRowStatus = state.stale ? 'paused' : 'in_progress'
-  const tasks = state.tasks.map((task, index): TaskCardRow =>
-    index === current || task.status === 'in_progress' ? { ...task, status: active } : task)
+  const active: TaskRowStatus = !isStreaming || state.stale ? 'paused' : 'in_progress'
+  const tasks = state.tasks.map((task, index): TaskCardRow => {
+    if (task.status === 'in_progress') return { ...task, status: active }
+    if (isStreaming && index === current) return { ...task, status: active }
+    return task
+  })
   const start = Math.max(0, Math.min((current >= 0 ? current : tasks.length) - 1, tasks.length - TASK_CARD_ROWS))
   const after = tasks.slice(start + TASK_CARD_ROWS)
   return {

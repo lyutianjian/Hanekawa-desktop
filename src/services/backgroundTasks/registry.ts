@@ -32,7 +32,7 @@ export interface AgentContinuation {
 
 export type AgentMessageDelivery =
   | { kind: 'queued'; agentId: string }
-  | { kind: 'resumed'; agentId: string; result: ToolResult }
+  | { kind: 'resumed'; agentId: string }
 
 interface PendingAgentMessage {
   message: string
@@ -42,8 +42,9 @@ interface PendingAgentMessage {
 interface AgentRuntimeState {
   pendingMessages: PendingAgentMessage[]
   continuation?: AgentContinuation
-  /** Set while a continuation runs, so a stop reaches it. */
+  /** Set while a continuation runs, so a stop reaches and awaits it. */
   resumeAbort?: AbortController
+  resumeRun?: Promise<void>
   lastUsedAt: number
 }
 
@@ -350,16 +351,8 @@ export class BackgroundTaskRegistry {
 
     state.lastUsedAt = Date.now()
     this.transition(task, 'running', { finishedAt: undefined, reason: undefined })
-    let result: ToolResult
-    try {
-      result = await this.resume(state, message, context)
-    } catch (error) {
-      if (isStopped(error)) return { kind: 'resumed', agentId: task.agentId, result: stoppedResult(task.agentId) }
-      this.failAgent(task, state, error)
-      throw error
-    }
-    await this.finishPendingAgentMessages(task, state)
-    return { kind: 'resumed', agentId: task.agentId, result }
+    state.resumeRun = this.runResumedAgent(task, state, message, context)
+    return { kind: 'resumed', agentId: task.agentId }
   }
 
   private async resume(state: AgentRuntimeState, message: string, context: ToolContext): Promise<ToolResult> {
@@ -467,7 +460,9 @@ export class BackgroundTaskRegistry {
     if (!task || task.status !== 'running') return
     const state = this.agentRuntimeStates.get(this.agentKey(sessionId, agentId))
     if (status === 'completed' && state?.continuation && state.pendingMessages.length > 0) {
-      void this.finishPendingAgentMessages(task, state)
+      state.resumeRun = this.finishPendingAgentMessages(task, state).finally(() => {
+        state.resumeRun = undefined
+      })
       return
     }
     this.transition(task, status, reason ? { reason } : {})
@@ -485,8 +480,12 @@ export class BackgroundTaskRegistry {
     const task = [...this.tasks.values()].find((candidate) => candidate.sessionId === sessionId && candidate.agentId === agentId)
     if (!task || task.status !== 'running') return
     const state = this.agentRuntimeStates.get(this.agentKey(sessionId, agentId))
-    if (state?.resumeAbort) state.resumeAbort.abort()
-    else await task.stop?.()
+    if (state?.resumeAbort || state?.resumeRun) {
+      state.resumeAbort?.abort()
+      await state.resumeRun?.catch(() => {})
+    } else {
+      await task.stop?.()
+    }
     if (task.status === 'running') this.transition(task, 'killed', { reason })
   }
 
@@ -720,6 +719,26 @@ export class BackgroundTaskRegistry {
     }
   }
 
+  private async runResumedAgent(
+    task: InternalTask,
+    state: AgentRuntimeState,
+    message: string,
+    context: ToolContext,
+  ): Promise<void> {
+    try {
+      const reply = await this.resume(state, message, context)
+      if (task.status !== 'running') return
+      this.notifyParent(task.sessionId, `Sub-agent ${task.agentId} replied to your message:\n\n${reply.content}`)
+      await this.finishPendingAgentMessages(task, state)
+    } catch (error) {
+      if (isStopped(error)) return
+      this.failAgent(task, state, error)
+      this.notifyParent(task.sessionId, `Sub-agent ${task.agentId} failed while answering your message: ${errorMessage(error)}`)
+    } finally {
+      state.resumeRun = undefined
+    }
+  }
+
   /**
    * Answers messages queued while the agent ran. Their SendMessage calls
    * already returned "queued", so each reply reaches the parent as a notice.
@@ -755,11 +774,6 @@ class StoppedError extends Error {}
 
 function isStopped(error: unknown): boolean {
   return error instanceof StoppedError
-}
-
-function stoppedResult(agentId: string): ToolResult {
-  // Not `aborted`: that code ends the parent's turn, and the user stopped only the agent.
-  return { ok: false, content: `Sub-agent ${agentId} was stopped by the user.`, errorCode: 'execution_failed' }
 }
 
 function errorMessage(error: unknown): string {

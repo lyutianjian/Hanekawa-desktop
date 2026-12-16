@@ -826,7 +826,7 @@ export function createSettingsView(
     reconcile(info, [
       el('summary', 'settings-skill-info-title', '技能信息'),
       ...card.rows.slice(1).map((row) => rowNode(card.id, row, {
-        openMenu: undefined, justOpened: undefined, focusAfterPaint: () => {}, node, keptInput, keptToggle, actionButton, onIntent,
+        openMenu: undefined, justOpened: undefined, focusAfterPaint: () => {}, node, keptInput, keptToggle, keptButton, actionButton, onIntent,
       })),
     ])
     reconcile(content, [markdown, detail.contentNote ? el('div', 'settings-skill-content-note', detail.contentNote) : null, info])
@@ -975,6 +975,7 @@ export function createSettingsView(
             node,
             keptInput,
             keptToggle,
+            keptButton,
             actionButton,
             onIntent,
           }),
@@ -1101,6 +1102,14 @@ type InputFactory = (
 
 type ActionFactory = (scope: readonly string[], spec: SettingsButton) => HTMLButtonElement
 
+type ButtonFactory = (
+  key: string,
+  className: string,
+  label: string,
+  intent: SettingsIntent,
+  options?: { title?: string; enabled?: boolean; icon?: IconName },
+) => HTMLButtonElement
+
 type ToggleFactory = (key: string, options: ToggleOptions) => HTMLButtonElement
 
 type SelectFactory = (
@@ -1210,6 +1219,7 @@ function cardNode(
     node: NodeFactory
     keptInput: InputFactory
     keptToggle: ToggleFactory
+    keptButton: ButtonFactory
     actionButton: ActionFactory
     onIntent: (intent: SettingsIntent) => void
   },
@@ -1268,6 +1278,7 @@ function rowNode(
     node: NodeFactory
     keptInput: InputFactory
     keptToggle: ToggleFactory
+    keptButton: ButtonFactory
     actionButton: ActionFactory
     onIntent: (intent: SettingsIntent) => void
   },
@@ -1293,9 +1304,27 @@ function rowNode(
   }
   name.textContent = row.label
   const label = context.node(`row-label:${cardId}:${row.id}`, 'div', 'settings-row-label')
+  const subdetail = row.subdetail ? (() => {
+    const wrap = context.node(`row-subdetail:${cardId}:${row.id}`, 'div', 'settings-row-subdetail')
+    const text = context.node(`row-subdetail-text:${cardId}:${row.id}`, 'span', '')
+    text.textContent = row.subdetail.text
+    const action = row.subdetail.action
+    const btn = action
+      ? context.keptButton(
+          `row-subdetail-action:${cardId}:${row.id}`,
+          action.spinning ? 'settings-inline-btn spinning' : 'settings-inline-btn',
+          '',
+          action.intent,
+          { title: action.title, icon: action.icon, enabled: !action.disabled && !row.pending },
+        )
+      : null
+    reconcile(wrap, [text, btn])
+    return wrap
+  })() : null
   reconcile(label, [
     name,
     row.detail && hinted(el('div', 'settings-row-desc', row.detail), row.detailHint),
+    subdetail,
     row.warning && el('div', 'settings-row-warning', row.warning),
   ])
 
@@ -1404,7 +1433,7 @@ function rowNode(
     'div',
     `settings-row${row.pending ? ' pending' : ''}${openIntent ? ' settings-row--open' : ''}`,
     openIntent ? (made) => made.addEventListener('click', (event) => {
-      if (event.target instanceof Element && event.target.closest('.settings-row-control, .settings-row-open')) return
+      if (event.target instanceof Element && event.target.closest('.settings-row-control, .settings-row-open, .settings-inline-btn')) return
       name.focus({ preventScroll: true })
       onIntent(openIntent)
     }) : undefined,
