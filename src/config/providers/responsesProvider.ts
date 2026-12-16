@@ -21,7 +21,7 @@ import { parseToolArguments } from './toolArguments.js'
 import { debugProviderPayload, debugProviderResponse, debugProviderSummary } from './debug.js'
 import { getOpenAICacheScope } from './openaiPayload.js'
 import { sendWithResponsesFallback, wantsThinking } from './openaiCompat.js'
-import { buildResponsesPayload, responsesConversationId, type ResponsesPayloadOptions } from './responsesPayload.js'
+import { buildResponsesPayload, responsesCacheRoute, responsesConversationId, type ResponsesPayloadOptions } from './responsesPayload.js'
 import { consumeWithIdleTimeout } from './streamIdle.js'
 import {
   assertFinalImageRequestLimits,
@@ -135,9 +135,12 @@ export class ResponsesProvider implements ModelProvider {
     request.retry?.signal?.throwIfAborted()
     const auth = await this.resolveAuthorization(forceRefresh, request.retry?.signal)
     const responseSource = this.responseSource(auth?.workspaceId)
+    const branch = request.sidechat?.transport
+    branch?.check(request, this.name, responseSource)
+    request.onResponseSource?.(responseSource)
     const payload = buildResponsesPayload({ ...request, responseSource }, options)
     const conversationId = responsesConversationId(request)
-    const turnState = this.turnStates.get(conversationId)
+    const turnState = branch ? branch.turnState : this.turnStates.get(conversationId)
     assertFinalImageRequestLimits(payload, request, resolveImageRequestGuardLimits(this))
     const cacheSource = requireCacheSource(request.cacheSource)
     recordPromptState({
@@ -164,8 +167,8 @@ export class ResponsesProvider implements ModelProvider {
         {
           headers: {
             ...(auth ? codexHeaders(auth) : {}),
-            'x-client-request-id': conversationId,
-            'session-id': conversationId,
+            'x-client-request-id': branch ? randomUUID() : conversationId,
+            'session-id': responsesCacheRoute(request, options.codex),
             'thread-id': conversationId,
             ...(turnState?.responseSource === responseSource && turnState.turnId === request.turnId ? { [TURN_STATE_HEADER]: turnState.state } : {}),
           },
@@ -174,9 +177,13 @@ export class ResponsesProvider implements ModelProvider {
       ).withResponse()
       if (auth) this.oauthTokenProvider?.observeQuota?.(auth.accessToken, httpResponse.headers)
       const nextTurnState = httpResponse.headers.get(TURN_STATE_HEADER)
-      if (nextTurnState && request.turnId) this.turnStates.set(conversationId, { turnId: request.turnId, state: nextTurnState, responseSource })
+      if (nextTurnState && request.turnId) {
+        if (!branch) this.turnStates.set(conversationId, { turnId: request.turnId, state: nextTurnState, responseSource })
+        else if (!request.retry?.signal?.aborted) branch.rememberTurn(request.turnId, nextTurnState, responseSource)
+      }
       await consumeWithIdleTimeout(stream, (event) => collector.add(event), request.onStreamEvent)
       const response = collector.finish()
+      if (request.sidechat) request.retry?.signal?.throwIfAborted()
       debugProviderResponse('openai-responses', response)
 
       const cacheBreak = response.usage

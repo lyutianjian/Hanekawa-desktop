@@ -110,3 +110,25 @@ test('copy link waits for the asynchronous clipboard and reports a rejected writ
   await click()
   assert.deepEqual(calls, ['error:Error: clipboard unavailable'])
 })
+
+test('native file menus distinguish one-off, persistent and reset operations without accepting OS paths', async () => {
+  const { fileMenuTemplate } = await import('../src/desktop/contextMenu.js')
+  const choices: unknown[] = []
+  const menu = {
+    directory: false, text: true, preview: false, projectEditor: false, extension: '.html',
+    apps: [{ id: 'mac:a', name: 'Safari' }, { id: 'other', name: '其他应用…' }], primary: 'mac:a', preference: 'mac:a',
+  }
+  const template = fileMenuTemplate(menu, 'darwin', c => choices.push(c))
+  const submenu = (prefix: string) => template.find(item => item.label?.startsWith(prefix))!.submenu as MenuItemConstructorOptions[]
+  assert.deepEqual(labels(submenu('打开方式')), ['Safari', '其他应用…'])
+  assert.deepEqual(labels(submenu('始终使用')), ['Safari'])
+  assert.equal(submenu('始终使用')[0]?.checked, true)
+  for (const row of [submenu('打开方式')[0], submenu('始终使用')[0], template.find(item => item.label === '恢复默认')]) {
+    row!.click!({} as never, undefined, {} as never)
+  }
+  assert.deepEqual(choices, [{ kind: 'once', id: 'mac:a' }, { kind: 'always', id: 'mac:a' }, { kind: 'reset' }])
+  const binary = labels(fileMenuTemplate({ ...menu, text: false, preview: true }, 'darwin', () => {}))
+  assert.ok(!binary.includes('复制文件内容') && binary.includes('在右侧预览'))
+  assert.deepEqual(labels(fileMenuTemplate({ ...menu, directory: true }, 'linux', () => {})), ['复制文件路径', '打开所在文件夹'])
+  assert.throws(() => fileMenuTemplate({ ...menu, extension: '../foo' }, 'darwin', () => {}))
+})

@@ -1,7 +1,7 @@
 import { projectToolSearch } from '../../utils/toolSearch.js'
 import type Anthropic from '@anthropic-ai/sdk'
 import type { ImageAttachmentRef } from '../../media/types.js'
-import type { ChatMessage, ModelRequest, RequestImageBytes, ThinkingBlock, Tool } from '../../harness/types.js'
+import type { ChatMessage, ModelRequest, RequestImageBytes, ThinkingBlock, ModelTool } from '../../harness/types.js'
 import { getCachedToolSchema } from '../../harness/toolApiSchema.js'
 import {
   addCacheBreakpoints,
@@ -126,11 +126,20 @@ function eligibleThinkingBlocks(message: ChatMessage, request: ModelRequest): Th
   return blocks
 }
 
-export function buildAnthropicMessages(request: ModelRequest, contextItems = projectToolSearch(request).contextItems) {
+export function buildAnthropicMessages(
+  request: ModelRequest,
+  contextItems = projectToolSearch(request).contextItems,
+  onPreviousBoundary?: (messageCount: number) => void,
+) {
   const messages: Array<Record<string, unknown>> = []
   let pendingToolResults: Array<Record<string, unknown>> = []
 
-  for (const item of contextItems) {
+  for (const [index, item] of contextItems.entries()) {
+    // A fork can start before the parent has answered. Consecutive tool
+    // results become a single message; a context index is not a wire index.
+    if (index === request.sidechat?.previousInputCount) {
+      onPreviousBoundary?.(messages.length + (pendingToolResults.length ? 1 : 0))
+    }
     if (item.kind === 'message') {
       if (pendingToolResults.length > 0) {
         messages.push({ role: 'user', content: pendingToolResults })
@@ -258,7 +267,7 @@ export function buildAnthropicMessages(request: ModelRequest, contextItems = pro
 }
 
 export function buildAnthropicTools(
-  tools: Tool[] = [],
+  tools: ModelTool[] = [],
   enablePromptCaching = false,
   runtime?: CacheRuntime,
   deferredToolNames?: Set<string>,
@@ -268,7 +277,7 @@ export function buildAnthropicTools(
   // schemas churn between requests. Keep them behind the marker: a volatile tool
   // appearing or vanishing then only changes the suffix, leaving the cached
   // built-in prefix (and the system + messages downstream of it) intact.
-  const isVolatile = (tool: Tool) => tool.isMcp === true || volatileNames?.has(tool.name) === true
+  const isVolatile = (tool: ModelTool) => tool.isMcp === true || volatileNames?.has(tool.name) === true
   const stable = tools.filter((tool) => !isVolatile(tool))
   const volatile = tools.filter(isVolatile)
   const ordered = [...stable, ...volatile]
@@ -306,7 +315,8 @@ export function buildAnthropicPayload(request: ModelRequest, maxOutputTokens?: n
   const dynamicToolSearch = options.dynamicToolSearch === true && request.hasDeferredTools === true
   const { contextItems, deferLoadingNames } = projectToolSearch(request, dynamicToolSearch)
   const tools = buildAnthropicTools(request.tools, enableCaching, request.cacheRuntime, deferLoadingNames, request.allDeferredToolNames)
-  const messages = buildAnthropicMessages(request, contextItems)
+  let previousMessageCount: number | undefined
+  const messages = buildAnthropicMessages(request, contextItems, count => { previousMessageCount = count })
   const systemBlocks = request.systemBlocks ?? (request.system ? [request.system] : [])
 
   // Build thinking config: adaptive by default, or from request
@@ -328,7 +338,7 @@ export function buildAnthropicPayload(request: ModelRequest, maxOutputTokens?: n
   const payload = {
     model: request.model,
     max_tokens: anthropicOutputTokens(maxOutputTokens ?? request.maxOutputTokens, request.thinking),
-    messages: addCacheBreakpoints(messages, enableCaching, request.cacheRuntime) as unknown as Anthropic.Messages.MessageParam[],
+    messages: addCacheBreakpoints(messages, enableCaching, request.cacheRuntime, previousMessageCount) as unknown as Anthropic.Messages.MessageParam[],
     ...(systemBlocks.length > 0
       ? {
           system: anthropicSystemWithCache(request, enableCaching) as unknown as Anthropic.Messages.MessageCreateParams['system'],

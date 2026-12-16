@@ -78,7 +78,7 @@ export class ReadProjection {
         if (saved > 0 && content.length < item.content.length) {
           savings += saved
           next.set(item.recordId, page)
-          return { ...item, content }
+          return { ...item, content, readAnchorId: anchor.call }
         }
       }
       originals.set(item.recordId, item.content)

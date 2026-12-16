@@ -290,3 +290,22 @@ test('first paint, non-owner paint and reduced motion never wrap', () => {
   paintTo(calm, 'abc def ghi')
   assert.equal(fades(stub.inspect(calm)).length, 0)
 })
+
+test('local links keep their destination through nested Markdown and streaming without exposing a browser href', () => {
+  const owner = stub.createContainer('md')
+  const opened: unknown[] = []
+  const open = (ref: unknown) => { opened.push(ref) }
+  const text = '> - **[报告](docs/my%20report.html)**\n\n|源码|\n|---|\n|`src/app.ts:4:2`|'
+  reconcile(owner, markdownChildren(text, owner, open))
+  reconcile(owner, markdownChildren(text + '\n|[web](https://example.org)|', owner, open))
+  const links = find(stub.inspect(owner), 'md-file')
+  assert.equal(links.length, 2)
+  assert.equal(opened.length, 0)
+  for (const link of links) {
+    assert.equal(link.tagName, 'BUTTON')
+    assert.ok(!link.attributes.has('href'))
+    stub.click(link.node)
+  }
+  assert.deepEqual(opened, [{ path: 'docs/my report.html' }, { path: 'src/app.ts', line: 4, column: 2 }])
+  assert.equal(find(render(text), 'md-file').length, 0)
+})

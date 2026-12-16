@@ -1,3 +1,4 @@
+import type { FileDestination } from '../model/fileNavigation.js'
 import { FileTree } from '@pierre/trees'
 import type { SessionClient } from '../../../runtime/protocol/client.js'
 import type { WorkspaceEntry } from '../../../runtime/protocol/workspaceFiles.js'
@@ -7,6 +8,8 @@ import { FileEditorView } from './fileEditorView.js'
 import { createFilePreview, imageDataUrl } from './filePreviewView.js'
 import { el, replace } from './dom.js'
 import { button } from './controls.js'
+
+const OPENING_MESSAGE = '正在打开文件…'
 
 interface FileTab {
   path: string
@@ -46,7 +49,8 @@ export class FileWorkspace {
   private hidden = false
   private pathsSignature = ''
 
-  constructor(readonly binding: FileWorkspaceBinding, private readonly report: (error: unknown) => void) {
+  constructor(readonly binding: FileWorkspaceBinding, private readonly report: (error: unknown) => void,
+    openFile: (path: string, intent: 'external' | 'menu', current: () => boolean) => void) {
     const header = el('div', 'file-explorer-header', this.tabBar, this.saveSlot)
     const browser = el('div', 'file-tree-column')
     const body = el('div', 'file-workspace-body')
@@ -54,6 +58,8 @@ export class FileWorkspace {
     const divider = el('div', 'file-tree-resizer')
     this.toolbar = new FileToolbar({
       editors: binding.editors,
+      openFile,
+      applications: path => binding.client.listWorkspaceApplications(binding.sessionId, path),
       run: (path, action) => binding.client.openWorkspaceFile(binding.sessionId, path, action),
       refresh: () => this.refresh(),
       tree: visible => this.element.classList.toggle('file-tree-hidden', !visible),
@@ -189,14 +195,28 @@ export class FileWorkspace {
     } catch (error) { if (sequence === this.searchSequence) this.showNotice(String(error)) }
   }
 
-  async open(path: string): Promise<void> {
+  async open(target: string | FileDestination): Promise<void> {
+    const destination = typeof target === 'string' ? undefined : target
+    if (this.disposed || (destination && !destination.current())) return
     const sequence = ++this.opening
-    if (this.selected !== path) void this.tabs.get(this.selected ?? '')?.editor?.buffer.flush()
-    if (!this.tabs.has(path)) {
-      this.showNotice('正在打开文件…')
-      try {
+    const current = () => !this.disposed && sequence === this.opening && (destination?.current() ?? true)
+    this.showNotice(OPENING_MESSAGE)
+    let path: string
+    try {
+      if (typeof target !== 'string') path = target.path
+      else {
+        // Tree and Markdown links browse internally, but use the same
+        // workspace identity as chat links and external operations.
+        const resolved = await this.binding.client.resolveWorkspaceTarget(this.binding.sessionId, target)
+        if (!current()) return
+        if (resolved.kind !== 'file') throw new Error('请选择文件')
+        path = resolved.path
+      }
+      if (destination) this.toolbar.showTree(false)
+      if (!this.tabs.has(path)) {
         const file = await this.binding.client.readWorkspaceFile(this.binding.sessionId, path)
-        if (this.disposed || sequence !== this.opening) return
+        if (!current()) return
+        if (file.path !== path) throw new Error('文件路径已更改，请重新打开')
         if (file.kind === 'text') {
           const editor = new FileEditorView(this.findHost, file,
             (content, revision) => this.binding.client.saveWorkspaceFile(this.binding.sessionId, path, content, revision),
@@ -207,12 +227,36 @@ export class FileWorkspace {
           const preview = createFilePreview(file, (kind, name) => this.binding.client.readPdfResource(this.binding.sessionId, kind, name))
           this.tabs.set(path, { path, ...preview, revision: 'revision' in file ? file.revision : undefined })
         }
-        this.showNotice('')
-      } catch (error) { if (!this.disposed && sequence === this.opening) this.showNotice(String(error)); return }
+      }
+    } catch (error) {
+      if (current()) this.showNotice(String(error))
+      return
+    } finally {
+      if (sequence === this.opening && this.notice.textContent === OPENING_MESSAGE) this.showNotice('')
     }
-    if (this.selected !== path) this.tabs.get(this.selected ?? '')?.editor?.blur()
+    this.selectTab(path, destination)
+  }
+
+  private selectTab(path: string, destination?: FileDestination): void {
+    this.opening++
+    if (this.notice.textContent === OPENING_MESSAGE) this.showNotice('')
+    const previous = this.tabs.get(this.selected ?? '')?.editor
+    if (this.selected !== path) {
+      previous?.blur()
+      void previous?.buffer.flush()
+    }
     this.selected = path
+    const editor = this.tabs.get(path)?.editor
+    if (destination && editor?.markdown && editor.rendered !== destination.preview) editor.togglePreview()
     this.paintTabs()
+    if (destination?.line !== undefined) {
+      if (!editor) this.report(new Error(path + ' 已不是可定位的文本文件'))
+      else if (!editor.rendered && !editor.locate(destination.line, destination.column)) {
+        this.report(new Error(path + ' 已打开，但第 ' + destination.line + ' 行不存在'))
+      } else if (destination.expectedText && !editor.originalAtCursor(destination.expectedText)) {
+        this.report(new Error('此处内容已更改，已定位到原行号。引用仍保留原文。'))
+      }
+    }
     this.updateWatch()
   }
 
@@ -240,7 +284,7 @@ export class FileWorkspace {
     for (const tab of this.tabs.values()) {
       const item = el('div', `file-tab${this.selected === tab.path ? ' selected' : ''}`)
       item.dataset.path = tab.path
-      item.append(button('file-tab-select', tab.path.split('/').at(-1)!, tab.path, () => { void this.open(tab.path) }),
+      item.append(button('file-tab-select', tab.path.split('/').at(-1)!, tab.path, () => this.selectTab(tab.path)),
         el('span', 'file-tab-dirty', '•'),
         button('file-tab-close', '', `关闭 ${tab.path}`, () => { void this.closeTab(tab.path) }, { icon: 'close' }))
       this.tabBar.append(item)
@@ -293,7 +337,11 @@ export class FileWorkspace {
     try {
       if (!this.hidden) for (const directory of paths ?? this.entries.keys()) if (this.entries.has(directory)) await this.loadDirectory(directory, true).catch((error) => this.showNotice(String(error)))
       await Promise.all([...this.tabs.values()].map(async (tab) => {
-        const read = () => this.binding.client.readWorkspaceFile(this.binding.sessionId, tab.path)
+        const read = async () => {
+          const file = await this.binding.client.readWorkspaceFile(this.binding.sessionId, tab.path)
+          if (file.path !== tab.path) throw new Error('文件路径已更改，请重新打开')
+          return file
+        }
         if (tab.editor) return tab.editor.refresh(read)
         try {
           const file = await read()
@@ -325,15 +373,19 @@ export class FileWorkspace {
 
   hasPending(): boolean { return [...this.tabs.values()].some((tab) => tab.editor?.buffer.needsReview) }
   setVisible(visible: boolean): void {
+    if (!visible) {
+      this.opening++
+      if (this.notice.textContent === OPENING_MESSAGE) this.showNotice('')
+    }
     this.hidden = !visible
-    if (visible) void this.refresh()
+    if (visible) { this.toolbar.updateEditors(); void this.refresh() }
     else {
-      this.toolbar.dismiss()
+      this.toolbar.suspend()
       this.tabs.get(this.selected ?? '')?.editor?.blur()
       void this.flush()
     }
     this.updateWatch()
   }
-  dispose(): void { this.disposed = true; this.toolbar.dismiss(); this.off(); this.resize.disconnect(); this.binding.client.setFileGuard(undefined); clearTimeout(this.searchTimer); this.tree.cleanUp(); for (const tab of this.tabs.values()) tab.dispose(); this.tabs.clear(); this.element.remove() }
+  dispose(): void { this.disposed = true; this.toolbar.suspend(); this.off(); this.resize.disconnect(); this.binding.client.setFileGuard(undefined); clearTimeout(this.searchTimer); this.tree.cleanUp(); for (const tab of this.tabs.values()) tab.dispose(); this.tabs.clear(); this.element.remove() }
 }
 

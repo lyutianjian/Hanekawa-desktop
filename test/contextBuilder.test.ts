@@ -46,6 +46,7 @@ test('ContextBuilder injects layered system and user context', async () => {
   assert.match(built.system ?? '', /custom system/)
   assert.match(built.system ?? '', /You are Hanekawa/)
   assert.match(built.system ?? '', /lyutianjian/)
+  assert.ok(built.system?.includes('[source](src/app.ts#L42)'))
   assert.match(built.system ?? '', /# Doing tasks/)
   assert.match(built.system ?? '', /# Using your tools/)
   assert.match(built.system ?? '', /Prefer dedicated tools over Bash/)

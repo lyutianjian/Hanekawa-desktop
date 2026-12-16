@@ -1,3 +1,5 @@
+import { SidechatSession } from './sidechatSession.js'
+import type { SidechatAction } from './protocol/sidechat.js'
 import { randomUUID } from 'node:crypto'
 import type { AgentRunOverrides, ActiveModelRuntime } from '../harness/loop.js'
 import type { CompactCheckResult } from '../harness/compact.js'
@@ -273,6 +275,15 @@ export class SessionController {
   private readonly activityListeners = new Set<() => void>()
   private publishedActivity = false
 
+  readonly sidechat: SidechatSession
+
+  runSidechat(action: SidechatAction) {
+    if (this.disposed || this.switching || action.sessionId !== this.session.id) {
+      throw new Error('所属会话已变化，请重新打开侧聊。')
+    }
+    return this.sidechat.execute(this.getSession().loop, action)
+  }
+
   constructor(deps: SessionControllerDeps) {
     this.cwd = deps.cwd
     this.store = deps.store
@@ -283,6 +294,7 @@ export class SessionController {
     this.session = deps.session
     this.titlePlaceholderMs = deps.titlePlaceholderMs ?? TITLE_PLACEHOLDER_MS
     this.ledger = new SessionRecordLedger(deps.existingRecords)
+    this.sidechat = new SidechatSession(deps.cwd, this.ledger)
     this.taskSnapshot = findLatestTaskSnapshot(deps.existingRecords)
     this.snapshot = this.buildSnapshot()
 
@@ -711,6 +723,7 @@ export class SessionController {
     // would land their UI events and usage in the new session's ledger.
     if (this.streaming) throw new Error('当前回合仍在进行，请先停止再切换会话。')
     if (this.compacting) throw new Error('上下文正在压缩，请等它结束再切换会话。')
+    this.sidechat.release()
     this.session = session
     this.lastToolUseIdByTool.clear()
     this.activeToolProgress.clear()
@@ -805,6 +818,7 @@ export class SessionController {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.sidechat.dispose()
     this.fileHistoryReady = false
     // Stops any further backup or log write from a session that is going away.
     this.fileHistory.dispose()
@@ -964,7 +978,10 @@ export class SessionController {
     }
     // The context readout grows with the transcript, not just with responses,
     // so a turn that reads ten files shows it while the tools are still running.
-    if (this.ledger.track(record)) this.publish()
+    if (this.ledger.track(record)) {
+      this.publish()
+      this.sidechat.noteRecord(record)
+    }
 
     this.noteDerivedTitle(record)
     this.noteQueuedSubmissionAccepted(record)

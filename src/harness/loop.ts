@@ -1,5 +1,6 @@
 import { appendInWindow } from '../sessions/recordEdit.js'
 import { buildSessionReferenceContextRecord } from './sessionReferences.js'
+import { splitMessage } from '../media/selectionQuotes.js'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
@@ -23,6 +24,7 @@ import { autoCompactIfNeeded, selectEarlierInstructions, compactNow, summaryInpu
 import {
   prepareRecordsForRequestWithDiagnostics,
   projectReasoningReplay,
+  projectReplayForSource,
   requestTokenCountFromUsage,
 } from './requestPrep.js'
 import { applyProgressiveCompaction } from './progressiveCompact.js'
@@ -52,7 +54,7 @@ import {
 import type { ContextSelectionPlan, RequestOverhead } from '../prompts/budget.js'
 import { ESCALATED_MAX_TOKENS, MODEL_CONTEXT_WINDOW_DEFAULT } from '../prompts/budget.js'
 import type { SkillDefinition } from '../services/skills/skillsService.js'
-import type { CacheRuntime } from './cacheControl.js'
+import { resolveCacheTtl1h, type CacheRuntime } from './cacheControl.js'
 import type { PermissionMode } from './permissions.js'
 import type { PlanModeManager } from './planModeManager.js'
 import type { AgentRunResult, AttachmentBytesLoader, ChatMessage, CompactBoundaryRecord, MemoryIndexWatch, TurnFailureRecord, ModelProvider, ModelRequest, ModelResponse, ModelStreamEvent, RequestImageBytes, SessionRecord, SteerSource, Tool, ToolCall, ToolContext, ToolResultRecord, TokenUsage, TurnOrigin } from './types.js'
@@ -98,6 +100,7 @@ import {
   resolveImageTokenStrategy,
   type ImageTokenStrategy,
 } from '../media/imageTokens.js'
+import { SidechatSourceChanged, detachedSnapshot, requestPosition, sidechatCursor, sidechatWindow, stableRequest, type SidechatSnapshot, type SidechatSource } from './sidechatSnapshot.js'
 import { ReadProjection } from './readProjection.js'
 import { ToolResultTrimState } from './toolResultTrimState.js'
 import { getToolResultSpillDir } from '../utils/paths.js'
@@ -329,6 +332,10 @@ export class AgentLoop {
   private recordsCache: SessionRecord[] | undefined
   private recordsCacheHasCleanToolProtocol = false
   private readonly reads = new ReadProjection()
+  private sidechatScope = new AbortController()
+  private sidechatRuntimeId = randomUUID()
+  private sidechatGeneration = 0
+  private sidechatView?: SidechatSnapshot
   /** Frozen tool-result trim decisions; see `ToolResultTrimState`. */
   private trimState: ToolResultTrimState | undefined
   /**
@@ -429,10 +436,106 @@ export class AgentLoop {
   }
 
   invalidateRecordsCache(): void {
+    this.invalidateSidechatSource()
     this.options.contextBuilder.clearHistory()
     this.recordsCache = undefined
     this.recordsCacheHasCleanToolProtocol = false
     this.responseBaseline = undefined
+  }
+
+  get sidechatLifetime(): AbortSignal { return this.sidechatScope.signal }
+
+  recordSidechatUsage(usage: TokenUsage, model: string, meta?: import('./types.js').RequestUsageMeta): void {
+    this.recordRequestUsage('sidechat', usage, model, undefined, meta)
+  }
+
+  invalidateSidechatSource(): void {
+    const previous = this.sidechatScope
+    this.sidechatScope = new AbortController()
+    this.sidechatRuntimeId = randomUUID()
+    this.sidechatView = undefined
+    previous.abort()
+  }
+
+  private sidechatSource(): SidechatSource {
+    const { model, modelKey, provider } = this.activeModel
+    return { runtimeId: this.sidechatRuntimeId, providerName: provider.name, model, modelKey }
+  }
+
+  /** Runtime-only lookup. Do not store the provider on a branch or in a renderer DTO. */
+  async resolveSidechatModel(source: SidechatSource, signal?: AbortSignal): Promise<ActiveModelRuntime> {
+    const runtime = this.activeModel
+    if (source.runtimeId !== this.sidechatRuntimeId) throw new SidechatSourceChanged()
+    const replay = await runtime.provider.replaySources?.(runtime.model, signal)
+    signal?.throwIfAborted()
+    if (source.runtimeId !== this.sidechatRuntimeId || source.model !== runtime.model
+        || source.providerName !== runtime.provider.name || source.modelKey !== runtime.modelKey
+        || source.responseSource !== replay?.responseSource || source.thinkingSource !== replay?.thinkingSource) {
+      throw new SidechatSourceChanged()
+    }
+    return runtime
+  }
+
+  /** Only load a send-version attachment after a branch has selected its history. */
+  async readSidechatImage(ref: ImageAttachmentRef) {
+    return this.options.attachmentBytes?.readSendBytes(ref)
+  }
+
+  /** Read without enqueuing behind the main turn, appending repairs, or confirming a Read projection. */
+  async sidechatSnapshot(signal?: AbortSignal): Promise<SidechatSnapshot> {
+    signal?.throwIfAborted()
+    const source = this.sidechatSource()
+    const { provider, model } = this.activeModel
+    // A cold load must not install a stale cache over a foreground append.
+    const loaded = this.recordsCache ?? await this.options.recordStream.load()
+    const replay = await provider.replaySources?.(model, signal)
+    signal?.throwIfAborted()
+    // Sample view and record window together, after any asynchronous credential lookup.
+    const log = [...(this.recordsCache ?? loaded)]
+    const view = this.sidechatView
+    const generation = this.sidechatGeneration
+    const responses = this.usesResponsesContext
+    if (source.runtimeId !== this.sidechatRuntimeId || (view?.source.responseSource !== undefined
+        && view.source.responseSource !== replay?.responseSource)) {
+      throw new SidechatSourceChanged()
+    }
+    const window = sidechatWindow(log, responses)
+    const { records, boundaryId } = window
+    const position = {
+      sessionId: this.options.toolContext.sessionId, generation, boundaryId,
+      source: { ...source, responseSource: replay?.responseSource, thinkingSource: replay?.thinkingSource },
+      lastRecordId: records.at(-1)?.id,
+      // Copy the effective boolean only; the fork must not see or latch runtime settings.
+      cacheTtl1h: provider.name === 'anthropic' ? resolveCacheTtl1h(this.options.cacheRuntime) : undefined,
+    }
+    const cursor = sidechatCursor(window, view)
+    const builder = this.options.contextBuilder.forSidechat()
+    const imageTokenStrategy = resolveImageTokenStrategy(source.providerName)
+    const prepared = prepareRecordsForRequestWithDiagnostics(
+      cursor >= 0 ? records.slice(cursor + 1) : records, this.activeContextManagement, new Date(),
+      { responsesContext: responses, imageTokenStrategy, trimState: ToolResultTrimState.fromRecords(log) },
+    )
+    const projected = projectReplayForSource(prepared.records, model, replay)
+    if (view && cursor >= 0) {
+      const tail = builder.sidechatTail(projected, responses)
+      return detachedSnapshot({ ...view, ...position, contextItems: [...view.contextItems, ...tail] })
+    }
+
+    const stripped = stripExcessMediaItems(projected, { maxMediaItems: resolveMaxMediaItems(provider.maxImagesPerRequest?.()) })
+    const history = this.stripExcessImageBytesForRequest(stripped.records, '', undefined).records
+    const selection = this.toolsForRequest(history)
+    const fixed = this.fixedContextInput(selection)
+    const built = await builder.build({ ...fixed, records: history, includeUserContext: false })
+    signal?.throwIfAborted()
+    if (source.runtimeId !== this.sidechatRuntimeId) throw new SidechatSourceChanged()
+    const stable = stableRequest({
+      ...built, tools: selection.declared, hasDeferredTools: selection.enabled,
+      allDeferredToolNames: selection.allDeferredToolNames, deferredAnnouncement: fixed.deferredAnnouncement,
+      thinking: this.options.thinking, effort: this.currentEffort, promptCacheRetention: this.activeModel.promptCacheRetention,
+    })
+    return detachedSnapshot({
+      ...stable, ...position, state: 'rebuilt', stableInputCount: 0, trimmed: built.selection.trimmed.count > 0,
+    })
   }
 
   /** Update effort level at runtime; takes effect on the next turn. */
@@ -447,6 +550,7 @@ export class AgentLoop {
   noteRecordAppended(record: SessionRecord): void {
     if (this.recordsCache) appendInWindow(this.recordsCache, record)
     if (record.type === 'compact_boundary') {
+      this.sidechatView = undefined
       // The last foreground count described the window this boundary replaced.
       // Estimate the new window locally until it has a foreground count of its own.
       this.responseBaseline = undefined
@@ -545,10 +649,12 @@ export class AgentLoop {
     const previous = this.activeRunOverrides
     const previousSkillInvocation = this.options.toolContext.skillInvocation
     this.activeRunOverrides = this.normalizeRunOverrides(userInput, overrides)
+    if (this.activeRunOverrides?.model) this.invalidateSidechatSource()
     this.options.toolContext.skillInvocation = this.activeRunOverrides?.skillInvocation
     try {
       return await this.runInternal(userInput, signal, messageId)
     } finally {
+      if (this.activeRunOverrides?.model) this.invalidateSidechatSource()
       this.activeRunOverrides = previous
       this.options.toolContext.skillInvocation = previousSkillInvocation
     }
@@ -595,13 +701,17 @@ export class AgentLoop {
     turnId: string,
     fields: Pick<ChatMessage, 'id' | 'displayContent' | 'sourceQueuedMessageId'>,
   ): Promise<ChatMessage & { type: 'message' }> {
+    // The full envelope is the record/model input, but only the user's own
+    // question can authorize reading mentioned files or importing images.
+    // Both cold queue delivery and in-turn steering pass through this gate.
+    const { text: question } = splitMessage(userInput.text)
     // Input preparation for @-mentioned images (design §7.1): import and bind
     // them to the user message *before* it is recorded. A failed explicit
     // image reference throws here — no user record, no at-mention record, the
     // draft survives in the shell — instead of degrading to plain text.
     const mentionImages = this.options.imageAttachments
       ? await collectAtMentionImages({
-          userInput: userInput.text,
+          userInput: question,
           toolContext: this.options.toolContext,
           importer: this.options.imageAttachments,
           existingImageCount: userInput.images?.length ?? 0,
@@ -633,7 +743,7 @@ export class AgentLoop {
     }
     await this.appendRecord(userMessage)
     const atMentionRecord = await buildAtMentionContextRecord({
-      userInput: userInput.text,
+      userInput: question,
       userMessageId: userMessage.id,
       turnId,
       toolContext: this.options.toolContext,
@@ -643,7 +753,7 @@ export class AgentLoop {
       await this.appendRecord(atMentionRecord)
     }
     const sessionReferenceRecord = buildSessionReferenceContextRecord({
-      userInput: userInput.text,
+      userInput: question,
       userMessageId: userMessage.id,
       turnId,
       createdAt: userMessage.createdAt,
@@ -804,6 +914,7 @@ export class AgentLoop {
     let usage = { ...EMPTY_TOKEN_USAGE }
     let lastForegroundResponseUsage: TokenUsage | undefined
     let pendingAssistantStreamContent = ''
+    let pendingAssistantId: string | undefined
     this.pendingSubagentTranscriptUsage = { ...EMPTY_TOKEN_USAGE }
     const retrying = 'retryOf' in start
     let turnId: string
@@ -995,6 +1106,7 @@ export class AgentLoop {
         this.logRebuiltWindow(records[0], built.selection, built.overhead, built.reads.savings)
       }
       pendingAssistantStreamContent = ''
+      pendingAssistantId = undefined
 
       const modelRequest: ModelRequest = {
         ...baseRequest,
@@ -1005,20 +1117,52 @@ export class AgentLoop {
           pendingAssistantStreamContent += delta
         },
         onStreamEvent: (event: ModelStreamEvent) => {
+          // A retry replaces the earlier attempt. Quotes from a discarded
+          // stream must never resolve to the replacement answer.
+          if (event.type === 'request_start') {
+            pendingAssistantStreamContent = ''
+            pendingAssistantId = undefined
+          }
+          if (event.type === 'text_delta' && !pendingAssistantId) {
+            pendingAssistantId = randomUUID()
+            event = { ...event, messageId: pendingAssistantId }
+          }
           this.options.onStreamEvent?.(event)
         },
       }
 
       let response
       const modelStartedAt = Date.now()
+      const generation = ++this.sidechatGeneration
+      const stable = stableRequest(modelRequest)
+      const position = requestPosition(records, this.recordsCache ?? [], this.usesResponsesContext)
+      this.sidechatView = {
+        ...stable, ...position, sessionId: this.options.toolContext.sessionId,
+        source: this.sidechatSource(), state: 'pending', generation, lastRecordId: position.requestRecordId,
+        stableInputCount: stable.contextItems.length, trimmed: built.selection.trimmed.count > 0,
+      }
+      modelRequest.onResponseSource = responseSource => {
+        const view = this.sidechatView
+        if (view?.generation === generation && view.state === 'pending') {
+          this.sidechatView = { ...view, source: { ...view.source, responseSource } }
+        }
+      }
       try {
         response = (await requestModel(this.activeModel.provider, modelRequest, (spend, model, meta) => {
           usage = addTokenUsage(usage, spend)
           this.recordRequestUsage('foreground', spend, model, records.at(-1)?.id, meta)
         })).response
+        if (new Set(response.toolCalls.map(call => call.id)).size !== response.toolCalls.length) {
+          throw new Error('Duplicate tool call ID in model response.')
+        }
+        if (this.sidechatView?.generation === generation) {
+          this.sidechatView = response.stopReason === 'max_tokens' && maxOutputTokensOverride === undefined
+            ? undefined : { ...this.sidechatView, state: 'confirmed' }
+        }
         built.reads.confirm()
         pendingAssistantStreamContent = ''
       } catch (error) {
+        if (this.sidechatView?.generation === generation) this.sidechatView = undefined
         if (error instanceof FallbackTriggeredError && this.activateFallback(cacheSource)) {
           pendingAssistantStreamContent = ''
           resetModelRequestState()
@@ -1029,19 +1173,15 @@ export class AgentLoop {
 
       lastForegroundResponseUsage = response.usage
       await this.emitTurnMetric(modelStartedAt, response.usage ?? EMPTY_TOKEN_USAGE, response.toolCalls.length)
-      // Reject the entire response before either normal or max_tokens history
-      // can retain reasoning tied to ambiguous calls.
-      if (new Set(response.toolCalls.map(call => call.id)).size !== response.toolCalls.length) {
-        throw new Error('Duplicate tool call ID in model response.')
-      }
       pendingUserInputIds.length = 0
       this.pendingMemory = undefined
       const assistantMessage: ChatMessage & { type: 'message' } = {
         type: 'message',
-        id: randomUUID(),
+        id: pendingAssistantId ?? randomUUID(),
         role: 'assistant',
         content: response.content,
         completesStepWithoutTools: response.toolCalls.length === 0,
+        ...(response.toolCalls.length ? { toolCallIds: response.toolCalls.map(call => call.id) } : {}),
         turnId,
         createdAt: new Date().toISOString(),
         model: this.activeModel.model,
@@ -1240,7 +1380,7 @@ export class AgentLoop {
       throw new Error('Agent loop exceeded maximum tool iterations')
     } catch (error) {
       if (isAbortError(error) && isUserCancelAbort(signal)) {
-        await this.appendPartialAssistantMessage(pendingAssistantStreamContent, turnId)
+        await this.appendPartialAssistantMessage(pendingAssistantStreamContent, turnId, pendingAssistantId)
         pendingAssistantStreamContent = ''
         await this.appendTurnInterruption(userMessage, turnId)
       }
@@ -1336,12 +1476,13 @@ export class AgentLoop {
     })
   }
 
-  private async appendPartialAssistantMessage(content: string, turnId: string): Promise<void> {
+  private async appendPartialAssistantMessage(content: string, turnId: string, messageId?: string): Promise<void> {
     if (content.trim().length === 0) return
     await this.appendRecord({
       type: 'message',
-      id: randomUUID(),
+      id: messageId ?? randomUUID(),
       role: 'assistant',
+      interruptedStream: true,
       content,
       turnId,
       createdAt: new Date().toISOString(),
@@ -2442,6 +2583,7 @@ export class AgentLoop {
   }
 
   private switchActiveModel(next: ActiveModelRuntime, cacheSource: ReturnType<typeof agentCacheSource>): void {
+    this.invalidateSidechatSource()
     this.modelState.current = next
     this.responseBaseline = undefined
     resetCacheBreakDetection(cacheSource)

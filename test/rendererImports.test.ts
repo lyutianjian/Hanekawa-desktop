@@ -69,6 +69,8 @@ const ALLOWED_SHARED_IMPORTS = [
   // field list from it). Listed per specifier rather than per resolved path
   // because that is what makes each entry a decision about one importer.
   '../../shellProtocol.js',
+  // Pure extension routing shared by chat links and native app selection.
+  '../../fileRoute.js',
   // The native status menu and the titlebar use the same binding labels.
   '../../computer/bindingPresentation.js',
   '../paneBudget.js',
@@ -80,7 +82,9 @@ const ALLOWED_SHARED_IMPORTS = [
   '../../media/imageErrors.js',
   // The `<attached-paths>` block a dropped file or folder rides in. No imports.
   '../../../media/attachedPaths.js',
-  '../../media/attachedPaths.js',
+  // Pure, length-framed quote snapshots shared with queue/history.
+  '../../media/selectionQuotes.js',
+  '../../../media/selectionQuotes.js',
 ]
 
 /**

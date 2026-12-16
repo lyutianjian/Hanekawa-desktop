@@ -1,5 +1,8 @@
 import { Marked } from 'marked'
 import type { Rules, Token, TokenizerAndRendererExtension, TokenizerThis, Tokens } from 'marked'
+import { parseLinkTarget, safeHref, type FileReference } from './fileReference.js'
+
+export { safeHref }
 
 /**
  * Markdown as data: `marked`'s lexer folded into a small union the DOM layer can
@@ -14,7 +17,7 @@ import type { Rules, Token, TokenizerAndRendererExtension, TokenizerThis, Tokens
  *
  *  - an `html` token becomes literal text, so no path exists that treats a tag in
  *    model output as a tag;
- *  - a link whose href is not `http:`/`https:`/`mailto:` loses the link wrapper and
+ *  - local targets stay inert data; any other link whose href is not `http:`/`https:`/`mailto:` loses the link wrapper and
  *    keeps only its text (`textContent` does nothing about `<a href="javascript:">`);
  *  - an image becomes `alt (url)` text rather than an `<img>` — the CSP's
  *    `img-src 'self' data:` would block a remote one anyway, and a remote fetch
@@ -37,6 +40,7 @@ export type MdInline =
   | { readonly kind: 'strong'; readonly children: readonly MdInline[] }
   | { readonly kind: 'em'; readonly children: readonly MdInline[] }
   | { readonly kind: 'del'; readonly children: readonly MdInline[] }
+  | { readonly kind: 'file'; readonly reference: FileReference; readonly children: readonly MdInline[] }
   | { readonly kind: 'link'; readonly href: string; readonly children: readonly MdInline[] }
   | { readonly kind: 'break' }
   /**
@@ -198,18 +202,6 @@ function bareLink(text: string, href: string): Tokens.Link {
  */
 const lexer = new Marked({ extensions: MATH_EXTENSIONS, tokenizer: { url: bareUrl } })
 
-/** Protocols a link may keep. Everything else degrades to its own text. */
-const SAFE_PROTOCOLS = ['http:', 'https:', 'mailto:']
-
-export function safeHref(href: string): string | undefined {
-  const trimmed = href.trim()
-  // A relative or fragment target has no protocol to vet, but it also has nowhere
-  // useful to go from a `file://` renderer — drop it rather than ship a dead link.
-  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed)
-  if (!match) return undefined
-  return SAFE_PROTOCOLS.includes(match[1]!.toLowerCase() + ':') ? trimmed : undefined
-}
-
 // ── parse cache ──
 //
 // A deliberate second copy of `src/tui/markdown.ts`'s FNV-1a LRU: `tui/` is on the
@@ -265,7 +257,27 @@ function hashContent(value: string): string {
 }
 
 export function parseFileMarkdownBlocks(content: string): MdBlock[] {
-  return lexer.lexer(content).flatMap((token) => blockFrom(token, true))
+  return fileMarkdownSegments(content).map(segment => segment.block)
+}
+
+/** Keep source lines while lexing: rendered text is not unique, and some tokens render nothing. */
+export function fileMarkdownSegments(content: string) {
+  let line = 1
+  return lexer.lexer(content).flatMap(token => {
+    const start = line
+    line += token.raw.match(/\n/g)?.length ?? 0
+    const fenced = token.type === 'code' && /^ {0,3}(```|~~~)/.test(token.raw)
+    const startLine = start + Number(fenced)
+    const endLine = fenced ? startLine + (token.text.match(/\n/g)?.length ?? 0)
+      : Math.max(start, line - Number(token.raw.endsWith('\n')))
+    let nextItem = startLine
+    const itemLines = token.type === 'list' ? (token as Tokens.List).items.map(item => {
+      const first = nextItem
+      nextItem += item.raw.match(/\n/g)?.length ?? 0
+      return { first, last: first + (item.raw.trimEnd().match(/\n/g)?.length ?? 0) }
+    }) : undefined
+    return blockFrom(token, true).map(block => ({ block, startLine, endLine, itemLines }))
+  })
 }
 
 export function parseMarkdownBlocks(content: string): MdBlock[] {
@@ -430,31 +442,34 @@ function listItemFrom(item: Tokens.ListItem, filePreview = false): MdListItem {
   return item.task ? { blocks, checked: item.checked === true } : { blocks }
 }
 
-function inlineFrom(tokens: readonly Token[], filePreview = false): MdInline[] {
-  return tokens.flatMap((token) => inlineOne(token, filePreview))
+function inlineFrom(tokens: readonly Token[], filePreview = false, inLabel = false): MdInline[] {
+  return tokens.flatMap((token) => inlineOne(token, filePreview, inLabel))
 }
 
-function inlineOne(token: Token, filePreview = false): MdInline[] {
+function inlineOne(token: Token, filePreview = false, inLabel = false): MdInline[] {
   switch (token.type) {
     case 'text':
     case 'escape': {
       const text = token as Tokens.Text | Tokens.Escape
       // A `text` token can itself carry children (a list item's body does).
       const nested = (text as Tokens.Text).tokens
-      return nested ? inlineFrom(nested, filePreview) : [plainText(text.text)]
+      return nested ? inlineFrom(nested, filePreview, inLabel) : [plainText(text.text)]
     }
 
-    case 'codespan':
-      return [{ kind: 'code', text: (token as Tokens.Codespan).text }]
+    case 'codespan': {
+      const code = { kind: 'code', text: (token as Tokens.Codespan).text } as const
+      const target = !filePreview && !inLabel ? parseLinkTarget(code.text, 'code') : undefined
+      return target?.kind === 'local' ? [{ kind: 'file', reference: target.reference, children: [code] }] : [code]
+    }
 
     case 'strong':
-      return [{ kind: 'strong', children: inlineFrom((token as Tokens.Strong).tokens, filePreview) }]
+      return [{ kind: 'strong', children: inlineFrom((token as Tokens.Strong).tokens, filePreview, inLabel) }]
 
     case 'em':
-      return [{ kind: 'em', children: inlineFrom((token as Tokens.Em).tokens, filePreview) }]
+      return [{ kind: 'em', children: inlineFrom((token as Tokens.Em).tokens, filePreview, inLabel) }]
 
     case 'del':
-      return [{ kind: 'del', children: inlineFrom((token as Tokens.Del).tokens, filePreview) }]
+      return [{ kind: 'del', children: inlineFrom((token as Tokens.Del).tokens, filePreview, inLabel) }]
 
     case 'br':
       return [{ kind: 'break' }]
@@ -468,8 +483,13 @@ function inlineOne(token: Token, filePreview = false): MdInline[] {
 
     case 'link': {
       const link = token as Tokens.Link
-      const children = inlineFrom(link.tokens, filePreview)
-      const href = safeHref(link.href) ?? (filePreview && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link.href) ? link.href : undefined)
+      const children = inlineFrom(link.tokens, filePreview, true)
+      if (!filePreview) {
+        const target = parseLinkTarget(link.href)
+        if (target.kind === 'local') return [{ kind: 'file', reference: target.reference, children }]
+        return target.kind === 'web' ? [{ kind: 'link', href: target.href, children }] : children
+      }
+      const href = safeHref(link.href) ?? (!/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link.href) ? link.href : undefined)
       // An unsafe target keeps the words and loses the anchor.
       return href === undefined ? children : [{ kind: 'link', href, children }]
     }

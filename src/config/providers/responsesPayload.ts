@@ -135,6 +135,10 @@ export function responsesConversationId(request: ModelRequest): string {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join('-')
 }
 
+export function responsesCacheRoute(request: ModelRequest, codex = false): string {
+  return codex && request.sidechat ? request.sidechat.transport.parentId : responsesConversationId(request)
+}
+
 export function buildResponsesPayload(request: ModelRequest, options: ResponsesPayloadOptions = {}) {
   const tools = (request.tools ?? []).map((tool) => ({
     type: 'function' as const,
@@ -158,7 +162,7 @@ export function buildResponsesPayload(request: ModelRequest, options: ResponsesP
     store: false,
     ...(options.codex || tools.length > 0 ? { tools } : {}),
     ...(!options.codex && request.maxOutputTokens ? { max_output_tokens: request.maxOutputTokens } : {}),
-    ...(options.cacheKey ? { prompt_cache_key: responsesConversationId(request) } : {}),
+    ...(options.cacheKey ? { prompt_cache_key: responsesCacheRoute(request, options.codex) } : {}),
     ...(explicit ? { prompt_cache_options: { mode: 'explicit' as const } } : {}),
     ...(!options.codex && request.promptCacheRetention ? { prompt_cache_retention: request.promptCacheRetention } : {}),
     // Off sends nothing: `effort: 'none'` is refused outright by models that lack it.

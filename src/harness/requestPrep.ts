@@ -5,7 +5,7 @@ import {
   type ContextManagementConfig,
 } from '../prompts/budget.js'
 import type { ImageTokenStrategy } from '../media/imageTokens.js'
-import type { ModelProvider, SessionRecord, ToolResultRecord, TokenUsage } from './types.js'
+import type { ModelProvider, ModelRequest, SessionRecord, ToolResultRecord, TokenUsage } from './types.js'
 import { repairToolResultPairing } from '../sessions/invariants.js'
 import { buildOversizeReplacement, replaceToolResultContent, ToolResultTrimState } from './toolResultTrimState.js'
 import { promptTokens } from './usage.js'
@@ -58,6 +58,12 @@ export async function projectReasoningReplay(
     && (record.responseItems || record.thinkingBlocks || record.reasoningContent || record.reasoningDetails))
   if (!hasReplay) return records
   const sources = await provider.replaySources?.(model, signal)
+  return projectReplayForSource(records, model, sources)
+}
+
+export function projectReplayForSource(
+  records: SessionRecord[], model: string, sources: Pick<ModelRequest, 'responseSource' | 'thinkingSource'> | undefined,
+): SessionRecord[] {
   return records.map(record => {
     if (record.type !== 'message' || record.role !== 'assistant') return record
     if (!sources) return record.responseItems ? { ...record, responseItems: undefined } : record

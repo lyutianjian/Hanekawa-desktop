@@ -334,12 +334,9 @@ export interface SidebarLaneStatus {
   readonly blocked: boolean
   /** A background process (shell or agent task) is still running on this pane. */
   readonly processes: boolean
-  /**
-   * Whether the pane's transcript has any conversation in it — the visibility
-   * rule for a session that exists only as a lane: a new session stays
-   * invisible until its first input or output.
-   */
   readonly hasConversation: boolean
+  /** Label for an unsaved pane that cannot be reached by opening a new session. */
+  readonly temporaryTitle?: string
   /** A turn finished here while another session was on screen; see {@link nextUnreadLanes}. */
   readonly unread?: boolean
 }
@@ -538,10 +535,6 @@ export function sidebarView(state: SidebarState): SidebarView {
     return created
   }
 
-  /** Whether a lane's session has had any input or output — see the lane pass. */
-  const laneHasConversation = (lane: string): boolean =>
-    state.laneStatus.get(lane)?.hasConversation ?? false
-
   // Sessions the history pull listed *and drew*. A listed-but-hidden (still
   // empty) session must not count as seen — the lane pass below is what brings
   // it on screen the moment its pane has content, without waiting for the next
@@ -584,10 +577,8 @@ export function sidebarView(state: SidebarState): SidebarView {
 
   // Lanes the history pull cannot speak for: a fresh draft has no index entry
   // until its first message, and a mid-first-turn session is listed with
-  // `messageCount: 0` until the next pull. Either way the pane's own transcript
-  // is the live truth — the row exists exactly when there is a conversation in
-  // it, so a new session is invisible until its first input or output and
-  // cannot blink out between submit and the turn's end.
+  // `messageCount: 0` until the next pull. Session-bound drafts and sidechats
+  // also need a way back, without waiting for a generated session title.
   //
   // Synthesized into the same summary shape rather than built by a second row
   // constructor: badge, active and confirming are one decision each, and two
@@ -595,10 +586,12 @@ export function sidebarView(state: SidebarState): SidebarView {
   for (const lane of state.lanes) {
     if (seen.has(lane.paneId) || coordinationSessions.has(lane.paneId) || lane.coordinationRole === 'thread') continue
     if (state.deletingSessions.has(lane.paneId)) continue
-    if (!laneHasConversation(lane.lane)) continue
+    const status = state.laneStatus.get(lane.lane)
+    if (!status?.hasConversation && !status?.temporaryTitle) continue
+    const title = lane.sessionTitle ?? (status.hasConversation ? undefined : status.temporaryTitle)
     const draft: WireSessionSummary = {
       id: lane.paneId,
-      ...(lane.sessionTitle !== undefined ? { title: lane.sessionTitle } : {}),
+      ...(title !== undefined ? { title } : {}),
       // Nothing written yet, so "now" is the truth — and it puts the draft at the
       // top of its group, where the user just made it.
       updatedAt: new Date(state.now).toISOString(),
@@ -606,7 +599,7 @@ export function sidebarView(state: SidebarState): SidebarView {
     }
     // Between the first message and the title derived from it, the draft has no
     // name to show: the placeholder bar stands in rather than 「未命名会话」.
-    const row = rowFor(draft, lane.projectRoot, lane.sessionTitle === undefined ? { ...lane, titlePending: true } : lane, active?.paneId, state)
+    const row = rowFor(draft, lane.projectRoot, title === undefined ? { ...lane, titlePending: true } : lane, active?.paneId, state)
     if (row.active) activeHasRow = true
     const bucket = bucketFor(lane.projectRoot, lane.projectName)
     if (matches(row)) bucket.rows.push(row)

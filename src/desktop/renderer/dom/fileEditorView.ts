@@ -1,5 +1,5 @@
-import { EditorState } from '@codemirror/state'
-import { EditorView, drawSelection, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view'
+import { EditorState, StateEffect, StateField } from '@codemirror/state'
+import { Decoration, type DecorationSet, EditorView, drawSelection, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { search, highlightSelectionMatches, selectNextOccurrence } from '@codemirror/search'
 import { HighlightStyle, syntaxHighlighting, bracketMatching } from '@codemirror/language'
@@ -11,12 +11,27 @@ import { css } from '@codemirror/lang-css'
 import { markdown } from '@codemirror/lang-markdown'
 import { python } from '@codemirror/lang-python'
 import { createTwoFilesPatch } from 'diff'
-import { FileEditorBuffer, FILE_SAVE_LABELS, type TextDocument } from '../model/fileEditor.js'
+import { filePosition, FileEditorBuffer, FILE_SAVE_LABELS, type TextDocument } from '../model/fileEditor.js'
 import type { WorkspaceFile, WorkspaceSaveResult } from '../../../runtime/protocol/workspaceFiles.js'
 import { el, replace } from './dom.js'
 import { button } from './controls.js'
 import { openFileFind } from './fileFind.js'
+import { editorQuote } from '../model/editorSelection.js'
+import { registerEditorSelection } from './selectionBar.js'
 import { fileMarkdownNode } from './markdownView.js'
+
+const flashLine = StateEffect.define<number | undefined>()
+const lineFlash = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, transaction) {
+    for (const effect of transaction.effects) {
+      if (effect.is(flashLine)) return effect.value === undefined ? Decoration.none
+        : Decoration.set([Decoration.line({ class: 'cm-file-target' }).range(effect.value)])
+    }
+    return transaction.docChanged || transaction.selection ? Decoration.none : value
+  },
+  provide: field => EditorView.decorations.from(field),
+})
 
 const theme = EditorView.theme({
   '&': { height: '100%', color: 'var(--text-primary)', backgroundColor: 'var(--surface-card)', fontSize: 'var(--type-code)' },
@@ -24,6 +39,7 @@ const theme = EditorView.theme({
   '.cm-content': { caretColor: 'var(--text-primary)', padding: '12px 0' },
   '.cm-gutters': { backgroundColor: 'var(--surface-card)', color: 'var(--text-tertiary)', border: 'none' },
   '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'color-mix(in srgb, var(--surface-hover) 55%, transparent)' },
+  '.cm-line.cm-file-target': { backgroundColor: 'color-mix(in srgb, var(--link) 18%, transparent)' },
   '&.cm-focused': { outline: 'none' },
   '.cm-cursor': { borderLeftColor: 'var(--text-primary)' },
   '.cm-panels': { color: 'var(--text-primary)', backgroundColor: 'var(--surface-card)' },
@@ -59,6 +75,7 @@ export class FileEditorView {
   private readonly difference = el('pre', 'file-difference')
   private readonly editor: EditorView
   readonly markdown: boolean
+  private flashTimer?: ReturnType<typeof setTimeout>
   private findBar?: ReturnType<typeof openFileFind>
   private previewing: boolean
   private updating = false
@@ -72,7 +89,7 @@ export class FileEditorView {
     this.preview.tabIndex = 0
     this.buffer = new FileEditorBuffer(file, save, () => { this.render(); changed() })
     this.editor = new EditorView({ parent: this.code, state: EditorState.create({ doc: file.content, extensions: [
-      theme, lineNumbers(), drawSelection(), highlightActiveLine(), history(), bracketMatching(),
+      theme, lineFlash, lineNumbers(), drawSelection(), highlightActiveLine(), history(), bracketMatching(),
       search(), highlightSelectionMatches(), syntaxHighlighting(highlighting), language(file.path),
       keymap.of([
         { key: 'Mod-s', run: () => { void this.buffer.flush(); return true } },
@@ -83,6 +100,16 @@ export class FileEditorView {
       EditorView.domEventHandlers({ compositionstart: () => { this.buffer.composition(true) }, compositionend: () => { this.buffer.composition(false) } }),
       EditorView.updateListener.of((update) => { if (update.docChanged && !this.updating) this.buffer.edit(update.state.doc.toString()) }),
     ] }) })
+    this.preview.dataset.quotePath = file.path
+    registerEditorSelection(this.editor.contentDOM, () => {
+      if (this.disposed || this.previewing || this.editor.composing) return
+      const { doc, selection } = this.editor.state
+      const quote = editorQuote(file.path, doc, selection)
+      if (!quote) return
+      const { head, anchor } = selection.main
+      const rect = this.editor.coordsAtPos(head) ?? this.editor.coordsAtPos(anchor) ?? this.editor.contentDOM.getBoundingClientRect()
+      return { quote, anchor: rect }
+    })
     this.difference.hidden = true
     this.element.append(this.notice, this.difference, this.code, this.preview)
     this.render()
@@ -141,10 +168,30 @@ export class FileEditorView {
     this.findBar = openFileFind(this.findHost, this.previewing ? this.preview : this.editor, () => { this.findBar = undefined })
   }
 
+  originalAtCursor(text: string): boolean {
+    const { doc, selection } = this.editor.state
+    const start = selection.main.head
+    return start + text.length <= doc.length && doc.sliceString(start, start + text.length) === text
+  }
+
+  locate(line: number, column?: number): boolean {
+    const position = filePosition(this.editor.state.doc, line, column)
+    clearTimeout(this.flashTimer)
+    const clear = () => this.editor.dispatch({ effects: flashLine.of(undefined) })
+    if (!position) { clear(); return false }
+    const { from, anchor } = position
+    this.editor.dispatch({
+      selection: { anchor },
+      effects: [EditorView.scrollIntoView(anchor, { y: 'center' }), flashLine.of(from)],
+    })
+    this.flashTimer = setTimeout(clear, 1500)
+    return true
+  }
+
   blur(): void { this.findBar?.close() }
   focus(): void {
     if (this.previewing) this.preview.focus({ preventScroll: true })
     else { this.editor.focus(); this.editor.requestMeasure() }
   }
-  dispose(): void { this.blur(); this.disposed = true; this.buffer.dispose(); this.editor.destroy(); this.element.remove() }
+  dispose(): void { clearTimeout(this.flashTimer); this.blur(); this.disposed = true; this.buffer.dispose(); this.editor.destroy(); this.element.remove() }
 }

@@ -436,6 +436,7 @@ interface Rendered {
   setCwd(next: string | undefined): void
   render(state: TranscriptState, disclosure?: DisclosureState, activity?: WaitingInput, selectedSubagent?: string, header?: HTMLElement): void
   stopClock(): void
+  revealMessage(id: string): boolean
   dispose(): void
   jump(): StubView
   items(): readonly StubView[]
@@ -467,6 +468,7 @@ function mount(t: { after(fn: () => void): void }): Rendered {
     onToggle: (id, expanded) => toggled.push([id, expanded]),
     onOpenPlan: (content) => openedPlans.push(content),
     onOpenPath: (path, line) => opened.push([path, line]),
+    onFileReference: ({ path, line }) => opened.push([path, line]),
     onViewImage: (image) => viewedImages.push([image.id, image.name]),
     imageThumbUrl: (imageId) => thumbs.get(imageId),
     imageViewUrl: (imageId) => views.get(imageId),
@@ -515,6 +517,7 @@ function mount(t: { after(fn: () => void): void }): Rendered {
     openedPlans,
     render: (state, disclosure = NO_DISCLOSURE, activity, selectedSubagent, header) => view.render(state, disclosure, activity, selectedSubagent, header),
     stopClock: () => view.stopClock(),
+    revealMessage: id => view.revealMessage(id),
     dispose: () => view.dispose(),
     jump,
     // Through `.transcript-column`, the one box the items live in: the scroller
@@ -1310,6 +1313,8 @@ test('an edit step carries its patch counts in the head and a real diff below', 
   const body = step?.children[1]
   assert.equal(body?.classes.includes('step-body'), true)
   assert.deepEqual(parts(body).map((child) => [child.className, child.className === 'diff' ? '' : child.text]), [['step-path', 'a.ts'], ['diff', '']])
+  view.stub.click(parts(body)[0]?.node)
+  assert.deepEqual(view.opened, [['a.ts', undefined]])
   const diff = parts(body)[1]
   assert.equal(diff?.className, 'diff')
   assert.deepEqual(diff?.children.map((row) => row.classes), [
@@ -1659,7 +1664,7 @@ test('a hit row shows its line and its text, and names the file:line a click mea
   ])
 })
 
-test('clicking a path and a hit emits the open-in-editor payload', (t) => {
+test('clicking a path and a hit preserves the source path and one-based line', (t) => {
   // The acceptance case for T15: the click leaves the view as exactly what the
   // tool printed — a cwd-relative path, plus the hit's own line — and the pane
   // turns that into the shell command. A file header has no line; a hit does.
@@ -3813,4 +3818,64 @@ test('10,000 messages mount a bounded window, retain the tail and drop old sessi
   view.render(transcript([{ id: '0', kind: 'user', text: 'new session' }], { generation: 1 }))
   assert.equal(view.items().length, 1)
   assert.match(view.column().text, /new session/)
+})
+
+test('restored assistant links and Read line numbers open exact paths, not abbreviated captions', (t) => {
+  const view = mount(t)
+  view.render(transcript([{ id: 'history', kind: 'assistant', text: '[打开](src/app.ts#L42)' }]))
+  view.stub.click(findView(view.column(), 'md-file')?.node)
+  const step = readStep({ content: '    27\tfoo\n' })
+  const path = 'src/' + 'very-long-'.repeat(20) + 'name.ts'
+  view.render(transcript([{ ...step, tool: { ...step.tool!, filePath: path } }]), opened('read-1'))
+  view.stub.click(findView(view.column(), 'step-code-line')?.node)
+  assert.deepEqual(view.opened, [['src/app.ts', 42], [path, 27]])
+})
+
+test('assistant quotes follow the record through stream, commit and rollback even when presentation ids are reused', t => {
+  const view = mount(t)
+  const user = { id: 'u', type: 'message', role: 'user', content: 'question', turnId: 't1', createdAt: '2026-01-01T00:00:00Z' } as const
+  const answer = { ...user, id: 'answer', role: 'assistant', content: 'first reply' } as const
+  let state = createTranscriptState([user])
+  const send = (event: SessionEvent) => {
+    state = applySessionEvent(state, event).state
+    view.render(presentationTranscript(state))
+  }
+  send({ type: 'stream', event: { type: 'text_delta', text: 'first', messageId: answer.id } })
+  const row = view.container.querySelector<HTMLElement>('.assistant')!
+  const captured = row.dataset.quoteMessage!
+  assert.equal(captured, answer.id)
+  send({ type: 'stream', event: { type: 'text_delta', text: ' reply' } })
+  assert.equal(view.revealMessage(captured), true)
+  send({ type: 'record', record: answer })
+  assert.equal(view.container.querySelector('.assistant'), row)
+  assert.equal(row.dataset.quoteMessage, captured)
+  assert.equal(view.revealMessage(captured), true)
+  const reset = { type: 'transcript-reset', systemMessages: [], bumpGeneration: false } as const
+  send({ ...reset, records: [user, answer] })
+  send({ type: 'stream', event: { type: 'text_delta', text: 'second reply', messageId: 'next' } })
+  assert.equal(view.revealMessage(captured), true)
+  assert.equal((document.activeElement as HTMLElement)?.dataset.quoteMessage, captured)
+  assert.equal(view.revealMessage('next'), true)
+  assert.equal((document.activeElement as HTMLElement)?.dataset.quoteMessage, 'next')
+  send({ ...reset, records: [user] })
+  send({ type: 'stream', event: { type: 'text_delta', text: 'replacement', messageId: 'third' } })
+  assert.equal(view.revealMessage(captured), false)
+  assert.equal(view.revealMessage('next'), false)
+  assert.equal(view.revealMessage('third'), true)
+})
+
+test('message selection sources survive a streamed Markdown repaint and fail closed after removal', t => {
+  const view = mount(t)
+  const user = { id: 'user-1', kind: 'user' as const, text: 'question' }
+  const draft = { id: '__streamed-text-0', messageId: 'reply-1', kind: 'assistant' as const, text: 'answer', pending: true }
+  view.render(transcript([user, draft]))
+  const node = view.container.querySelector<HTMLElement>('.assistant')!
+  assert.equal(view.container.querySelector<HTMLElement>('.user-text')?.dataset.quoteMessage, user.id)
+  assert.equal(node.dataset.quoteMessage, draft.messageId)
+  assert.equal(view.revealMessage(draft.id), false)
+  view.render(transcript([user, { ...draft, text: 'answer **grows**' }]))
+  assert.equal(view.revealMessage(draft.messageId), true)
+  assert.equal(document.activeElement, node)
+  view.render(transcript([user], { generation: 1 }))
+  assert.equal(view.revealMessage(draft.messageId), false)
 })

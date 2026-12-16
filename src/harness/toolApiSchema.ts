@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { zodToJsonSchema } from 'zod-to-json-schema'
-import type { Tool } from './types.js'
+import type { ModelTool } from './types.js'
 import type { JsonSchema } from './toolValidation.js'
 import { getToolSchemaCache } from '../utils/toolSchemaCache.js'
 
@@ -13,9 +13,10 @@ import { getToolSchemaCache } from '../utils/toolSchemaCache.js'
  * diagnostics. Per-request overlays (defer_loading, cache_control) are
  * applied at the payload level, not here.
  */
-export function toolToAPISchema(tool: Tool): JsonSchema {
+export function toolToAPISchema(tool: ModelTool): JsonSchema {
   if (tool.apiInputSchema) return tool.apiInputSchema
 
+  if (!('inputSchema' in tool)) throw new Error('Missing tool schema: ' + tool.name)
   const cache = getToolSchemaCache()
   const schema = stripSchemaMetadata(zodToJsonSchema(tool.inputSchema) as JsonSchema)
   const cacheKey = buildCacheKey(tool.name, tool.description, schema)
@@ -36,11 +37,12 @@ export function toolToAPISchema(tool: Tool): JsonSchema {
  * Get or build the full cached schema for a tool (name + description + input_schema).
  * Used by the payload builders to get the base schema before applying per-request overlays.
  */
-export function getCachedToolSchema(tool: Tool): { name: string; description: string; input_schema: JsonSchema } {
+export function getCachedToolSchema(tool: ModelTool): { name: string; description: string; input_schema: JsonSchema } {
   if (tool.apiInputSchema) {
     return { name: tool.name, description: tool.description, input_schema: tool.apiInputSchema }
   }
 
+  if (!('inputSchema' in tool)) throw new Error('Missing tool schema: ' + tool.name)
   const cache = getToolSchemaCache()
   const input_schema = stripSchemaMetadata(zodToJsonSchema(tool.inputSchema) as JsonSchema)
   const cacheKey = buildCacheKey(tool.name, tool.description, input_schema)

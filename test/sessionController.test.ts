@@ -1,3 +1,5 @@
+import { composeMessage, splitMessage } from '../src/media/selectionQuotes.js'
+import { buildResponsesPayload } from '../src/config/providers/responsesPayload.js'
 import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp } from 'node:fs/promises'
@@ -1672,3 +1674,22 @@ for (const action of ['switch', 'dispose', 'fail'] as const) {
     assert.equal(h.store.loadSessionUsage(other.id), null)
   })
 }
+
+test('quoted submit reaches the Responses payload once and reopens with the same source and question', async () => {
+  const quotes = [{ source: { kind: 'file', path: 'a.ts', startLine: 4, endLine: 7 }, text: '  saved-at-selection\n' }] as const
+  const text = composeMessage('why?', [], quotes)
+  const calls: string[] = []
+  const h = await createHarness({ run: async (input, _, id) => {
+    const message = { id: id!, type: 'message', role: 'user', content: input.text, createdAt: new Date().toISOString() } as const
+    await h.store.appendRecord(h.session.id, message)
+    const payload = buildResponsesPayload({ model: 'mock', cacheSource: 'agent:test', tools: [], system: 'test', messages: [message] })
+    calls.push(JSON.stringify(payload.input))
+    return okResult()
+  } })
+  await h.controller.submit({ text })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.split('saved-at-selection').length, 2)
+  const record = (await h.store.loadRecords(h.session.id)).find(r => r.type === 'message' && r.role === 'user')
+  assert.ok(record?.type === 'message' && typeof record.content === 'string')
+  assert.deepEqual(splitMessage(record.content), { quotes, text: 'why?', paths: [] })
+})

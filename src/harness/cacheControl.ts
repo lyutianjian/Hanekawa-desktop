@@ -1,4 +1,6 @@
 export interface CacheRuntime {
+  /** Resolved, request-local policy for a read-only fork. Never sets the process latch. */
+  resolvedTtl1h?: boolean
   settings?: {
     cache?: {
       ttl1h?: boolean
@@ -30,6 +32,7 @@ let latchedTtl1h: boolean | undefined
  * takes `cache.ttl1h === false` or `HANEKAWA_PROMPT_CACHE_1H=0`.
  */
 export function should1hCacheTTL(runtime?: CacheRuntime): boolean {
+  if (runtime?.resolvedTtl1h !== undefined) return runtime.resolvedTtl1h
   if (latchedTtl1h !== undefined) return latchedTtl1h
   latchedTtl1h = evaluate1hCacheTTL(runtime)
   return latchedTtl1h
@@ -41,14 +44,17 @@ function evaluate1hCacheTTL(runtime?: CacheRuntime): boolean {
     : (runtime?.env ?? process.env).HANEKAWA_PROMPT_CACHE_1H !== '0'
 }
 
+export function resolveCacheTtl1h(runtime?: CacheRuntime): boolean {
+  return runtime?.resolvedTtl1h ?? latchedTtl1h ?? evaluate1hCacheTTL(runtime)
+}
+
 /**
  * The cache TTL a request would be written with, in milliseconds. Reads the
  * latched value when one exists; otherwise evaluates without latching, so
  * callers that only need to know the TTL (idle timing) never pin it.
  */
 export function promptCacheTtlMs(runtime?: CacheRuntime): number {
-  const ttl1h = latchedTtl1h ?? evaluate1hCacheTTL(runtime)
-  return ttl1h ? 3_600_000 : 300_000
+  return resolveCacheTtl1h(runtime) ? 3_600_000 : 300_000
 }
 
 /** Clear the latched TTL so the next {@link should1hCacheTTL} re-evaluates. */
@@ -110,8 +116,8 @@ export const TRANSIENT_MESSAGE_KEY = '__hanekawaTransient'
  * Anything after it is rebuilt per request, so a breakpoint there writes a
  * prefix nothing can read back (spec §5). -1 when every message is transient.
  */
-function findAnchorIndex(messages: ContentMessage[]): number {
-  for (let index = messages.length - 1; index >= 0; index--) {
+function findAnchorIndex(messages: ContentMessage[], end = messages.length): number {
+  for (let index = end - 1; index >= 0; index--) {
     if (messages[index]?.[TRANSIENT_MESSAGE_KEY] !== true) return index
   }
   return -1
@@ -146,10 +152,14 @@ export function addCacheBreakpoints(
   messages: ContentMessage[],
   enablePromptCaching: boolean,
   runtime?: CacheRuntime,
+  previousMessageCount?: number,
 ): ContentMessage[] {
   if (messages.length === 0) return messages
   const anchorIndex = enablePromptCaching ? findAnchorIndex(messages) : -1
-  const marked = new Set([anchorIndex, findPreviousAnchorIndex(messages, anchorIndex)])
+  const previous = previousMessageCount === undefined || anchorIndex < 0
+    ? findPreviousAnchorIndex(messages, anchorIndex)
+    : findAnchorIndex(messages, Math.min(previousMessageCount, anchorIndex))
+  const marked = new Set([anchorIndex, previous])
 
   return messages.map((msg, index) => {
     if (!marked.has(index)) return withoutTransientKey(msg)

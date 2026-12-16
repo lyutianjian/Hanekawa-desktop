@@ -224,6 +224,20 @@ test('a name still being written is a placeholder, and the open lane\'s title is
   assert.equal(draft.titlePending, true)
 })
 
+test('temporary drafts remain clickable under their own project without waiting on a generated title', () => {
+  const view = sidebarView(stateWith({
+    projects: [project('/a', 'alpha', []), project('/b', 'beta', [])],
+    lanes: [lane('1', 'portable', '/a'), lane('2', 'bound', '/b')],
+    activeLane: '1',
+    laneStatus: new Map([
+      ['1', paneStatus({ hasConversation: false })],
+      ['2', paneStatus({ hasConversation: false, temporaryTitle: '未发送草稿' })],
+    ]),
+  }))
+  assert.deepEqual(view.liveRows.map(row => [row.lane, row.projectRoot, row.title, row.titlePending]),
+    [['2', '/b', '未发送草稿', false]])
+})
+
 test('a search that hides the active session leaves its heading unmarked', () => {
   // The query moved the user nowhere. Handing the highlight up to the heading
   // would read as "you are in a new session here", which is not what happened.

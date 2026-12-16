@@ -59,3 +59,5 @@ export type {
   WireTaskOutputResult,
   WireTaskResult,
 } from './wire.js'
+
+export type { SidechatAction, SidechatEvent, SidechatRequest, SidechatResult, SidechatTarget } from './sidechat.js'

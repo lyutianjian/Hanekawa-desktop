@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  parseFileMarkdownBlocks,
   parseMarkdownBlocks,
   parseMarkdownSegments,
   resetMarkdownCache,
   safeHref,
 } from '../src/desktop/renderer/model/markdown.js'
+import { fileRoute, parseLinkTarget } from '../src/desktop/renderer/model/fileReference.js'
 import type { MdBlock, MdInline } from '../src/desktop/renderer/model/markdown.js'
 
 /**
@@ -43,6 +45,7 @@ function textOf(inline: readonly MdInline[]): string {
         case 'em':
         case 'del':
           return textOf(node.children)
+        case 'file':
         case 'link':
           return textOf(node.children)
         case 'break':
@@ -358,4 +361,47 @@ test('a streamed draft lexed from its resume point matches a full parse at every
   for (const [index, prefix] of prefixes.entries()) {
     assert.deepEqual(parseMarkdownSegments(prefix), fresh[index], JSON.stringify(prefix))
   }
+})
+
+test('transcript file references retain the label, decode only once and keep one-based locations', () => {
+  for (const [input, reference] of [
+    ['[结果](./%E4%B8%AD%E6%96%87%20a%23b%2520.ts#L42C3)', { path: './中文 a#b%20.ts', line: 42, column: 3 }],
+    ['[结果](</tmp/中文 a.ts:42:3>)', { path: '/tmp/中文 a.ts', line: 42, column: 3 }],
+    ['[结果](file:///tmp/report%20a.md#L12)', { path: '/tmp/report a.md', line: 12 }],
+    ['[结果](./src/)', { path: './src/' }],
+    ['[结果](./a%3A42)', { path: './a:42' }],
+  ] as const) {
+    assert.deepEqual(only(input), { kind: 'paragraph', inline: [{ kind: 'file', reference, children: [{ kind: 'text', text: '结果' }] }] })
+  }
+  const tick = '`'
+  const literal = 'src/目录/foo bar.ts:42'
+  assert.deepEqual(only(tick + literal + tick), { kind: 'paragraph', inline: [{
+    kind: 'file', reference: { path: 'src/目录/foo bar.ts', line: 42 }, children: [{ kind: 'code', text: literal }],
+  }] })
+  assert.deepEqual(parseFileMarkdownBlocks('[结果](./src/)'), [
+    { kind: 'paragraph', inline: [{ kind: 'link', href: './src/', children: [{ kind: 'text', text: '结果' }] }] },
+  ])
+})
+
+test('web, invalid schemes, prose, commands, labels and fences never become local actions', () => {
+  assert.deepEqual(parseLinkTarget('https://site/path.ts:42'), { kind: 'web', href: 'https://site/path.ts:42' })
+  for (const unsafe of ['#frag', 'javascript:x', 'javascript:1', 'file://remote/x', '//host/x', 'x%00.ts', 'a%5Cb', '%zz', '%2f%2fhost', 'f.ts#L0', 'foo.ts:1:0']) {
+    assert.deepEqual(parseLinkTarget(unsafe), { kind: 'invalid' }, unsafe)
+  }
+  const tick = '`'
+  for (const source of ['src/a.ts', tick + 'console.log' + tick, tick + 'cat src/a.ts' + tick, tick + 'https://site/a.ts' + tick,
+    '[' + tick + 'src/a.ts' + tick + '](https://site)', tick.repeat(3) + '\nsrc/a.ts\n' + tick.repeat(3)]) {
+    assert.ok(!JSON.stringify(only(source)).includes('"kind":"file"'), source)
+  }
+})
+
+test('canonical target policy prioritizes directories and never launches unknown formats', () => {
+  assert.deepEqual(fileRoute({ kind: 'directory', path: 'x.html' }), { kind: 'finder' })
+  const route = (path: string) => fileRoute({ kind: 'file', path })
+  for (const file of ['test.ts', '.env', 'a.json', 'build.LOG', 'README', 'foo.txt']) assert.equal(route(file).kind, 'editor')
+  for (const file of ['guide.md', 'photo.JPEG', 'figure.svg']) assert.equal(route(file).kind, 'preview')
+  for (const [ext, preferred] of Object.entries({ html: 'Safari', HTM: 'Safari', csv: 'Numbers', xlsx: 'Numbers', xls: 'Numbers', docx: 'Pages', pptx: 'Keynote', pdf: 'Preview' })) {
+    assert.deepEqual(route('a.' + ext), { kind: 'external', preferred })
+  }
+  for (const file of ['bin', 'a.exe', 'b.command', 'x.html.app', 'photo.xyz']) assert.equal(route(file).kind, 'choose')
 })

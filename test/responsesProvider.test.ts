@@ -1,3 +1,5 @@
+import { SidechatTransport } from '../src/harness/sidechatTransport.js'
+import { sidechatFixture } from './helpers/sidechatFixture.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { z } from 'zod/v3'
@@ -8,6 +10,14 @@ import { classifyError } from '../src/config/retry.js'
 import { resetCacheBreakDetection } from '../src/harness/cacheBreakDetection.js'
 import type { ModelContextItem, ModelRequest, Tool } from '../src/harness/types.js'
 import type { ImageAttachmentRef } from '../src/media/types.js'
+
+// The SDK captures fetch at construction. Never let a late-installed
+// mock (or an unmocked provider) escape this process with a network call.
+const networkFetch = globalThis.fetch
+test.before(() => {
+  globalThis.fetch = async () => { throw new Error('Unmocked Responses network request') }
+})
+test.after(() => { globalThis.fetch = networkFetch })
 
 const at = '2026-10-16T00:00:00.000Z'
 const SOURCE = 'agent:responses-test'
@@ -733,4 +743,118 @@ test('stream errors naming only param disable that field after success', async (
     : [{ type: 'response.completed', response: finalResponse({ output: [messageItem] }) }])
   for (let i = 0; i < 2; i++) await provider.createMessage(request({ model }))
   assert.deepEqual(payloads.map(body => [!!body.include, !!body.reasoning]), [[true, true], [false, true], [false, true]])
+})
+
+async function forkTransport(provider: ResponsesProvider, model: string) {
+  return new SidechatTransport({
+    sessionId: 'parent',
+    source: { runtimeId: 'test-runtime', providerName: provider.name, model, ...await provider.replaySources(model) },
+  })
+}
+
+test('sidechat: real SDK keeps the OAuth prefix and route while interleaved turns stay independent', async t => {
+  const { parent, fork, followUp } = sidechatFixture('streaming')
+  const calls: Array<{ body: ReturnType<typeof buildResponsesPayload>; headers: Headers }> = []
+  let notify!: () => void
+  let release!: () => void
+  const entered = new Promise<void>(resolve => { notify = resolve })
+  const resume = new Promise<void>(resolve => { release = resolve })
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const headers = new Headers(init.headers)
+    const thread = headers.get('thread-id')!
+    calls.push({ body: JSON.parse(String(init.body)), headers })
+    if (calls.length === 1) { notify(); await resume }
+    const event = { type: 'response.completed', response: finalResponse({ output: [messageItem] }) }
+    return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, {
+      headers: { 'Content-Type': 'text/event-stream', 'x-codex-turn-state': 'sticky:' + thread },
+    })
+  })
+  const provider = oauthProvider(parent.model)
+  const branch = await forkTransport(provider, parent.model)
+  t.after(() => { branch.close(); resetCacheBreakDetection(parent.cacheSource) })
+  const main = { ...parent, turnId: 'same' }
+  const first = branch.bind({ ...fork, turnId: 'same' }, 3)
+  assert.notEqual(first.cacheSource, main.cacheSource)
+  const pending = provider.createMessage(main)
+  await Promise.race([entered, pending])
+  try { await provider.createMessage(first) } finally { release() }
+  await pending
+  await provider.createMessage(first)
+  await provider.createMessage(main)
+  await provider.createMessage(branch.bind({ ...followUp, turnId: 'next' }))
+  assert.deepEqual(calls.map(c => c.headers.get('x-codex-turn-state')), [null, null, 'sticky:' + branch.id, 'sticky:parent', null])
+  assert.deepEqual(calls.map(c => c.headers.get('thread-id')), ['parent', branch.id, branch.id, 'parent', branch.id])
+  for (const { body, headers } of calls) {
+    assert.equal(headers.get('session-id'), 'parent')
+    assert.equal(body.prompt_cache_key, 'parent')
+    assert.deepEqual(body.tools, calls[0]!.body.tools)
+    assert.deepEqual(body.input.slice(0, 4), calls[0]!.body.input)
+    assert.equal('sidechat' in body, false)
+  }
+  const ids = calls.filter(c => c.headers.get('thread-id') === branch.id).map(c => c.headers.get('x-client-request-id'))
+  assert.equal(new Set(ids).size, 3)
+  assert.ok(ids.every(id => id && id !== 'parent' && id !== branch.id))
+  branch.close()
+  assert.equal(branch.turnState, undefined)
+  assert.equal(first.retry?.signal?.aborted, true)
+})
+
+test('sidechat: non-OAuth key rejection drops only the key and rotates attempt ID', async t => {
+  const model = 'sidechat-fallback'
+  const provider = new ResponsesProvider({ provider: 'openai-responses', model, apiKey: 'fixture' })
+  const sent = install(provider, payload => {
+    if (payload.prompt_cache_key) throw Object.assign(new Error("Unsupported parameter: 'prompt_cache_key'"), { status: 400 })
+    return [{ type: 'response.completed', response: finalResponse({ output: [messageItem] }) }]
+  }, 'https://relay.invalid/v1')
+  const branch = await forkTransport(provider, model)
+  t.after(() => branch.close())
+  await provider.createMessage(branch.bind(request({ model })))
+  assert.deepEqual(sent.map(p => p.prompt_cache_key), [branch.id, undefined])
+  const headers = sent.map(p => p.headers as Record<string, string>)
+  assert.ok(headers.every(h => h['thread-id'] === branch.id && h['session-id'] === branch.id))
+  assert.notEqual(headers[0]!['x-client-request-id'], headers[1]!['x-client-request-id'])
+  assert.deepEqual(sent[0]!.input, sent[1]!.input)
+})
+
+test('sidechat: renewed OAuth authorization cannot deliver old history to a different workspace', async () => {
+  const model = 'sidechat-renew'
+  const provider = new ResponsesProvider({
+    provider: 'openai-responses', model, auth: { type: 'chatgpt-oauth', accountId: 'test' },
+  }, { oauthTokenProvider: {
+    getAuthorization: async opts => ({ accessToken: 'fixture', workspaceId: opts?.forceRefresh ? 'new' : 'old' }),
+    getActiveSecrets: () => [],
+  } })
+  const sent = install(provider, () => { throw Object.assign(new Error('expired'), { status: 401 }) })
+  const branch = await forkTransport(provider, model)
+  await assert.rejects(provider.createMessage(branch.bind(request({ model }))), /来源/)
+  assert.equal(sent.length, 1)
+  assert.equal(branch.closed, true)
+  assert.throws(() => branch.bind(request({ model })), { name: 'AbortError' })
+  const changed = await forkTransport(provider, model)
+  await assert.rejects(provider.createMessage(changed.bind(request({ model: 'other' }))), /来源/)
+  assert.equal(sent.length, 1)
+})
+
+test('sidechat: close before headers discards late output and sticky state, but settles original usage', async () => {
+  const model = 'sidechat-close'
+  const provider = oauthProvider(model)
+  let branch: SidechatTransport
+  install(provider, () => {
+    branch.close()
+    return [
+      { type: 'response.output_text.delta', delta: 'late' },
+      { type: 'response.completed', response: finalResponse({ output: [messageItem] }) },
+    ]
+  }, 'https://fixture.invalid', { 'x-codex-turn-state': 'late' })
+  branch = await forkTransport(provider, model)
+  const amounts: number[] = []
+  const text: string[] = []
+  const req = branch.bind(request({ model, turnId: 't', onTextDelta: s => text.push(s), onUsage: u => amounts.push(u.inputTokens) }))
+  await assert.rejects(provider.createMessage(req), { name: 'AbortError' })
+  assert.deepEqual(amounts, [10])
+  assert.deepEqual(text, [])
+  assert.equal(branch.turnState, undefined)
+  const replacement = await forkTransport(provider, model)
+  assert.notEqual(replacement.cacheSource, branch.cacheSource)
+  replacement.close()
 })

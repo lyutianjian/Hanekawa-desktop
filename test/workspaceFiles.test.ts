@@ -60,7 +60,7 @@ test('a stale save or external deletion never overwrites or recreates the file',
   await assert.rejects(stat(path.join(root, 'a')))
 })
 
-test('real paths cannot escape the workspace; internal symlinks write the target', async (t) => {
+test('real paths stay inside the workspace and alias reads return one canonical write key', async (t) => {
   const { root, service } = await fixture(t)
   await writeFile(path.join(root, 'file'), 'old')
   await symlink(path.join(root, 'file'), path.join(root, 'link'))
@@ -75,7 +75,9 @@ test('real paths cannot escape the workspace; internal symlinks write the target
   await assert.rejects(service.resolve(root), /相对路径/)
   const file = await service.read('link')
   if (file.kind !== 'text') throw new Error('text expected')
-  await service.save('link', 'new', file.revision)
+  assert.equal(file.path, 'file')
+  await assert.rejects(service.save('link', 'new', file.revision), /路径已更改/)
+  await service.save(file.path, 'new', file.revision)
   assert.equal(await readFile(path.join(root, 'file'), 'utf8'), 'new')
 })
 
@@ -122,4 +124,42 @@ test('sessions sharing a file cannot both save different drafts from the same re
   assert.ok(conflict?.disk?.kind === 'text')
   assert.equal(conflict.disk.content, winner)
   assert.equal(await readFile(path.join(root, 'nested', 'a'), 'utf8'), winner)
+})
+
+test('resolveTarget canonicalizes local references without weakening ordinary reads', async (t) => {
+  const { root, service } = await fixture(t)
+  const name = '中文 文件 #1%20.ts'
+  await mkdir(path.join(root, 'src'))
+  const file = path.join(root, 'src', name)
+  await writeFile(file, 'source')
+  await symlink(file, path.join(root, 'alias.html'))
+  for (const reference of [file.split(path.sep).join('/'), './src/../src/' + name, 'alias.html']) {
+    assert.deepEqual(await service.resolveTarget(reference), { kind: 'file', path: 'src/' + name })
+  }
+  assert.deepEqual(await service.resolveTarget('src/'), { kind: 'directory', path: 'src' })
+  assert.deepEqual(await service.resolveTarget('.'), { kind: 'directory', path: '.' })
+  await assert.rejects(service.read(file), /相对路径/)
+  await assert.rejects(service.resolveTarget('not-there'), /不存在/)
+  await assert.rejects(service.resolveTarget('../not-there'), /超出/)
+  await symlink(path.dirname(root), path.join(root, 'outside'), 'dir')
+  await assert.rejects(service.resolveTarget('outside'), /工作目录外/)
+  await assert.rejects(service.resolveTarget(path.dirname(root).split(path.sep).join('/')), /超出/)
+  for (const value of ['', 'bad\0', '..\\outside']) await assert.rejects(service.resolveTarget(value), /无效/)
+  const pending = service.resolveTarget('src')
+  service.dispose()
+  await assert.rejects(pending, /已关闭/)
+})
+
+test('a canonical edit does not follow a replacement symlink even when the new target has the same revision', async t => {
+  const { root, service } = await fixture(t)
+  await writeFile(path.join(root, 'demo.html'), 'same')
+  await writeFile(path.join(root, 'other.html'), 'same')
+  const file = await service.read('demo.html')
+  assert.equal(file.kind, 'text')
+  await rm(path.join(root, 'demo.html'))
+  await symlink('other.html', path.join(root, 'demo.html'))
+  assert.equal((await service.read(file.path)).path, 'other.html')
+  await assert.rejects(service.save(file.path, 'draft', file.revision), /路径已更改/)
+  await assert.rejects(service.resolveCanonical(file.path), /路径已更改/)
+  assert.equal(await readFile(path.join(root, 'other.html'), 'utf8'), 'same')
 })

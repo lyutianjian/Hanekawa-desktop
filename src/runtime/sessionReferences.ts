@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import path from 'node:path'
 import Fuse from 'fuse.js'
 import { isGlobalWorkspaceRoot, normalizeCaseForComparison, userHome } from '../utils/paths.js'
-import { splitAttachedPaths } from '../media/attachedPaths.js'
+import { splitMessage } from '../media/selectionQuotes.js'
 import { findSessionSource, peekSessionIndex, readSessionRecords, scanSessionContent, type ContentScanState } from '../sessions/readonlyReader.js'
 import { parseSessionReference, sessionReferenceUri } from './sessionReferenceText.js'
 import type { SessionRecord } from '../harness/types.js'
@@ -52,7 +52,7 @@ function decodeCursor(cursor: string): ReadCursor | SearchCursor {
 }
 
 function cleanVisibleText(text: string): string {
-  return splitAttachedPaths(text).text.replace(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=\s]+/gi, '[图片数据已省略]')
+  return splitMessage(text).text.replace(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=\s]+/gi, '[图片数据已省略]')
 }
 
 function projectRecord(record: SessionRecord, includeTools: boolean): SessionReadItem | undefined {

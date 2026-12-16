@@ -1,7 +1,8 @@
 import katex from 'katex'
 
+import { fileButton, type OpenReference } from './fileLink.js'
 import type { MdBlock, MdInline, MdListItem } from '../model/markdown.js'
-import { parseMarkdownBlocks, parseMarkdownSegments, parseFileMarkdownBlocks } from '../model/markdown.js'
+import { parseMarkdownBlocks, parseMarkdownSegments, fileMarkdownSegments } from '../model/markdown.js'
 import { REDUCED_MOTION_QUERY } from '../model/reducedMotion.js'
 import { isShellLang } from '../model/syntax.js'
 import { el, append } from './dom.js'
@@ -26,7 +27,17 @@ import { shellNodes } from './syntaxView.js'
  * `mathNode` for the options that keep it that way.
  */
 export function fileMarkdownNode(content: string): HTMLElement {
-  return el('div', 'md', ...parseFileMarkdownBlocks(content).map(blockNode))
+  return el('div', 'md', ...fileMarkdownSegments(content).map(({ block, startLine, endLine, itemLines }) => {
+    const node = blockNode(block)
+    node.dataset.startLine = String(startLine)
+    node.dataset.endLine = String(endLine)
+    itemLines?.forEach(({ first, last }, i) => {
+      const item = node.children[i] as HTMLElement
+      item.dataset.startLine = String(first)
+      item.dataset.endLine = String(last)
+    })
+    return node
+  }))
 }
 
 export function markdownNode(content: string, className = 'md'): HTMLElement {
@@ -42,8 +53,9 @@ export function markdownNode(content: string, className = 'md'): HTMLElement {
 // source key. Removing that element releases its block cache as well.
 const keptBlocks = new WeakMap<HTMLElement, Map<string, { signature: string; node: HTMLElement }>>()
 
-export function markdownChildren(content: string, owner?: HTMLElement): HTMLElement[] {
-  if (!owner) return parseMarkdownBlocks(content).map(blockNode)
+
+export function markdownChildren(content: string, owner?: HTMLElement, open?: OpenReference): HTMLElement[] {
+  if (!owner) return parseMarkdownBlocks(content).map(block => blockNode(block, open))
   const previous = keptBlocks.get(owner)
   const next = new Map<string, { signature: string; node: HTMLElement }>()
   // A repaint of an owner that already holds blocks is a stream growing: text
@@ -60,9 +72,9 @@ export function markdownChildren(content: string, owner?: HTMLElement): HTMLElem
       // Keep the reader's horizontal position while more rows stream in.
       if (segment.block.kind === 'table' && cached?.node.classList.contains('md-table-scroll')) {
         node = cached.node
-        node.replaceChildren(tableNode(segment.block))
+        node.replaceChildren(tableNode(segment.block, open))
       } else {
-        node = blockNode(segment.block)
+        node = blockNode(segment.block, open)
       }
       entry = { signature: segment.signature, node }
       if (fade && fadeNewText(node, before ?? '')) faded = true
@@ -171,14 +183,14 @@ function watchFades(owner: HTMLElement): void {
   }, FADE_SWEEP_MS)
 }
 
-function blockNode(block: MdBlock): HTMLElement {
+function blockNode(block: MdBlock, open?: OpenReference): HTMLElement {
   switch (block.kind) {
     case 'paragraph':
-      return el('p', undefined, ...inlineNodes(block.inline))
+      return el('p', undefined, ...inlineNodes(block.inline, open))
 
     case 'heading': {
       const tag = (['h1', 'h2', 'h3', 'h4', 'h5', 'h6'] as const)[block.level - 1] ?? 'h6'
-      return el(tag, undefined, ...inlineNodes(block.inline))
+      return el(tag, undefined, ...inlineNodes(block.inline, open))
     }
 
     case 'code': {
@@ -194,15 +206,15 @@ function blockNode(block: MdBlock): HTMLElement {
     case 'list': {
       const list = block.ordered ? el('ol') : el('ul')
       if (block.ordered && block.start !== 1) list.setAttribute('start', String(block.start))
-      for (const item of block.items) list.appendChild(listItemNode(item))
+      for (const item of block.items) list.appendChild(listItemNode(item, open))
       return list
     }
 
     case 'quote':
-      return el('blockquote', undefined, ...block.blocks.map(blockNode))
+      return el('blockquote', undefined, ...block.blocks.map(child => blockNode(child, open)))
 
     case 'table':
-      return el('div', 'md-table-scroll', tableNode(block))
+      return el('div', 'md-table-scroll', tableNode(block, open))
 
     case 'rule':
       return el('hr')
@@ -251,7 +263,7 @@ function mathNode(tex: string, display: boolean): HTMLElement {
   return node
 }
 
-function listItemNode(item: MdListItem): HTMLElement {
+function listItemNode(item: MdListItem, open?: OpenReference): HTMLElement {
   const node = el('li', item.checked === undefined ? undefined : 'md-task')
   // A real checkbox would be focusable and look editable; the state is a marker.
   // Drawn, not typed: `[x] ` in the reading face was source leaking into prose.
@@ -266,10 +278,10 @@ function listItemNode(item: MdListItem): HTMLElement {
   // items do not gain a block of vertical margin each.
   const blocks = item.blocks
   if (blocks.length === 1 && blocks[0]!.kind === 'paragraph') {
-    append(node, [...inlineNodes(blocks[0]!.inline)])
+    append(node, [...inlineNodes(blocks[0]!.inline, open)])
     return node
   }
-  append(node, blocks.map(blockNode))
+  append(node, blocks.map(child => blockNode(child, open)))
   return node
 }
 
@@ -278,11 +290,11 @@ function codeCopyButton(text: string): HTMLButtonElement {
   return copyButton('md-code-copy', '复制代码', () => copyText(text))
 }
 
-function tableNode(block: Extract<MdBlock, { kind: 'table' }>): HTMLElement {
+function tableNode(block: Extract<MdBlock, { kind: 'table' }>, open?: OpenReference): HTMLElement {
   const head = el('thead', undefined, el(
     'tr',
     undefined,
-    ...block.header.map((cell) => el('th', undefined, ...inlineNodes(cell))),
+    ...block.header.map((cell) => el('th', undefined, ...inlineNodes(cell, open))),
   ))
   const body = el(
     'tbody',
@@ -290,7 +302,7 @@ function tableNode(block: Extract<MdBlock, { kind: 'table' }>): HTMLElement {
     ...block.rows.map((row) => el(
       'tr',
       undefined,
-      ...row.map((cell) => el('td', undefined, ...inlineNodes(cell))),
+      ...row.map((cell) => el('td', undefined, ...inlineNodes(cell, open))),
     )),
   )
   const table = el('table', 'md-table', head, body)
@@ -298,11 +310,11 @@ function tableNode(block: Extract<MdBlock, { kind: 'table' }>): HTMLElement {
   return table
 }
 
-function inlineNodes(inline: readonly MdInline[]): Node[] {
-  return inline.map(inlineNode)
+function inlineNodes(inline: readonly MdInline[], open?: OpenReference): Node[] {
+  return inline.map(item => inlineNode(item, open))
 }
 
-function inlineNode(inline: MdInline): Node {
+function inlineNode(inline: MdInline, open?: OpenReference): Node {
   switch (inline.kind) {
     case 'text':
       return document.createTextNode(inline.text)
@@ -319,13 +331,13 @@ function inlineNode(inline: MdInline): Node {
     }
 
     case 'strong':
-      return el('strong', undefined, ...inlineNodes(inline.children))
+      return el('strong', undefined, ...inlineNodes(inline.children, open))
 
     case 'em':
-      return el('em', undefined, ...inlineNodes(inline.children))
+      return el('em', undefined, ...inlineNodes(inline.children, open))
 
     case 'del':
-      return el('del', undefined, ...inlineNodes(inline.children))
+      return el('del', undefined, ...inlineNodes(inline.children, open))
 
     case 'image': {
       const placeholder = el('span', 'file-markdown-image', inline.alt)
@@ -333,12 +345,24 @@ function inlineNode(inline: MdInline): Node {
       return placeholder
     }
 
+    case 'file': {
+      // Only a view that owns a session can opt in. No browser href, and
+      // label text (including nested code spans) is never a second target.
+      const children = inlineNodes(inline.children)
+      if (!open) return el('span', undefined, ...children)
+      const { reference } = inline
+      const location = [reference.path, reference.line, reference.column].filter(value => value !== undefined).join(':')
+      const link = fileButton('md-file', '', '打开 ' + location, reference, open)
+      append(link, children)
+      return link
+    }
+
     case 'link': {
       // `target="_blank"` so the click reaches `setWindowOpenHandler` in
       // `desktop/main.ts`, which denies the window and hands the URL to the OS
       // browser. Navigating this window would replace the whole UI, since the
       // renderer is a single `loadFile`.
-      const anchor = el('a', undefined, ...inlineNodes(inline.children))
+      const anchor = el('a', undefined, ...inlineNodes(inline.children, open))
       anchor.href = inline.href
       anchor.target = '_blank'
       anchor.rel = 'noreferrer noopener'

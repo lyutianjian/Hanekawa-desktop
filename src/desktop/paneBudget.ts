@@ -13,8 +13,7 @@
  * the chosen lane's client) is two lines in `app.ts`.
  *
  * Eviction is not closing a session — the session stays on disk and reopening it
- * costs a fresh pane. It is releasing the *runtime*, which is why nothing here
- * asks whether the session has unsaved anything.
+ * costs a fresh pane. It is releasing the *runtime*, but a runtime-only draft has no on-disk copy.
  */
 
 /** Resident panes. Four is enough to keep a comparison alive without a fleet of loops. */
@@ -53,7 +52,7 @@ export interface PaneBudgetEntry {
    * even when idle — a thread is still evictable.
    */
   readonly coordinator: boolean
-  /** The window's unsent new session, kept so its typed prompt survives switching away. */
+  /** An unsent new session or a pane holding runtime-only draft content. */
   readonly draft: boolean
   /**
    * When this pane was last activated, as a monotonic counter rather than a
@@ -74,7 +73,7 @@ export interface PaneBudgetInput {
  *
  * A pane is *pinned* when it is active, streaming, loading or queued, holding an unanswered blocking
  * request, running a background process, owning browser tabs or Computer bindings, being a
- * project's coordinator, or being the unsent new session — every state whose teardown loses something. Pinned
+ * project's coordinator, or holding an unsent draft — every state whose teardown loses something. Pinned
  * panes are never returned, and when everything left is pinned this deliberately returns **fewer** lanes than the limit demands: going
  * over budget costs memory, and killing a running turn costs the user their
  * work. Budget loses that argument every time.

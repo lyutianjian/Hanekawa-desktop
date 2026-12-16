@@ -5,7 +5,7 @@ import { watch, type FSWatcher } from 'node:fs'
 import { open, readdir, realpath, stat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { applyLineEndings, decodeTextBuffer, writeTextFile } from '../../tools/textFile.js'
-import type { PdfResourceKind, WorkspaceEntry, WorkspaceFile, WorkspaceFilesChanged, WorkspaceListing, WorkspaceSaveResult, WorkspaceSearchResult } from '../../runtime/protocol/workspaceFiles.js'
+import type { PdfResourceKind, WorkspaceEntry, WorkspaceFile, WorkspaceFilesChanged, WorkspaceListing, WorkspaceTarget, WorkspaceSaveResult, WorkspaceSearchResult } from '../../runtime/protocol/workspaceFiles.js'
 
 export const TEXT_LIMIT = 5 * 1024 * 1024
 export const PREVIEW_LIMIT = 50 * 1024 * 1024
@@ -61,14 +61,58 @@ export class WorkspaceFiles {
   constructor(private readonly cwd: string, private readonly onChange: (event: WorkspaceFilesChanged) => void = () => {}) {}
 
   async resolve(relative: string): Promise<string> {
+    return (await this.resolveRelative(relative)).target
+  }
+
+  private async resolveRelative(relative: string) {
     if (this.disposed) throw new Error('文件会话已关闭')
     if (path.isAbsolute(relative) || relative.includes('\0') || relative.includes('\\')) throw new Error('需要工作目录内的相对路径')
     const root = await realpath(this.cwd)
+    const target = await this.resolveWithin(root, relative)
+    if (this.disposed) throw new Error('文件会话已关闭')
+    const canonical = relativePath(path.relative(root, target)) || '.'
+    if (canonical.includes('\\')) throw new Error('不支持含反斜杠的文件路径')
+    return { target, canonical }
+  }
+
+  /** Picks from the renderer are already canonical. A later symlink must
+   * not redirect a buffered write or save/open action to another file. */
+  async resolveCanonical(relative: string): Promise<string> {
+    const { target, canonical } = await this.resolveRelative(relative)
+    if (relative !== canonical) throw new Error('文件路径已更改，请重新打开')
+    return target
+  }
+
+  private async resolveWithin(root: string, relative: string): Promise<string> {
     const candidate = path.resolve(root, relative || '.')
     if (!inside(root, candidate)) throw new Error('路径超出当前工作目录')
     const target = await realpath(candidate)
     if (!inside(root, target)) throw new Error('符号链接指向工作目录外，不能在这里打开')
     return target
+  }
+
+  /** Only this discovery step accepts an absolute path. A later open must re-resolve it. */
+  async resolveTarget(reference: string): Promise<WorkspaceTarget> {
+    if (this.disposed) throw new Error('文件会话已关闭')
+    if (!reference || reference.includes('\0') || reference.includes('\\')) throw new Error('无效的文件路径')
+    try {
+      const root = await realpath(this.cwd)
+      // A workspace can itself be an alias (e.g. /tmp on macOS). Only allow
+      // either spelling of this root, not an arbitrary alias elsewhere.
+      const relative = path.isAbsolute(reference)
+        ? path.relative(inside(this.cwd, reference) ? this.cwd : root, reference)
+        : reference
+      const target = await this.resolveWithin(root, relative)
+      const info = await stat(target)
+      if (this.disposed) throw new Error('文件会话已关闭')
+      if (!info.isFile() && !info.isDirectory()) throw new Error('仅支持普通文件或目录')
+      const canonical = relativePath(path.relative(root, target)) || '.'
+      if (canonical.includes('\\')) throw new Error('不支持含反斜杠的文件路径')
+      return { path: canonical, kind: info.isDirectory() ? 'directory' : 'file' }
+    } catch (error) {
+      if (missing(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR') throw new Error('文件或目录不存在')
+      throw error
+    }
   }
 
   async list(relative = '', offset = 0): Promise<WorkspaceListing> {
@@ -111,23 +155,23 @@ export class WorkspaceFiles {
   }
 
   async read(relative: string): Promise<WorkspaceFile> {
-    const target = await this.resolve(relative)
+    const { target, canonical } = await this.resolveRelative(relative)
     const info = await stat(target)
     if (!info.isFile()) throw new Error('请选择文件；符号链接目录请从实际目录打开')
-    const extension = path.extname(relative).toLowerCase()
+    const extension = path.extname(canonical).toLowerCase()
     const mime = IMAGES[extension]
     const media = mime !== undefined || extension === '.pdf'
-    if (info.size > (media ? PREVIEW_LIMIT : TEXT_LIMIT)) return { kind: 'unsupported', path: relative, size: info.size, reason: '文件超过预览大小限制，请在外部应用打开' }
+    if (info.size > (media ? PREVIEW_LIMIT : TEXT_LIMIT)) return { kind: 'unsupported', path: canonical, size: info.size, reason: '文件超过预览大小限制，请在外部应用打开' }
     const bytes = await boundedRead(target, media ? PREVIEW_LIMIT : TEXT_LIMIT)
     const revision = digest(bytes)
-    if (media) return { kind: mime ? 'image' : 'pdf', mime: mime ?? 'application/pdf', path: relative, size: bytes.length, revision, bytes: new Uint8Array(bytes) }
-    if (!editable(bytes)) return { kind: 'unsupported', path: relative, size: bytes.length, reason: '二进制或暂不支持的文本编码，请在外部应用打开' }
-    return { kind: 'text', path: relative, size: bytes.length, revision, content: decodeTextBuffer(bytes).content }
+    if (media) return { kind: mime ? 'image' : 'pdf', mime: mime ?? 'application/pdf', path: canonical, size: bytes.length, revision, bytes: new Uint8Array(bytes) }
+    if (!editable(bytes)) return { kind: 'unsupported', path: canonical, size: bytes.length, reason: '二进制或暂不支持的文本编码，请在外部应用打开' }
+    return { kind: 'text', path: canonical, size: bytes.length, revision, content: decodeTextBuffer(bytes).content }
   }
 
   async save(relative: string, content: string, expectedRevision: string): Promise<WorkspaceSaveResult> {
     try {
-      const target = await this.resolve(relative)
+      const target = await this.resolveCanonical(relative)
       const previous = pendingSaves.get(target)
       const save = () => this.saveResolved(target, relative, content, expectedRevision)
       // A failed save belongs to its caller. The next editor still checks disk.
@@ -145,12 +189,18 @@ export class WorkspaceFiles {
   }
 
   private async saveResolved(target: string, relative: string, content: string, expectedRevision: string): Promise<WorkspaceSaveResult> {
+    if (await this.resolveCanonical(relative) !== target) throw new Error('文件路径已更改，请重新打开')
     const bytes = await boundedRead(target, TEXT_LIMIT)
-    if (digest(bytes) !== expectedRevision) return { kind: 'conflict', disk: await this.read(relative) }
+    if (digest(bytes) !== expectedRevision) {
+      const disk = await this.read(relative)
+      if (disk.path !== relative) throw new Error('文件路径已更改，请重新打开')
+      return { kind: 'conflict', disk }
+    }
     if (!editable(bytes)) throw new Error('此文件不是可编辑文本')
     const file = decodeTextBuffer(bytes)
     const encoded = Buffer.from((file.bom ? '\uFEFF' : '') + applyLineEndings(content, file.lineEndings), file.encoding)
     if (encoded.length > TEXT_LIMIT) throw new Error('编辑内容超过 5 MiB 限制')
+    if (await this.resolveCanonical(relative) !== target) throw new Error('文件路径已更改，请重新打开')
     await writeTextFile(target, content, file)
     return { kind: 'saved', revision: digest(encoded) }
   }

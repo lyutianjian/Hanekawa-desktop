@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { requestPosition, sidechatWindow } from '../src/harness/sidechatSnapshot.js'
 import { ToolResultTrimState } from '../src/harness/toolResultTrimState.js'
 import { prepareRecordsForRequest, prepareRecordsForRequestWithDiagnostics, projectReasoningReplay } from '../src/harness/requestPrep.js'
 import { countSessionRecordTokens, countTextTokens } from '../src/prompts/budget.js'
@@ -676,4 +677,44 @@ test('opaque replay and its summary cost follow the active source, without chang
   assert.equal(countSessionRecordTokens(foreign), countSessionRecordTokens({ ...record, reasoningContent: undefined, responseItems: undefined }))
   assert.equal(await project('first'), record)
   assert.ok(countSessionRecordTokens(record) > 10_000)
+})
+
+test('sidechat ignores missing serial waves and repaired placeholders, but keeps subsequent instructions', () => {
+  const user: SessionRecord = { type: 'message', id: 'u', role: 'user', content: 'prompt', createdAt: 'now' }
+  const assistant: SessionRecord = { type: 'message', id: 'a', role: 'assistant', content: 'pending', createdAt: 'now',
+    completesStepWithoutTools: false, toolCallIds: ['x-call', 'y-call'] }
+  const partial = [user, assistant, ...toolPair('x', 'Read', 'one', 1)]
+  assert.deepEqual(sidechatWindow(partial, false).records, [user])
+  const [use, result] = toolPair('y', 'Read', 'two', 2)
+  const update: SessionRecord = { type: 'memory_update', id: 'm', content: 'updated', createdAt: 'now' }
+  const waiting = [...partial, use, update]
+  assert.deepEqual(sidechatWindow(waiting, false).records, [user])
+  const next = { ...user, id: 'new' }
+  const repaired = prepareRecordsForRequest([...waiting, next])
+  assert.deepEqual(sidechatWindow(repaired, false).records, [user, next])
+  assert.deepEqual(sidechatWindow([...waiting, result], false).records, [...waiting, result])
+})
+
+test('sidechat anchors ordered tool results to the log and rejects a missing correction inside the prefix', () => {
+  const [x, first] = toolPair('x', 'Read', 'one', 1)
+  const [y, second] = toolPair('y', 'Read', 'two', 2)
+  const correction: SessionRecord = { type: 'message', role: 'user', id: 'correct', content: 'change', createdAt: 'now' }
+  const prepared = [x, y, first, second]
+  assert.equal(requestPosition(prepared, [x, y, second, first, correction], true).requestRecordId, first.id)
+  assert.equal(requestPosition(prepared, [x, y, second, correction, first], true).requestRecordId, undefined)
+})
+
+test('sidechat recognizes legacy same-turn stopped text without excluding unrelated or marked-complete answers', () => {
+  const answer = (id: string, turnId: string): Extract<SessionRecord, { type: 'message' }> =>
+    ({ id, type: 'message', role: 'assistant', content: id, turnId, createdAt: 'now' })
+  const stop = (turnId: string): SessionRecord => ({
+    id: 'stop-' + turnId, type: 'turn_interruption', turnId, userMessageId: 'user-' + turnId,
+    prompt: 'task', remainingTasks: [], recoverable: false, createdAt: 'now',
+  })
+  const legacy = answer('legacy complete', 'older')
+  const stopped = answer('legacy partial', 'interrupted')
+  const finished: SessionRecord = { ...answer('confirmed final', 'finished'), completesStepWithoutTools: true }
+  const log = [legacy, stopped, stop('interrupted'), finished, stop('finished')]
+  assert.deepEqual(sidechatWindow(log, true).records, [legacy, finished])
+  assert.equal(log.length, 5)
 })

@@ -140,6 +140,8 @@ export interface ToolStepDetail {
   readonly displayName: string
   /** `Tool.getToolUseSummary(input)` via the DTO, else the guessed argument. */
   readonly useSummary: string
+  /** Unabridged Read argument, never the potentially clipped display caption. */
+  readonly filePath?: string
   /** `ToolResultDisplay.headerSuffix` — the result's own trailing note. */
   readonly headerSuffix?: string
   /** `ToolResultDisplay.summary` — the expanded body's own header (§6.2 兜底). */
@@ -233,6 +235,8 @@ export interface TranscriptItem {
   /** Stable within a state: a record id, or a synthetic key for live items. */
   readonly id: string
   readonly kind: TranscriptItemKind
+  /** The record identity behind a live or aliased assistant row. */
+  readonly messageId?: string
   readonly text: string
   /**
    * The image refs a user message was submitted with (S12): line facts for the
@@ -456,7 +460,9 @@ export function presentationTranscript(state: TranscriptState): TranscriptState 
       if (id === undefined) return item
       const cached = presentedItems.get(item)
       if (cached?.id === id) return cached
-      const presented = { ...item, id }
+      const presented = item.kind === 'assistant' && item.id !== DRAFT_ID
+        ? { ...item, id, messageId: item.id }
+        : { ...item, id }
       presentedItems.set(item, presented)
       return presented
     }),
@@ -789,7 +795,7 @@ function applyStream(state: TranscriptState, event: Extract<SessionEvent, { type
         ...state,
         isThinking: !visible && state.isThinking,
         activity: visible ? { kind: 'responding', index: event.index, lastTextAt: now } : state.activity,
-        items: appendToLive(items, DRAFT_ID, 'assistant', event.text, state.turnId),
+        items: appendToLive(items, DRAFT_ID, 'assistant', event.text, state.turnId, event.messageId),
         presentationIds,
         draftCount: (state.draftCount ?? 0) + (fresh ? 1 : 0),
       }
@@ -917,10 +923,12 @@ function appendToLive(
   kind: TranscriptItemKind,
   text: string,
   turnId: string | undefined,
+  messageId: string | undefined,
 ): TranscriptItem[] {
   const index = indexOfItem(items, id)
   if (index === -1) {
-    return [...items, { id, kind, text, pending: true, ...(turnId === undefined ? {} : { turnId }) }]
+    return [...items, { id, kind, text, pending: true, ...(turnId === undefined ? {} : { turnId }),
+      ...(messageId ? { messageId } : {}) }]
   }
   const next = [...items]
   const existing = next[index]!
@@ -1153,7 +1161,9 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
       const search = searchCaption(record.tool, record.input)
       const computer = record.tool === COMPUTER_TOOL ? computerStepOf(record.input).computer : undefined
       const computerSummary = computer === undefined ? undefined : computerRowText(computer)
+      const filePath = record.tool === 'Read' ? (record.input as { filePath?: unknown } | null)?.filePath : undefined
       const tool: ToolStepDetail = {
+        ...(typeof filePath === 'string' ? { filePath } : {}),
         // The Agent family names the run in words; its type rides as a tag.
         displayName: record.tool === AGENT_TOOL ? AGENT_LABEL : search?.displayName ?? dto?.displayName ?? record.tool,
         useSummary: computerSummary ?? search?.useSummary ?? dto?.useSummary ?? toolCallDetail(record.input),

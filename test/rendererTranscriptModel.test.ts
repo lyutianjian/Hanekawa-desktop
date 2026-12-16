@@ -460,6 +460,7 @@ test('a tool result replaces the pending call row it answers', () => {
   assert.equal(state.items[0]?.pending, undefined)
   // `tool`, not `toolName` — the field the shipped renderer read wrongly.
   assert.equal(state.items[0]?.toolName, 'Read')
+  assert.equal(state.items[0]?.tool?.filePath, 'a.txt')
   assert.match(state.items[0]?.text ?? '', /^Read → file body/)
 })
 

@@ -1,3 +1,4 @@
+import { fileButton, type OpenReference } from './fileLink.js'
 import { openTranscriptFind } from './transcriptFind.js'
 import { TranscriptWindow } from './transcriptWindow.js'
 import { stripAnsi } from '../model/ansi.js'
@@ -32,7 +33,8 @@ import { absoluteTime, footerFacts, relativeTime, splitTurnFooters, type TurnFoo
 import { collectTurnEdits, type TurnEdits } from '../model/turnEdits.js'
 import { anchorPadding, anchorTopGap, readingCandidate, TRANSCRIPT_PAD_VARIABLE, viewportPolicy } from '../model/transcriptAnchor.js'
 import { splitUserMessage, type UserMessageSegment } from '../model/userMessage.js'
-import { splitAttachedPaths } from '../../../media/attachedPaths.js'
+import { splitMessage } from '../../../media/selectionQuotes.js'
+import { quoteNode } from './quoteView.js'
 import { pathTileNode } from './pathTile.js'
 import { AGENT_TOOL, agentDescription } from '../model/subagentPanel.js'
 import type { ImageAttachmentRef } from '../../../media/types.js'
@@ -121,6 +123,7 @@ export interface TranscriptView {
    * The next `render` starts it again from the same `startedAt`.
    */
   stopClock(): void
+  revealMessage(id: string): boolean
   /**
    * `true` while the pane or the window is out of sight: the live mark stops
    * where it is (and the clock with it). `false` resumes the mark from that
@@ -149,15 +152,12 @@ export interface TranscriptHandlers {
   onOpenBackgroundTasks?(): void
   /** Bring the pending approval or question card back into keyboard focus. */
   onFocusRequest?(kind: 'permission' | 'ask-user-question'): void
-  /**
-   * A path in a search result was clicked (§6.2 检索). `path` is relative to the
-   * session's cwd — exactly what the tool printed — and `line` is the hit's own
-   * line, `undefined` when the row is the file itself (a `Glob` row, or a Grep
-   * file header). The pane turns it into the `open-in-editor` command.
-   */
   onResolveSessionReference?(ref: string): Promise<{ title: string; projectName: string } | undefined>
   onOpenSessionReference?(ref: string): void
+  /** Search rows keep their original callback for detached thread views. */
   onOpenPath(path: string, line: number | undefined): void
+  /** Only views backed by the source workspace enable local file links. */
+  onFileReference?: OpenReference
   /**
    * An image beside a user bubble was clicked (S12). The pane opens the
    * window's fullscreen viewer, which asks the host for a screen-sized copy —
@@ -728,7 +728,33 @@ export function createTranscriptView(
     observing = false
   }
 
+  // Find and quote navigation must both materialize off-screen virtualized turns.
+  function revealEntry(turn: string, id: string): HTMLElement | undefined {
+    stopViewportMotion()
+    destination = turn
+    try { repaint?.() } finally { destination = undefined }
+    following = false
+    const node = entryNodes.get(id)
+    node?.scrollIntoView({ block: 'center', behavior: 'instant' })
+    readingPosition = readingReference()
+    syncJump()
+    return node
+  }
+
   const view: TranscriptView = {
+    revealMessage(id) {
+      let node: HTMLElement | undefined
+      for (const turn of currentTurns) {
+        const item = turn.items.find(item => (item.kind === 'user' || item.kind === 'assistant') && (item.messageId ?? item.id) === id)
+        if (!item) continue
+        node = revealEntry(turn.id, item.id)
+        break
+      }
+      if (!node) return false
+      node.tabIndex = -1
+      node.focus({ preventScroll: true })
+      return true
+    },
     beginLayoutChange: () => beginLayoutChange(),
     openFind() {
       if (find) return find.select()
@@ -736,14 +762,7 @@ export function createTranscriptView(
         if (match) entryNodes.get(match)?.classList.remove('find-match')
         match = result?.id
         if (!result) return
-        stopViewportMotion()
-        destination = result.turn
-        repaint?.()
-        destination = undefined
-        following = false
-        entryNodes.get(result.id)?.scrollIntoView({ block: 'center', behavior: 'instant' })
-        readingPosition = readingReference()
-        syncJump()
+        revealEntry(result.turn, result.id)
       }, () => { find = undefined })
     },
     stopClock: stopMotion,
@@ -1239,6 +1258,7 @@ function createPainter(
     onResolveSessionReference: handlers.onResolveSessionReference,
     onOpenSessionReference: handlers.onOpenSessionReference,
     onOpenPath: handlers.onOpenPath,
+    onFileReference: handlers.onFileReference,
     onViewImage: handlers.onViewImage,
     imageThumbUrl: handlers.imageThumbUrl,
     imageViewUrl: handlers.imageViewUrl,
@@ -1939,7 +1959,7 @@ function stepAccessibleName(step: ToolLike, label: { readonly text: string }, st
  *
  * The search family (T15) is the grouped list: a `Grep`'s hits under their own
  * file, a `Glob`'s paths one row each, every path a jump into the editor
- * (`open-in-editor`, via the pane). The rows are controls, like every step
+ * (via the pane). The rows are controls, like every step
  * head — hover is the whole affordance, and the accessible name says what a
  * click opens.
  *
@@ -1968,7 +1988,10 @@ function stepBody(step: ToolLike, family: FamilyData, painter: Painter): (() => 
   if (family.patch !== undefined) {
     // The row names the file; the body gives its full path above the change.
     const path = step.kind === 'tool' && step.tool.detail !== undefined ? patchPath(step.tool.detail) : undefined
-    return () => el('div', 'step-body', path === undefined ? undefined : el('div', 'step-path', path), diffNode(family.patch!.rows))
+    const open = painter.onFileReference
+    return () => el('div', 'step-body', path === undefined ? undefined : open
+      ? fileButton('step-path', path, '打开 ' + path, { path }, open)
+      : el('div', 'step-path', path), diffNode(family.patch!.rows))
   }
   if (family.found !== undefined) return () => el('div', 'step-body', searchBody(family.found!, painter))
   const terminal = shellOutput(step)
@@ -2002,10 +2025,14 @@ function stepBody(step: ToolLike, family: FamilyData, painter: Painter): (() => 
   }
   if (family.rows !== undefined) {
     const rows = family.rows
+    const path = step.tool.filePath
+    const open = painter.onFileReference
     const rowNode = (row: (typeof rows)[number]): HTMLElement => el(
       'div',
       'step-code-row',
-      el('span', 'step-code-line', String(row.line)),
+      open && path
+        ? fileButton('step-code-line', String(row.line), path + ':' + row.line, { path, line: row.line }, open)
+        : el('span', 'step-code-line', String(row.line)),
       el('span', 'step-code-text', row.text),
     )
     return () => {
@@ -2210,17 +2237,19 @@ function searchBody(results: SearchResults, painter: Painter): HTMLElement {
     ...results.files.map((file) => el(
       'div',
       'search-file',
-      button(
+      fileButton(
         'search-file-head',
         file.path,
         `打开 ${file.path}`,
+        { path: file.path }, painter.onFileReference,
         () => painter.onOpenPath(file.path, undefined),
       ),
       ...file.matches.map((match) => {
-        const hit = button(
+        const hit = fileButton(
           'search-hit',
           '',
           `${file.path}:${match.line}`,
+          { path: file.path, line: match.line }, painter.onFileReference,
           () => painter.onOpenPath(file.path, match.line),
         )
         append(hit, [
@@ -2290,11 +2319,13 @@ function itemNode(painter: Painter, item: TranscriptItem, footer: TurnFooter | u
   // just a code block whose end has not arrived, and the parse cache means the
   // cost is one parse of the draft rather than one of every settled message.
   if (item.kind === 'assistant') {
-    return painter.node(key, `${classes.join(' ')} md`, [item.text, item.createdAt, footer?.durationMs, footer?.tokens, footer && relativeTime(item.createdAt, Date.now()), card], (node) => [
-      ...markdownChildren(item.text, node),
+    const message = painter.node(key, `${classes.join(' ')} md`, [item.text, item.createdAt, footer?.durationMs, footer?.tokens, footer && relativeTime(item.createdAt, Date.now()), card], (node) => [
+      ...markdownChildren(item.text, node, painter.onFileReference),
       card,
       inTurn && footer === undefined ? undefined : metaRow(painter, item, footer),
     ])
+    message.dataset.quoteMessage = item.messageId ?? item.id
+    return message
   }
   if (item.kind === 'thread-notes' && item.threadNotes) return threadNotesNode(painter, item, classes, key)
   if (item.kind === 'receipt' && item.receipt) return receiptNode(painter, item.receipt, classes, key)
@@ -2347,16 +2378,17 @@ function itemNode(painter: Painter, item: TranscriptItem, footer: TurnFooter | u
       classes.join(' '),
       [item.text, item.createdAt, item.delivery, item.images, stagedImages, thumbs, expanded, commands],
       () => {
-        const { text, paths } = splitAttachedPaths(item.text)
+        const { text, paths, quotes } = splitMessage(item.text)
         const images = stagedImages === undefined
           ? item.images?.map((image, index) => imageTileNode(painter, image, index))
           : stagedImages.map((image, index) => image.kind === 'ready'
             ? imageTileNode(painter, image.ref, index)
             : pendingImageTile(image, index))
         return [
+          ...quotes.map((quote) => quoteNode(quote)),
           paths.length > 0 ? el('div', 'user-paths', ...paths.map(pathTileNode)) : undefined,
           images !== undefined && images.length > 0 ? el('div', 'user-images', ...images) : undefined,
-          text.trim().length > 0 || paths.length === 0 ? userBubble(painter, item.id, text, expanded, commands) : undefined,
+          text.trim().length > 0 || (paths.length === 0 && quotes.length === 0) ? userBubble(painter, item.id, text, expanded, commands) : undefined,
           metaRow(painter, item),
         ]
       },
@@ -2467,7 +2499,7 @@ function threadNoteCard(painter: Painter, card: ThreadNoteCard): HTMLElement {
  * it elsewhere would paste markup the user never saw.
  */
 function itemCopyButton(painter: Painter, item: TranscriptItem): HTMLButtonElement {
-  const text = item.kind === 'user' ? splitAttachedPaths(item.text).text : item.text
+  const text = item.kind === 'user' ? splitMessage(item.text).text : item.text
   return copyButton('item-copy', '复制', () => painter.onCopy(text))
 }
 
@@ -2593,6 +2625,7 @@ function userBubble(
 ): HTMLElement {
   const text = el('div', 'user-text', ...userParts(source, commands, painter.onOpenSessionReference, painter.onResolveSessionReference))
   const label = expanded ? '收起' : '显示更多'
+  text.dataset.quoteMessage = id
   const more = button('user-more', label, label, () => painter.onToggle(id, expanded))
   const bubble = el('div', expanded ? 'user-bubble' : 'user-bubble clamped', text, more)
   if (!expanded) painter.observeOverflow(text, () => {

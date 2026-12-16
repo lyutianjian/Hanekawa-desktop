@@ -16,7 +16,8 @@ import { SqliteIndex, type IndexEntry, type TranscriptPosition } from './sqliteI
 import { editTranscript, type RecordEdit } from './recordEdit.js'
 import { appendLine, positionOf, unchanged, readTail, transcriptBatches } from './transcript.js'
 import { withFileLock } from './fileLock.js'
-import { attachedPathName, splitAttachedPaths } from '../media/attachedPaths.js'
+import { splitMessage, quoteLabel } from '../media/selectionQuotes.js'
+import { attachedPathName } from '../media/attachedPaths.js'
 
 /**
  * Atomic write: write to a temp file in the same directory, then rename.
@@ -467,14 +468,8 @@ export class SessionStore {
 
   async appendMetric(sessionIdOrPrefix: string, metric: SessionMetricInput): Promise<void> {
     try {
-      const draft = this.resolveDraft(sessionIdOrPrefix)
-      if (draft) {
-        draft.metrics.push(metric)
-        return
-      }
       const session = await this.resolve(sessionIdOrPrefix)
-      const sessionId = session?.id ?? sessionIdOrPrefix
-      this.appendSessionMetric(sessionId, metric)
+      this.appendSessionMetric(session?.id ?? sessionIdOrPrefix, metric)
     } catch {
       // Metrics are best-effort and must never affect the agent loop.
     }
@@ -483,8 +478,10 @@ export class SessionStore {
   /** Commit a resolved session's metric before publishing its live usage. */
   appendSessionMetric(sessionId: string, metric: SessionMetricInput): void {
     try {
-      const draft = this.resolveDraft(sessionId)
-      if (draft) {
+      const draft = this.drafts.get(sessionId)
+      // Sidechat can be the only paid activity in a pane. Its usage belongs
+      // on disk immediately, independent of materializing the main transcript.
+      if (draft && !(metric.event === 'request_usage' && metric.source === 'sidechat')) {
         draft.metrics.push(metric)
         return
       }
@@ -574,7 +571,6 @@ export class SessionStore {
    */
   async loadSessionTotals(sessionIdOrPrefix: string): Promise<TokenUsage | null> {
     try {
-      if (this.resolveDraft(sessionIdOrPrefix)) return null
       const session = await this.resolve(sessionIdOrPrefix)
       return this.loadSessionUsage(session?.id ?? sessionIdOrPrefix)?.total ?? null
     } catch {
@@ -585,7 +581,6 @@ export class SessionStore {
   /** One disk snapshot for an already resolved session id, before live deltas. */
   loadSessionUsage(sessionId: string): { lastRequest: TokenUsage | null; total: TokenUsage } | null {
     try {
-      if (this.resolveDraft(sessionId)) return null
       const metricsPath = this.sessionMetricsPath(sessionId)
       if (!existsSync(metricsPath)) return null
       let total: TokenUsage | null = null
@@ -1269,7 +1264,8 @@ function getMessageDisplayContent(record: (SessionRecord & { type: 'message' }) 
 export function deriveSessionTitle(record: SessionRecord): string | undefined {
   if (record.type !== 'message' || record.role !== 'user') return undefined
   const display = getMessageDisplayContent(record)
-  const { text, paths } = display === undefined ? { text: undefined, paths: [] } : splitAttachedPaths(display)
+  const { text, paths, quotes } = display === undefined ? { text: undefined, paths: [], quotes: [] } : splitMessage(display)
+  if (!text?.trim() && quotes[0]) return quoteLabel(quotes[0].source).slice(0, SESSION_TITLE_LENGTH)
   if (text !== undefined && (text.trim().length > 0 || ((record.images?.length ?? 0) === 0 && paths.length === 0))) {
     return text.slice(0, SESSION_TITLE_LENGTH)
   }

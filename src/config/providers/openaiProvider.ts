@@ -76,6 +76,7 @@ export class OpenAIProvider implements ModelProvider {
     attempt: number,
     options: Parameters<typeof buildOpenAIPayload>[1],
   ): Promise<ModelResponse> {
+    request.sidechat?.transport.check(request, this.name)
     const payload = buildOpenAIPayload(request, options)
     // The final pre-send check (design §11.1 step 5): per-image bytes, image
     // count, and the whole serialized body. Throws before any debug log or
@@ -108,6 +109,7 @@ export class OpenAIProvider implements ModelProvider {
       )
       await consumeWithIdleTimeout(stream, (chunk) => collector.add(chunk), request.onStreamEvent)
       const response = collector.finish()
+      if (request.sidechat) request.retry?.signal?.throwIfAborted()
       debugProviderResponse('openai', response)
 
       let cacheBreak: CacheBreakResult | null = null

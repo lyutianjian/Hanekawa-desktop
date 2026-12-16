@@ -121,7 +121,7 @@ type MetricInput<T extends SessionMetric> = Omit<T, 'created_at' | 'session_id'>
 
 /** tool_summary occurs only in historical usage records. */
 export type AuxUsageSource = 'tool_summary' | 'session_title' | 'rewind_summary'
-export type RequestUsageSource = AuxUsageSource | 'foreground' | 'compact' | 'subagent'
+export type RequestUsageSource = AuxUsageSource | 'foreground' | 'compact' | 'subagent' | 'sidechat'
 
 export interface RequestUsage {
   model: string

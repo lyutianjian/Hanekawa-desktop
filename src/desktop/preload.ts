@@ -13,6 +13,7 @@
  * `tsconfig.preload.json` is what typechecks it.
  */
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import { FILE_MENU_CHANNEL } from './fileMenu.js'
 import type { DesktopBridge } from './types.js'
 import {
   ELECTRON_RUNTIME_CHANNEL,
@@ -27,6 +28,7 @@ const ipc: RendererSideIpc = ipcRenderer
 
 const bridge: DesktopBridge = {
   platform: process.platform === 'darwin' ? 'darwin' : process.platform === 'win32' ? 'win32' : 'linux',
+  fileMenu: menu => ipcRenderer.invoke(FILE_MENU_CHANNEL, menu),
   pathForFile: (file) => webUtils.getPathForFile(file),
   send: (message) => {
     ipc.send(ELECTRON_RUNTIME_CHANNEL, message)

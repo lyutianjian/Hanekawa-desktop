@@ -1,3 +1,4 @@
+import type { FileReference } from './model/fileReference.js'
 import { sessionReferenceMarkdown } from '../../runtime/sessionReferenceText.js'
 import type { FileSuggestion } from '../../runtime/suggestions/atToken.js'
 import type { SessionSearchResult } from '../../runtime/protocol/sessionReferences.js'
@@ -78,6 +79,7 @@ import {
 } from './model/projectPicker.js'
 import {
   classifyInput,
+  type InputClass,
   commandEffectToIntent,
   type CommandViewRow,
 } from './model/commandRouting.js'
@@ -213,7 +215,8 @@ import {
 import type { ImageViewerView } from './dom/imageViewerView.js'
 import type { ImageAttachmentRef } from '../../media/types.js'
 import type { DesktopPlatform } from '../types.js'
-import { appendAttachedPaths, splitAttachedPaths, type AttachedPath } from '../../media/attachedPaths.js'
+import { composeMessage, quoteLimit, snapshotQuote, splitMessage, type SelectionQuote } from '../../media/selectionQuotes.js'
+import type { AttachedPath } from '../../media/attachedPaths.js'
 import { localizeCommands } from './model/builtinLabels.js'
 import {
   advanceTaskList,
@@ -285,12 +288,8 @@ export interface PaneSessionDeps {
    * fallback with the session's real title.
    */
   onFirstContent?: () => void
-  /**
-   * A path in a search result was clicked (§6.2 检索): open it in the user's
-   * editor, at the line the hit named. Window-level — `open-in-editor` is a
-   * shell command, and this pane owns only the click.
-   */
-  onOpenFile?: (path: string, line: number | undefined) => void
+  /** The pane owns the click, the window owns file navigation. */
+  onOpenFile?: (sessionId: string, reference: FileReference, menu?: boolean) => void
   onOpenSessionReference?: (ref: string) => void
   onResolveSessionReference?: (ref: string) => Promise<{ title: string; projectName: string } | undefined>
   sessionSuggestions?: (query: string, projectRoot?: string, sessionId?: string) => Promise<SessionSearchResult>
@@ -349,6 +348,7 @@ export interface PaneSessionDeps {
 export interface DraftInput {
   readonly text: string
   readonly paths: readonly AttachedPath[]
+  readonly quotes?: readonly SelectionQuote[]
   readonly images: readonly AttachmentImportSource[]
 }
 
@@ -382,6 +382,7 @@ interface StagedSend {
   /** The drafts as taken; a failed import leaves its entry `failed` here for the restore. */
   drafts: AttachmentDrafts
   readonly paths: readonly AttachedPath[]
+  readonly quotes: readonly SelectionQuote[]
   readonly images: readonly PendingSendImage[]
   readonly createdAt: string
 }
@@ -399,6 +400,7 @@ export interface PaneSession {
   deactivate(): void
   beginLayoutChange(): void
   findInTranscript(): void
+  revealMessage(id: string): boolean
   syncMotion(): void
   /** Repaints so relative stamps (「刚刚」, 「N 分钟前」) move on; the minute tick's. */
   refreshTimes(): void
@@ -407,8 +409,11 @@ export interface PaneSession {
   start(): Promise<void>
   shellState(): ShellState
   note(text: string, level?: 'system' | 'error'): void
-  /** Whether this pane's session has had any input or output yet. */
   hasConversation(): boolean
+  /** A selection or pending send stays with its owning session. */
+  hasBoundDraft(): boolean
+  /** Resident-only work lost if the shell evicts this pane. */
+  hasUnsentDraft(): boolean
   /** Puts `text` in this pane's composer: the live one when active, the banked draft otherwise. */
   restoreDraftText(text: string): void
   /** This pane's unsent input, for moving it to another session. */
@@ -478,6 +483,8 @@ export interface PaneSession {
   /** Dropped files and folders, sent as paths beside the text. */
   addDraftPaths(paths: readonly AttachedPath[]): void
   removeDraftPath(path: string): void
+  addDraftQuote(quote: SelectionQuote): boolean
+  removeDraftQuote(index: number): void
   /** Removes one draft; a ready draft also releases its host-side hold. */
   removeDraftImage(draftId: string): Promise<void>
   /** Re-runs a failed import. A draft without a source (restored) cannot retry. */
@@ -515,6 +522,12 @@ export interface PaneSession {
 export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   const { lane, channel } = deps
   const client = new SessionClient(channel)
+  function openFile(reference: FileReference, menu?: boolean): void {
+    if (!active) return
+    const sessionId = client.getSession()?.id
+    if (!sessionId) { deps.onActionError?.('无法打开文件，来源会话已失效'); return }
+    deps.onOpenFile?.(sessionId, reference, menu)
+  }
 
   // One DOM subtree per pane. Visibility is the only thing that changes on a
   // switch: `show()` flips `hidden`, the scroll position stays where the user
@@ -572,7 +585,8 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     // A search hit's path, clicked: the pane hands over exactly what the tool
     // printed (a cwd-relative path, and the hit's line) — resolving it to a
     // project and bounding it there is the shell's half of the bargain.
-    onOpenPath: (path, line) => deps.onOpenFile?.(path, line),
+    onOpenPath: (path, line) => openFile({ path, line }),
+    onFileReference: openFile,
     // An image above a user bubble, clicked (S12): the window's fullscreen
     // viewer, seeded with the thumbnail already in hand.
     onViewImage: (image) => { void viewImage(image) },
@@ -725,6 +739,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   let draftImages: AttachmentDrafts = Object.freeze([])
   /** Dropped files and folders waiting beside the text draft, per pane like the images. */
   let draftPaths: readonly AttachedPath[] = []
+  let draftQuotes: readonly SelectionQuote[] = []
   /** Monotonic draft ids, so an import settling late can never collide with a newer draft. */
   let draftSeq = 0
   /** Monotonic staged-send ids; they only have to be unique inside this pane. */
@@ -918,8 +933,22 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
    * notice nobody reads. It is also posted to the transcript, which survives the
    * popover closing.
    */
+  // A command may finish long after the user moved to another editor. Only
+  // return focus if the initiating control still owns it (or its repaint left
+  // focus on the page), and only in the same live conversation.
+  function retainComposerFocus(): () => void {
+    const origin = document.activeElement
+    const sessionId = client.getSession()?.id
+    return () => {
+      const focused = document.activeElement
+      if (active && !activeRequest(queue) && sessionId === client.getSession()?.id
+        && (focused === origin || (origin && !origin.isConnected && focused === document.body))) deps.composer.focus()
+    }
+  }
+
   async function switchBranch(branch: string): Promise<void> {
     if (branchPicker.switching) return
+    const returnFocus = retainComposerFocus()
     branchPicker = { ...branchPicker, switching: true, error: undefined }
     renderTranscript()
     try {
@@ -928,7 +957,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
       if (result.ok) {
         branchPicker = createBranchPickerState()
         renderTranscript()
-        deps.composer.focus()
+        returnFocus()
         return
       }
       const message = result.message ?? `无法切换到 ${branch}`
@@ -1213,7 +1242,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   }
 
   function paintAttachmentStrip(): void {
-    deps.composer.renderAttachments(attachmentsView(), draftPaths)
+    deps.composer.renderAttachments(attachmentsView(), draftPaths, draftQuotes)
   }
 
   function renderAttachments(): void {
@@ -1387,6 +1416,39 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     if (added.length === 0) return
     draftPaths = [...draftPaths, ...added]
     renderAttachments()
+  }
+
+  function setDraftQuotes(quotes: readonly SelectionQuote[]): void {
+    const hadQuotes = draftQuotes.length > 0
+    draftQuotes = quotes
+    if (hadQuotes !== (quotes.length > 0) && !hasConversation()) deps.onShellChanged?.()
+  }
+
+  function addDraftQuote(quote: SelectionQuote): boolean {
+    try {
+      const next = [...draftQuotes, snapshotQuote(quote)]
+      const limit = quoteLimit(next)
+      if (limit) throw new Error(limit)
+      setDraftQuotes(next)
+      renderAttachments()
+      return true
+    } catch (error) {
+      fail(describe(error))
+      return false
+    }
+  }
+
+  function removeDraftQuote(index: number): void {
+    setDraftQuotes(draftQuotes.filter((_, i) => i !== index))
+    renderAttachments()
+  }
+
+  // A failure or a withdrawal may merge two valid drafts. Never drop either;
+  // ask the user to shorten the combination before the next handoff.
+  function checkQuoteBudget(): boolean {
+    const limit = quoteLimit(draftQuotes)
+    if (limit) fail(limit)
+    return limit === undefined
   }
 
   function removeDraftPath(path: string): void {
@@ -1625,9 +1687,11 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     const current = activeRequest(queue)
     if (!current) {
       if (active) {
-        // The composer is only worth focusing once it is a composer again.
+        // Closing a card may return its own focus. It must not take focus
+        // from an independent editor that the user moved into while it waited.
+        const returnFocus = !!document.activeElement?.closest('#composer-request')
         deps.permissionRequest.hide()
-        deps.composer.focus()
+        if (returnFocus) deps.composer.focus()
       }
       return
     }
@@ -1893,7 +1957,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     // The controller rolled back an interrupted prompt; the record is already
     // gone from disk, so dropping this destroys the user's message.
     if (outcome.restoreInput !== undefined) {
-      restoreDraftText(outcome.restoreInput)
+      restoreDraftText(outcome.restoreInput, true)
       // The images the interrupt rolled back come back as drafts. Restoring
       // never *overwrites* — the strip is appended to only when the restored
       // ids are not already in it, so a draft the user rebuilt while the turn
@@ -1984,6 +2048,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
       // ownership rules; S11 only makes sure no ref dangles here).
       draftImages = Object.freeze([])
       draftPaths = []
+      setDraftQuotes([])
       // A staged send names the session it was written for; after a rebind its
       // images and its message belong to a conversation that is no longer here.
       cancelStagedSends()
@@ -2196,9 +2261,16 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
 
   // --- input --------------------------------------------------------------------
 
+  function promptText(raw: string, classified: InputClass): string {
+    // A quoted question keeps its original spacing, just like the snapshot.
+    if (draftQuotes.length || classified.kind === 'command') return raw
+    return classified.kind === 'prompt' ? classified.text : ''
+  }
+
   async function send(): Promise<void> {
     const text = deps.composer.value()
     const classified = classifyInput(text, commands)
+    const question = promptText(text, classified)
     if (classified.kind !== 'command' && client.getRuntimeSnapshot()?.status === 'needs_configuration') {
       note('请先配置可用模型，当前草稿已保留。', 'system')
       deps.onOpenProviderSettings?.()
@@ -2207,7 +2279,8 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     // An image-only input is a real message: the draft list is part of the
     // composer's content the way the textarea is, and `classifyInput`'s
     // emptiness is only about text.
-    if (classified.kind === 'empty' && draftImages.length === 0 && draftPaths.length === 0) return
+    if (classified.kind === 'empty' && draftImages.length === 0 && draftPaths.length === 0 && draftQuotes.length === 0) return
+    if (classified.kind !== 'command' && !checkQuoteBudget()) return
     const gate = classified.kind === 'command'
       ? undefined
       : attachmentSendGate(draftImages, client.getRuntimeSnapshot())
@@ -2219,7 +2292,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     // the bubble appears now and the send goes out when the images land. A send
     // that follows a staged one is staged too, or the two could cross.
     if (classified.kind !== 'command' && (gate?.kind === 'importing' || stagedSends.length > 0)) {
-      stageSend(text, classified.kind === 'prompt' ? classified.text : '')
+      stageSend(text, question)
       return
     }
     const imageIds = readyAttachmentRefs(draftImages).map((ref) => ref.id)
@@ -2229,12 +2302,15 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     const sentText = text
     const sentDrafts = draftImages
     const sentPaths = draftPaths
+    const sentQuotes = draftQuotes
+    const sessionId = client.getSession()?.id
     deps.composer.clear()
     // Commands keep their drafts (see below); a prompt takes them with it, so
     // the strip empties with the textarea and the failure path below is what
     // puts both back.
-    if (classified.kind !== 'command') clearDraftImages()
+    if (classified.kind !== 'command') clearDraftAttachments()
     closeCompletions()
+    if (active) deps.composer.focus()
 
     try {
       if (classified.kind === 'command') {
@@ -2251,28 +2327,24 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
           stageSend(sentText, sentText)
           return
         }
-        clearDraftImages()
+        clearDraftAttachments()
       }
       // Before the round trip, not after it: the message is on its way, and the
       // panel's「已接管」badge should clear as the composer does rather than a
       // network hop later.
       deps.onUserMessage?.()
       await client.submit(
-        appendAttachedPaths(classified.kind === 'prompt' ? classified.text : text, sentPaths),
+        composeMessage(question, sentPaths, sentQuotes),
         imageIds.length > 0 ? { imageIds } : {},
       )
     } catch (error) {
-      // The failure restores the whole input — text and attachments. Only
-      // when the composer is still exactly what was sent: a user who kept
-      // typing while the submit round-tripped owns the newer draft, and the
-      // attachment restore follows the same rule for the same reason.
-      if (deps.composer.value() === '') deps.composer.setValue(sentText, sentText.length)
+      if (sessionId !== client.getSession()?.id) return
+      mergeDraftText(sentText)
+      if (draftQuotes !== sentQuotes) setDraftQuotes([...draftQuotes, ...sentQuotes])
       fail(`发送失败：${describe(error)}`)
-      draftImages = restoreDraftImages(sentDrafts)
+      restoreDraftImages(sentDrafts)
       addDraftPaths(sentPaths)
       renderAttachments()
-    } finally {
-      deps.composer.focus()
     }
   }
 
@@ -2288,7 +2360,8 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
       id: `${lane}-${++stagedSeq}`,
       sessionId: client.getSession()?.id,
       composerText,
-      text: appendAttachedPaths(text, paths),
+      text: composeMessage(text, paths, draftQuotes),
+      quotes: draftQuotes,
       drafts,
       paths,
       images: drafts.map(stagedImage),
@@ -2296,7 +2369,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     }
     stagedSends = [...stagedSends, entry]
     deps.composer.clear()
-    clearDraftImages()
+    clearDraftAttachments()
     closeCompletions()
     renderTranscript()
     void flushStagedSends()
@@ -2391,20 +2464,21 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   }
 
   /** A staged send that fell through: the words, the paths and the drafts back where they were. */
-  function restoreStaged(entry: StagedSend, mergeText = false): void {
+  function restoreStaged(entry: StagedSend): void {
     // The conversation it was written for is gone: its refs cannot be submitted
     // here, so there is nothing to hand back to.
     if (entry.sessionId !== client.getSession()?.id) return
-    if (mergeText) mergeDraftText(entry.composerText)
-    else if (deps.composer.value() === '') deps.composer.setValue(entry.composerText, entry.composerText.length)
-    const known = new Set(draftImages.map((draft) => draft.draftId))
-    const restored = entry.drafts.filter((draft) => !known.has(draft.draftId))
-    if (restored.length > 0) {
-      draftImages = [...draftImages, ...restored]
-      renderAttachments()
-    }
+    mergeDraftText(entry.composerText)
+    setDraftQuotes([...draftQuotes, ...entry.quotes])
+    restoreDraftImages(entry.drafts)
     addDraftPaths(entry.paths)
+    renderAttachments()
     renderTranscript()
+  }
+
+  function restoreDraftImages(drafts: AttachmentDrafts): void {
+    const known = new Set(draftImages.map((draft) => draft.draftId))
+    draftImages = [...draftImages, ...drafts.filter((draft) => !known.has(draft.draftId))]
   }
 
   function mergeDraftText(text: string): void {
@@ -2431,25 +2505,27 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
         if (outcome) staged.drafts = settleAttachmentImport(staged.drafts, draft.draftId, outcome) ?? staged.drafts
       }
       stagedSends = stagedSends.filter((entry) => entry.id !== staged.id)
-      restoreStaged(staged, true)
+      restoreStaged(staged)
       if (active) deps.composer.focus()
       return
     }
     if (!message) return
+    const returnFocus = retainComposerFocus()
     retractingMessages.add(itemId)
     reservedDraftImages += imageCount
     const sessionId = client.getSession()?.id
     try {
       const restored = await client.retractMessage(message.id)
       if (sessionId !== client.getSession()?.id) return
-      const { text, paths } = splitAttachedPaths(restored.content)
+      const { text, paths, quotes } = splitMessage(restored.content)
+      setDraftQuotes([...draftQuotes, ...quotes])
       mergeDraftText(text)
       draftImages = [...draftImages, ...(restored.images ?? []).map((ref): AttachmentDraft => ({
         kind: 'ready', draftId: `retracted-${lane}-${++draftSeq}`, ref,
       }))]
       addDraftPaths(paths)
       renderAttachments()
-      if (active) deps.composer.focus()
+      returnFocus()
     } catch (error) {
       fail(`撤回失败：${describe(error)}`)
     } finally {
@@ -2495,8 +2571,6 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     } catch (error) {
       restoreStaged(entry)
       fail(`发送失败：${describe(error)}`)
-    } finally {
-      deps.composer.focus()
     }
   }
 
@@ -2552,49 +2626,54 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   async function queueMessage(): Promise<void> {
     const raw = deps.composer.value()
     const classified = classifyInput(raw, commands)
-    if (classified.kind === 'empty' && draftImages.length === 0 && draftPaths.length === 0) return
+    if (classified.kind === 'empty' && draftImages.length === 0 && draftPaths.length === 0 && draftQuotes.length === 0) return
     if (classified.kind === 'command') {
       await send()
       return
     }
+    if (!checkQuoteBudget()) return
     const gate = attachmentSendGate(draftImages, client.getRuntimeSnapshot())
     if (gate !== undefined && gate.kind !== 'importing') {
       fail(gate.note)
       return
     }
+    const text = promptText(raw, classified)
     if (gate?.kind === 'importing' || stagedSends.length > 0) {
-      stageSend(raw, classified.kind === 'prompt' ? classified.text : '')
+      stageSend(raw, text)
       return
     }
 
-    const text = classified.kind === 'prompt' ? classified.text : ''
     const imageIds = readyAttachmentRefs(draftImages).map((ref) => ref.id)
     const queuedDrafts = draftImages
     const queuedPaths = draftPaths
+    const queuedQuotes = draftQuotes
+    const sessionId = client.getSession()?.id
     deps.composer.clear()
-    clearDraftImages()
+    clearDraftAttachments()
     closeCompletions()
+    if (active) deps.composer.focus()
     try {
       // A queued message releases the taken-over tabs just as a sent one does:
       // mid-turn — the usual moment for a takeover — Enter queues, not sends.
       deps.onUserMessage?.()
-      await client.enqueueMessage(appendAttachedPaths(text, queuedPaths), imageIds.length > 0 ? { imageIds } : {})
+      await client.enqueueMessage(composeMessage(text, queuedPaths, queuedQuotes), imageIds.length > 0 ? { imageIds } : {})
     } catch (error) {
-      if (deps.composer.value() === '') deps.composer.setValue(text, text.length)
+      if (sessionId !== client.getSession()?.id) return
+      mergeDraftText(raw)
+      setDraftQuotes([...draftQuotes, ...queuedQuotes])
       fail(`排队失败：${describe(error)}`)
-      draftImages = restoreDraftImages(queuedDrafts)
+      restoreDraftImages(queuedDrafts)
       addDraftPaths(queuedPaths)
       renderAttachments()
-    } finally {
-      deps.composer.focus()
     }
   }
 
   /** Empties the strip in the one step a send or a queue hand-off shares. */
-  function clearDraftImages(): void {
-    if (draftImages.length === 0 && draftPaths.length === 0) return
+  function clearDraftAttachments(): void {
+    if (draftImages.length === 0 && draftPaths.length === 0 && draftQuotes.length === 0) return
     draftImages = Object.freeze([])
     draftPaths = []
+    setDraftQuotes([])
     renderAttachments()
   }
 
@@ -2625,9 +2704,16 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
 
   // --- activation -----------------------------------------------------------------
 
-  function restoreDraftText(input: string): void {
-    const { text, paths } = splitAttachedPaths(input)
+  function restoreDraftText(input: string, merge = false): void {
+    const { text, paths, quotes } = splitMessage(input)
+    setDraftQuotes([...draftQuotes, ...quotes])
     addDraftPaths(paths)
+    renderAttachments()
+    if (merge) return mergeDraftText(text)
+    setDraftText(text)
+  }
+
+  function setDraftText(text: string): void {
     if (active) {
       deps.composer.setValue(text, text.length)
       deps.composer.focus()
@@ -2637,7 +2723,9 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   }
 
   function restoreDraft(input: DraftInput): void {
-    restoreDraftText(input.text)
+    setDraftText(input.text)
+    setDraftQuotes((input.quotes ?? []).map(snapshotQuote))
+    renderAttachments()
     addDraftPaths(input.paths)
     for (const source of input.images) {
       const draftId = beginImport(source)
@@ -2831,7 +2919,6 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
         draftText = hello.initialQueuedPrompt
       }
     }
-    if (active) deps.composer.focus()
     deps.onShellChanged?.()
   }
 
@@ -2846,7 +2933,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
       // The drafts count as composer content: an image-only draft must make
       // Enter mean "submit" rather than fall through to `newline`'s guard —
       // `keymap.ts`'s `inputEmpty` already carries exactly this meaning.
-      inputEmpty: deps.composer.value().trim().length === 0 && readyAttachmentRefs(draftImages).length === 0 && draftPaths.length === 0,
+      inputEmpty: deps.composer.value().trim().length === 0 && readyAttachmentRefs(draftImages).length === 0 && draftPaths.length === 0 && draftQuotes.length === 0,
     }
   }
 
@@ -2950,6 +3037,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     deactivate,
     beginLayoutChange: () => transcriptView.beginLayoutChange(),
     findInTranscript: () => transcriptView.openFind(),
+    revealMessage: id => transcriptView.revealMessage(id),
     syncMotion() {
       transcriptView.stopClock()
       transcriptView.syncMotion(document.hidden || !active)
@@ -2965,10 +3053,15 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     shellState,
     note,
     hasConversation,
+    hasBoundDraft: () => draftQuotes.length > 0 || stagedSends.length > 0 || flushingStaged,
     restoreDraftText,
+    hasUnsentDraft: () => !!((active ? deps.composer.value() : draftText)
+      || draftPaths.length || draftImages.length || draftQuotes.length || stagedSends.length || flushingStaged
+      || retractingMessages.size),
     draftInput: () => ({
       text: active ? deps.composer.value() : draftText,
       paths: draftPaths,
+      ...(draftQuotes.length ? { quotes: [...draftQuotes] } : {}),
       images: draftImageSources(draftImages),
     }),
     restoreDraft,
@@ -3010,6 +3103,8 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     importImagesFromFiles,
     addDraftPaths,
     removeDraftPath,
+    addDraftQuote,
+    removeDraftQuote,
     importImagesFromPaths,
     removeDraftImage,
     retryDraftImage,
@@ -3032,14 +3127,4 @@ function assertNever(value: never): never {
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
-}
-
-/**
- * The drafts a failed submit hands back: `ready` and `failed` entries return
- * as they were; an entry that was mid-import stays importing, because its
- * import is still running and will settle on its own — an id written here
- * would race the settlement for the same draftId.
- */
-function restoreDraftImages(drafts: AttachmentDrafts): AttachmentDrafts {
-  return drafts
 }

@@ -2,7 +2,7 @@ import { projectToolSearch } from '../../utils/toolSearch.js'
 import { createHash } from 'node:crypto'
 import OpenAI from 'openai'
 import type { ImageAttachmentRef } from '../../media/types.js'
-import type { ModelRequest, RequestImageBytes, Tool } from '../../harness/types.js'
+import type { ModelRequest, RequestImageBytes, ModelTool } from '../../harness/types.js'
 import { toolToAPISchema } from '../../harness/toolApiSchema.js'
 import { splitSystemForCaching } from '../../harness/cacheControl.js'
 import { chatThinkingParams, resolveChatCompat, type ChatCompat } from './openaiCompat.js'
@@ -200,7 +200,7 @@ export function buildOpenAIMessages(
     || (message.tool_calls?.length ?? 0) > 0)
 }
 
-export function buildOpenAITools(tools: Tool[] = []) {
+export function buildOpenAITools(tools: ModelTool[] = []) {
   return tools.map((tool) => ({
     type: 'function' as const,
     function: {

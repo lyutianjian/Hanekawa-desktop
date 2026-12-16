@@ -204,6 +204,8 @@
        viewer   the image viewer: opened deliberately, over everything */
   --session-menu-x: 0px;
   --session-menu-y: 0px;
+  --selection-x: 0px;
+  --selection-y: 0px;
   --z-under: -1;
   --z-raised: 1;
   --z-pinned: 2;
@@ -2962,6 +2964,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   mask-image: linear-gradient(to bottom, transparent, currentColor 24px, currentColor calc(100% - var(--space-7)), transparent);
 }
 #transcript-area {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
@@ -6709,6 +6712,26 @@ button.welcome-pill[aria-expanded="true"] {
   color: var(--text-secondary);
 }
 .md hr { border: 0; border-top: 1px solid var(--border-strong); margin: 12px 0; }
+button.step-path, button.step-code-line, .md .md-file {
+  appearance: none;
+  border: none;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+}
+button.step-path, .md .md-file {
+  max-width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+  vertical-align: baseline;
+  user-select: text;
+  color: var(--link);
+}
+button.step-path:hover, button.step-code-line:hover, .md .md-file:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .md a { color: var(--link); text-decoration: none; }
 .md a:hover { text-decoration: underline; }
 .md .md-inline-code {
@@ -6856,6 +6879,16 @@ button.welcome-pill[aria-expanded="true"] {
   .assistant.md > :is(p, ul, ol, blockquote, .md-code, .md-table-scroll):not(:last-child) { margin-bottom: 10px; }
 }
 @container (max-width: 435px) {
+  .sidechat-panel .sidechat-header { flex-wrap: wrap; gap: var(--space-1); }
+  .sidechat-header strong { margin-right: auto; }
+  .sidechat-header .sidechat-stamp:not(:empty) { order: 1; flex-basis: 100%; }
+  #transcript-area > .sidechat-panel {
+    position: absolute;
+    inset: auto 0 0;
+    z-index: var(--z-raised);
+    margin: 0 var(--space-1);
+    box-shadow: var(--shadow-float);
+  }
   .transcript .item.user { max-width: 96%; }
   .assistant.md .md-inline-code { padding-inline: 3px; }
   .assistant.md .md-code:not(.bare) pre { padding-inline: 10px; }
@@ -10888,4 +10921,156 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
 .ud-page-btn:disabled {
   opacity: var(--opacity-disabled);
   cursor: default;
+}
+
+/* A quotation stays compact until expanded, even for a single long code line. */
+.selection-quote {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  background: var(--surface-hover);
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--type-meta);
+  color: var(--text-secondary);
+}
+#composer-attachments > .selection-quote { flex: 1 1 100%; }
+.quote-details { flex: 1; min-width: 0; }
+.quote-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block: var(--space-1);
+  cursor: pointer;
+}
+.quote-summary::before { content: '▸'; }
+.quote-details[open] > .quote-summary::before { content: '▾'; }
+.quote-source, .quote-excerpt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.quote-source { max-width: 60%; color: var(--text-primary); flex-shrink: 0; }
+.quote-details[open] .quote-excerpt { display: none; }
+.quote-details[open] .quote-source { max-width: 90%; }
+.quote-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  max-height: 18vh;
+  overflow-y: auto;
+  padding-block: var(--space-1);
+}
+.quote-remove, .quote-reveal { padding: var(--space-1); border-radius: var(--radius-sm); }
+.quote-remove:hover, .quote-reveal:hover { background: var(--surface-active); color: var(--text-primary); }
+
+.selection-bar {
+  position: fixed;
+  left: var(--selection-x);
+  top: var(--selection-y);
+  z-index: var(--z-popover);
+  display: flex;
+  padding: var(--space-1);
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
+  user-select: none;
+}
+.selection-add, .selection-ask {
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-primary);
+  font-size: var(--type-meta);
+  border-radius: var(--radius-sm);
+}
+.selection-add:hover, .selection-ask:hover { background: var(--surface-hover); }
+.transcript .item:focus { outline: 2px solid var(--focus-ring); outline-offset: var(--space-1); }
+
+/* Sidechat occupies only the transcript column; even the floating layout
+   leaves the primary editor and pending permission card in their own row. */
+.sidechat-panel {
+  order: 1;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  height: 280px;
+  max-height: 85%;
+  margin: 0 var(--reading-gutter) var(--space-2);
+  padding: 0 var(--space-3) var(--space-2);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+  overflow: hidden;
+  font-size: var(--type-meta);
+  color: var(--text-secondary);
+}
+.sidechat-grip { flex: 0 0 var(--space-3); cursor: ns-resize; touch-action: none; }
+.sidechat-grip::before {
+  content: "";
+  display: block;
+  width: var(--space-6);
+  height: var(--space-1);
+  margin: var(--space-1) auto;
+  background: var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+.sidechat-grip:hover::before { background: var(--text-tertiary); }
+.sidechat-header, .sidechat-actions, .sidechat-editor {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.sidechat-header strong, .sidechat-editor, .sidechat-log { color: var(--text-primary); }
+.sidechat-stamp { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sidechat-trigger, .sidechat-sync, .sidechat-clear, .sidechat-hide, .sidechat-retry, .sidechat-quote, .sidechat-send, .sidechat-stop {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  padding: var(--space-1);
+  color: var(--text-secondary);
+}
+.sidechat-trigger:hover, .sidechat-trigger[aria-expanded="true"], .sidechat-panel button:hover { background: var(--surface-hover); }
+.sidechat-trigger.running, .sidechat-sync, .sidechat-actions .sidechat-quote { color: var(--accent-brand-strong); }
+.sidechat-trigger svg, .sidechat-panel button svg { width: var(--space-4); height: var(--space-4); }
+.sidechat-panel button:disabled { opacity: var(--opacity-disabled); cursor: default; }
+.sidechat-log, .sidechat-error, .sidechat-selections {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.sidechat-log { min-height: 0; flex: 1; font-size: var(--type-body); line-height: var(--leading-ui); }
+.sidechat-error, .sidechat-selections { max-height: 30%; }
+.sidechat-intro { margin: var(--space-3) auto; color: var(--text-secondary); font-size: var(--type-meta); }
+.sidechat-turn { padding: var(--space-2) 0; }
+.sidechat-question, .sidechat-answer { white-space: pre-wrap; }
+.sidechat-answer .md { white-space: normal; }
+.sidechat-question {
+  margin: 0 0 var(--space-2) auto;
+  width: fit-content;
+  max-width: 90%;
+  background: var(--surface-hover);
+  border-radius: var(--radius-md);
+  padding: var(--space-1) var(--space-2);
+}
+.sidechat-actions { flex-wrap: wrap; font-size: var(--type-meta); color: var(--text-secondary); }
+.sidechat-editor {
+  margin-top: var(--space-1);
+  background: var(--surface-canvas);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+}
+.sidechat-editor:focus-within { outline: 1px solid var(--focus-ring); }
+.sidechat-input {
+  flex: 1;
+  min-width: 0;
+  field-sizing: content;
+  max-height: 4lh;
+  color: inherit;
+  font: inherit;
+  font-size: var(--type-body);
+  background: transparent;
+  border: none;
+  resize: none;
+  outline: none;
 }

@@ -561,6 +561,7 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       run: (input, signal, messageId, overrides) => activeLoop.run(input, signal, messageId, overrides),
       dispose: () => {
         disposed = true
+        activeLoop.invalidateSidechatSource()
         toolRegistry.unregister(runtimeTools)
         permissionGate.clearPlanSlugProvider(planSlugProvider)
       },

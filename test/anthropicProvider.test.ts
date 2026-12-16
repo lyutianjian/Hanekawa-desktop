@@ -1256,7 +1256,7 @@ test('Messages compaction checks the SDK output limit and reuses only durable ca
     apiKey = 'fixture',
   ) => {
     const provider = new AnthropicProvider({ model, apiKey, baseUrl: 'https://test.invalid', maxOutputTokens })
-    const tools = cacheRequest().tools!
+    const tools = cacheRequest().tools!.filter(tool => 'execute' in tool)
     return new AgentLoop({
       provider, model, tools, contextBuilder: new ContextBuilder(), recordStream, contextWindow,
       thinking: { type: 'enabled', budgetTokens: 20_000 },

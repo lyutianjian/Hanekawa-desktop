@@ -1,3 +1,5 @@
+import { z } from 'zod/v3'
+import type { FileChoice } from './fileMenu.js'
 import type { MenuItemConstructorOptions } from 'electron'
 import type { DesktopPlatform } from './types.js'
 
@@ -105,3 +107,43 @@ export function contextMenuTemplate(
     index === 0 ? group : [{ type: 'separator' } as MenuItemConstructorOptions, ...group],
   )
 }
+
+/** Only return an intent to the owning renderer. Save/launch still go
+ * through the original session's validated workspace commands. */
+export function fileMenuTemplate(input: unknown, platform: string, select: (choice: FileChoice) => void): MenuItemConstructorOptions[] {
+  const menu = fileMenuInput.parse(input)
+  const rows: MenuItemConstructorOptions[] = []
+  const row = (label: string, choice: FileChoice): MenuItemConstructorOptions => ({ label, click: () => select(choice) })
+  if (!menu.directory) {
+    if (menu.preview) rows.push(row('在右侧预览', { kind: 'preview' }))
+    if (menu.text) rows.push(row(menu.preview ? '查看源码' : '在右侧编辑', { kind: 'source' }))
+    const apps = menu.apps.filter(item => item.id !== 'editor')
+    if (menu.projectEditor) apps.unshift({ id: 'editor', name: '项目编辑器' })
+    const primary = apps.find(item => item.id === menu.primary)
+    if (primary) rows.push(row('使用' + primary.name + '打开', { kind: 'once', id: primary.id }))
+    if (apps.length) {
+      rows.push({ label: '打开方式', submenu: apps.map(app => row(app.name, { kind: 'once', id: app.id })) })
+      const persistent = apps.filter(app => app.id !== 'other' && app.id !== 'editor')
+      if (menu.extension && persistent.length) {
+        rows.push({ label: '始终使用（' + menu.extension + '）', submenu: persistent.map(app => ({
+          ...row(app.name, { kind: 'always', id: app.id }), type: 'checkbox', checked: menu.preference === app.id,
+        })) })
+      }
+    }
+    if (menu.preference) rows.push(row('恢复默认', { kind: 'reset' }))
+    if (rows.length) rows.push({ type: 'separator' })
+    rows.push(row('另存为…', { kind: 'save-as' }))
+  }
+  rows.push(row('复制文件路径', { kind: 'path' }))
+  if (!menu.directory && menu.text) rows.push(row('复制文件内容', { kind: 'copy' }))
+  rows.push(row(platform === 'darwin' ? '在 Finder 中显示' : '打开所在文件夹', { kind: 'reveal' }))
+  return rows
+}
+
+const fileMenuInput = z.object({
+  directory: z.boolean(), text: z.boolean(), preview: z.boolean(), projectEditor: z.boolean(),
+  apps: z.array(z.object({ id: z.string().max(300), name: z.string().max(512) })).max(512),
+  primary: z.string().max(300).optional(),
+  extension: z.string().regex(/^\.[a-z0-9_+-]{1,64}$/).optional(),
+  preference: z.string().max(300).optional(),
+})

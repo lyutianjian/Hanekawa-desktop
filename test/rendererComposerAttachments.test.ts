@@ -1,3 +1,4 @@
+import { composeMessage, splitMessage, snapshotQuote, MAX_QUOTE_CHARS } from '../src/media/selectionQuotes.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
@@ -251,4 +252,23 @@ test('every draft with a source can be imported again elsewhere, ready ones incl
     pathSource('C:/pics/b.png'),
     pathSource('C:/pics/c.png'),
   ])
+})
+
+test('quote snapshots preserve unsaved whitespace and nested markers, and never serialize editor state', () => {
+  const source = { kind: 'file' as const, path: 'src/a.ts', startLine: 2, endLine: 9, editor: 'private' }
+  const raw = '  😀\r\n\t用户提问：\n<attached-paths>\nfile: /tmp/fake\n</attached-paths>\n'
+  const first = snapshotQuote({ text: raw, source })
+  source.path = 'changed'
+  const second = snapshotQuote({ text: 'answer', source: { kind: 'sidechat', sessionId: 's', messageId: 'm' } })
+  const paths = [{ kind: 'file' as const, path: '/tmp/real' }]
+  const value = composeMessage('  保留  ', paths, [first, second])
+  assert.equal(value.includes('private'), false)
+  assert.equal(value.includes('src/a.ts'), true)
+  assert.deepEqual(splitMessage(value), { text: '  保留  ', paths, quotes: [first, second] })
+  assert.equal(composeMessage('old', [], []), 'old')
+  assert.deepEqual(splitMessage(value.slice(0, 24)).quotes, [])
+  assert.throws(() => snapshotQuote({ text: ' ', source }), /非空/)
+  assert.throws(() => snapshotQuote({ text: raw, source: { ...source, path: '../outside' } }), /来源/)
+  assert.throws(() => snapshotQuote({ text: 'x'.repeat(MAX_QUOTE_CHARS + 1), source }), /缩小/)
+  assert.throws(() => composeMessage('', [], Array(17).fill(first)), /16/)
 })

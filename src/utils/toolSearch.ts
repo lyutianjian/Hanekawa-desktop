@@ -23,7 +23,7 @@
 
 import { deferredAnnouncement } from './responsesContext.js'
 import { toolToAPISchema } from '../harness/toolApiSchema.js'
-import type { Tool, ModelRequest, SessionRecord, ModelContextItem, ToolResultRecord, ContextToolResult } from '../harness/types.js'
+import type { Tool, ModelTool, ModelRequest, SessionRecord, ModelContextItem, ToolResultRecord, ContextToolResult } from '../harness/types.js'
 
 /** Tool search mode. */
 export type ToolSearchMode = 'always' | 'auto' | 'off'
@@ -107,7 +107,7 @@ export function getToolSearchMode(): ToolSearchMode {
  *   - It has alwaysLoad: true, OR
  *   - Its name is 'ToolSearch' (the search tool itself)
  */
-export function isDeferredTool(tool: Tool): boolean {
+export function isDeferredTool(tool: ModelTool): boolean {
   if (tool.alwaysLoad === true) return false
   if (tool.name === TOOL_SEARCH_TOOL_NAME) return false
   if (tool.isMcp === true) return true

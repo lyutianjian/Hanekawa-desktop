@@ -1,3 +1,4 @@
+import type { SidechatAction, SidechatEvent } from './sidechat.js'
 import type { WorkspaceFileCommand, WorkspaceFilesChanged } from './workspaceFiles.js'
 import type { EffortLevel } from '../../config/effort.js'
 import type { CommandView } from '../../commands/types.js'
@@ -47,6 +48,7 @@ import type { RuntimeConfigurationIssue } from '../errors.js'
 // --- host → client ----------------------------------------------------------
 
 export type HostEvent =
+  | { type: 'sidechat-event'; event: SidechatEvent }
   /**
    * The controller's ordered stream, forwarded untouched.
    *
@@ -115,6 +117,7 @@ export type HostEvent =
 // --- client → host ----------------------------------------------------------
 
 export type HostCommand =
+  | { type: 'sidechat'; id: string; action: SidechatAction }
   | WorkspaceFileCommand
   /** Client attached. The host replays both snapshots so the UI can paint. */
   | { type: 'hello'; id: string }

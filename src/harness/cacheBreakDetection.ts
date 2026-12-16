@@ -440,6 +440,11 @@ export function notifyCompaction(source: CacheBreakSource): void {
   }
 }
 
+export function releaseCacheSource(source: CacheBreakSource): void {
+  resetCacheBreakDetection(source)
+  rootBySource.delete(source)
+}
+
 export function resetCacheBreakDetection(source?: CacheBreakSource): void {
   if (source === undefined) {
     previousSnapshots.clear()

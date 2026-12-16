@@ -4,7 +4,12 @@ import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { z } from 'zod/v3'
+import { buildAnthropicPayload } from '../src/config/providers/anthropicPayload.js'
+import { promptCacheTtlMs, resetCacheTTLEvaluation, type CacheRuntime } from '../src/harness/cacheControl.js'
 import { buildResponsesPayload } from '../src/config/providers/responsesPayload.js'
+import { SidechatBranch } from '../src/harness/sidechat.js'
+import { composeMessage } from '../src/media/selectionQuotes.js'
+import { MessageQueue, queuedMessageToInput } from '../src/runtime/messageQueue.js'
 import { AgentLoop, ContextOverflowError } from '../src/harness/loop.js'
 import { displayCacheSource } from '../src/harness/cacheBreakDetection.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
@@ -5329,3 +5334,344 @@ for (const name of ['anthropic', 'openai-responses']) {
     }
   })
 }
+
+function sidechatFixture(provider: ModelProvider, tools: Tool[] = [], fallback?: ModelProvider, cacheRuntime?: CacheRuntime) {
+  const records: SessionRecord[] = []
+  const loop = new AgentLoop({
+    provider, model: 'primary', modelKey: 'model-a', tools, cacheRuntime, permissionMode: () => 'auto',
+    fallbackModel: fallback && { provider: fallback, model: 'fallback', modelKey: 'model-b' },
+    contextBuilder: new ContextBuilder(), projectContext: 'local instructions',
+    toolRunner: new ToolRunner(tools, new PermissionGate(async () => true), {
+      onRecord: async record => { records.push(record) },
+    }),
+    toolContext: { cwd: process.cwd(), sessionId: 'sidechat-parent', readFiles: new Set() },
+    recordStream: recordStreamFor(records),
+  })
+  return { loop, records }
+}
+
+test('sidechat: streaming input is detached, excludes transient tails, and advances only by committed IDs', async () => {
+  let workspace = 'workspace-a'
+  const tool = testTool('Local', { apiInputSchema: { type: 'object' }, isMcp: true, alwaysLoad: true })
+  let pending!: Awaited<ReturnType<AgentLoop['sidechatSnapshot']>>
+  const { loop, records } = sidechatFixture({
+    name: 'fake',
+    async replaySources() { return { responseSource: workspace } },
+    async createMessage(request) {
+      request.onResponseSource?.(workspace)
+      request.onTextDelta?.('half-finished')
+      pending = await loop.sidechatSnapshot()
+      assert.equal(pending.state, 'pending')
+      assert.deepEqual(pending.contextItems, request.contextItems!.filter(item => item.kind !== 'message' || !item.message.transient))
+      assert.equal(pending.lastRecordId, records.at(-1)!.id)
+      assert.equal(pending.stableInputCount, pending.contextItems.length)
+      assert.match(JSON.stringify(pending), /local instructions/)
+      assert.doesNotMatch(JSON.stringify(pending), /half-finished|meta:user-context|ask when needed/)
+      assert.deepEqual(structuredClone(pending), pending)
+      assert.equal('retry' in pending || 'cacheRuntime' in pending || 'execute' in pending.tools[0]!, false)
+      assert.equal(pending.tools[0]!.isMcp, true)
+      assert.ok(Object.isFrozen(pending.tools[0]!.apiInputSchema))
+      tool.apiInputSchema!.type = 'array'
+      return { content: 'final answer', toolCalls: [] }
+    },
+  }, [tool])
+  await loop.run({ text: 'question' })
+  const confirmed = await loop.sidechatSnapshot()
+  assert.equal(confirmed.state, 'confirmed')
+  assert.equal(confirmed.tools[0]!.apiInputSchema.type, 'object')
+  assert.equal(confirmed.generation, pending.generation)
+  assert.equal(confirmed.requestRecordId, pending.lastRecordId)
+  assert.equal(confirmed.lastRecordId, records.at(-1)!.id)
+  assert.equal(confirmed.contextItems.length, pending.stableInputCount + 1)
+  assert.doesNotMatch(JSON.stringify(pending), /final answer/)
+  const correction: SessionRecord = { type: 'message', role: 'user', id: 'correction', content: 'now blue', createdAt: 'now' }
+  records.push(correction)
+  loop.noteRecordAppended(correction)
+  const fork = await loop.sidechatSnapshot()
+  assert.equal(fork.lastRecordId, 'correction')
+  assert.match(JSON.stringify(fork.contextItems.at(-1)), /now blue/)
+  assert.equal(fork.stableInputCount, pending.stableInputCount)
+  workspace = 'workspace-b'
+  await assert.rejects(loop.resolveSidechatModel(fork.source), /来源/)
+  await assert.rejects(loop.sidechatSnapshot(), /来源/)
+})
+
+test('sidechat: failures discard the view, fallback captures a fresh source, compaction and clear cannot resurrect it', async () => {
+  let attempts = 0
+  const { loop, records } = sidechatFixture({
+    name: 'primary',
+    async createMessage() {
+      if (!attempts++) throw new Error('temporary failure')
+      throw new FallbackTriggeredError(new Error('529 overloaded'), 3)
+    },
+  }, [], {
+    name: 'backup', async createMessage() { return { content: 'backup answer', toolCalls: [] } },
+  })
+  await assert.rejects(loop.run({ text: 'old question' }), /temporary failure/)
+  const cold = await loop.sidechatSnapshot()
+  assert.equal(cold.state, 'rebuilt')
+  assert.match(JSON.stringify(cold), /old question/)
+  await loop.run({ text: 'retry' })
+  const fallback = await loop.sidechatSnapshot()
+  assert.equal(fallback.state, 'confirmed')
+  assert.equal(fallback.source.modelKey, 'model-b')
+  assert.ok(fallback.generation > cold.generation)
+  await assert.rejects(loop.resolveSidechatModel(cold.source), /来源/)
+  const next: SessionRecord = { type: 'message', id: 'next', role: 'user', content: 'updated requirement', createdAt: 'now' }
+  loop.noteRecordAppended(next)
+  loop.noteRecordAppended({ type: 'compact_boundary', id: 'cut', summary: 'keep summary', preTokens: 10,
+    pendingInputIds: ['next'], createdAt: 'now' })
+  const compacted = await loop.sidechatSnapshot()
+  assert.equal(compacted.boundaryId, 'cut')
+  assert.equal(compacted.state, 'rebuilt')
+  assert.equal(compacted.lastRecordId, 'next')
+  assert.match(JSON.stringify(compacted), /keep summary/)
+  assert.equal(JSON.stringify(compacted).match(/updated requirement/g)?.length, 1)
+  assert.doesNotMatch(JSON.stringify(compacted), /old question|backup answer/)
+  records.length = 0
+  loop.invalidateRecordsCache()
+  await assert.rejects(loop.resolveSidechatModel(fallback.source), /来源/)
+  const fresh = await loop.sidechatSnapshot()
+  assert.equal(fresh.lastRecordId, undefined)
+  assert.doesNotMatch(JSON.stringify(fresh), /old question|updated requirement|backup answer/)
+})
+
+test('sidechat: interrupted parallel tools and their opaque assistant replay remain indivisible', async () => {
+  let release!: () => void
+  const wait = new Promise<void>(resolve => { release = resolve })
+  let first!: () => void
+  const started = new Promise<void>(resolve => { first = resolve })
+  const slow = testTool('Slow', { execute: async () => { first(); await wait; return { ok: true, content: 'second result' } } })
+  let step = 0
+  const { loop, records } = sidechatFixture({
+    name: 'fake', async createMessage() {
+      if (++step > 1) return { content: 'done', toolCalls: [] }
+      return { content: 'both calls', reasoningDetails: [{ data: 'opaque' }],
+        toolCalls: [{ name: 'Fast', input: {}, id: 'fast' }, { name: 'Slow', input: {}, id: 'slow' }] }
+    },
+  }, [testTool('Fast'), slow])
+  const turn = loop.run({ text: 'keep me' })
+  try {
+    await started
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(records.filter(record => record.type === 'tool_result').length, 1)
+    const partial = await loop.sidechatSnapshot()
+    assert.equal(partial.lastRecordId, records[0]!.id)
+    assert.match(JSON.stringify(partial), /keep me/)
+    assert.doesNotMatch(JSON.stringify(partial.contextItems), /both calls|opaque|Fast result|lost in transport/)
+  } finally {
+    release()
+    await turn
+  }
+  const complete = await loop.sidechatSnapshot()
+  assert.match(JSON.stringify(complete.contextItems), /both calls/)
+  assert.deepEqual(complete.contextItems.flatMap(item => item.kind === 'tool_result' ? [item.content] : []), ['Fast result', 'second result'])
+})
+
+test('sidechat branch: single corrected fork, isolated follow-up and no tool execution or replay', async () => {
+  const requests: ModelRequest[] = []
+  let executions = 0
+  let workspace = 'first'
+  const { loop, records } = sidechatFixture({
+    name: 'fake',
+    async replaySources() { return { responseSource: workspace } },
+    async createMessage(req) {
+      req.onResponseSource?.(workspace)
+      if (!req.sidechat) return { content: 'original answer', toolCalls: [] }
+      requests.push(req)
+      if (requests.length === 2) {
+        req.onTextDelta?.('visible partial')
+        return { content: '', toolCalls: [{ id: 'forbidden', name: 'Write', input: {} }],
+          reasoningContent: 'hidden-reason', responseItems: [{ id: 'opaque' }] }
+      }
+      return { content: 'answer ' + requests.length, toolCalls: [] }
+    },
+  }, [testTool('Write', { execute: async () => { executions++; return { ok: true, content: 'executed' } } })])
+  await loop.run({ text: 'first choice' })
+  const correction: SessionRecord = { type: 'message', role: 'user', id: 'new', content: 'use blue', createdAt: 'now' }
+  records.push(correction)
+  loop.noteRecordAppended(correction)
+  const original = structuredClone(records)
+  const snapshot = await loop.sidechatSnapshot()
+  const branch = await SidechatBranch.open(loop)
+  assert.equal((await branch.ask(loop, { text: 'which color?' })).content, 'answer 1')
+  const first = requests[0]!
+  assert.equal(first.sidechat!.previousInputCount, snapshot.stableInputCount)
+  assert.deepEqual(first.contextItems!.slice(0, -3), snapshot.contextItems)
+  assert.match(JSON.stringify(first.contextItems!.at(-4)), /use blue/)
+  assert.equal(first.tools![0]!.name, 'Write')
+  assert.equal('execute' in first.tools![0]!, false)
+  const policy = buildResponsesPayload(first).input.at(-3)!
+  assert.ok('role' in policy && policy.role === 'developer')
+  const blocked = await branch.ask(loop, { text: 'run forbidden request' })
+  assert.equal(blocked.content, 'visible partial')
+  assert.match(blocked.toolNotice!, /主对话/)
+  assert.equal(requests.length, 2)
+  assert.equal(executions, 0)
+  assert.deepEqual(records, original)
+  await loop.run({ text: 'subsequent parent edit' })
+  await branch.ask(loop, { text: 'explain', quotes: [{ source: { kind: 'file', path: 'src/a.ts', startLine: 1, endLine: 1 }, text: 'unsaved' }] })
+  const last = requests.at(-1)!
+  assert.equal(last.promptCacheKey, first.promptCacheKey)
+  assert.notEqual(last.turnId, first.turnId)
+  assert.deepEqual(last.contextItems!.slice(0, -2), first.contextItems)
+  assert.match(JSON.stringify(last.contextItems), /answer 1.*unsaved.*explain/)
+  assert.doesNotMatch(JSON.stringify(last.contextItems), /forbidden|visible partial|opaque|hidden-reason|subsequent parent edit/)
+  workspace = 'changed'
+  await assert.rejects(branch.ask(loop, { text: 'not sent' }), /来源/)
+  assert.equal(branch.closed, true)
+  assert.equal(requests.length, 3)
+})
+
+test('sidechat branch: parent and child cancellation are independent, late output is not committed', async () => {
+  function gate() {
+    let resolve!: () => void
+    const promise = new Promise<void>(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const started = gate()
+  const release = gate()
+  const asking = gate()
+  const finish = gate()
+  const main = new AbortController()
+  const deltas: string[] = []
+  let parentSignal!: AbortSignal
+  let childSignal!: AbortSignal
+  const { loop } = sidechatFixture({
+    name: 'fake',
+    async createMessage(req) {
+      if (!req.sidechat) {
+        parentSignal = req.retry!.signal!
+        started.resolve()
+        await release.promise
+      } else if (!childSignal) {
+        childSignal = req.retry!.signal!
+        req.onTextDelta?.('partial')
+        asking.resolve()
+        await finish.promise
+        req.onTextDelta?.('late')
+      } else {
+        assert.doesNotMatch(JSON.stringify(req.messages), /cancel this|partial|late reply/)
+        assert.equal(req.retry!.signal!.aborted, false)
+      }
+      return { content: 'late reply', toolCalls: [] }
+    },
+  })
+  const running = loop.run({ text: 'parent' }, main.signal)
+  await started.promise
+  const branch = await SidechatBranch.open(loop)
+  const pending = branch.ask(loop, { text: 'cancel this' }, { onTextDelta: delta => deltas.push(delta) })
+  await asking.promise
+  await assert.rejects(branch.ask(loop, { text: 'overlap' }), /等待/)
+  branch.cancel()
+  assert.equal(parentSignal.aborted, false)
+  assert.equal(childSignal.aborted, true)
+  finish.resolve()
+  await assert.rejects(pending, { name: 'AbortError' })
+  assert.deepEqual(deltas, ['partial'])
+  main.abort()
+  release.resolve()
+  await running.catch(error => assert.equal(error.name, 'AbortError'))
+  await branch.ask(loop, { text: 'try again' })
+  branch.close()
+  await assert.rejects(branch.ask(loop, { text: 'closed' }), /关闭/)
+})
+
+for (const entry of ['submit', 'queue replay', 'steer'] as const) {
+  test('quote material does not activate references through ' + entry, async t => {
+    t.mock.method(globalThis, 'fetch', async () => { throw new Error('No network in quote regression') })
+    const cwd = await mkdtemp(path.join(os.tmpdir(), 'quoted-refs-'))
+    t.after(() => rm(cwd, { recursive: true, force: true }))
+    const records: SessionRecord[] = []
+    const requests: unknown[][] = []
+    const imported: string[] = []
+    const quotedSession = '11111111-1111-4111-8111-111111111111'
+    const intendedSession = '22222222-2222-4222-8222-222222222222'
+    await writeFile(path.join(cwd, 'other.txt'), 'UNSELECTED_FIXTURE_TEXT')
+    await writeFile(path.join(cwd, 'explicit.txt'), 'EXPLICIT_FIXTURE_TEXT')
+    await copyFile(fixtureImagePath('transparent.png'), path.join(cwd, 'quoted.png'))
+    await copyFile(fixtureImagePath('transparent.png'), path.join(cwd, 'explicit.png'))
+    const excerpt = 'ANSWER_FROM_SIDE @other.txt @quoted.png hanekawa://session/' + quotedSession
+    const raw = composeMessage('KEEP_DRAFT @explicit.txt @explicit.png hanekawa://session/' + intendedSession, [], [
+      { text: excerpt, source: { kind: 'sidechat', sessionId: 's', messageId: 'm' } },
+      { text: 'From the file preview: @quoted.png', source: { kind: 'file', path: 'code.ts', startLine: 3, endLine: 3 } },
+    ])
+    const queueRecords: SessionRecord[] = []
+    const persist = async (_: string, record: SessionRecord) => { queueRecords.push(record) }
+    const queue = new MessageQueue('s', [], persist)
+    const queued = await queue.enqueue({ text: raw })
+    const reopened = new MessageQueue('s', queueRecords, persist)
+    const loop = new AgentLoop({
+      provider: { name: 'offline-fake', async createMessage(request) {
+        requests.push(buildResponsesPayload(request, { codex: true }).input)
+        return { content: 'ok', toolCalls: [] }
+      } },
+      model: 'fake-model', tools: [], contextBuilder: new ContextBuilder(),
+      toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async () => {} }),
+      toolContext: { cwd, sessionId: 's', readFiles: new Set() },
+      recordStream: recordStreamFor(records),
+      imageAttachments: { importImage: async (_, _bytes, name) => {
+        imported.push(name)
+        return { ok: true, value: { ref: makeImageAttachmentRef({ id: name, ownerSessionId: 's', name }) } }
+      } },
+      attachmentBytes: { readSendBytes: async () => ({
+        ok: true, value: { bytes: await loadFixtureBytes('transparent.png'), mimeType: 'image/png' },
+      }) },
+      ...(entry === 'steer' ? { steer: { pending: () => reopened.pending(), consume: async id => { await reopened.consume(id) } } } : {}),
+    })
+    if (entry === 'steer') await loop.run({ text: 'thread in flight' })
+    else if (entry === 'queue replay') await loop.run(queuedMessageToInput(reopened.peek()!), undefined, 'replay', { sourceQueuedMessageId: queued.id })
+    else await loop.run({ text: raw })
+
+    const payload = JSON.stringify(requests.at(-1))
+    assert.equal(payload.split(excerpt).length, 2, 'quote preserved once in actual payload')
+    assert.match(payload, /KEEP_DRAFT/)
+    assert.match(payload, /EXPLICIT_FIXTURE_TEXT/)
+    assert.doesNotMatch(payload, /UNSELECTED_FIXTURE_TEXT/)
+    assert.deepEqual(imported, ['explicit.png'])
+    const message = records.find(r => r.type === 'message' && r.role === 'user' && r.content === raw)
+    assert.ok(message?.type === 'message')
+    if (entry !== 'submit') assert.equal(message.sourceQueuedMessageId, queued.id)
+    const refs = records.filter(r => r.type === 'session_reference_context').flatMap(r => r.references.map(ref => ref.sessionId))
+    assert.deepEqual(refs, [intendedSession])
+    if (entry === 'steer') assert.deepEqual(reopened.pending(), [])
+  })
+}
+
+test('sidechat branch: Anthropic cold fork respects cache settings without latching parent TTL', async t => {
+  t.after(resetCacheTTLEvaluation)
+  const previous = process.env.HANEKAWA_DISABLE_PROMPT_CACHING
+  delete process.env.HANEKAWA_DISABLE_PROMPT_CACHING
+  t.after(() => {
+    if (previous === undefined) delete process.env.HANEKAWA_DISABLE_PROMPT_CACHING
+    else process.env.HANEKAWA_DISABLE_PROMPT_CACHING = previous
+  })
+  const short = { settings: { cache: { ttl1h: false } }, env: { HANEKAWA_PROMPT_CACHE_1H: '1' } }
+  const long = { settings: { cache: { ttl1h: true } } }
+  const wire: { side: boolean; markers: string[] }[] = []
+  const { loop } = sidechatFixture({
+    name: 'anthropic',
+    async createMessage(request) {
+      const payload = buildAnthropicPayload(request)
+      wire.push({ side: Boolean(request.sidechat),
+        markers: JSON.stringify(payload).match(/"cache_control":\{[^}]+\}/g) ?? [] })
+      return { content: 'done', toolCalls: [] }
+    },
+  }, [testTool('Read')], undefined, short)
+
+  resetCacheTTLEvaluation()
+  const branch = await SidechatBranch.open(loop)
+  try {
+    await branch.ask(loop, { text: 'cold branch' })
+    assert.ok(wire[0]!.markers.length >= 3, 'tool, system and message breakpoints exist')
+    assert.ok(wire[0]!.markers.every(marker => !marker.includes('1h')))
+    assert.equal(promptCacheTtlMs(long), 3_600_000, 'only a main request may latch its config')
+    await loop.run({ text: 'parent after branch' })
+    assert.equal(promptCacheTtlMs(long), 300_000)
+    await branch.ask(loop, { text: 'branch follow-up' })
+    assert.deepEqual(wire.map(entry => entry.side), [true, false, true])
+    assert.ok(wire.every(entry => entry.markers.length >= 3 && entry.markers.every(marker => !marker.includes('1h'))))
+  } finally {
+    branch.close()
+  }
+})

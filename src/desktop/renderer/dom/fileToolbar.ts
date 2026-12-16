@@ -1,5 +1,6 @@
 import type { WireEditor } from '../../shellProtocol.js'
-import type { WorkspaceAction } from '../../../runtime/protocol/workspaceFiles.js'
+import { primaryApplication } from '../model/fileActions.js'
+import type { WorkspaceAction, WorkspaceApplications } from '../../../runtime/protocol/workspaceFiles.js'
 import type { FileEditorView } from './fileEditorView.js'
 import { copyText } from './clipboard.js'
 import { button } from './controls.js'
@@ -15,13 +16,15 @@ export interface EditorPicker {
 
 interface ToolbarActions {
   editors: EditorPicker
+  applications(path: string): Promise<WorkspaceApplications>
+  openFile(path: string, intent: 'external' | 'menu', current: () => boolean): void
   run(path: string, action: WorkspaceAction): Promise<boolean | string>
   refresh(): Promise<void>
   tree(visible: boolean): void
   report(error: unknown): void
 }
 
-function appIcon(editor?: WireEditor): Node {
+function appIcon(editor?: { icon?: string }): Node {
   if (!editor?.icon) return icon('file-code')
   const image = el('img', 'editor-app-icon')
   image.alt = ''
@@ -37,11 +40,12 @@ export class FileToolbar {
   readonly element = el('div', 'file-breadcrumb')
   private readonly folder = button('file-button file-tool', '', '隐藏文件', () => this.showTree(!this.visible), { icon: 'folder' })
   private readonly primary = button('file-button file-primary', '', '打开', () => {
-    if (this.path) void this.open(this.path, this.editor, 'editor').catch(this.actions.report)
+    this.open('external')
   })
   private visible = true
   private path?: string
-  private editor?: FileEditorView
+  private tab = 0
+  private lookup = 0
   private closeMenu?: () => void
 
   constructor(private readonly actions: ToolbarActions) {
@@ -58,29 +62,58 @@ export class FileToolbar {
   }
 
   updateEditors(): void {
-    const selected = this.actions.editors.options().find(item => item.selected)
-    this.primary.title = `使用${selected?.name ?? '默认应用'}打开`
-    this.primary.setAttribute('aria-label', this.primary.title)
-    replace(this.primary, appIcon(selected), el('span', 'btn-label', '打开'))
+    const request = ++this.lookup
+    const path = this.path
+    if (!path) return
+    const paint = (app?: { name: string; icon?: string }) => {
+      this.primary.title = app ? '使用' + app.name + '打开' : '选择打开方式'
+      this.primary.setAttribute('aria-label', this.primary.title)
+      replace(this.primary, appIcon(app), el('span', 'btn-label', '打开'))
+    }
+    paint()
+    void this.actions.applications(path).then(list => {
+      if (request !== this.lookup) return
+      const editor = this.actions.editors.options().find(item => item.selected)
+      paint(primaryApplication(path, list, editor))
+    }).catch(error => { if (request === this.lookup) this.actions.report(error) })
+  }
+
+  suspend(): void { this.dismiss(); this.lookup++; this.tab++ }
+
+  private open(intent: 'external' | 'menu'): void {
+    const tab = this.tab
+    if (this.path) this.actions.openFile(this.path, intent, () => tab === this.tab)
   }
 
   dismiss(): void { this.closeMenu?.() }
 
   render(path?: string, editor?: FileEditorView): void {
-    this.dismiss()
+    this.suspend()
     this.path = path
-    this.editor = editor
+    this.updateEditors()
     const location = el('span', 'file-current-path')
     if (path) {
       location.title = path
-      location.append(el('bdi', '', path.split('/').join(' / ')))
+      location.appendChild(el('bdi', '', path.split('/').join(' / ')))
     }
     const more = this.trigger('更多操作', 'more', menu => {
       if (path) {
-        this.row(menu, '复制文件路径', async () => copy(String(await this.actions.run(path, 'path'))), 'copy')
         this.row(menu, '复制相对路径', () => copy(path))
         this.row(menu, '复制文件名', () => copy(path.split('/').at(-1)!))
-        if (editor) this.row(menu, '复制文件内容', () => copy(editor.buffer.content))
+        const editors = this.actions.editors.options()
+        if (editors.length > 1) {
+          menu.append(el('hr'))
+          for (const option of editors) {
+            const item = this.row(menu, '项目编辑器：' + option.name, () => this.actions.editors.select(option.name))
+            item.prepend(appIcon(option))
+            if (option.selected) item.append(icon('check'))
+          }
+          menu.append(el('hr'))
+        }
+        this.row(menu, '终端', () => this.actions.run(path, 'terminal'), 'terminal')
+        const github = this.row(menu, '在 GitHub 中打开', () => this.actions.run(path, 'github'), 'external')
+        github.hidden = true
+        void this.actions.run(path, 'can-github').then(ok => { github.hidden = !ok }).catch(this.actions.report)
         menu.append(el('hr'))
       }
       this.row(menu, '刷新', this.actions.refresh, 'rotate-cw')
@@ -94,37 +127,15 @@ export class FileToolbar {
         toggle.setAttribute('aria-pressed', String(editor.rendered))
       }
       sync()
-      this.element.append(toggle)
+      this.element.appendChild(toggle)
     }
-    if (editor) this.element.append(button('file-button file-tool', '', '查找文件内容（⌘F / Ctrl+F）', () => editor.find(), { icon: 'file-search' }))
+    if (editor) this.element.appendChild(button('file-button file-tool', '', '查找文件内容（⌘F / Ctrl+F）', () => editor.find(), { icon: 'file-search' }))
     if (path) {
-      const dropdown = this.trigger('打开方式', 'chevron-down', menu => {
-        const options = this.actions.editors.options()
-        for (const option of options) {
-          const item = this.row(menu, option.name, async () => {
-            if (!option.selected) await this.actions.editors.select(option.name)
-            await this.open(path, editor, 'editor')
-          })
-          item.prepend(appIcon(option))
-          if (option.selected) item.append(icon('check'))
-        }
-        if (!options.length) this.row(menu, '默认应用', () => this.open(path, editor, 'editor'), 'file')
-        this.row(menu, '终端', () => this.actions.run(path, 'terminal'), 'terminal')
-        menu.append(el('hr'))
-        this.row(menu, '打开所在文件夹', () => this.actions.run(path, 'reveal'), 'folder-open')
-        const github = this.row(menu, '在 GitHub 中打开', () => this.actions.run(path, 'github'), 'external')
-        github.hidden = true
-        void this.actions.run(path, 'can-github').then(ok => { github.hidden = !ok }).catch(this.actions.report)
-        this.row(menu, '另存为…', () => this.open(path, editor, 'save-as'), 'file')
-      })
-      this.element.append(el('div', 'file-open-group', this.primary, dropdown))
+      const dropdown = button('file-button file-tool', '', '打开方式', () => this.open('menu'), { icon: 'chevron-down' })
+      dropdown.setAttribute('aria-haspopup', 'menu')
+      this.element.appendChild(el('div', 'file-open-group', this.primary, dropdown))
     }
-    this.element.append(this.folder)
-  }
-
-  private async open(path: string, editor: FileEditorView | undefined, action: 'editor' | 'save-as'): Promise<void> {
-    if (editor && !await editor.buffer.flush()) throw new Error('当前修改尚未保存，请先处理保存问题')
-    await this.actions.run(path, action)
+    this.element.appendChild(this.folder)
   }
 
   private row(menu: HTMLElement, label: string, run: () => Promise<unknown>, glyph?: IconName): HTMLButtonElement {
@@ -143,7 +154,7 @@ export class FileToolbar {
       const menu = el('div', 'file-action-menu')
       populate(menu)
       trigger.setAttribute('aria-expanded', 'true')
-      this.element.append(menu)
+      this.element.appendChild(menu)
       const close = () => {
         unregister()
         this.closeMenu = undefined

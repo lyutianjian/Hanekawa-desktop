@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, writeFile, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rename, symlink, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createUiBridges } from '../src/runtime/bridges.js'
@@ -8,7 +8,7 @@ import { registerBuiltinCommands } from '../src/commands/index.js'
 import { CommandRegistry } from '../src/commands/registry.js'
 import { createMemoryChannelPair } from '../src/runtime/protocol/memoryChannel.js'
 import { SessionHost } from '../src/runtime/protocol/host.js'
-import type { PaneRegistry } from '../src/runtime/protocol/host.js'
+import type { PaneRegistry, SessionHostDeps } from '../src/runtime/protocol/host.js'
 import type { HostCommand, HostEvent, WirePaneInfo } from '../src/runtime/protocol/wire.js'
 import type { SessionPane } from '../src/runtime/sessionWorkspace.js'
 import type { SessionController, SessionEvent } from '../src/runtime/sessionController.js'
@@ -99,6 +99,7 @@ interface Harness {
  * fixed — a test that needs a different runtime builds its own.
  */
 interface HarnessOptions {
+  workspaceApplications?: SessionHostDeps['workspaceApplications']
   /** The execution directory, when it differs from the project data root. */
   workingDir?: string
   /** Omit the three shell callbacks: a shell that owns exactly one project. */
@@ -420,6 +421,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
       }
 
   const host = new SessionHost({
+    workspaceApplications: options.workspaceApplications,
     channel: hostSide,
     controller: controller as unknown as SessionController,
     runtimeSlot: runtimeSlot as unknown as RuntimeSlot,
@@ -2907,4 +2909,64 @@ test('a live selection follows the renamed model through a swap', async (t) => {
     renames: [{ from: 'main', to: 'temp' }, { from: 'fast', to: 'main' }, { from: 'temp', to: 'fast' }],
   })
   assert.equal(result.modelKey, 'fast')
+})
+
+test('workspace-resolve distinguishes identical paths by the source session and rejects foreign roots', async (t) => {
+  const a = await createHarness()
+  const b = await createHarness()
+  t.after(() => { a.dispose(); b.dispose() })
+  await writeFile(path.join(a.cwd, 'same.md'), 'contents must not be returned')
+  await mkdir(path.join(b.cwd, 'same.md'))
+  for (const [host, kind] of [[a, 'file'], [b, 'directory']] as const) {
+    host.send({ type: 'workspace-resolve', id: 'target', sessionId: host.sessionId, path: './same.md' })
+    const event = await waitFor(() => host.received.find((e) => e.type === 'reply' && e.id === 'target'), 'resolve')
+    assert.ok(event.type === 'reply')
+    assert.deepEqual(event.result, { kind, path: 'same.md' })
+  }
+  a.send({ type: 'workspace-resolve', id: 'foreign', sessionId: a.sessionId, path: path.join(b.cwd, 'same.md').split(path.sep).join('/') })
+  a.send({ type: 'workspace-resolve', id: 'stale', sessionId: b.sessionId, path: 'same.md' })
+  for (const id of ['foreign', 'stale']) {
+    await waitFor(() => a.received.find((e) => e.type === 'fail' && e.id === id), id)
+  }
+})
+
+test('workspace apps resolve only current regular files and recheck before OS launch', async (t) => {
+  const calls: string[] = []
+  const name = '临时 file.html'
+  const other = await createHarness()
+  const h = await createHarness({
+    workspaceApplications: {
+      list: async file => { calls.push(file); return { apps: [{ id: 'system', name: '系统默认应用' }] } },
+      open: async (file, appId, revalidate) => {
+        if (appId === 'other') {
+          await rename(file, file + '.old')
+          await symlink(path.join(other.cwd, name), file)
+        }
+        await revalidate()
+        calls.push(appId)
+        return true
+      },
+    },
+  })
+  t.after(() => { h.dispose(); other.dispose() })
+  const file = path.join(h.cwd, name)
+  await writeFile(file, 'test')
+  await writeFile(path.join(other.cwd, name), 'outside')
+  const resolved = await realpath(file)
+  const result = async (id: string) => (await waitFor(() => h.received.find(e => (e.type === 'reply' || e.type === 'fail') && e.id === id), id)).type
+  const request = { sessionId: h.sessionId, path: name }
+  await symlink(name, path.join(h.cwd, 'alias.html'))
+  h.send({ type: 'workspace-apps', id: 'list', ...request })
+  assert.equal(await result('list'), 'reply')
+  for (const target of ['.', '..', file, 'missing', 'alias.html']) {
+    h.send({ type: 'workspace-apps', ...request, id: 'bad-' + target, path: target })
+    assert.equal(await result('bad-' + target), 'fail')
+  }
+  h.send({ type: 'workspace-open-with', ...request, id: 'stale', sessionId: other.sessionId, appId: 'system' })
+  assert.equal(await result('stale'), 'fail')
+  for (const appId of ['system', 'other']) {
+    h.send({ type: 'workspace-open-with', ...request, id: appId, appId })
+    assert.equal(await result(appId), appId === 'system' ? 'reply' : 'fail')
+  }
+  assert.deepEqual(calls, [resolved, 'system'])
 })

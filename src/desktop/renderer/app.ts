@@ -1,3 +1,4 @@
+import { createSidechatView } from './dom/sidechatView.js'
 import { FileExplorerPanel } from './dom/fileExplorerView.js'
 import { parseSessionReferences, sessionReferenceMarkdown } from '../../runtime/sessionReferenceText.js'
 import { SESSION_REFERENCE_MIME } from './model/sessionReferenceTransfer.js'
@@ -39,6 +40,7 @@ import { SESSION_REFERENCE_MIME } from './model/sessionReferenceTransfer.js'
  */
 
 import { createBridgeChannel } from './bridgeChannel.js'
+import { installSelectionBar } from './dom/selectionBar.js'
 import { createPaneSession, type PaneSession } from './paneSession.js'
 import { ShellClient } from './shellClient.js'
 import { SHELL_LANE } from '../shellProtocol.js'
@@ -349,6 +351,26 @@ const composer = createComposerView({
   // whichever conversation the composer is currently speaking for.
   onPickImages: () => void activePane()?.pickImages(),
   onRemoveAttachment: (draftId) => void activePane()?.removeDraftImage(draftId),
+  onRemoveQuote: (index) => activePane()?.removeDraftQuote(index),
+  onRevealQuote: ({ source, text }) => {
+    const pane = activePane()
+    const sessionId = pane?.client.getSession()?.id
+    if (pane && sessionId) {
+      if (source.kind === 'file') {
+        filesPanel.open({ sessionId, client: pane.client }, {
+          path: source.path, line: source.startLine, column: source.startColumn,
+        }, () => showSideTab('files'), {
+          kind: 'quote',
+          // Markdown preview text is rendered, not necessarily a literal source substring.
+          expectedText: source.startColumn !== undefined ? text : undefined,
+        })
+        return
+      }
+      if (source.kind === 'sidechat' && sessionId === source.sessionId && activeSidechat()?.reveal(source.messageId)) return
+      if (source.kind === 'message' && sessionId === source.sessionId && pane.revealMessage(source.messageId)) return
+    }
+    toastHost.push('error', '引用来源已失效，仍可展开查看原文。')
+  },
   onRemovePath: (path) => activePane()?.removeDraftPath(path),
   onRetryAttachment: (draftId) => activePane()?.retryDraftImage(draftId),
   onOpenAttachment: (draftId) => void activePane()?.openDraftImage(draftId),
@@ -414,6 +436,7 @@ const imageViewer: typeof imageViewerView = {
 
 const transcriptArea = required('transcript-area')
 /** One live pane per lane, in attach order; the last entry is the fallback on removal. */
+const sidechats = new Map<string, ReturnType<typeof createSidechatView>>()
 const paneSessions = new Map<string, PaneSession>()
 let activeLane: string | undefined
 
@@ -436,6 +459,10 @@ const noSessionView = createNoSessionView(transcriptArea, {
 })
 /** Lanes already asked to close for budget reasons, so a repeat pass is a no-op. */
 const evicting = new Set<string>()
+
+function activeSidechat() {
+  return activeLane === undefined ? undefined : sidechats.get(activeLane)
+}
 
 function activePane(): PaneSession | undefined {
   return activeLane !== undefined ? paneSessions.get(activeLane) : undefined
@@ -486,13 +513,10 @@ function attachPaneSession(lane: string): void {
     // Any pane, not just the active one: a background session asking for
     // permission is exactly the one the user is not looking at.
     onAttentionNeeded: () => shellClient.requestAttention(),
-    // A search result's path, clicked (§6.2 检索). The lane's project is read at
-    // click time, not captured — a lane outlives any one `lanes` snapshot — and
-    // the reply is awaited like the canvas header's "open location": "code is
-    // not installed" has to reach the transcript, not vanish. The path stays
-    // cwd-relative — the shell bounds it to the project's real cwd, which only
-    // the host knows.
-    onOpenFile: (path, line) => openInEditor(lane, path, line),
+    onOpenFile: (sessionId, reference, menu) => {
+      if (activeLane !== lane || activePane() !== session || session.client.getSession()?.id !== sessionId) return
+      filesPanel.open({ sessionId, client: session.client }, reference, () => showSideTab('files'), menu ? 'menu' : 'open')
+    },
     onOpenSubagent: (id) => openSubagent(id),
     onViewEdits: (edits, path) => viewEdits(lane, edits, path),
     onOpenTasks: () => showSideTab('running'),
@@ -590,8 +614,34 @@ function attachPaneSession(lane: string): void {
     applyPaneBudget()
   })
 
-  session.client.subscribe(() => openModelSetupIfNeeded())
-  void session.start().then(() => openModelSetupIfNeeded()).catch((error) => reportError({ action: '启动会话' }, error))
+  // A lane can be reused for a different session. Drop its temporary UI
+  // before accepting input or displaying an event for the new owner.
+  function bindSidechat(): void {
+    const id = session.client.getSession()?.id
+    const current = sidechats.get(lane)
+    if (current?.sessionId === id || paneSessions.get(lane) !== session) return
+    current?.dispose()
+    sidechats.delete(lane)
+    if (!id) return
+    const view = createSidechatView(transcriptArea, required('composer-bar'), id, session.client, {
+      quote: quote => {
+        if (session === activePane() && session.client.getSession()?.id === id && session.addDraftQuote(quote)) {
+          if (!session.shellState().hasOverlay) composer.focus()
+        }
+      },
+      focusMain: () => session.shellState().hasOverlay ? session.revealOverlay() : composer.focus(),
+      onOccupiedChanged: () => { renderSidebar(); renderCanvasHeader() },
+    })
+    sidechats.set(lane, view)
+    view.activate(activeLane === lane)
+  }
+  bindSidechat()
+  session.client.subscribe(() => { bindSidechat(); openModelSetupIfNeeded() })
+  void session.start().then(() => {
+    // hello sets getSession() without a notification, including on cold reopen.
+    bindSidechat()
+    openModelSetupIfNeeded()
+  }).catch((error) => reportError({ action: '启动会话' }, error))
 }
 
 function activateLane(lane: string): void {
@@ -601,6 +651,7 @@ function activateLane(lane: string): void {
   // host opened and asked us to focus — a session coming on screen is the end of
   // the settings screen. This is the single choke point for every one of them.
   leaveSettings()
+  activeSidechat()?.activate(false)
   activePane()?.deactivate()
   activeLane = lane
   lastActiveTick.set(lane, ++tick)
@@ -620,6 +671,7 @@ function activateLane(lane: string): void {
   // lane showed now, and pull this one's after the debounce.
   renderMergeBar()
   paneSessions.get(lane)!.activate()
+  activeSidechat()?.activate(true)
   scheduleMergePull()
   openModelSetupIfNeeded()
 }
@@ -627,6 +679,8 @@ function activateLane(lane: string): void {
 function removePaneSession(lane: string): void {
   const session = paneSessions.get(lane)
   if (!session) return
+  sidechats.get(lane)?.dispose()
+  sidechats.delete(lane)
   paneSessions.delete(lane)
   lastActiveTick.delete(lane)
   evicting.delete(lane)
@@ -655,6 +709,7 @@ function removePaneSession(lane: string): void {
 /** What each live lane contributes that no wire field carries. Built once per pass. */
 function laneStatuses(): Map<string, SidebarLaneStatus> {
   const statuses = new Map<string, SidebarLaneStatus>()
+  const portable = currentDraft()?.lane
   const streaming = new Map<string, boolean>()
   for (const [lane, session] of paneSessions) streaming.set(lane, session.client.getSnapshot().isStreaming)
   unreadLanes = nextUnreadLanes(unreadLanes, laneWasStreaming, streaming, activeLane)
@@ -668,9 +723,11 @@ function laneStatuses(): Map<string, SidebarLaneStatus> {
       blocked: session.shellState().hasOverlay,
       // A background process the loop left behind keeps the session busy.
       processes: session.client.getBackgroundTasks().some((task) => task.status === 'running'),
-      // A lane-only session's row exists exactly once its pane has a
-      // conversation — the "new sessions are invisible" rule.
       hasConversation: session.hasConversation(),
+      // Removing a last quote or clearing a sidechat can leave two ordinary
+      // drafts. Only one of them is reachable through the new-session button.
+      temporaryTitle: sidechats.get(lane)?.occupied() ? '侧边聊天'
+        : lane !== portable && session.hasUnsentDraft() ? '未发送草稿' : undefined,
     })
   }
   return statuses
@@ -695,13 +752,13 @@ function applyPaneBudget(): void {
     lane,
     active: lane === activeLane,
     streaming: statuses.get(lane)?.streaming ?? false,
-    pending: !session.client.getSession() || session.client.getQueuedMessages().length > 0 || filesPanel.hasPending(session.client.getSession()?.id ?? ''),
+    pending: !!sidechats.get(lane)?.occupied() || !session.client.getSession() || session.client.getQueuedMessages().length > 0 || filesPanel.hasPending(session.client.getSession()?.id ?? ''),
     blocked: statuses.get(lane)?.blocked ?? false,
     processes: statuses.get(lane)?.processes ?? false,
     tabs: tabsForLane(tabs, lane).length > 0,
     computer: computerBindings.some(binding => binding.lane === lane),
     coordinator: laneInfos.find((info) => info.lane === lane)?.coordinationRole === 'coordinator',
-    draft: lane === draft,
+    draft: lane === draft || session.hasUnsentDraft(),
     lastActiveTick: lastActiveTick.get(lane) ?? 0,
   }))
 
@@ -979,11 +1036,8 @@ function runSidebarIntent(intent: SidebarIntent): void {
       // return below) would leave the click looking like it did nothing.
       leaveSettings()
       leavePage()
-      // The unsent new session is the one「新会话」always returns to — it has no
-      // row to click, so this is the only way back to its typed prompt. Its
-      // project is the latest `+`: another project's `+` moves all of its input to a new
-      // session there, opened in the background and shown only once that input is
-      // in, so the composer never flashes empty.
+      // Only a portable draft has no sidebar row. Reuse it or move it to the
+      // selected project before showing the new pane.
       const draft = currentDraft()
       const target = intent.projectRoot ?? activeLaneInfo()?.projectRoot
       const plan = planNewSession(target, draft)
@@ -1005,7 +1059,7 @@ function runSidebarIntent(intent: SidebarIntent): void {
           // keep typing, or to send — and a sent draft is a conversation now,
           // not something to move or close.
           const from = plan.carryFrom === undefined ? undefined : paneSessions.get(plan.carryFrom)
-          const carry = from !== undefined && !from.hasConversation() ? from : undefined
+          const carry = from && !hasSessionContent(from) ? from : undefined
           if (carry) next.restoreDraft(carry.draftInput())
           // A session the user opened in the meantime stays on screen; the new
           // draft waits for the next「新会话」, ranked as the most recent.
@@ -1524,6 +1578,12 @@ let headerRenaming = false
 /** The session the header's delete is asking about, not a flag — see the model. */
 let headerPendingDelete: string | undefined
 
+// Quoted file paths are relative to this session. Use the same ownership
+// decision for sidebar visibility, draft selection and the post-open handoff.
+function hasSessionContent(session: PaneSession | undefined): boolean {
+  return session !== undefined && (session.hasConversation() || session.hasBoundDraft() || sidechats.get(session.lane)?.occupied() === true)
+}
+
 function currentDraft(): DraftCandidate | undefined {
   const candidates = shellClient.getLanes().flatMap((info) => {
     const session = paneSessions.get(info.lane)
@@ -1531,7 +1591,7 @@ function currentDraft(): DraftCandidate | undefined {
     return [{
       lane: info.lane,
       projectRoot: info.projectRoot,
-      hasConversation: session.hasConversation(),
+      hasConversation: hasSessionContent(session),
       coordinated: info.coordinationRole !== undefined,
       lastActiveTick: lastActiveTick.get(info.lane) ?? 0,
     }]
@@ -1574,7 +1634,7 @@ function renderCanvasHeader(): void {
     pendingDelete: headerPendingDelete,
     // A draft draws no header: see the model. The pane is the only holder of
     // that answer — the lane list cannot tell a fresh session from an empty one.
-    hasConversation: activePane()?.hasConversation() ?? false,
+    hasConversation: hasSessionContent(activePane()),
   }))
   const empty = canvasIsEmpty({ hadPane, hasActivePane: activePane() !== undefined })
   noSessionView.set(empty)
@@ -2308,9 +2368,12 @@ function renderSubagents(): void {
   const onBrowser = visible && view.mode === 'browser'
   const onFiles = visible && view.mode === 'files' && !settingsState.open && !imageViewerOpen
   filesPanel.retain(new Set(shellClient.getLanes().map((lane) => lane.sessionId)))
-  const fileSession = activePane()?.client.getSession()
+  const filePane = activePane()
+  const fileSession = filePane?.client.getSession()
+  const source = filePane && fileSession ? { client: filePane.client, sessionId: fileSession.id } : undefined
+  filesPanel.setSource(source)
   show(required('files-view'), onFiles)
-  filesPanel.render(onFiles && fileSession && activePane() ? { editors: editorPicker, client: activePane()!.client, sessionId: fileSession.id, label: activeLaneInfo()?.projectName ?? '工作目录' } : undefined)
+  filesPanel.render(onFiles && source ? { ...source, editors: editorPicker, label: activeLaneInfo()?.projectName ?? '工作目录' } : undefined)
   show(browserMaximize, onBrowser || onFiles)
   document.body.classList.toggle('browser-maximized', (onBrowser || onFiles) && browserMaximized)
   renderComputerPip()
@@ -2754,6 +2817,17 @@ const EMPTY_SHELL_STATE: ShellState = {
 }
 
 const composerInput = required<HTMLTextAreaElement>('input')
+
+installSelectionBar({
+  session: () => {
+    const pane = activePane()
+    return overlayVisible(coveredScene()) && !pane?.rewind && !pane?.shellState().hasOverlay
+      ? pane?.client.getSession()?.id : undefined
+  },
+  ask: quote => activeSidechat()?.open(quote),
+  add: quote => { if (activePane()?.addDraftQuote(quote)) composer.focus() },
+  stale: () => toastHost.push('error', '引用来源已失效，请重新选择。'),
+})
 
 /**
  * The layers that cover the canvas, as `model/overlayVisibility.ts` reads them:

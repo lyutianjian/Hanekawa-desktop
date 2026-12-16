@@ -228,3 +228,16 @@ test('no projection for a changed display or identical rows in another file', as
   const full = (await other.stream.load()).find(r => r.type === 'tool_result')!.content
   wire(req, [full, full])
 })
+
+test('a sidechat fork retains projected Read references without mutating or confirming parent decisions', async () => {
+  const f = await fixture()
+  const request = await f.run([read('first')], [read('again')])
+  const fork = await f.loop.sidechatSnapshot()
+  assert.deepEqual(fork.contextItems.slice(0, fork.stableInputCount),
+    request.contextItems!.filter(item => item.kind !== 'message' || !item.message.transient))
+  assert.match(JSON.stringify(fork), /Unchanged: lines 1-400 of 400 are in Read first above/)
+  assert.deepEqual(await f.loop.sidechatSnapshot(), fork)
+  const next = await f.run([read('third')])
+  const last = next.contextItems!.filter(item => item.kind === 'tool_result').at(-1)!
+  assert.match(last.content, /第400行/)
+})

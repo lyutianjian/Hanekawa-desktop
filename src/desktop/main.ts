@@ -142,9 +142,10 @@ import { ConfigService } from '../config/service.js'
 import type { CoordinationDays } from '../config/coordination.js'
 import { migrateCoordinationSettings } from '../config/coordinationMigration.js'
 import { LocalEditors, macIconResource } from './localEditors.js'
-import { workspaceActions } from './workspaceActions.js'
+import { workspaceActions, workspaceApplications } from './workspaceActions.js'
 import { appMenuTemplate, isPageMenuChord } from './appMenu.js'
-import { contextMenuTemplate } from './contextMenu.js'
+import { FILE_MENU_CHANNEL, type FileChoice } from './fileMenu.js'
+import { contextMenuTemplate, fileMenuTemplate } from './contextMenu.js'
 import type { WireMenuAction } from './shellProtocol.js'
 import {
   DEFAULT_WINDOW_STATE,
@@ -1149,6 +1150,14 @@ async function createShell(): Promise<Shell> {
     })
   }
 
+  window.webContents.ipc.handle(FILE_MENU_CHANNEL, (event, input: unknown) => {
+    if (event.senderFrame !== window.webContents.mainFrame) return
+    return new Promise<FileChoice | undefined>(resolve => {
+      const items = fileMenuTemplate(input, process.platform, resolve)
+      Menu.buildFromTemplate(items).popup({ window, callback: () => resolve(undefined) })
+    })
+  })
+
   // Right-click (`contextMenu.ts`). Chromium shows nothing on its own, so a
   // selected path in the transcript could not be copied with the mouse.
   window.webContents.on('context-menu', (_event, params) => {
@@ -1253,6 +1262,7 @@ async function createShell(): Promise<Shell> {
       if (error) throw new Error(error)
     },
   )
+  const applications = workspaceApplications(window, editors)
   const host = new ShellHost<RuntimeHost, SessionPane, SessionWorkspace>({
     mux,
     scheduler,
@@ -1312,6 +1322,7 @@ async function createShell(): Promise<Shell> {
         // Electron-free, so `shell.openPath` lives here. The path is
         // host-derived from a registered `(session, imageId)` pair — never a
         // renderer-supplied `file://` value.
+        workspaceApplications: applications,
         onWorkspaceAction: workspaceActions(window, editors),
         onOpenAttachment: async (filePath) => {
           const error = await electronShell.openPath(filePath)

@@ -48,6 +48,14 @@ export class FileEditorBuffer {
     this.timer = setTimeout(() => { void this.flush() }, this.delay)
   }
 
+  /** A clean-looking conflict (e.g. a deleted file) can pass flush() but
+   * must never launch an external app against a different disk version. */
+  async saveForOpen(): Promise<void> {
+    if (!await this.flush() || this.disposed || this.needsReview || this.composing) {
+      throw new Error(this.base.path + ' 尚未保存或存在冲突，请先在文件面板中处理')
+    }
+  }
+
   async flush(): Promise<boolean> {
     clearTimeout(this.timer)
     if (this.saving) return this.saving
@@ -175,4 +183,12 @@ export function workspaceRelativeLink(file: string, href: string): string | unde
     else if (part !== '.' && part !== '') parts.push(part)
   }
   return parts.join('/')
+}
+
+/** One-based positions in the editor's normalized document. A long column
+ * lands at the end of its line, never on a different line. */
+export function filePosition(doc: { lines: number; line(n: number): { from: number; to: number } }, line: number, column = 1) {
+  if (!Number.isSafeInteger(line) || line < 1 || line > doc.lines) return undefined
+  const { from, to } = doc.line(line)
+  return { from, anchor: Math.min(to, from + Math.max(0, column - 1)) }
 }

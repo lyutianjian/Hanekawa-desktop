@@ -160,6 +160,7 @@ export class AnthropicProvider implements ModelProvider {
 
   private async sendMessage(request: ModelRequest, attempt: number, enableCaching: boolean): Promise<ModelResponse> {
     const thinkingSource = this.thinkingSource(request.model)
+    request.sidechat?.transport.check(request, this.name, thinkingSource)
     request = { ...request, thinkingSource }
     const dynamicToolSearch = this.supportsDynamicToolSearch()
     const payload = buildAnthropicPayload(request, this.maxOutputTokens, {
@@ -218,6 +219,7 @@ export class AnthropicProvider implements ModelProvider {
       stopReason = response.stop_reason
       complete = true
 
+      if (request.sidechat) request.retry?.signal?.throwIfAborted()
       debugProviderResponse('anthropic', response)
       const parsed = this.parseResponse(response)
       const cacheReadTokens = response.usage?.cache_read_input_tokens

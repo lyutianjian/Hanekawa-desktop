@@ -16,11 +16,15 @@ import type { HostCommand } from '../src/runtime/protocol/wire.js'
 
 /** One minimal valid instance of every variant. */
 const SAMPLES = {
+  sidechat: { type: 'sidechat', id: '1', action: { kind: 'send', sessionId: 's', text: 'why' } },
   'workspace-list': { type: 'workspace-list', id: '1', sessionId: 's', path: '', offset: 0 },
   'workspace-search': { type: 'workspace-search', id: '1', sessionId: 's', path: '', query: 'a' },
+  'workspace-resolve': { type: 'workspace-resolve', id: '1', sessionId: 's', path: 'a.txt' },
   'workspace-read': { type: 'workspace-read', id: '1', sessionId: 's', path: 'a.txt' },
   'workspace-save': { type: 'workspace-save', id: '1', sessionId: 's', path: 'a.txt', content: 'new', expectedRevision: 'hash' },
   'workspace-watch': { type: 'workspace-watch', id: '1', sessionId: 's', paths: [''] },
+  'workspace-apps': { type: 'workspace-apps', id: '1', sessionId: 's', path: 'a.pdf' },
+  'workspace-open-with': { type: 'workspace-open-with', appId: 'mac:com.apple.Preview', id: '1', sessionId: 's', path: 'a.pdf' },
   'workspace-open': { type: 'workspace-open', action: 'editor', id: '1', sessionId: 's', path: 'a.pdf' },
   'workspace-pdf-resource': { type: 'workspace-pdf-resource', id: '1', sessionId: 's', kind: 'cMapUrl', name: 'a.bcmap' },
   hello: { type: 'hello', id: '1' },
@@ -308,4 +312,12 @@ test('the id-addressed attachment commands take an imageId and nothing else', ()
     assert.equal(parseHostCommand({ type, id: '1' }).ok, false)
     assert.equal(parseHostCommand({ type, id: '1', imageId: 'img-1', path: 'C:/x.png' }).ok, false)
   }
+})
+
+test('open-with accepts only app IDs, never commands or application paths', () => {
+  const sample = SAMPLES['workspace-open-with']
+  for (const appId of ['', 'mac:../../tmp/', '/Applications/X.app', 'open -a Finder', 'mac:']) {
+    assert.equal(parseHostCommand({ ...sample, appId }).ok, false)
+  }
+  assert.equal(parseHostCommand({ ...sample, command: 'open' }).ok, false)
 })

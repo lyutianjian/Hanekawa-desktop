@@ -162,7 +162,7 @@ function input(r: Rendered): { value: string } {
   return r.els.input as unknown as { value: string }
 }
 
-function render(t: { after(fn: () => void): void }): Rendered {
+function render(t: { after(fn: () => void): void }, removedQuotes: number[] = []): Rendered {
   const stub = installDomStub()
   t.after(() => stub.uninstall())
 
@@ -222,6 +222,7 @@ function render(t: { after(fn: () => void): void }): Rendered {
       onAttach: () => attaches.push(1),
       onPickImages: () => pickedImages.push(1),
       onRemoveAttachment: (draftId) => removedDrafts.push(draftId),
+      onRemoveQuote: (index) => removedQuotes.push(index),
       onRemovePath: () => {},
       onRetryAttachment: (draftId) => retriedDrafts.push(draftId),
       onOpenAttachment: (draftId) => openedDrafts.push(draftId),
@@ -1871,4 +1872,27 @@ test('waiting for models is cancellable before the popover exists, including unf
   assert.equal(r.view('chipRuntime').attributes.has('aria-busy'), false)
   r.menuRequests[0]!.respond(menuView())
   assert.equal(r.stub.activeElement(), slider)
+})
+
+test('quote strip keeps draft, files and images; expansion survives a repaint and removal targets one row', (t) => {
+  const removed: number[] = []
+  const r = render(t, removed)
+  r.composer.setValue('draft')
+  const quotes = [
+    { text: '  <img src="no">\nsecond line', source: { kind: 'file', path: 'src/a.ts', startLine: 3, endLine: 4 } },
+    { text: '聊天', source: { kind: 'message', sessionId: 's', messageId: 'm' } },
+  ] as const
+  const paths = [{ kind: 'file', path: '/tmp/a' }] as const
+  const view = stripView()
+  r.composer.renderAttachments(view, paths, quotes)
+  assert.equal(r.attachmentRows().length, view.rows.length + 3)
+  const details = r.els.attachStrip.querySelector('details')!
+  assert.ok(details)
+  details.setAttribute('open', '')
+  r.composer.renderAttachments(view, paths, quotes)
+  assert.equal(r.els.attachStrip.querySelector('details'), details)
+  assert.equal(r.stub.inspect(details.querySelector('.quote-text')!).text, quotes[0].text)
+  r.stub.click((r.attachmentRows()[1]!.node as HTMLElement).querySelector('.quote-remove')!)
+  assert.deepEqual(removed, [1])
+  assert.equal(r.composer.value(), 'draft')
 })

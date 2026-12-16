@@ -1,3 +1,4 @@
+import { MAX_QUOTE_CHARS } from '../../media/selectionQuotes.js'
 import { workspaceActions } from './workspaceFiles.js'
 import { z } from 'zod/v3'
 import { VALID_EFFORT_LEVELS } from '../../config/effort.js'
@@ -103,8 +104,30 @@ const uiResponseSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('exit-plan'), decision: exitPlanDecisionSchema }).strict(),
 ])
 
+const identity = z.string().min(1).max(1024)
+const line = z.number().int().positive()
+const quote = z.object({
+  text: z.string().min(1).max(MAX_QUOTE_CHARS),
+  source: z.union([
+    z.object({ kind: z.literal('file'), path: identity, startLine: line, endLine: line,
+      startColumn: line.optional(), endColumn: line.optional() }).strict(),
+    z.object({ kind: z.enum(['message', 'sidechat']), sessionId: identity, messageId: identity }).strict(),
+  ]),
+}).strict()
+const target = { sessionId: identity, branchId: identity }
+const sidechatAction = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('send'), sessionId: identity, branchId: identity.optional(),
+    text: z.string(), quotes: z.array(quote).max(16).optional() }).strict(),
+  z.object({ kind: z.literal('sync'), ...target }).strict(),
+  z.object({ kind: z.literal('restart'), ...target }).strict(),
+  z.object({ kind: z.literal('stop'), ...target, requestId: identity }).strict(),
+  z.object({ kind: z.literal('retry'), ...target, requestId: identity }).strict(),
+  z.object({ kind: z.literal('clear'), ...target }).strict(),
+])
+
 /** Every variant of `HostCommand`, keyed by its discriminator. */
 const COMMAND_SCHEMAS = {
+  sidechat: z.object({ type: z.literal('sidechat'), id: commandId, action: sidechatAction }).strict(),
   hello: z.object({ type: z.literal('hello'), id: commandId }).strict(),
   submit: z
     .object({
@@ -137,9 +160,15 @@ const COMMAND_SCHEMAS = {
   // content is the job of the code that suffers from it; this validates shape.
   'workspace-list': z.object({ type: z.literal('workspace-list'), id: commandId, sessionId: z.string(), path: z.string(), offset: z.number().int().nonnegative() }).strict(),
   'workspace-search': z.object({ type: z.literal('workspace-search'), id: commandId, sessionId: z.string(), path: z.string(), query: z.string().max(500) }).strict(),
+  'workspace-resolve': z.object({ type: z.literal('workspace-resolve'), id: commandId, sessionId: z.string().min(1), path: z.string().min(1) }).strict(),
   'workspace-read': z.object({ type: z.literal('workspace-read'), id: commandId, sessionId: z.string(), path: z.string() }).strict(),
   'workspace-save': z.object({ type: z.literal('workspace-save'), id: commandId, sessionId: z.string(), path: z.string(), content: z.string().max(5 * 1024 * 1024), expectedRevision: z.string() }).strict(),
   'workspace-watch': z.object({ type: z.literal('workspace-watch'), id: commandId, sessionId: z.string(), paths: z.array(z.string()).max(128) }).strict(),
+  'workspace-apps': z.object({ type: z.literal('workspace-apps'), id: commandId, sessionId: z.string().min(1), path: z.string().min(1) }).strict(),
+  'workspace-open-with': z.object({
+    type: z.literal('workspace-open-with'), id: commandId, sessionId: z.string().min(1), path: z.string().min(1),
+    appId: z.string().max(260).regex(/^(system|other|editor|mac:[a-zA-Z0-9._-]+)$/),
+  }).strict(),
   'workspace-open': z.object({ type: z.literal('workspace-open'), id: commandId, sessionId: z.string(), path: z.string().min(1), action: z.enum(workspaceActions) }).strict(),
   'workspace-pdf-resource': z.object({ type: z.literal('workspace-pdf-resource'), id: commandId, sessionId: z.string(), kind: z.enum(['cMapUrl', 'standardFontDataUrl', 'wasmUrl']), name: z.string() }).strict(),
   'file-suggestions': z

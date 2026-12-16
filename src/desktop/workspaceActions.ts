@@ -2,10 +2,11 @@ import { execFile } from 'node:child_process'
 import { copyFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { promisify } from 'node:util'
-import { dialog, shell, type BrowserWindow } from 'electron'
+import { app, dialog, shell, type BrowserWindow } from 'electron'
 import type { WorkspaceAction } from '../runtime/protocol/workspaceFiles.js'
 import type { LocalEditors } from './localEditors.js'
 import { githubFileUrl } from './githubFile.js'
+import { WorkspaceApplicationService } from './workspaceApplications.js'
 
 const run = promisify(execFile)
 
@@ -37,4 +38,23 @@ export function workspaceActions(window: BrowserWindow, editors: LocalEditors) {
     }
     return true
   }
+}
+
+export function workspaceApplications(window: BrowserWindow, editors: LocalEditors) {
+  return new WorkspaceApplicationService({
+    platform: process.platform,
+    icon: async path => (await app.getFileIcon(path, { size: 'normal' })).toDataURL(),
+    choose: async () => {
+      const result = await dialog.showOpenDialog(window, {
+        title: '选择打开方式', defaultPath: '/Applications', properties: ['openFile'],
+        filters: [{ name: '应用程序', extensions: ['app'] }],
+      })
+      return result.canceled ? undefined : result.filePaths[0]
+    },
+    openDefault: async file => {
+      const error = await shell.openPath(file)
+      if (error) throw new Error('无法使用系统默认应用打开文件：' + error)
+    },
+    openEditor: file => editors.open(dirname(file), { path: file }),
+  })
 }

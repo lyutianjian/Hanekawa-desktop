@@ -1,3 +1,4 @@
+import { composeMessage, splitMessage } from '../src/media/selectionQuotes.js'
 import { beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import type { MessageQueueRecord, SessionRecord } from '../src/harness/types.js'
@@ -435,4 +436,17 @@ describe('reconcileRewoundQueue', () => {
       restore: [first, second],
     })
   })
+})
+
+it('a quoted queued input survives replay and retract with one snapshot and the original image', async () => {
+  const records: SessionRecord[] = []
+  const queue = new MessageQueue('s', [], async (_, record) => { records.push(record) })
+  const quotes = [{ source: { kind: 'message', sessionId: 's', messageId: 'm' }, text: '  unique-body\n' }] as const
+  const input = { text: composeMessage('explain', [], quotes), images: [makeImageAttachmentRef()] }
+  const item = await queue.enqueue(input)
+  const reopened = new MessageQueue('s', records, async (_, record) => { records.push(record) })
+  assert.deepEqual(queuedMessageToInput(reopened.peek()!), input)
+  const retracted = await reopened.retract(item.id)
+  assert.deepEqual(splitMessage(retracted.content), { quotes, paths: [], text: 'explain' })
+  assert.deepEqual(replayMessageQueue(records), [])
 })

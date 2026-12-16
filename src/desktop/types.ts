@@ -1,3 +1,5 @@
+import type { FileMenu, FileChoice } from './fileMenu.js'
+
 /** Platforms supported by the Electron desktop build. */
 export type DesktopPlatform = 'darwin' | 'win32' | 'linux'
 
@@ -20,6 +22,7 @@ export interface DesktopBridge {
   readonly platform: DesktopPlatform
   /** A dropped `File`'s path on disk; `''` for one that is not backed by a file. */
   pathForFile(file: File): string
+  fileMenu?(menu: FileMenu): Promise<FileChoice | undefined>
   /** Send a host command. The host validates and replies asynchronously. */
   send(message: unknown): void
   /**

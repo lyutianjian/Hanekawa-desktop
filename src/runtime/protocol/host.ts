@@ -1,7 +1,7 @@
-import type { WorkspaceAction } from './workspaceFiles.js'
+import type { WorkspaceAction, WorkspaceApplications } from './workspaceFiles.js'
 import { WorkspaceFiles, readPdfResource } from '../../services/workspaceFiles/workspaceFiles.js'
 import { randomUUID } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { CommandContext, CommandDefinition } from '../../commands/types.js'
 import { VALID_EFFORT_LEVELS, type EffortLevel } from '../../config/effort.js'
@@ -239,6 +239,10 @@ export interface SessionHostDeps {
    * directory picker; the host neither waits for it nor learns the outcome.
    */
   onOpenProject?: () => void
+  workspaceApplications?: {
+    list(file: string): Promise<WorkspaceApplications>
+    open(file: string, appId: string, revalidate: () => Promise<void>): Promise<boolean>
+  }
   onWorkspaceAction?: (file: string, action: Exclude<WorkspaceAction, 'path'>) => Promise<boolean>
   /**
    * Opens a registered attachment's cached original (an `open-attachment`
@@ -345,6 +349,7 @@ export class SessionHost implements CoordinationLaneControl {
   private readonly onPaneClosed: (paneId: string) => void
   private readonly onFocusPane: ((paneId: string) => boolean) | undefined
   private readonly onOpenProject: (() => void) | undefined
+  private readonly workspaceApplications: SessionHostDeps['workspaceApplications']
   private readonly onWorkspaceAction: SessionHostDeps['onWorkspaceAction']
   private readonly onOpenAttachment: ((filePath: string) => void | Promise<void>) | undefined
   private readonly describePanes: (() => WirePaneInfo[]) | undefined
@@ -407,6 +412,7 @@ export class SessionHost implements CoordinationLaneControl {
     this.onPaneClosed = deps.onPaneClosed
     this.onFocusPane = deps.onFocusPane
     this.onOpenProject = deps.onOpenProject
+    this.workspaceApplications = deps.workspaceApplications
     this.onWorkspaceAction = deps.onWorkspaceAction
     this.onOpenAttachment = deps.onOpenAttachment
     this.describePanes = deps.describePanes
@@ -423,6 +429,9 @@ export class SessionHost implements CoordinationLaneControl {
       (input) => this.controller.assertInputAcceptable(input),
     )
 
+    if (this.controller.sidechat) {
+      this.teardown.push(this.controller.sidechat.subscribe(event => this.post({ type: 'sidechat-event', event })))
+    }
     this.teardown.push(this.controller.onEvent(this.forwardSessionEvent))
     this.teardown.push(this.controller.subscribe(this.postSnapshot))
     this.teardown.push(this.runtimeSlot.subscribe(this.postRuntimeSnapshot))
@@ -440,6 +449,7 @@ export class SessionHost implements CoordinationLaneControl {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.controller.sidechat?.release()
     this.workspaceFiles?.dispose()
     this.discardPendingWake('detached')
     if (this.taskPostTimer !== undefined) {
@@ -882,16 +892,42 @@ export class SessionHost implements CoordinationLaneControl {
 
   private async execute(command: Exclude<HostCommand, { type: 'ui-response' }>): Promise<unknown> {
     switch (command.type) {
+      case 'sidechat':
+        if (this.queuePauseDepth > 0 && command.action.kind !== 'stop' && command.action.kind !== 'clear') {
+          throw new Error('正在回退，请稍后再试。')
+        }
+        return this.controller.runSidechat(command.action)
       case 'workspace-list': return this.filesFor(command.sessionId).list(command.path, command.offset)
       case 'workspace-search': return this.filesFor(command.sessionId).search(command.path, command.query)
+      case 'workspace-resolve': return this.filesFor(command.sessionId).resolveTarget(command.path)
       case 'workspace-read': return this.filesFor(command.sessionId).read(command.path)
       case 'workspace-save': return this.filesFor(command.sessionId).save(command.path, command.content, command.expectedRevision)
       case 'workspace-watch': return this.filesFor(command.sessionId).setWatch(command.paths)
       case 'workspace-pdf-resource':
         this.filesFor(command.sessionId)
         return readPdfResource(command.kind, command.name)
+      case 'workspace-apps':
+      case 'workspace-open-with': {
+        if (!this.workspaceApplications) throw new Error('当前环境不支持外部应用')
+        const files = this.filesFor(command.sessionId)
+        const resolveFile = async () => {
+          const target = await files.resolveCanonical(command.path)
+          if (!(await stat(target)).isFile()) throw new Error('只能用应用打开普通文件')
+          if (this.disposed || this.filesFor(command.sessionId) !== files) throw new Error('文件所属会话已切换')
+          return target
+        }
+        const file = await resolveFile()
+        if (command.type === 'workspace-apps') return this.workspaceApplications.list(file)
+        // A native chooser can stay open indefinitely. Never launch a changed
+        // symlink target or a file belonging to the previous session.
+        return this.workspaceApplications.open(file, command.appId, async () => {
+          if (await resolveFile() !== file) throw new Error('文件路径已更改，请重新打开')
+        })
+      }
       case 'workspace-open': {
-        const target = await this.filesFor(command.sessionId).resolve(command.path)
+        const files = this.filesFor(command.sessionId)
+        const target = await files.resolveCanonical(command.path)
+        if (this.disposed || this.filesFor(command.sessionId) !== files) throw new Error('文件所属会话已切换')
         if (command.action === 'path') return target
         if (!this.onWorkspaceAction) throw new Error('当前环境不支持文件操作')
         return this.onWorkspaceAction(target, command.action)

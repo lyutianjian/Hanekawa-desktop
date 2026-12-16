@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 
+import { findDraft, planNewSession } from '../src/desktop/renderer/model/draftSession.js'
 import { installDomStub } from './helpers/domStub.js'
 import { createPaneSession, type PaneSessionDeps } from '../src/desktop/renderer/paneSession.js'
 import type { RuntimeChannel } from '../src/runtime/protocol/channel.js'
@@ -147,6 +148,8 @@ test('a pasted thumbnail keeps dropped files and folders visible in a textless d
 test('a staged image send can return to editing and a late import never sends it', async (t) => {
   const { stub, remote, pane, draft, text, attachments } = deliveryPane(t)
   draft('看这张图')
+  const quote = { text: '  before import  ', source: { kind: 'message', sessionId: 's', messageId: 'm' } } as const
+  pane.addDraftQuote(quote)
   const importing = pane.importImagesFromPaths(['/tmp/picture.png'])
   const command = remote.posted.find((entry) => entry.type === 'import-attachment')!
   assert.ok(command)
@@ -155,6 +158,7 @@ test('a staged image send can return to editing and a late import never sends it
   draft('正在输入')
   stub.click(pane.paneEl.querySelector('.item-retract')!)
   assert.equal(text(), '正在输入\n\n看这张图')
+  assert.deepEqual(pane.draftInput().quotes, [quote])
   assert.equal(attachments()?.rows[0]?.state, 'importing')
   remote.deliver({ type: 'reply', id: command.id, result: { ok: true, attachment: { ref: makeImageAttachmentRef({ ownerSessionId: 's' }) } } })
   await importing
@@ -433,7 +437,7 @@ test('thought disclosure survives pane activation and stays with its session acr
   t.after(() => { pane.dispose(); stub.uninstall() })
   pane.activate()
   const records: SessionRecord[] = [{ type: 'message', id: 'a1', role: 'assistant', content: '',
-    thinkingBlocks: [{ type: 'thinking', thinking: '首句。正文。' }], createdAt: '2026-10-30T00:00:00.000Z' }]
+    thinkingBlocks: [{ type: 'thinking', thinking: '首句。\n正文。' }], createdAt: '2026-10-30T00:00:00.000Z' }]
   const bind = (id: string): void => {
     remote.deliver({ type: 'session-changed', session: { id, shortId: id, createdAt: 'now', updatedAt: 'now', messageCount: 1 } })
     remote.deliver({ type: 'session-event', event: { type: 'transcript-reset', records, systemMessages: [], bumpGeneration: true } })
@@ -693,4 +697,134 @@ test('withdrawing queued and active tool approvals leaves the surviving request 
   assert.equal(pane.shellState().hasOverlay, false)
   const answers = remote.posted.filter(message => message.type === 'ui-response')
   assert.deepEqual(answers.map(answer => answer.requestId), ['third'])
+})
+
+test('a restored file link carries its pane session and cannot navigate from a deactivated pane', t => {
+  const stub = installDomStub()
+  const remote = fakeChannel()
+  const clicks: unknown[] = []
+  const pane = createPaneSession(depsOf('files', remote.channel, stub.createContainer(), stubViews(), {
+    onOpenFile: (id, ref) => { clicks.push([id, ref]) },
+  }))
+  t.after(() => { pane.dispose(); stub.uninstall() })
+  pane.activate()
+  remote.deliver({ type: 'session-changed', session: { id: 'files-a', shortId: 'a', createdAt: 'now', updatedAt: 'now', messageCount: 1 } })
+  const records: SessionRecord[] = [{
+    type: 'message', id: 'reply', role: 'assistant', content: '[文件](src/a.ts#L8C2)', createdAt: '2026-10-30T00:00:00.000Z',
+  }]
+  remote.deliver({ type: 'session-event', event: { type: 'transcript-reset', records, systemMessages: [], bumpGeneration: true } })
+  const link = pane.paneEl.querySelector('.md-file')
+  assert.ok(link)
+  stub.click(link)
+  pane.deactivate()
+  stub.click(link)
+  assert.deepEqual(clicks, [['files-a', { path: 'src/a.ts', line: 8, column: 2 }]])
+})
+
+test('quotes stay with the owning pane on failed send, interruption, queue withdrawal and history reopen', async (t) => {
+  const { stub, remote, pane, draft, text, errors } = deliveryPane(t)
+  const a = { text: '  unique-code\n', source: { kind: 'file', path: 'a.ts', startLine: 1, endLine: 2 } } as const
+  const b = { text: 'chat excerpt', source: { kind: 'message', sessionId: 's', messageId: 'm' } } as const
+  draft('explain')
+  const before = remote.posted.length
+  assert.equal(pane.addDraftQuote(a), true)
+  assert.equal(pane.addDraftQuote(b), true)
+  assert.equal(pane.addDraftQuote({ ...b, text: 'x'.repeat(32001) }), false)
+  assert.match(errors[0]!, /缩小/)
+  assert.equal(remote.posted.length, before)
+  const send = pane.submitFromForm()
+  const submit = remote.posted.find(e => e.type === 'submit')!
+  const content = String(submit.input)
+  assert.equal(content.split('unique-code').length, 2)
+  assert.equal(pane.draftInput().quotes, undefined)
+  pane.deactivate()
+  draft('other pane')
+  remote.deliver({ type: 'fail', id: submit.id, message: 'refused' })
+  await send
+  assert.equal(text(), 'other pane')
+  pane.activate()
+  assert.equal(text(), 'explain')
+  assert.deepEqual(pane.draftInput().quotes, [a, b])
+  const queued = pane.queueMessage()
+  const request = remote.posted.find(e => e.type === 'enqueue-message')!
+  assert.equal(request.content, content)
+  const message = { id: 'q', content, priority: 'next', createdAt: new Date().toISOString() }
+  remote.deliver({ type: 'reply', id: request.id, result: { message } })
+  await queued
+  remote.deliver({ type: 'queued-messages', messages: [message] })
+  stub.click(pane.paneEl.querySelector('.item-retract')!)
+  const retract = remote.posted.find(e => e.type === 'retract-message')!
+  remote.deliver({ type: 'queued-messages', messages: [] })
+  remote.deliver({ type: 'reply', id: retract.id, result: { message } })
+  await tick()
+  assert.deepEqual(pane.draftInput().quotes, [a, b])
+  pane.removeDraftQuote(1)
+  pane.removeDraftQuote(0)
+  draft('')
+  remote.deliver({ type: 'session-event', event: { type: 'restore-input', text: content } })
+  assert.deepEqual(pane.draftInput().quotes, [a, b])
+  assert.equal(text(), 'explain')
+  const records = [{ type: 'message', id: 'u', role: 'user', content, createdAt: new Date().toISOString() }]
+  remote.deliver({ type: 'session-event', event: { type: 'transcript-reset', records, systemMessages: [], bumpGeneration: true } })
+  assert.equal(stub.inspect(pane.paneEl.querySelector('.quote-text')!).text, a.text)
+  assert.doesNotMatch(stub.inspect(pane.paneEl).text, /引用材料（仅供参考/)
+})
+
+test('submit and queue completion do not move focus from an independent editor', async t => {
+  const { stub, views, remote, pane, draft } = deliveryPane(t)
+  for (const kind of ['submit', 'enqueue-message'] as const) {
+    draft('send me')
+    const sent = kind === 'submit' ? pane.send() : pane.queueMessage()
+    const command = remote.posted.find(entry => entry.type === kind)!
+    const editor = document.createElement(kind === 'submit' ? 'textarea' : 'div')
+    document.body.appendChild(editor)
+    stub.focus(editor)
+    const focusCount = views.composer.calls.filter(call => call === 'focus').length
+    remote.deliver({ type: 'reply', id: command.id, result: { message: { id: 'q', content: 'send me', priority: 'next' } } })
+    await sent
+    assert.equal(views.composer.calls.filter(call => call === 'focus').length, focusCount)
+    assert.equal(document.activeElement, editor)
+  }
+})
+
+test('an empty pane stops being portable as soon as it owns a quote, even after a move was planned', t => {
+  const { pane, draft } = deliveryPane(t)
+  const plan = () => planNewSession('/a', findDraft([{
+    lane: pane.lane, projectRoot: '/b', lastActiveTick: 1, coordinated: false,
+    hasConversation: pane.hasConversation() || pane.hasBoundDraft(),
+  }], pane.lane))
+  draft('ask about script')
+  assert.deepEqual(plan(), { kind: 'open', carryFrom: pane.lane })
+  const quote = { text: 'source B', source: { kind: 'file' as const, path: 'script.ts', startLine: 1, endLine: 1 } }
+  assert.ok(pane.addDraftQuote(quote))
+  assert.ok(pane.hasBoundDraft())
+  assert.deepEqual(plan(), { kind: 'open' })
+  pane.deactivate()
+  draft('project A')
+  pane.activate()
+  assert.equal(pane.draftInput().text, 'ask about script')
+  assert.deepEqual(pane.draftInput().quotes, [quote])
+  pane.removeDraftQuote(0)
+  assert.deepEqual(plan(), { kind: 'open', carryFrom: pane.lane })
+})
+
+test('background main drafts pin only while they contain unsent work', t => {
+  const { pane, draft } = deliveryPane(t)
+  assert.ok(!pane.hasUnsentDraft())
+  draft('unsent words')
+  pane.deactivate()
+  draft('other pane')
+  assert.ok(pane.hasUnsentDraft())
+  pane.restoreDraftText('')
+  assert.ok(!pane.hasUnsentDraft())
+
+  pane.addDraftQuote({ text: 'selection', source: { kind: 'file', path: 'a.ts', startLine: 1, endLine: 1 } })
+  assert.ok(pane.hasUnsentDraft(), 'a quote without a prompt counts')
+  pane.removeDraftQuote(0)
+  assert.ok(!pane.hasUnsentDraft())
+
+  pane.restoreDraft({ text: '', paths: [{ path: '/tmp/example.txt', kind: 'file' }], images: [] })
+  assert.ok(pane.hasUnsentDraft(), 'a file chip without a prompt counts')
+  pane.restoreDraft({ text: '', paths: [], images: [{ kind: 'path', path: '/tmp/image.png' }] })
+  assert.ok(pane.hasUnsentDraft(), 'an image waiting on import counts')
 })

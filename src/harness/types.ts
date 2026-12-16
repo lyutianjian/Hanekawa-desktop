@@ -29,7 +29,8 @@ export type ModelStreamEvent =
   | { type: 'thinking_signature'; index?: number; signature: string }
   | { type: 'thinking_stop'; index?: number }
   | { type: 'redacted_thinking'; index?: number }
-  | { type: 'text_delta'; index?: number; text: string }
+  /** The foreground loop stamps the first delta with the eventual transcript record id. */
+  | { type: 'text_delta'; index?: number; text: string; messageId?: string }
   | { type: 'text_stop'; index?: number }
   | { type: 'tool_input_start'; index?: number; name: string }
   /** `name` is the tool whose arguments these are, when the provider announced it. */
@@ -61,6 +62,10 @@ export interface ChatMessage {
   content: string
   /** Whether this assistant response ended without a tool call (absent in older records). */
   completesStepWithoutTools?: boolean
+  /** Stream text preserved for the main transcript on Stop; not a finished answer. */
+  interruptedStream?: true
+  /** Expected set, including calls in waves not yet dispatched when a fork is taken. */
+  toolCallIds?: string[]
   /** Automatic wake text is state, not a human instruction to retain across windows. */
   inputOrigin?: TurnOrigin
   displayContent?: string
@@ -1061,6 +1066,8 @@ export interface ContextToolUse {
 }
 
 export interface ContextToolResult {
+  /** Request-only dependency introduced by ReadProjection. */
+  readAnchorId?: string
   recordId?: string
   kind: 'tool_result'
   toolUseId: string
@@ -1095,7 +1102,14 @@ export interface RequestUsageMeta {
   modelKey?: string
 }
 
+// A read-only fork carries wire declarations, never executable tools.
+export type ToolDeclaration = Pick<Tool, 'name' | 'description' | 'isMcp' | 'shouldDefer' | 'alwaysLoad'>
+  & Required<Pick<Tool, 'apiInputSchema'>>
+export type ModelTool = Tool | ToolDeclaration
+
 export interface ModelRequest {
+  /** Ephemeral; never serialize into session records or provider payloads. */
+  sidechat?: { transport: import('./sidechatTransport.js').SidechatTransport; previousInputCount?: number }
   thinkingSource?: string
   /** Provider-bound identity for opaque Responses output items. */
   responseSource?: string
@@ -1105,7 +1119,7 @@ export interface ModelRequest {
   responsesDeveloperMessages?: readonly string[]
   messages: ChatMessage[]
   contextItems?: ModelContextItem[]
-  tools?: Tool[]
+  tools?: ModelTool[]
   model: string
   promptCacheRetention?: 'in_memory' | '24h'
   /**
@@ -1145,6 +1159,8 @@ export interface ModelRequest {
    * image.
    */
   imageBytes?: Map<string, RequestImageBytes>
+  /** Opaque scope actually selected for the outgoing Responses attempt (including OAuth workspace). */
+  onResponseSource?: (source: string) => void
   onTextDelta?: (delta: string) => void
   onStreamEvent?: (event: ModelStreamEvent) => void
   /** One settlement per API attempt, including billed attempts that fail. */

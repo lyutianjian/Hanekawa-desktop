@@ -167,7 +167,7 @@ const USING_TOOLS_SECTION = `# Using your tools
 
 const TONE_AND_STYLE_SECTION = `# Tone and style
  - Only use emojis if the user explicitly requests it. Avoid using emojis in all communication unless asked.
- - When referencing specific functions or pieces of code include the pattern file_path:line_number to allow the user to easily navigate to the source code location.
+ - Link workspace deliverables and code locations with relative Markdown links, e.g. [report](docs/my%20report.html) or [source](src/app.ts#L42).
  - Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like "Let me read the file:" followed by a read tool call should just be "Let me read the file." with a period.`.trim()
 
 const OUTPUT_EFFICIENCY_SECTION = `# Text output (does not apply to tool calls)
@@ -281,6 +281,16 @@ export class ContextBuilder {
     private readonly sections = new SystemPromptSectionCache(),
     private readonly defaultEnabledSections: readonly SectionKey[] = DEFAULT_SECTION_KEYS,
   ) {}
+
+  /** Fresh history and system caches; retain the session's section and budget choices. */
+  forSidechat(): ContextBuilder {
+    return new ContextBuilder(new PromptComposer(), this.defaultContextManagement, new SystemPromptSectionCache(), this.defaultEnabledSections)
+  }
+
+  /** Already ordered and paired, without a second system opening or a transient tail. */
+  sidechatTail(records: SessionRecord[], responses: boolean): ModelContextItem[] {
+    return this.history(records, 'none', responses).items
+  }
 
   clearHistory(): void {
     this.fragments = new WeakMap()

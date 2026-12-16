@@ -89,6 +89,7 @@ const COVERAGE: Array<{ prop: string; via: 'client' | 'shell'; members: string[]
  * renderer holding only a client has to be able to reach them.
  */
 const NON_PROP_COVERAGE: Array<{ capability: string; members: string[] }> = [
+  { capability: 'sidechat', members: ['sendSidechat', 'stopSidechat', 'retrySidechat', 'clearSidechat', 'syncSidechat', 'onSidechat'] },
   // `useCommands` is a hook rather than a prop, and its whole `CommandContext`
   // is built host-side now; the effects are how its seven renderer-side members
   // come back out.

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { approveFileClose, FileEditorBuffer, workspaceRelativeLink, type FileCloseTarget } from '../src/desktop/renderer/model/fileEditor.js'
+import { approveFileClose, filePosition, FileEditorBuffer, workspaceRelativeLink, type FileCloseTarget } from '../src/desktop/renderer/model/fileEditor.js'
 import type { WorkspaceSaveResult } from '../src/runtime/protocol/workspaceFiles.js'
 import { parseFileMarkdownBlocks, parseMarkdownBlocks } from '../src/desktop/renderer/model/markdown.js'
 
@@ -164,4 +164,40 @@ test('close first flushes cleanly saveable edits and only asks about the remaini
   assert.equal(good.status, 'clean')
   assert.equal(bad.dirty, true)
   assert.equal(await approveFileClose(() => [targets[0]!], '退出应用', () => assert.fail('no prompt for a clean scope')), true)
+})
+
+test('one-based file locations stay within their line; stale lines never trigger a document lookup', () => {
+  const doc = { lines: 2, line: (n: number) => { assert.equal(n, 2); return { from: 5, to: 9 } } }
+  assert.deepEqual(filePosition(doc, 2), { from: 5, anchor: 5 })
+  assert.deepEqual(filePosition(doc, 2, 3), { from: 5, anchor: 7 })
+  assert.deepEqual(filePosition(doc, 2, 300), { from: 5, anchor: 9 })
+  for (const line of [0, 1.5, 3, Infinity]) assert.equal(filePosition(doc, line), undefined)
+})
+
+test('a missing file blocks external launch even when its buffer has no edits', async t => {
+  const buffer = new FileEditorBuffer(file, async () => assert.fail('no writes'), () => {})
+  t.after(() => buffer.dispose())
+  await buffer.refresh(async () => { throw new Error('deleted') })
+  assert.equal(buffer.dirty, false)
+  await assert.rejects(buffer.saveForOpen(), /冲突/)
+})
+
+test('editor selection uses unsaved document positions across a virtual viewport, including reverse selection', async () => {
+  const { EditorState, EditorSelection } = await import('@codemirror/state')
+  const { editorQuote } = await import('../src/desktop/renderer/model/editorSelection.js')
+  const original = EditorState.create({ doc: 'one\n' + 'abcdefgh\n'.repeat(2000) + 'end' })
+  const { doc } = original.update({ changes: { from: 4, to: 7, insert: '脏缓冲' } }).state
+  const quote = editorQuote('src/a.ts', doc, EditorSelection.single(doc.length - 1, 4))
+  assert.deepEqual(quote?.source, { kind: 'file', path: 'src/a.ts', startLine: 2, endLine: 2002, startColumn: 1, endColumn: 3 })
+  assert.equal(quote?.text, '脏缓冲defgh\n' + 'abcdefgh\n'.repeat(1999) + 'en')
+  assert.equal(editorQuote('x', doc, EditorSelection.single(2)), undefined)
+  assert.equal(editorQuote('x', doc, EditorSelection.create([EditorSelection.range(1, 2), EditorSelection.range(5, 7)])), undefined)
+  assert.deepEqual(editorQuote('x', doc, EditorSelection.single(0, 4))?.source,
+    { kind: 'file', path: 'x', startLine: 1, endLine: 1, startColumn: 1, endColumn: 4 })
+})
+
+test('preview source lines distinguish repeated blocks, blank lines, CRLF and fence labels', async () => {
+  const { fileMarkdownSegments } = await import('../src/desktop/renderer/model/markdown.js')
+  const lines = fileMarkdownSegments('**same**\r\n\r\nsame\r\n\r\n```ts\r\none\r\ntwo\r\n```')
+  assert.deepEqual(lines.map(({ startLine, endLine }) => [startLine, endLine]), [[1, 1], [3, 3], [6, 7]])
 })

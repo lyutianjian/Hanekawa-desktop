@@ -1,4 +1,5 @@
-import type { WorkspaceAction, WorkspaceFilesChanged, WorkspaceListing, WorkspaceFile, WorkspaceSaveResult, WorkspaceSearchResult, PdfResourceKind } from './workspaceFiles.js'
+import type { SidechatAction, SidechatEvent, SidechatRequest, SidechatResult, SidechatTarget } from './sidechat.js'
+import type { WorkspaceApplications, WorkspaceAction, WorkspaceFilesChanged, WorkspaceListing, WorkspaceFile, WorkspaceTarget, WorkspaceSaveResult, WorkspaceSearchResult, PdfResourceKind } from './workspaceFiles.js'
 import { randomUUID } from 'node:crypto'
 import type { SessionRecord, TaskDisplaySnapshot, UsageCost } from '../../harness/types.js'
 import type { MessageQueuePriority, PersistedQueuedMessage } from '../../harness/types.js'
@@ -93,6 +94,36 @@ export interface SessionClientHandlers {
  * swapping, restoring the invariant the React contract needs.
  */
 export class SessionClient {
+  private readonly sidechatListeners = new Set<(event: SidechatEvent) => void>()
+
+  onSidechat(listener: (event: SidechatEvent) => void): () => void {
+    this.sidechatListeners.add(listener)
+    return () => { this.sidechatListeners.delete(listener) }
+  }
+
+  sendSidechat(input: Omit<Extract<SidechatAction, { kind: 'send' }>, 'kind'>): Promise<SidechatResult> {
+    const { sessionId, branchId, text, quotes } = input
+    return this.send({ type: 'sidechat', id: randomUUID(),
+      action: { kind: 'send', sessionId, branchId, text, quotes } }) as Promise<SidechatResult>
+  }
+
+  retrySidechat({ sessionId, branchId, requestId }: SidechatRequest): Promise<SidechatResult> {
+    return this.send({ type: 'sidechat', id: randomUUID(),
+      action: { kind: 'retry', sessionId, branchId, requestId } }) as Promise<SidechatResult>
+  }
+
+  async stopSidechat({ sessionId, branchId, requestId }: SidechatRequest): Promise<void> {
+    await this.send({ type: 'sidechat', id: randomUUID(), action: { kind: 'stop', sessionId, branchId, requestId } })
+  }
+
+  async syncSidechat({ sessionId, branchId }: SidechatTarget, kind: 'sync' | 'restart' = 'sync'): Promise<void> {
+    await this.send({ type: 'sidechat', id: randomUUID(), action: { kind, sessionId, branchId } })
+  }
+
+  async clearSidechat({ sessionId, branchId }: SidechatTarget): Promise<void> {
+    await this.send({ type: 'sidechat', id: randomUUID(), action: { kind: 'clear', sessionId, branchId } })
+  }
+
   private readonly fileListeners = new Set<(sessionId: string, change: WorkspaceFilesChanged) => void>()
   private fileGuard: (() => Promise<boolean>) | undefined
 
@@ -107,6 +138,9 @@ export class SessionClient {
   searchWorkspaceFiles(sessionId: string, path: string, query: string): Promise<WorkspaceSearchResult> {
     return this.send({ type: 'workspace-search', id: randomUUID(), sessionId, path, query }) as Promise<WorkspaceSearchResult>
   }
+  resolveWorkspaceTarget(sessionId: string, path: string): Promise<WorkspaceTarget> {
+    return this.send({ type: 'workspace-resolve', id: randomUUID(), sessionId, path }) as Promise<WorkspaceTarget>
+  }
   readWorkspaceFile(sessionId: string, path: string): Promise<WorkspaceFile> {
     return this.send({ type: 'workspace-read', id: randomUUID(), sessionId, path }) as Promise<WorkspaceFile>
   }
@@ -115,6 +149,12 @@ export class SessionClient {
   }
   watchWorkspaceFiles(sessionId: string, paths: string[]): Promise<{ error?: string }> {
     return this.send({ type: 'workspace-watch', id: randomUUID(), sessionId, paths }) as Promise<{ error?: string }>
+  }
+  listWorkspaceApplications(sessionId: string, path: string): Promise<WorkspaceApplications> {
+    return this.send({ type: 'workspace-apps', id: randomUUID(), sessionId, path }) as Promise<WorkspaceApplications>
+  }
+  openWorkspaceWith(sessionId: string, path: string, appId: string): Promise<boolean> {
+    return this.send({ type: 'workspace-open-with', id: randomUUID(), sessionId, path, appId }) as Promise<boolean>
   }
   openWorkspaceFile(sessionId: string, path: string, action: WorkspaceAction): Promise<boolean | string> {
     return this.send({ type: 'workspace-open', id: randomUUID(), sessionId, path, action }) as Promise<boolean | string>
@@ -743,6 +783,7 @@ export class SessionClient {
     this.queuedMessages = EMPTY_QUEUE
     this.eventListeners.clear()
     this.effectListeners.clear()
+    this.sidechatListeners.clear()
     this.fileListeners.clear()
     this.fileGuard = undefined
     this.paneListeners.clear()
@@ -788,6 +829,9 @@ export class SessionClient {
       case 'runtime-snapshot':
         this.runtimeSnapshot = event.snapshot
         this.notify()
+        return
+      case 'sidechat-event':
+        for (const listener of [...this.sidechatListeners]) listener(event.event)
         return
       case 'workspace-files-changed':
         for (const listener of [...this.fileListeners]) listener(event.sessionId, event.change)
