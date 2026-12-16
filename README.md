@@ -619,7 +619,7 @@ OpenAI 官方端点（`api.openai.com`）的 Chat Completions 请求带上基于
 
 #### OpenAI Responses
 
-`openai-responses` 同样流式请求，普通端点与 Codex OAuth 都把非空系统提示放在输入开头的 `developer` 消息中。普通端点省略顶层 `instructions`，Codex OAuth 保留空字符串。两者都带 `store: false`；工具一律 `strict: false`（不写的话 Responses 会尝试把工具转成严格模式，可选参数过不了）。工具结果里的图片直接放进 `function_call_output`。
+`openai-responses` 同样流式请求，普通端点与 Codex OAuth 都在输入开头用 `developer` 消息区分基础指令与模型身份、运行能力和调用方指令。项目指令、记忆索引、项目技能和工作环境以 `user` 身份提供；标题等只有系统提示的请求仍使用单条 `developer` 消息。普通端点省略顶层 `instructions`，Codex OAuth 保留空字符串。两者都带 `store: false`；工具一律 `strict: false`（不写的话 Responses 会尝试把工具转成严格模式，可选参数过不了）。工具结果里的图片直接放进 `function_call_output`。
 
 Responses 请求使用稳定的会话 ID 作为 `prompt_cache_key`，并回传同一回合的 `x-codex-turn-state` 路由令牌。默认不指定缓存有效期，Codex OAuth 由服务端选择缓存边界。普通端点支持显式缓存时发送 `prompt_cache_options: {mode: "explicit"}`，在持久用户消息和工具结果末尾放置 `prompt_cache_breakpoint`。调度主会话已接收的线程快照和笔记作为持久消息参与缓存。一次性请求声明 `promptCaching: false` 时不设置写入边界。如果模型或兼容服务明确拒绝缓存键或显式缓存字段，则去掉对应字段重试，成功后在同一进程内记住该端点和模型的拒绝。
 

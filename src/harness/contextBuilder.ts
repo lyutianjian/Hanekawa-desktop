@@ -93,6 +93,10 @@ export interface BuiltContext {
   inputTokens: number
   system?: string
   systemBlocks?: string[]
+  responsesDeveloperMessages?: readonly string[]
+  /** Fixed opening facts outside the developer prompt, already counted in overhead. */
+  environmentContext?: string
+  skillsSection?: string
   messages: ChatMessage[]
   contextItems: ModelContextItem[]
   /** What the budget kept and what it could not make fit. */
@@ -236,6 +240,33 @@ function toolSchemaCosts(tools: readonly Tool[] | undefined): ToolSchemaCost[] |
   })
 }
 
+function nonempty(section: string | undefined): section is string {
+  return Boolean(section)
+}
+
+function environmentFacts(env: EnvironmentInfo): string {
+  return [
+    '# Environment',
+    'You have been invoked in the following environment:',
+    ` - Primary working directory: ${env.cwd}`,
+    ` - Is a git repository: ${env.isGitRepo}`,
+    ` - Platform: ${env.platform}`,
+    ` - Shell: ${env.shell}`,
+    ` - OS Version: ${env.osVersion}`,
+  ].join('\n')
+}
+
+function renderSkillList(skills: readonly SkillDefinition[]): string | undefined {
+  const available = skills.filter(skill => skill.inclusion !== 'fileMatch')
+  if (!available.length) return undefined
+  return [
+    '# Available skills',
+    'The following skills are available for use with the Skill tool:',
+    available.map(skill => `- ${skill.name}: ${skill.description}`).join('\n'),
+    ...available.filter(skill => skill.inclusion === 'always').map(skill => `\n## ${skill.name}\n${skill.content}`),
+  ].join('\n')
+}
+
 interface HistoryFragment {
   readonly item: ModelContextItem
   readonly textTokens: number
@@ -264,18 +295,7 @@ export class ContextBuilder {
   }
 
   async build(input: BuildContextInput): Promise<BuiltContext> {
-    const systemBlocks = this.buildSystemBlocks(
-      input.system,
-      input.memoryPrompt,
-      input.criticalSystemReminder,
-      input.enabledSections,
-      input.skills ?? [],
-      input.env,
-      input.rolePrompt,
-    )
-    const system = systemBlocks
-      .filter((b) => b !== SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
-      .join('\n\n')
+    const { system, systemBlocks, responsesDeveloperMessages, environmentContext, skillsSection } = this.buildSystemPrompt(input)
     const { items, costs } = this.history(input.records, input.imageTokenStrategy, input.responsesContext)
     // Responses already has date, skills, permissions and tool updates in history.
     // One-shot attachments stay transient for every provider.
@@ -294,16 +314,12 @@ export class ContextBuilder {
       costs.push(countContextItemTokens(item, input.imageTokenStrategy))
     }
 
-    // Instruction files and the memory index open the conversation at user
-    // level, not in the system prompt: a repo's AGENTS.md is not the harness.
-    // Prepended after the budget cut, which trims from the front, and counted
-    // into it alongside the system prompt. Not transient: it holds index 0 for
-    // the whole session.
-    const instructions = this.buildInstructionsContext(input.projectContext, input.memoryIndex, input.now ?? new Date())
-    // Instruction files are prepended after the cut, so they are counted through
-    // the system string and never trimmed away; the tool schemas are declared
-    // beside the system in every payload and hold the same kind of budget.
-    const countedSystem = [system, instructions?.message.content, input.deferredAnnouncement].filter(Boolean).join('\n\n')
+    // Both opening messages are fixed costs, inserted after history trimming.
+    const instructions = this.openingMessage(INSTRUCTIONS_MESSAGE_ID, [input.projectContext, input.memoryIndex], now)
+    const environment = this.openingMessage('meta:environment', [environmentContext], now)
+    const opening = [instructions, environment].filter(item => item !== undefined)
+    const countedSystem = [system, ...opening.map(item => item.message.content), input.deferredAnnouncement]
+      .filter(Boolean).join('\n\n')
     const toolSchemas = toolSchemaCosts(input.tools)
     const overhead = requestOverhead({ system: countedSystem, tools: toolSchemas })
     const inputTokens = costs.reduce((sum, cost) => sum + cost, overhead.total)
@@ -321,8 +337,11 @@ export class ContextBuilder {
       inputTokens,
       system,
       systemBlocks,
-      messages: instructions ? [instructions.message, ...built.messages] : built.messages,
-      contextItems: instructions ? [instructions, ...built.contextItems] : built.contextItems,
+      responsesDeveloperMessages,
+      skillsSection,
+      environmentContext: environment?.message.content,
+      messages: [...opening.map(item => item.message), ...built.messages],
+      contextItems: [...opening, ...built.contextItems],
       selection: built.selection,
       overhead,
     }
@@ -342,17 +361,17 @@ export class ContextBuilder {
     return Math.max(0, baseline.tokens + (inputTokens - baseline.localEstimate))
   }
 
-  private buildInstructionsContext(
-    projectContext: string | undefined,
-    memoryIndex: string | undefined,
+  private openingMessage(
+    id: string,
+    sections: (string | undefined)[],
     now: Date,
   ): (ModelContextItem & { kind: 'message' }) | undefined {
-    const parts = [projectContext?.trim(), memoryIndex?.trim()].filter((part): part is string => Boolean(part))
+    const parts = sections.map(part => part?.trim()).filter(nonempty)
     if (parts.length === 0) return undefined
     return {
       kind: 'message',
       message: {
-        id: INSTRUCTIONS_MESSAGE_ID,
+        id,
         role: 'user',
         content: wrapInSystemReminder(parts.join('\n\n')),
         createdAt: now.toISOString(),
@@ -427,37 +446,42 @@ export class ContextBuilder {
     return { items, costs }
   }
 
-  private buildSystemBlocks(
-    system: string | undefined,
-    memoryPrompt?: string,
-    criticalSystemReminder?: string,
-    enabledSections?: readonly SectionKey[],
-    skills: readonly SkillDefinition[] = [],
-    env?: EnvironmentInfo,
-    rolePrompt?: string,
-  ): string[] {
-    const staticSections = [
-      ...this.buildDefaultSystemSections(enabledSections ?? this.defaultEnabledSections),
-      memoryPrompt?.trim(),
-      rolePrompt?.trim(),
-      this.buildEnvironmentSystemSection(env),
-      this.skillsSystemSection(skills),
-      // Deferred tools are announced via injected user message in the payload builder,
-      // not in the system prompt, to avoid busting the prompt cache.
-    ].filter((section): section is string => Boolean(section))
+  private buildSystemPrompt(input: BuildContextInput) {
+    const { env, responsesContext, skills = [] } = input
+    const base = this.buildDefaultSystemSections(input.enabledSections ?? this.defaultEnabledSections)
+    const capabilities = [input.memoryPrompt?.trim(), input.rolePrompt?.trim()].filter(nonempty)
+    const dynamic = [input.system?.trim(), input.criticalSystemReminder?.trim()].filter(nonempty)
 
-    const dynamicSections = [
-      system?.trim(),
-      // Critical reminders are intentionally dynamic: they can be reasserted
-      // every turn, at the cost of staying outside prompt-cache markers.
-      criticalSystemReminder?.trim(),
-    ].filter((s): s is string => Boolean(s))
-
-    if (dynamicSections.length > 0) {
-      return [...staticSections, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, ...dynamicSections]
+    // Keep the existing global capabilities, but never turn a project's skill
+    // text (or a definition with unknown provenance) into a developer message.
+    const globalSkill = (skill: SkillDefinition) => skill.source === 'shared' || skill.source === 'compat-personal'
+    const skillPrompt = this.skillsSystemSection(responsesContext ? skills.filter(globalSkill) : skills)
+    const projectSkills = responsesContext ? renderSkillList(skills.filter(skill => !globalSkill(skill))) : undefined
+    let environment: string | undefined
+    if (env) {
+      const identity = `You are powered by the model ${env.model}`
+      if (responsesContext) {
+        base.push(identity)
+        environment = environmentFacts(env)
+      } else {
+        capabilities.push(this.sections.cachedSection('system-prompt:environment', () => `${environmentFacts(env)}\n - ${identity}`))
+      }
     }
+    if (skillPrompt) capabilities.push(skillPrompt)
 
-    return staticSections
+    const staticBlocks = [...base, ...capabilities]
+    const systemBlocks = dynamic.length ? [...staticBlocks, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, ...dynamic] : staticBlocks
+    return {
+      system: responsesContext
+        ? [...staticBlocks, ...dynamic].join('\n\n')
+        : systemBlocks.filter(block => block !== SYSTEM_PROMPT_DYNAMIC_BOUNDARY).join('\n\n'),
+      systemBlocks,
+      responsesDeveloperMessages: responsesContext
+        ? [base.join('\n\n'), capabilities.join('\n\n'), ...dynamic].filter(nonempty)
+        : undefined,
+      environmentContext: responsesContext ? [environment, projectSkills].filter(nonempty).join('\n\n') : undefined,
+      skillsSection: [skillPrompt, projectSkills].filter(nonempty).join('\n\n') || undefined,
+    }
   }
 
   private buildDefaultSystemSections(enabledSections: readonly SectionKey[]): string[] {
@@ -474,23 +498,6 @@ export class ContextBuilder {
     return enabledSections.map((key) => builders[key](this.sections))
   }
 
-  private buildEnvironmentSystemSection(env?: EnvironmentInfo): string | undefined {
-    if (!env) return undefined
-    return this.sections.cachedSection(
-      'system-prompt:environment',
-      () => [
-        '# Environment',
-        `You have been invoked in the following environment:`,
-        ` - Primary working directory: ${env.cwd}`,
-        ` - Is a git repository: ${env.isGitRepo}`,
-        ` - Platform: ${env.platform}`,
-        ` - Shell: ${env.shell}`,
-        ` - OS Version: ${env.osVersion}`,
-        ` - You are powered by the model ${env.model}`,
-      ].join('\n'),
-    )
-  }
-
   skillsSystemSection(skills: readonly SkillDefinition[]): string | undefined {
     // Skill inclusion is split across system and user context:
     // - always skills are listed here with their full content, inside the cache.
@@ -500,22 +507,14 @@ export class ContextBuilder {
     const alwaysSkills = skills.filter((skill) => skill.inclusion === 'always')
     const fingerprint = JSON.stringify([
       userInvocableSkills.map((skill) => [skill.name, skill.description]),
-      alwaysSkills.map((skill) => skill.content),
+      alwaysSkills.map((skill) => [skill.name, skill.content]),
     ])
     if (fingerprint !== this.skillsSystemSectionFingerprint) {
       this.clearCachedSections('system-prompt:skills')
       this.skillsSystemSectionFingerprint = fingerprint
     }
     if (userInvocableSkills.length === 0) return undefined
-    return this.sections.cachedSection(
-      'system-prompt:skills',
-      () => [
-        '# Available skills',
-        'The following skills are available for use with the Skill tool:',
-        userInvocableSkills.map((skill) => `- ${skill.name}: ${skill.description}`).join('\n'),
-        ...alwaysSkills.map((skill) => `\n## ${skill.name}\n${skill.content}`),
-      ].join('\n'),
-    )
+    return this.sections.cachedSection('system-prompt:skills', () => renderSkillList(userInvocableSkills)!)
   }
 
   responsesUpdate(input: BuildContextInput, catalog: readonly string[]) {

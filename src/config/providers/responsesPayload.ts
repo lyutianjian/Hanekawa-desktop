@@ -46,8 +46,9 @@ export function buildResponsesInput(request: ModelRequest, cacheBreakpoints = fa
   const { contextItems } = projectToolSearch(request)
   const replayedCalls = new Set<string>()
   const input: InputItem[] = []
-  if (request.system) {
-    input.push({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: request.system }] })
+  const developerMessages = request.responsesDeveloperMessages ?? (request.system ? [request.system] : [])
+  for (const text of developerMessages) {
+    input.push({ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] })
   }
 
   for (const [index, item] of contextItems.entries()) {

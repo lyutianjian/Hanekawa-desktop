@@ -1066,6 +1066,8 @@ export interface ModelRequest {
   thinkingSource?: string
   system?: string
   systemBlocks?: string[]
+  /** Request-only, source-grouped alternative to the flattened system prompt. */
+  responsesDeveloperMessages?: readonly string[]
   messages: ChatMessage[]
   contextItems?: ModelContextItem[]
   tools?: Tool[]

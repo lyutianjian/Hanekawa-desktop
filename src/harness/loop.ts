@@ -1716,8 +1716,8 @@ export class AgentLoop {
       includeUserContext: false,
     })
     return {
-      system: built.system ?? '',
-      skillsSection: this.options.contextBuilder.skillsSystemSection(this.options.skills ?? []),
+      system: [built.system, built.environmentContext].filter(Boolean).join('\n\n'),
+      skillsSection: built.skillsSection,
       loadedTools: selection.declared,
       deferredTools: selection.deferred,
       deferredAnnouncement: context.deferredAnnouncement,
@@ -1785,6 +1785,7 @@ export class AgentLoop {
     const request: ModelRequest = {
       system: built.system,
       systemBlocks: built.systemBlocks,
+      responsesDeveloperMessages: built.responsesDeveloperMessages,
       messages: built.messages,
       contextItems: reads.contextItems,
       tools: selection.declared,

@@ -86,6 +86,7 @@ test('Responses preserves the full input across resume and sends only changed co
     const tools = [toolSearchTool, testTool(name, { shouldDefer: true })]
     return new AgentLoop({
       provider, model: 'gpt-test', tools, permissionMode: () => mode,
+      rolePrompt: 'runtime role', projectContext: 'project text',
       contextBuilder: new ContextBuilder(),
       toolRunner: new ToolRunner(tools, new PermissionGate(async () => true), { onRecord: async record => { records.push(record) } }),
       toolContext: { cwd: process.cwd(), sessionId: 'responses-context', readFiles: new Set() },
@@ -101,6 +102,10 @@ test('Responses preserves the full input across resume and sends only changed co
     const previous = inputs[i - 1]!
     assert.deepEqual(inputs[i]!.slice(0, previous.length), previous)
   }
+  const opening = inputs[0]!.slice(0, 4) as { role: string; content: unknown }[]
+  assert.deepEqual(opening.slice(0, 2).map(item => item.role), ['developer', 'developer'])
+  assert.match(JSON.stringify(opening[1]), /runtime role/)
+  assert.doesNotMatch(JSON.stringify(opening.slice(0, 2)), /Primary working directory|project text/)
   const updates = records.filter(record => record.type === 'responses_context')
   assert.equal(updates.length, 2)
   assert.deepEqual(updates[0]?.addedTools, ['First'])
