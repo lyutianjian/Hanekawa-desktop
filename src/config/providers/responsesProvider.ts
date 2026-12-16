@@ -19,7 +19,7 @@ import { CODEX_ORIGINATOR, CODEX_USER_AGENT } from '../../utils/userAgent.js'
 import { parseToolArguments } from './toolArguments.js'
 import { debugProviderPayload, debugProviderResponse, debugProviderSummary } from './debug.js'
 import { getOpenAICacheScope } from './openaiPayload.js'
-import { sendWithCacheBreakpointsFallback, sendWithCacheKeyFallback, sendWithThinkingFallback, wantsThinking } from './openaiCompat.js'
+import { sendWithResponsesFallback, wantsThinking } from './openaiCompat.js'
 import { buildResponsesPayload, responsesConversationId, type ResponsesPayloadOptions } from './responsesPayload.js'
 import { consumeWithIdleTimeout } from './streamIdle.js'
 import {
@@ -74,20 +74,17 @@ export class ResponsesProvider implements ModelProvider {
 
   async createMessage(request: ModelRequest): Promise<ModelResponse> {
     assertRequestImageCapability(request, this.imageInputEnabled)
-    const thinking = wantsThinking(request, this.thinkingOff) ? 'on' as const : 'off' as const
+    const reasoning = wantsThinking(request, this.thinkingOff)
+    const codex = this.isChatGptOAuth
     const key = `${this.client.baseURL}\0${request.model}`
     return withRetry(
-      (attempt) => sendWithCacheKeyFallback(key, request, (cacheKey) => {
-        const send = (cacheBreakpoints: boolean) => sendWithThinkingFallback(
-          key,
-          thinking === 'on' ? ['reasoning', 'include'] : [],
-          request,
-          (withThinking) => this.sendMessage(request, attempt, {
-            cacheKey, cacheBreakpoints, codex: this.isChatGptOAuth, ...(withThinking ? { thinking } : {}),
-          }),
-        )
-        return this.isChatGptOAuth ? send(false) : sendWithCacheBreakpointsFallback(key, request, send)
-      }),
+      (attempt) => sendWithResponsesFallback(key, request, { codex, reasoning }, (fields) => this.sendMessage(request, attempt, {
+        codex,
+        cacheKey: fields.cacheKey,
+        cacheBreakpoints: fields.cacheBreakpoints,
+        thinking: fields.reasoning ? 'on' : 'off',
+        include: fields.include,
+      })),
       {
         maxRetries: request.retry?.maxRetries,
         callerKind: request.retry?.callerKind ?? 'interactive',

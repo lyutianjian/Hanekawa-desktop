@@ -82,9 +82,171 @@ function install(
   return payloads
 }
 
+const developer = { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'be brief' }] }
 const reasoningItem = { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'plan' }], encrypted_content: 'enc' }
 const messageItem = { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Reading.', annotations: [] }] }
 const callItem = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'Read', arguments: '{"file_path":"a.ts"}' }
+
+function oauthProvider(model: string): ResponsesProvider {
+  return new ResponsesProvider({
+    provider: 'openai-responses', model, supportsImageInput: true, auth: { type: 'chatgpt-oauth', accountId: 'fixture' },
+  }, {
+    oauthTokenProvider: {
+      getAuthorization: async () => ({ accessToken: 'fixture-token', workspaceId: 'fixture-workspace' }),
+      getActiveSecrets: () => [],
+    },
+  })
+}
+
+test('API key and OAuth serialize one ordered Responses input and tool contract through the SDK', async (t) => {
+  const sent: Array<ReturnType<typeof buildResponsesPayload>> = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)))
+    const event = { type: 'response.completed', response: finalResponse({ output: [messageItem] }) }
+    return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })
+  })
+  const api = new ResponsesProvider({ provider: 'openai-responses', model: 'gpt-x', apiKey: 'fixture-key', supportsImageInput: true })
+  const oauth = oauthProvider('gpt-x')
+  const bytes = { bytes: new Uint8Array([1]), mimeType: 'image/png' as const }
+  const contextItems: ModelContextItem[] = [
+    { kind: 'message', message: { id: 'u', role: 'user', content: '', images: [imageRef('pic')], createdAt: at } },
+    { kind: 'message', message: { id: 'a', role: 'assistant', content: 'Reading.', createdAt: at, model: 'gpt-x', responseItems: [reasoningItem, messageItem, callItem] } },
+    { kind: 'tool_use', id: 'call_1', tool: 'Read', input: { file_path: 'a.ts' } },
+    { kind: 'tool_result', toolUseId: 'call_1', tool: 'Read', ok: true, content: 'file', images: [imageRef('shot')] },
+    { kind: 'message', message: { id: 'tail', role: 'user', content: 'once', transient: true, createdAt: at } },
+  ]
+  const original = structuredClone(contextItems)
+  for (const req of [
+    request({ contextItems, tools: [readTool], imageBytes: new Map([['pic', bytes], ['shot', bytes]]),
+      systemBlocks: ['not a second prompt'], promptCacheKey: 'session', promptCacheRetention: '24h' }),
+    request({ system: '', tools: [] }),
+    request({ system: 'title', maxOutputTokens: 24, thinking: { type: 'disabled' } }),
+    request({ system: 'summarize', maxOutputTokens: 1024, promptCaching: false }),
+  ]) {
+    await api.createMessage(req)
+    await oauth.createMessage(req)
+    const ordinary = sent.at(-2)!
+    const codex = sent.at(-1)!
+    assert.equal('instructions' in ordinary, false)
+    assert.equal(codex.instructions, '')
+    assert.equal(codex.tool_choice, 'auto')
+    assert.equal(codex.parallel_tool_calls, true)
+    assert.equal(ordinary.tool_choice, undefined)
+    assert.equal(ordinary.parallel_tool_calls, undefined)
+    assert.equal(ordinary.max_output_tokens, req.maxOutputTokens)
+    assert.equal(ordinary.prompt_cache_retention, req.promptCacheRetention)
+    assert.equal(codex.max_output_tokens, undefined)
+    assert.equal(codex.prompt_cache_retention, undefined)
+    assert.equal(ordinary.prompt_cache_key, codex.prompt_cache_key)
+    assert.deepEqual(ordinary.prompt_cache_options, { mode: 'explicit' })
+    assert.equal(codex.prompt_cache_options, undefined)
+    assert.equal(ordinary.tools === undefined, !req.tools?.length)
+    assert.deepEqual(ordinary.tools ?? [], codex.tools)
+    assert.deepEqual(ordinary.reasoning, codex.reasoning)
+    assert.deepEqual(ordinary.include, req.thinking?.type === 'disabled' ? undefined : codex.include)
+    assert.deepEqual(codex.include, ['reasoning.encrypted_content'])
+    const prefix = req.system ? [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: req.system }] }] : []
+    if (req.contextItems) {
+      const image = { type: 'input_image', image_url: 'data:image/png;base64,AQ==', detail: 'auto' }
+      const expected = (last: object) => [...prefix, { role: 'user', content: [last] }, reasoningItem, messageItem, callItem,
+        { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'file' }, last] },
+        { role: 'user', content: 'once' }]
+      assert.deepEqual(ordinary.input, expected({ ...image, prompt_cache_breakpoint: { mode: 'explicit' } }))
+      assert.deepEqual(codex.input, expected(image))
+    } else {
+      assert.deepEqual(codex.input, [...prefix, { role: 'user', content: 'hello' }])
+      assert.deepEqual(ordinary.input, [...prefix, { role: 'user', content: req.promptCaching === false ? 'hello'
+        : [{ type: 'input_text', text: 'hello', prompt_cache_breakpoint: { mode: 'explicit' } }] }])
+    }
+  }
+  assert.deepEqual(contextItems, original)
+  resetCacheBreakDetection(SOURCE)
+})
+
+for (const field of ['include', 'reasoning', 'include-disabled'] as const) {
+  test(`OAuth retries only the rejected field: ${field}`, async () => {
+    const model = `oauth-${field}`
+    const provider = oauthProvider(model)
+    const refused = field === 'reasoning' ? 'reasoning' : 'include'
+    const payloads = install(provider, (payload) => {
+      if (refused in payload) throw Object.assign(new Error(`Unsupported parameter: '${refused}'`), { status: 400 })
+      return [{ type: 'response.completed', response: finalResponse({ output: [messageItem] }) }]
+    })
+    const spends: unknown[] = []
+    const req = request({ model, thinking: field === 'include-disabled' ? { type: 'disabled' } : undefined,
+      onUsage: usage => spends.push(usage) })
+    await provider.createMessage(req)
+    await provider.createMessage(req)
+    assert.equal(spends.length, 2)
+    assert.deepEqual(payloads.map(p => [!!p.reasoning, !!p.include]), [
+      [field !== 'include-disabled', true], [field === 'include', field === 'reasoning'], [field === 'include', field === 'reasoning'],
+    ])
+    for (const payload of payloads) assert.deepEqual(payload.input, payloads[0]!.input)
+    resetCacheBreakDetection(SOURCE)
+  })
+}
+
+test('an unrelated 400 or failed fallback does not disable Responses fields', async () => {
+  const model = 'unrelated-400'
+  const provider = oauthProvider(model)
+  const errors = ['input must include text', 'Unsupported parameter: include', 'malformed input']
+  const payloads = install(provider, () => {
+    if (errors.length) throw Object.assign(new Error(errors.shift()), { status: 400 })
+    return [{ type: 'response.completed', response: finalResponse({ output: [messageItem] }) }]
+  })
+  await assert.rejects(provider.createMessage(request({ model })), /must include text/)
+  await assert.rejects(provider.createMessage(request({ model })), /malformed input/)
+  await provider.createMessage(request({ model }))
+  assert.deepEqual(payloads.map(p => !!p.include), [true, true, false, true])
+  resetCacheBreakDetection(SOURCE)
+})
+
+test('successive refusals remove only named options and keep the conversation and spend intact', async () => {
+  const model = 'multiple-refusals'
+  const provider = new ResponsesProvider({ provider: 'openai-responses', model, apiKey: 'fixture' })
+  const payloads = install(provider, payload => {
+    if (payload.include) throw Object.assign(new Error('Unsupported value'), { status: 422, param: 'include[0]' })
+    if (payload.prompt_cache_options) throw Object.assign(new Error('Unknown parameter'), {
+      status: 400, param: 'input[1].content[0].prompt_cache_breakpoint',
+    })
+    if (payload.prompt_cache_key) return [{ type: 'response.failed', response: {
+      error: { code: 'invalid_parameter', message: 'prompt_cache_key is not supported' },
+      usage: { input_tokens: 5, output_tokens: 0 },
+    } }]
+    return [{ type: 'response.completed', response: finalResponse({ output: [messageItem] }) }]
+  })
+  const spends: number[] = []
+  const req = request({ model, promptCacheKey: 'stable', onUsage: usage => spends.push(usage.inputTokens) })
+  await provider.createMessage(req)
+  await provider.createMessage(req)
+  assert.deepEqual(spends, [5, 10, 10])
+  assert.deepEqual(payloads.map(p => [!!p.include, !!p.prompt_cache_options, !!p.prompt_cache_key]), [
+    [true, true, true], [false, true, true], [false, false, true], [false, false, false], [false, false, false],
+  ])
+  for (const payload of payloads) {
+    assert.deepEqual(payload.reasoning, { summary: 'auto' })
+    assert.equal((payload.headers as Record<string, string>)['session-id'], 'stable')
+    assert.deepEqual(payload.input, payload.prompt_cache_options ? payloads[0]!.input : [developer, { role: 'user', content: 'hello' }])
+  }
+  resetCacheBreakDetection(SOURCE)
+})
+
+test('aborting a field rejection stops the fallback and leaves the next request intact', async () => {
+  const model = 'cancel-refusal'
+  const provider = oauthProvider(model)
+  const controller = new AbortController()
+  const payloads = install(provider, () => {
+    if (!controller.signal.aborted) {
+      controller.abort()
+      throw Object.assign(new Error('Unsupported parameter: include'), { status: 400 })
+    }
+    return [{ type: 'response.completed', response: finalResponse({ output: [messageItem] }) }]
+  })
+  await assert.rejects(provider.createMessage(request({ model, retry: { maxRetries: 0, signal: controller.signal } })))
+  await provider.createMessage(request({ model }))
+  assert.deepEqual(payloads.map(p => !!p.include), [true, true])
+  resetCacheBreakDetection(SOURCE)
+})
 
 test('Codex keeps instructions at the front across turns and uses implicit caching', () => {
   const first = request({
@@ -107,10 +269,10 @@ test('Codex keeps instructions at the front across turns and uses implicit cachi
   assert.equal(JSON.stringify(payload).includes('prompt_cache_breakpoint'), false)
 })
 
-test('the payload uses instructions, non-strict tools, store: false and reasoning only when on', () => {
+test('the payload uses developer input, non-strict tools, store: false and reasoning only when on', () => {
   const on = buildResponsesPayload(request({ tools: [readTool], maxOutputTokens: 500, effort: 'xhigh' }), { thinking: 'on', cacheKey: true })
-  assert.equal(on.instructions, 'be brief')
-  assert.deepEqual(on.input, [{ role: 'user', content: 'hello' }])
+  assert.equal('instructions' in on, false)
+  assert.deepEqual(on.input, [developer, { role: 'user', content: 'hello' }])
   assert.equal(on.stream, true)
   assert.equal(on.store, false)
   assert.equal(on.max_output_tokens, 500)
@@ -143,6 +305,7 @@ test('history maps to input items; tool images ride inside the function output',
     imageBytes: new Map([['pic', bytes], ['shot', bytes]]),
   }))
   assert.deepEqual(payload.input, [
+    developer,
     { role: 'user', content: [{ type: 'input_text', text: 'look' }, { type: 'input_image', image_url: 'data:image/png;base64,AQ==', detail: 'auto' }] },
     { type: 'function_call', call_id: 'call_1', name: 'Screenshot', arguments: '{}' },
     {
@@ -168,9 +331,9 @@ test('explicit caching ends at durable history, before rebuilt reminders', () =>
   ] }), { cacheBreakpoints: true })
 
   assert.deepEqual(first.prompt_cache_options, { mode: 'explicit' })
-  assert.deepEqual(first.input[0], { role: 'user', content: [{ type: 'input_text', text: 'read', prompt_cache_breakpoint: { mode: 'explicit' } }] })
-  assert.deepEqual(next.input[0], first.input[0], 'the previous cache endpoint stays in the next request')
-  assert.deepEqual(next.input[2], {
+  assert.deepEqual(first.input[1], { role: 'user', content: [{ type: 'input_text', text: 'read', prompt_cache_breakpoint: { mode: 'explicit' } }] })
+  assert.deepEqual(next.input.slice(0, 2), first.input.slice(0, 2), 'the previous cache endpoint stays in the next request')
+  assert.deepEqual(next.input[3], {
     type: 'function_call_output', call_id: 'call_1',
     output: [{ type: 'input_text', text: 'file', prompt_cache_breakpoint: { mode: 'explicit' } }],
   })
@@ -185,7 +348,7 @@ test('one-shot requests disable implicit cache writes, and image boundaries keep
     imageBytes: new Map([['pic', bytes]]),
   })
   const cached = buildResponsesPayload(input, { cacheBreakpoints: true })
-  assert.deepEqual(cached.input[0], { role: 'user', content: [
+  assert.deepEqual(cached.input[1], { role: 'user', content: [
     { type: 'input_text', text: 'look' },
     { type: 'input_image', image_url: 'data:image/png;base64,AQ==', detail: 'auto', prompt_cache_breakpoint: { mode: 'explicit' } },
   ] })
@@ -212,7 +375,7 @@ test('kept output items go back verbatim to the same model only, and only with a
     ],
   })
 
-  assert.deepEqual(buildResponsesPayload(history('gpt-x')).input.slice(1), [
+  assert.deepEqual(buildResponsesPayload(history('gpt-x')).input.slice(2), [
     reasoningItem, messageItem, callItem,
     { type: 'function_call_output', call_id: 'call_1', output: 'x' },
   ])
@@ -221,9 +384,9 @@ test('kept output items go back verbatim to the same model only, and only with a
     { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '{"file_path":"a.ts"}' },
     { type: 'function_call_output', call_id: 'call_1', output: 'x' },
   ]
-  assert.deepEqual(buildResponsesPayload(history('gpt-y')).input.slice(1), rebuilt)
+  assert.deepEqual(buildResponsesPayload(history('gpt-y')).input.slice(2), rebuilt)
   // A call the history no longer holds (repaired away) cannot be replayed without its output.
-  assert.deepEqual(buildResponsesPayload(history('gpt-x', false)).input.slice(1), [{ role: 'assistant', content: 'Reading.' }])
+  assert.deepEqual(buildResponsesPayload(history('gpt-x', false)).input.slice(2), [{ role: 'assistant', content: 'Reading.' }])
 })
 
 test('a streamed reply emits live events and is read off the terminal response', async () => {
@@ -273,7 +436,7 @@ test('a reply without reasoning preserves its original output items', async () =
     id: 'a1', role: 'assistant', createdAt: at, content: response.content, model: 'gpt-x',
     responseItems: response.responseItems,
   }] }))
-  assert.deepEqual(replay.input, [answer])
+  assert.deepEqual(replay.input, [developer, answer])
   assert.equal(response.stopReason, 'stop')
 })
 
@@ -474,5 +637,5 @@ test('reasoning replay never borrows a reused ID from another response or suppre
     assistant('duplicate', [reasoningItem, callItem, { ...callItem, id: 'fc_other' }]), ...pair,
     assistant('plain', []), ...pair,
   ] }))
-  assert.deepEqual(result.input, [reasoningItem, callItem, output, rebuilt, output, rebuilt, output])
+  assert.deepEqual(result.input, [developer, reasoningItem, callItem, output, rebuilt, output, rebuilt, output])
 })

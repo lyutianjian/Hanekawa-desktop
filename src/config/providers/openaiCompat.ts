@@ -89,7 +89,6 @@ export function chatThinkingParams(
  */
 const rejectedThinking = new Set<string>()
 const rejectedCacheKey = new Set<string>()
-const rejectedCacheBreakpoints = new Set<string>()
 
 /** A 400/422, or a Responses stream that failed on an invalid parameter after a 200. */
 function isRequestRejection(error: unknown): error is Error {
@@ -143,12 +142,58 @@ export function sendWithCacheKeyFallback<T>(
   return sendWithFallback(rejectedCacheKey, key, (error) => error.message.includes('prompt_cache_key'), 'cache-key', request, send)
 }
 
-/** Older Responses models and compatible servers may only support implicit caching. */
-export function sendWithCacheBreakpointsFallback<T>(
+type ResponsesField = 'reasoning' | 'include' | 'cacheKey' | 'cacheBreakpoints'
+const rejectedResponsesFields = new Map<string, Set<ResponsesField>>()
+
+// An SDK error can name the parameter directly. Stream failures often have
+// only prose; "input must include text" is not a refusal of the include field.
+function rejectedResponsesField(error: Error): ResponsesField | undefined {
+  const param = (error as { param?: unknown }).param
+  const name = typeof param === 'string' && param ? param : (
+    /\b(?:parameter|argument|field|property)(?: supplied)?[:\s]+['"`]?([\w.\[\]]+)/i.exec(error.message)?.[1]
+    ?? /\b(include|reasoning(?:\.\w+)?|prompt_cache_\w+)\b['"`]?\s+(?:is\s+)?(?:not supported|unsupported|not allowed|unrecognized|unknown)/i.exec(error.message)?.[1]
+    ?? /\b(?:unsupported|unknown|unrecognized)[:\s]+['"`]?([\w.\[\]]+)/i.exec(error.message)?.[1]
+  )
+  if (!name) return
+  if (name.startsWith('input[') && name.endsWith('.prompt_cache_breakpoint')) return 'cacheBreakpoints'
+  switch (name.toLowerCase().split(/[.\[]/, 1)[0]) {
+    case 'reasoning': return 'reasoning'
+    case 'include': return 'include'
+    case 'prompt_cache_key': return 'cacheKey'
+    case 'prompt_cache_options': case 'prompt_cache_breakpoint': return 'cacheBreakpoints'
+    default: return undefined
+  }
+}
+
+/** Retry monotonically: never reintroduce a field rejected earlier in this request. */
+export async function sendWithResponsesFallback<T>(
   key: string,
-  request: Pick<ModelRequest, 'model' | 'retry'>,
-  send: (withCacheBreakpoints: boolean) => Promise<T>,
+  request: Pick<ModelRequest, 'retry'>,
+  options: { codex: boolean; reasoning: boolean },
+  send: (fields: Readonly<Record<ResponsesField, boolean>>) => Promise<T>,
 ): Promise<T> {
-  return sendWithFallback(rejectedCacheBreakpoints, key, (error) =>
-    /prompt_cache_(options|breakpoint)/i.test(error.message), 'cache-breakpoints', request, send)
+  const fields = {
+    cacheKey: true, cacheBreakpoints: !options.codex, reasoning: options.reasoning, include: true,
+  }
+  for (const field of rejectedResponsesFields.get(key) ?? []) fields[field] = false
+  const refused: ResponsesField[] = []
+  for (;;) {
+    try {
+      // Ordinary endpoints only request encrypted output with reasoning.
+      if (!options.codex && !fields.reasoning) fields.include = false
+      const result = await send({ ...fields })
+      if (refused.length) {
+        const known = rejectedResponsesFields.get(key) ?? new Set<ResponsesField>()
+        for (const field of refused) known.add(field)
+        rejectedResponsesFields.set(key, known)
+      }
+      return result
+    } catch (error) {
+      if (request.retry?.signal?.aborted || !isRequestRejection(error)) throw error
+      const field = rejectedResponsesField(error)
+      if (!field || !fields[field]) throw error
+      fields[field] = false
+      refused.push(field)
+    }
+  }
 }

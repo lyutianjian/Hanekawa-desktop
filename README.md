@@ -619,11 +619,11 @@ OpenAI 官方端点（`api.openai.com`）的 Chat Completions 请求带上基于
 
 #### OpenAI Responses
 
-`openai-responses` 同样流式请求，普通端点把系统提示放在 `instructions`，Codex OAuth 把它放在输入开头的 `developer` 消息中。两者都带 `store: false`；工具一律 `strict: false`（不写的话 Responses 会尝试把工具转成严格模式，可选参数过不了）。工具结果里的图片直接放进 `function_call_output`。
+`openai-responses` 同样流式请求，普通端点与 Codex OAuth 都把非空系统提示放在输入开头的 `developer` 消息中。普通端点省略顶层 `instructions`，Codex OAuth 保留空字符串。两者都带 `store: false`；工具一律 `strict: false`（不写的话 Responses 会尝试把工具转成严格模式，可选参数过不了）。工具结果里的图片直接放进 `function_call_output`。
 
 Responses 请求使用稳定的会话 ID 作为 `prompt_cache_key`，并回传同一回合的 `x-codex-turn-state` 路由令牌。默认不指定缓存有效期，Codex OAuth 由服务端选择缓存边界。普通端点支持显式缓存时发送 `prompt_cache_options: {mode: "explicit"}`，在持久用户消息和工具结果末尾放置 `prompt_cache_breakpoint`。调度主会话已接收的线程快照和笔记作为持久消息参与缓存。一次性请求声明 `promptCaching: false` 时不设置写入边界。如果模型或兼容服务明确拒绝缓存键或显式缓存字段，则去掉对应字段重试，成功后在同一进程内记住该端点和模型的拒绝。
 
-开启思考时发送 `reasoning: {effort, summary: "auto"}` 和 `include: ["reasoning.encrypted_content"]`；关闭时整个 `reasoning` 都不发——`effort: "none"` 会被不支持它的模型直接拒绝。思考字段被拒时的退回与 Chat Completions 相同。
+开启思考时发送 `reasoning: {effort, summary: "auto"}` 和 `include: ["reasoning.encrypted_content"]`；关闭时整个 `reasoning` 都不发——`effort: "none"` 会被不支持它的模型直接拒绝。Codex OAuth 即使关闭思考仍请求加密推理。端点明确拒绝 `include` 时仅移除它；拒绝 `reasoning` 时普通端点也不再请求加密推理。仅在重试成功后记住对应端点和模型的拒绝。
 
 Responses 的加密推理本地计数沿用 Codex 的估算：从编码长度回推字节数，扣除估计的 650 字节封装开销，再按 4 字节/token 换算；思考摘要和传输元数据不重复计入。有服务端用量时使用该用量加上后续新增内容的估算。本地估算用于上下文预算，费用和缓存命中率仍以服务端报告为准。
 

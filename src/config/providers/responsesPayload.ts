@@ -9,7 +9,8 @@ type InputContent = OpenAI.Responses.ResponseInputText | OpenAI.Responses.Respon
 
 export interface ResponsesPayloadOptions {
   codex?: boolean
-  /** Absent sends no reasoning fields at all: the endpoint rejected them for this model. */
+  /** OAuth can request encrypted output even without a reasoning effort. */
+  include?: boolean
   thinking?: 'on' | 'off'
   /** `prompt_cache_key`; absent once the endpoint rejected it. */
   cacheKey?: boolean
@@ -45,6 +46,9 @@ export function buildResponsesInput(request: ModelRequest, cacheBreakpoints = fa
   const { contextItems } = projectToolSearch(request)
   const replayedCalls = new Set<string>()
   const input: InputItem[] = []
+  if (request.system) {
+    input.push({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: request.system }] })
+  }
 
   for (const [index, item] of contextItems.entries()) {
     if (item.kind === 'message') {
@@ -135,17 +139,14 @@ export function buildResponsesPayload(request: ModelRequest, options: ResponsesP
     // our optional parameters do not survive.
     strict: false,
   }))
-  // Codex caches the input prefix. Keep the instructions in that prefix
-  // and let Codex select boundaries, including on turns with tool results.
+  // Only transport options vary by endpoint. The durable-item boundary is
+  // applied while building input, before transient metadata is discarded.
   const explicit = !options.codex && options.cacheBreakpoints
   const input = buildResponsesInput(request, explicit && request.promptCaching !== false)
-  if (options.codex && request.system) {
-    input.unshift({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: request.system }] })
-  }
+  const include = options.include ?? (options.codex || options.thinking === 'on')
   return {
     model: request.model,
-    ...(request.system || options.codex ? { instructions: options.codex ? '' : request.system } : {}),
-    ...(options.codex ? { tool_choice: 'auto' as const, parallel_tool_calls: true } : {}),
+    ...(options.codex ? { instructions: '', tool_choice: 'auto' as const, parallel_tool_calls: true } : {}),
     input,
     stream: true as const,
     store: false,
@@ -160,6 +161,6 @@ export function buildResponsesPayload(request: ModelRequest, options: ResponsesP
           reasoning: { ...(request.effort ? { effort: request.effort } : {}), summary: 'auto' as const },
         }
       : {}),
-    ...(options.codex || options.thinking === 'on' ? { include: ['reasoning.encrypted_content' as const] } : {}),
+    ...(include ? { include: ['reasoning.encrypted_content' as const] } : {}),
   }
 }
