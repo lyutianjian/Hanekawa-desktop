@@ -1,3 +1,4 @@
+import { createHash, createHmac, randomUUID } from 'node:crypto'
 import OpenAI from 'openai'
 import { codexHeaders } from '../oauth/codex.js'
 import {
@@ -42,10 +43,11 @@ export class ResponsesProvider implements ModelProvider {
   private client: OpenAI
   private readonly oauthTokenProvider?: ChatGptOAuthTokenProvider
   private readonly oauthAccountId?: string
+  private readonly replayScope: string
   private readonly isChatGptOAuth: boolean
   private readonly imageInputEnabled: boolean | undefined
   private readonly thinkingOff: boolean
-  private readonly turnStates = new Map<string, { turnId: string; state: string }>()
+  private readonly turnStates = new Map<string, { turnId: string; state: string; responseSource: string }>()
 
   constructor(config: ModelConfig, options?: ResponsesProviderOptions) {
     this.isChatGptOAuth = isChatGptOAuthAuth(config.auth)
@@ -62,6 +64,11 @@ export class ResponsesProvider implements ModelProvider {
         ? { organization: null, project: null, fetchOptions: { redirect: 'error' } }
         : { defaultHeaders: { 'User-Agent': CODEX_USER_AGENT, originator: CODEX_ORIGINATOR } }),
     })
+    // Never store credentials in history. A key rotation conservatively
+    // loses opaque replay; OAuth token refresh keeps the same account.
+    this.replayScope = this.isChatGptOAuth
+      ? this.oauthAccountId ?? randomUUID()
+      : createHmac('sha256', this.client.apiKey ?? randomUUID()).update('hanekawa:responses-replay').digest('hex')
     this.imageInputEnabled = config.supportsImageInput
     this.thinkingOff = config.thinking?.type === 'disabled'
   }
@@ -110,7 +117,12 @@ export class ResponsesProvider implements ModelProvider {
     options: ResponsesPayloadOptions,
     refreshedAfter401 = false,
   ): Promise<ModelResponse> {
-    const payload = buildResponsesPayload(request, options)
+    request.retry?.signal?.throwIfAborted()
+    const auth = await this.resolveAuthorization(refreshedAfter401, request.retry?.signal)
+    const responseSource = createHash('sha256').update(JSON.stringify([
+      this.name, this.client.baseURL.replace(/\/+$/, ''), this.isChatGptOAuth, this.replayScope, auth?.workspaceId,
+    ])).digest('hex')
+    const payload = buildResponsesPayload({ ...request, responseSource }, options)
     const conversationId = responsesConversationId(request)
     const turnState = this.turnStates.get(conversationId)
     assertFinalImageRequestLimits(payload, request, resolveImageRequestGuardLimits(this))
@@ -128,7 +140,6 @@ export class ResponsesProvider implements ModelProvider {
     debugProviderPayload('openai-responses', payload, request)
 
     request.retry?.signal?.throwIfAborted()
-    const auth = await this.resolveAuthorization(refreshedAfter401, request.retry?.signal)
     const startedAt = performance.now()
     let firstTokenMs: number | undefined
     const collector = new ResponsesStreamCollector(request, () => {
@@ -145,14 +156,14 @@ export class ResponsesProvider implements ModelProvider {
             'x-client-request-id': conversationId,
             'session-id': conversationId,
             'thread-id': conversationId,
-            ...(turnState && turnState.turnId === request.turnId ? { [TURN_STATE_HEADER]: turnState.state } : {}),
+            ...(turnState?.responseSource === responseSource && turnState.turnId === request.turnId ? { [TURN_STATE_HEADER]: turnState.state } : {}),
           },
           ...(request.retry?.signal ? { signal: request.retry.signal } : {}),
         },
       ).withResponse()
       if (auth) this.oauthTokenProvider?.observeQuota?.(auth.accessToken, httpResponse.headers)
       const nextTurnState = httpResponse.headers.get(TURN_STATE_HEADER)
-      if (nextTurnState && request.turnId) this.turnStates.set(conversationId, { turnId: request.turnId, state: nextTurnState })
+      if (nextTurnState && request.turnId) this.turnStates.set(conversationId, { turnId: request.turnId, state: nextTurnState, responseSource })
       await consumeWithIdleTimeout(stream, (event) => collector.add(event), request.onStreamEvent)
       const response = collector.finish()
       debugProviderResponse('openai-responses', response)
@@ -165,7 +176,7 @@ export class ResponsesProvider implements ModelProvider {
             (stall) => { response.cacheStall = stall },
           )
         : null
-      return { ...response, ...(cacheBreak ? { cacheBreak } : {}) }
+      return { ...response, ...(response.responseItems?.length ? { responseSource } : {}), ...(cacheBreak ? { cacheBreak } : {}) }
     } catch (error) {
       const status = (error as { status?: unknown }).status
       if (this.isChatGptOAuth && !refreshedAfter401 && status === 401 && !request.retry?.signal?.aborted) {

@@ -4929,3 +4929,26 @@ test('a mixed skill batch pairs unknown, disabled and malformed calls before con
   assert.equal(records.filter(record => record.type === 'tool_approval').length, 2)
   await assert.rejects(loop.runTool({ id: 'direct', name: 'exec_command', input: {} }), /Unknown tool/)
 })
+
+test('manual compact respects the selected provider even when model names match', async () => {
+  const records: SessionRecord[] = [{ type: 'message', id: 'u', role: 'user', content: 'my instruction', createdAt: '' }]
+  const routes: string[] = []
+  const endpoint = (name: string): ModelProvider => ({
+    name: 'openai-responses',
+    async createMessage(request) {
+      routes.push(name)
+      assert.equal(request.promptCaching, false)
+      assert.match(request.messages[0]!.content, /my instruction/)
+      return { content: 'summary', toolCalls: [] }
+    },
+  })
+  const loop = new AgentLoop({
+    provider: endpoint('main'), model: 'shared-name', compactModel: { provider: endpoint('compact'), model: 'shared-name' },
+    tools: [], contextBuilder: cheapContextBuilder(),
+    toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async () => {} }),
+    toolContext: { cwd: process.cwd(), sessionId: 'compact-cross-endpoint', readFiles: new Set() },
+    recordStream: recordStreamFor(records),
+  })
+  await loop.compact()
+  assert.deepEqual(routes, ['compact'])
+})

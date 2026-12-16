@@ -36,7 +36,7 @@ function isFunctionCall(item: unknown): item is { type: 'function_call'; call_id
  * The conversation as Responses input items.
  *
  * An assistant message that kept its `responseItems` goes back verbatim when
- * the same model reads it — reasoning, text and calls together, since the API
+ * the same model and verified source read it — reasoning, text and calls together, since the API
  * checks that each reasoning item arrives with the items it produced. That
  * needs every call it made still present in the history; otherwise, and for
  * any other model, the message is rebuilt from its text and tool calls without
@@ -79,7 +79,8 @@ export function buildResponsesInput(request: ModelRequest, cacheBreakpoints = fa
           + 'refusing to build a payload that would silently drop them.',
         )
       }
-      const kept = message.model === request.model ? message.responseItems ?? [] : []
+      const kept = message.model === request.model && request.responseSource && message.responseSource === request.responseSource
+        ? message.responseItems ?? [] : []
       const calls = kept.filter(isFunctionCall)
       // Call IDs are local to a response. A previous or later turn cannot
       // supply a missing use for a repaired or malformed reasoning block.

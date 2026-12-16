@@ -6,6 +6,8 @@ import { EMPTY_TOKEN_USAGE, addTokenUsage } from './usage.js'
 import { requestModel } from './requestUsage.js'
 import {
   countTextTokens,
+  getEffectiveContextWindowSize,
+  MAX_OUTPUT_TOKENS_FOR_SUMMARY,
   countSessionRecordTokens,
   countSessionRecordsTokens,
   getAutoCompactThreshold,
@@ -113,6 +115,8 @@ export interface ContinuationSummaryInput {
   compactRuntime?: ActiveModelRuntime
   promptCacheRetention?: 'in_memory' | '24h'
   preTokens?: number
+  /** Present for compaction only; rewind keeps its existing contract. */
+  contextManagement?: Partial<ContextManagementConfig>
   /** Custom instructions to append to the compact prompt. */
   compactInstructions?: string
   compactPromptVariant?: CompactPromptVariant
@@ -291,7 +295,7 @@ async function summarizeForAutoCompact(
         input.onUsage?.(response.usage, input.model)
       }
       const content = formatCompactSummary(response.content.trim())
-      if (content) return { content, usage: sharedUsage, preTokens: tokenCount }
+      if (isUsableSummary(content)) return { content, usage: sharedUsage, preTokens: tokenCount }
     } catch (error) {
       if (isCancelled(input.signal, error)) throw error
       if (process.env.HANEKAWA_DEBUG_PROVIDER === '1') {
@@ -300,7 +304,9 @@ async function summarizeForAutoCompact(
     }
   }
 
+  throwIfCancelled(input.signal)
   const summary = await summarizeRecordsForContinuation({
+    contextManagement: input.contextManagement ?? {},
     records: recordsToCompact,
     provider: input.provider,
     model: input.model,
@@ -314,7 +320,15 @@ async function summarizeForAutoCompact(
     signal: input.signal,
     onUsage: input.onUsage,
   })
+  if (!isUsableSummary(summary.content)) throw new Error('No valid compact summary was produced.')
   return sharedUsage ? { ...summary, usage: addTokenUsage(sharedUsage, summary.usage) } : summary
+}
+
+const EMPTY_SUMMARY = '(No compact summary was produced.)'
+
+function isUsableSummary(content: string): boolean {
+  const body = content.replace(/^Summary:\s*/, '').trim()
+  return body !== '' && body !== EMPTY_SUMMARY
 }
 
 async function runBeforeCompactHook(input: CompactCheckInput, event: CompactHookEvent): Promise<void> {
@@ -467,14 +481,23 @@ export async function summarizeRecordsForContinuation(input: ContinuationSummary
   // naming the attachment, its size and its cache location, so a compact model
   // that cannot see images is still a valid compact model.
   const facts = await resolveAttachmentFactsForRecords(input.records, input.attachmentFacts)
-  const content = [
+  throwIfCancelled(input.signal)
+  const system = 'You summarize prior conversation context so an agent can continue after compaction.'
+  const config = input.contextManagement && {
+    summaryOutputTokens: MAX_OUTPUT_TOKENS_FOR_SUMMARY,
+    ...input.contextManagement,
+    ...(input.compactRuntime?.contextWindow ? { contextWindow: input.compactRuntime.contextWindow } : {}),
+  }
+  const prefix = [
     getCompactPrompt(input.compactInstructions, input.compactPromptVariant),
     '',
     `<pre_compact_tokens>${tokenCount}</pre_compact_tokens>`,
     '<conversation>',
-    formatRecordsForSummary(projectRecordsImagesToText(input.records, facts)),
-    '</conversation>',
   ].join('\n')
+  const suffix = '</conversation>'
+  const budget = config ? getEffectiveContextWindowSize(config) - countTextTokens(system + prefix + suffix + '\n\n') : Infinity
+  const projected = projectRecordsImagesToText(input.records, facts)
+  const content = [prefix, formatRecordsForSummary(projected, budget), suffix].join('\n')
 
   const message: ChatMessage = {
     id: 'compact-request',
@@ -489,10 +512,9 @@ export async function summarizeRecordsForContinuation(input: ContinuationSummary
   const promptCacheRetention = runtime?.promptCacheRetention ?? input.promptCacheRetention
 
   const { response, usage } = await requestModel(provider, {
-    system: 'You summarize prior conversation context so an agent can continue after compaction.',
-    systemBlocks: [
-      'You summarize prior conversation context so an agent can continue after compaction.',
-    ],
+    system,
+    systemBlocks: [system],
+    ...(config?.summaryOutputTokens ? { maxOutputTokens: config.summaryOutputTokens } : {}),
     messages: [message],
     contextItems: [{ kind: 'message', message }],
     tools: [],
@@ -505,7 +527,7 @@ export async function summarizeRecordsForContinuation(input: ContinuationSummary
 
   throwIfCancelled(input.signal)
   return {
-    content: formatCompactSummary(response.content.trim()) || '(No compact summary was produced.)',
+    content: formatCompactSummary(response.content.trim()) || EMPTY_SUMMARY,
     usage,
     preTokens: tokenCount,
   }
@@ -519,49 +541,74 @@ function isCancelled(signal: AbortSignal | undefined, error: unknown): boolean {
   return signal?.aborted === true || (error instanceof Error && (error.name === 'AbortError' || error.name === 'APIUserAbortError'))
 }
 
-function formatRecordsForSummary(records: SessionRecord[]): string {
-  return records.map((record) => {
-    if (record.type === 'message') {
-      return `<message role="${record.role}">\n${record.content}\n</message>`
-    }
+/** Only the temporary text projection can shorten a tool result. The
+ * original event, call, error status and any existing spill locator survive. */
+function formatRecordsForSummary(records: SessionRecord[], budget: number): string {
+  const parts = records.map(formatSummaryRecord)
+  const join = () => parts.filter(Boolean).join('\n\n')
+  const full = join()
+  let excess = countTextTokens(full) - budget
+  if (excess <= 0) return full
 
-    if (record.type === 'at_mention_context' || record.type === 'session_reference_context') {
-      return `<${record.type} user_message_id="${record.userMessageId}">\n${record.content}\n</${record.type}>`
-    }
+  for (let i = records.length - 1; i >= 0 && excess > 0; i--) {
+    const record = records[i]!
+    if (record.type !== 'tool_result' || record.outputPreview || record.content.length < 1024) continue
+    const marker = '\n[Tool output shortened for summary; source record ' + record.id + ']\n'
+    const head = record.content.slice(0, 320).replace(/[\uD800-\uDBFF]$/, '')
+    const tail = record.content.slice(-320).replace(/^[\uDC00-\uDFFF]/, '')
+    const content = head + marker + tail
+    const replacement = formatSummaryRecord({ ...record, content })
+    const saved = countTextTokens(parts[i]!) - countTextTokens(replacement)
+    if (saved <= 0) continue
+    parts[i] = replacement
+    excess -= saved
+  }
+  const shortened = join()
+  if (countTextTokens(shortened) > budget) throw new Error('Compact summary input exceeds the model context window.')
+  return shortened
+}
 
-    if (record.type === 'tool_use') {
-      return `<tool_use name="${record.tool}" id="${record.id}">\n${JSON.stringify(record.input ?? {})}\n</tool_use>`
-    }
+function formatSummaryRecord(record: SessionRecord): string {
+  if (record.type === 'message') {
+    return `<message role="${record.role}">\n${record.content}\n</message>`
+  }
 
-    if (record.type === 'tool_result') {
-      return `<tool_result name="${record.tool}" tool_use_id="${record.toolUseId}" ok="${record.ok}">\n${record.content}\n</tool_result>`
-    }
+  if (record.type === 'at_mention_context' || record.type === 'session_reference_context') {
+    return `<${record.type} user_message_id="${record.userMessageId}">\n${record.content}\n</${record.type}>`
+  }
 
-    if (record.type === 'compact_boundary') {
-      return [
-        ...retainedInstructions(record).map(item => historicalInstruction(item)),
-        `<compact_summary>\n${record.summary}\n</compact_summary>`,
-      ].join('\n\n')
-    }
+  if (record.type === 'tool_use') {
+    return `<tool_use name="${record.tool}" id="${record.id}">\n${JSON.stringify(record.input ?? {})}\n</tool_use>`
+  }
 
-    if (record.type === 'tool_use_summary') {
-      return `<tool_use_summary tool_use_ids="${record.toolUseIds.join(',')}">\n${record.summary}\n</tool_use_summary>`
-    }
+  if (record.type === 'tool_result') {
+    return `<tool_result name="${record.tool}" tool_use_id="${record.toolUseId}" ok="${record.ok}">\n${record.content}\n</tool_result>`
+  }
 
-    if (record.type === 'coordination_update') {
-      return `<coordination_update>\n${record.content}\n</coordination_update>`
-    }
+  if (record.type === 'compact_boundary') {
+    return [
+      ...retainedInstructions(record).map(item => historicalInstruction(item)),
+      `<compact_summary>\n${record.summary}\n</compact_summary>`,
+    ].join('\n\n')
+  }
 
-    if (record.type === 'memory_update') {
-      return `<memory_update>\n${record.content}\n</memory_update>`
-    }
+  if (record.type === 'tool_use_summary') {
+    return `<tool_use_summary tool_use_ids="${record.toolUseIds.join(',')}">\n${record.summary}\n</tool_use_summary>`
+  }
 
-    if (record.type === 'tool_approval') {
-      return `<tool_approval name="${record.tool}" approved="${record.approved}">\n${JSON.stringify(record.input ?? {})}\n</tool_approval>`
-    }
+  if (record.type === 'coordination_update') {
+    return `<coordination_update>\n${record.content}\n</coordination_update>`
+  }
 
-    return ''
-  }).filter(Boolean).join('\n\n')
+  if (record.type === 'memory_update') {
+    return `<memory_update>\n${record.content}\n</memory_update>`
+  }
+
+  if (record.type === 'tool_approval') {
+    return `<tool_approval name="${record.tool}" approved="${record.approved}">\n${JSON.stringify(record.input ?? {})}\n</tool_approval>`
+  }
+
+  return ''
 }
 
 /**

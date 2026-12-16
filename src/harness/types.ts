@@ -67,6 +67,8 @@ export interface ChatMessage {
   thinkingBlocks?: ThinkingBlock[]
   /** Opaque source identity for signed thinking; absent on older records. */
   thinkingSource?: string
+  /** Provider-bound identity for opaque Responses output items. */
+  responseSource?: string
   /**
    * OpenRouter's Chat Completions `reasoning_details`, kept verbatim: some
    * entries are encrypted, and the model that wrote them needs them back.
@@ -1083,6 +1085,8 @@ export interface RequestUsageMeta {
 
 export interface ModelRequest {
   thinkingSource?: string
+  /** Provider-bound identity for opaque Responses output items. */
+  responseSource?: string
   system?: string
   systemBlocks?: string[]
   /** Request-only, source-grouped alternative to the flattened system prompt. */
@@ -1137,6 +1141,8 @@ export interface ModelRequest {
 
 export interface ModelResponse {
   thinkingSource?: string
+  /** Provider-bound identity for opaque Responses output items. */
+  responseSource?: string
   content: string
   toolCalls: ToolCall[]
   usage?: TokenUsage

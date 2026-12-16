@@ -148,7 +148,9 @@ test('API key and OAuth serialize one ordered Responses input and tool contract 
     const prefix = req.system ? [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: req.system }] }] : []
     if (req.contextItems) {
       const image = { type: 'input_image', image_url: 'data:image/png;base64,AQ==', detail: 'auto' }
-      const expected = (last: object) => [...prefix, { role: 'user', content: [last] }, reasoningItem, messageItem, callItem,
+      // History without a verifiable source retains text and safe calls only.
+      const expected = (last: object) => [...prefix, { role: 'user', content: [last] }, { role: 'assistant', content: 'Reading.' },
+        { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: callItem.arguments },
         { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'file' }, last] },
         { role: 'user', content: 'once' }]
       assert.deepEqual(ordinary.input, expected({ ...image, prompt_cache_breakpoint: { mode: 'explicit' } }))
@@ -359,12 +361,12 @@ test('one-shot requests disable implicit cache writes, and image boundaries keep
 
 test('kept output items go back verbatim to the same model only, and only with all their calls present', () => {
   const history = (model: string, withToolUse = true): ModelRequest => request({
-    model,
+    model, responseSource: 'same-source',
     contextItems: [
       { kind: 'message', message: { id: 'u1', role: 'user', content: 'q', createdAt: at } },
       {
         kind: 'message',
-        message: { id: 'a1', role: 'assistant', content: 'Reading.', createdAt: at, model: 'gpt-x', responseItems: [reasoningItem, messageItem, callItem] },
+        message: { id: 'a1', role: 'assistant', content: 'Reading.', createdAt: at, model: 'gpt-x', responseSource: 'same-source', responseItems: [reasoningItem, messageItem, callItem] },
       },
       ...(withToolUse
         ? [
@@ -432,9 +434,9 @@ test('a reply without reasoning preserves its original output items', async () =
   const response = await provider.createMessage(request())
   resetCacheBreakDetection(SOURCE)
   assert.deepEqual(response.responseItems, [answer])
-  const replay = buildResponsesPayload(request({ messages: [{
+  const replay = buildResponsesPayload(request({ responseSource: response.responseSource, messages: [{
     id: 'a1', role: 'assistant', createdAt: at, content: response.content, model: 'gpt-x',
-    responseItems: response.responseItems,
+    responseSource: response.responseSource, responseItems: response.responseItems,
   }] }))
   assert.deepEqual(replay.input, [developer, answer])
   assert.equal(response.stopReason, 'stop')
@@ -623,7 +625,7 @@ test('Responses replaces only invalid arguments in reasoning replay, retaining c
 
 test('reasoning replay never borrows a reused ID from another response or suppresses a later use', () => {
   const assistant = (id: string, responseItems: unknown[]): ModelContextItem => ({
-    kind: 'message', message: { id, role: 'assistant', content: '', model: 'gpt-x', createdAt: at, responseItems },
+    kind: 'message', message: { id, role: 'assistant', content: '', model: 'gpt-x', createdAt: at, responseSource: 'fixture', responseItems },
   })
   const pair: ModelContextItem[] = [
     { kind: 'tool_use', id: 'call_1', tool: 'Read', input: { file_path: 'a.ts' } },
@@ -631,11 +633,92 @@ test('reasoning replay never borrows a reused ID from another response or suppre
   ]
   const output = { type: 'function_call_output', call_id: 'call_1', output: 'x' }
   const rebuilt = { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: callItem.arguments }
-  const result = buildResponsesPayload(request({ contextItems: [
+  const result = buildResponsesPayload(request({ responseSource: 'fixture', contextItems: [
     assistant('valid', [reasoningItem, callItem]), ...pair,
     assistant('orphan', [reasoningItem, callItem]),
     assistant('duplicate', [reasoningItem, callItem, { ...callItem, id: 'fc_other' }]), ...pair,
     assistant('plain', []), ...pair,
   ] }))
   assert.deepEqual(result.input, [developer, reasoningItem, callItem, output, rebuilt, output, rebuilt, output])
+})
+
+test('Responses native replay is bound to endpoint and credential, preserving readable history elsewhere', async () => {
+  const endpoint = (url: string, apiKey: string) => {
+    const provider = new ResponsesProvider({ provider: 'openai-responses', model: 'gpt-x', baseUrl: url, apiKey })
+    const sent = install(provider, () => [{ type: 'response.completed', response: finalResponse({ output: [reasoningItem, messageItem, callItem] }) }], url)
+    return { provider, sent }
+  }
+  const a = endpoint('https://one.invalid', 'fixture-key')
+  const answer = await a.provider.createMessage(request())
+  const contextItems: ModelContextItem[] = [
+    { kind: 'message', message: { ...answer, id: 'a', role: 'assistant', createdAt: at, model: 'gpt-x' } },
+    { kind: 'tool_use', id: 'call_1', tool: 'Read', input: { file_path: 'a.ts' } },
+    { kind: 'tool_result', toolUseId: 'call_1', tool: 'Read', ok: true, content: 'file' },
+  ]
+  for (const [url, key, same] of [
+    ['https://one.invalid', 'fixture-key', true],
+    ['https://two.invalid', 'fixture-key', false],
+    ['https://one.invalid', 'different-key', false],
+  ] as const) {
+    const { provider, sent } = endpoint(url, key)
+    await provider.createMessage(request({ contextItems }))
+    const input = JSON.stringify(sent[0]!.input)
+    assert.equal(input.includes('encrypted_content'), same)
+    assert.match(input, /Reading\./)
+    assert.match(input, /function_call_output/)
+    assert.doesNotMatch(input, /fixture-key|different-key/)
+  }
+})
+
+test('AgentLoop shared summary preserves the serialized Responses prefix and the durable cache boundary', async (t) => {
+  const { AgentLoop } = await import('../src/harness/loop.js')
+  const { ContextBuilder } = await import('../src/harness/contextBuilder.js')
+  const { MemoryRecordStream } = await import('../src/harness/recordStream.js')
+  const { ToolRunner } = await import('../src/harness/toolRunner.js')
+  const { PermissionGate } = await import('../src/harness/permissions.js')
+  const sent: Array<ReturnType<typeof buildResponsesPayload>> = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)))
+    const event = { type: 'response.completed', response: finalResponse({ output: [reasoningItem, messageItem] }) }
+    return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })
+  })
+  for (const provider of [new ResponsesProvider({ provider: 'openai-responses', model: 'gpt-x', apiKey: 'fixture-key' }), oauthProvider('gpt-x')]) {
+    const recordStream = new MemoryRecordStream()
+    const loop = new AgentLoop({
+      provider, model: 'gpt-x', tools: [readTool], contextBuilder: new ContextBuilder(), recordStream,
+      toolRunner: new ToolRunner([readTool], new PermissionGate(async () => true), { onRecord: r => recordStream.append(r) }),
+      toolContext: { cwd: process.cwd(), sessionId: 'compact-sdk-' + sent.length, readFiles: new Set() },
+    })
+    await loop.run({ text: 'my instruction' })
+    const main = sent.at(-1)!
+    await loop.compact('keep the result')
+    const compact = sent.at(-1)!
+    assert.deepEqual(compact.input.slice(0, -3), main.input)
+    assert.deepEqual(compact.input.slice(-3, -1), [reasoningItem, messageItem])
+    assert.deepEqual(compact.tools, main.tools)
+    assert.equal(compact.prompt_cache_key, main.prompt_cache_key)
+    assert.match(JSON.stringify(compact.input.at(-1)), /keep the result/)
+    assert.doesNotMatch(JSON.stringify(compact.input.at(-1)), /prompt_cache_breakpoint/)
+    assert.equal(JSON.stringify(main.input).includes('prompt_cache_breakpoint'), main.instructions === undefined)
+  }
+})
+
+test('OAuth workspace switches drop both native replay and sticky turn state', async () => {
+  let workspaceId = 'before'
+  const provider = new ResponsesProvider({
+    provider: 'openai-responses', model: 'gpt-x', auth: { type: 'chatgpt-oauth', accountId: 'fixture' },
+  }, { oauthTokenProvider: {
+    getAuthorization: async () => ({ accessToken: 'fixture-token', workspaceId }),
+    getActiveSecrets: () => [],
+  } })
+  const sent = install(provider, () => [{ type: 'response.completed', response: finalResponse({ output: [reasoningItem, messageItem] }) }],
+    'https://fixture.invalid', { 'x-codex-turn-state': 'one-turn' })
+  const answer = await provider.createMessage(request({ turnId: 'same', promptCacheKey: 'session' }))
+  workspaceId = 'after'
+  await provider.createMessage(request({
+    turnId: 'same', promptCacheKey: 'session',
+    messages: [{ ...answer, id: 'm', model: 'gpt-x', role: 'assistant', createdAt: at }],
+  }))
+  assert.deepEqual(sent[1]!.input, [developer, { role: 'assistant', content: 'Reading.' }])
+  assert.equal((sent[1]!.headers as Record<string, string>)['x-codex-turn-state'], undefined)
 })

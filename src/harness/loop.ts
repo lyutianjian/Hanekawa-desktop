@@ -35,6 +35,7 @@ import { mergeHooks, runLifecycleHooks, type Hooks, type LifecycleHookName } fro
 import { FallbackTriggeredError } from '../config/retry.js'
 import type { EffortLevel } from '../config/effort.js'
 import {
+  MAX_OUTPUT_TOKENS_FOR_SUMMARY,
   countMessageTokens,
   countSessionRecordTokens,
   countSessionRecordsTokens,
@@ -1013,6 +1014,7 @@ export class AgentLoop {
           ? { thinkingBlocks: response.thinkingBlocks, ...(response.thinkingSource ? { thinkingSource: response.thinkingSource } : {}) }
           : {}),
         ...(response.reasoningDetails?.length ? { reasoningDetails: response.reasoningDetails } : {}),
+        ...(response.responseSource ? { responseSource: response.responseSource } : {}),
         ...(response.responseItems?.length ? { responseItems: response.responseItems } : {}),
       }
       const responseTokens = canReuseResponseTokenEstimate ? requestTokenCountFromUsage(response.usage) : undefined
@@ -1929,7 +1931,10 @@ export class AgentLoop {
   /** A compact model other than the active one cannot read the active model's cache. */
   private compactSharesPrefix(): boolean {
     const compact = this.options.compactModel
-    return !compact || compact.model === this.activeModel.model
+    // Model labels alone do not establish that the same endpoint/account
+    // was selected. Unknown provider instances use the explicit text route.
+    return !compact || (compact.provider === this.activeModel.provider && compact.model === this.activeModel.model
+      && compact.modelKey === this.activeModel.modelKey)
   }
 
   /**
@@ -1953,7 +1958,8 @@ export class AgentLoop {
       compactCacheSource(this.dataRoot()),
       { includeUserContext: false },
     )
-    if (built.selection.trimmed.count > 0 || built.selection.overflowTokens > 0) {
+    if (built.selection.trimmed.count > 0 || built.selection.overflowTokens > 0
+      || built.inputTokens + countTextTokens(prompt) > getEffectiveContextWindowSize(this.activeContextManagement)) {
       throw new Error('The shared-prefix request would omit history; summarize the complete records as text instead.')
     }
     const base = built.request
@@ -1964,8 +1970,10 @@ export class AgentLoop {
       createdAt: new Date().toISOString(),
       transient: true,
     }
+    signal?.throwIfAborted()
     const { response, usage } = await requestModel(this.activeModel.provider, {
       ...base,
+      maxOutputTokens: (this.activeContextManagement.summaryOutputTokens ?? MAX_OUTPUT_TOKENS_FOR_SUMMARY) || undefined,
       messages: [...base.messages, message],
       contextItems: [...(base.contextItems ?? []), { kind: 'message', message }],
       retry: { callerKind: 'interactive', signal },

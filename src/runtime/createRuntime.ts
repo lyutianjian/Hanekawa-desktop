@@ -289,6 +289,9 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       : undefined
 
     const compactModel = createRoutedRuntime({ kind: 'compact' }, modelKey)
+    // A route to this exact config entry can share the already-resolved
+    // provider. Two distinct entries may have the same model label.
+    if (compactModel?.modelKey === modelKey) compactModel.provider = targetProvider
     const planModel = createRoutedRuntime({ kind: 'plan' }, modelKey)
     // A provider used only for naming must not prevent the conversation from opening.
     const sessionTitleModel = (primary: ActiveModelRuntime): ActiveModelRuntime | undefined => {

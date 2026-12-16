@@ -792,6 +792,7 @@ function recordItem(record: SessionRecord): ModelContextItem | undefined {
         ...(record.thinkingBlocks ? { thinkingBlocks: record.thinkingBlocks } : {}),
         ...(record.thinkingSource ? { thinkingSource: record.thinkingSource } : {}),
         ...(record.reasoningDetails ? { reasoningDetails: record.reasoningDetails } : {}),
+        ...(record.responseSource ? { responseSource: record.responseSource } : {}),
         ...(record.responseItems ? { responseItems: record.responseItems } : {}),
         ...(record.images ? { images: record.images } : {}),
       },

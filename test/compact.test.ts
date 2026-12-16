@@ -335,7 +335,9 @@ test('autoCompactIfNeeded adds pending records to last model usage token count',
     provider,
     model: 'fake-model',
     tools: [],
-    contextManagement: compactTestBudget(),
+    // Keep a 450-token trigger while allowing the complete 5k-token
+    // assistant message to fit in the independent summary request.
+    contextManagement: { contextWindow: 10_000, summaryOutputTokens: 100, autoCompactReserveRatio: 0.955 },
     lastResponseTokenCount: 400,
     lastResponseRecordCount: 3,
     appendRecord: async (record) => { appended.push(record) },
@@ -1278,4 +1280,61 @@ test('compaction defers an unresolved tool group without charging or committing'
     appendRecord: async () => assert.fail('unexpected boundary'),
   })
   assert.equal(result.compacted, false)
+})
+
+test('compaction rejects invalid summaries without installing a boundary and settles both attempts once', async () => {
+  const records: SessionRecord[] = [{ type: 'message', id: 'u', role: 'user', content: 'do it', createdAt: '' }]
+  const usage = { inputTokens: 10, outputTokens: 2, cacheReadInputTokens: 0 }
+  for (const invalid of ['', '<summary> </summary>', '(No compact summary was produced.)', '<summary>(No compact summary was produced.)</summary>']) {
+    const spent: number[] = []
+    const appended: SessionRecord[] = []
+    await assert.rejects(compactNow({
+      records, model: 'm', tools: [],
+      onUsage: (u) => spent.push(u.inputTokens),
+      summarizeWithSharedPrefix: async (_prompt, settle) => {
+        settle(usage, 'm')
+        return { content: invalid, usage }
+      },
+      provider: { name: 'm', async createMessage(request) {
+        request.onUsage?.(usage)
+        return { content: invalid, usage, toolCalls: [] }
+      } },
+      appendRecord: async record => { appended.push(record) },
+    }), /valid compact summary/)
+    assert.deepEqual(appended, [])
+    assert.deepEqual(spent, [10, 10])
+  }
+})
+
+test('only the summary request copy abbreviates large tool bodies, keeping call, source and error evidence', async () => {
+  const records: SessionRecord[] = [
+    { type: 'message', id: 'u', role: 'user', content: 'keep this request', createdAt: '' },
+    { type: 'tool_use', id: 'read-1', tool: 'Read', riskLevel: 'safe', input: { file_path: 'notes' }, createdAt: '' },
+    { type: 'tool_result', id: 'result-1', toolUseId: 'read-1', tool: 'Read', ok: false, content: 'head' + 'x'.repeat(90_000) + 'tail error', createdAt: '' },
+  ]
+  const original = structuredClone(records)
+  const result = await compactNow({
+    records, model: 'm', tools: [], contextManagement: { contextWindow: 8_000, summaryOutputTokens: 256 },
+    provider: { name: 'm', async createMessage(request) {
+      const text = request.messages[0]!.content
+      assert.ok(text.length < 20_000)
+      assert.match(text, /keep this request/)
+      assert.match(text, /tool_use_id="read-1" ok="false"/)
+      assert.match(text, /head.*result-1.*tail error/s)
+      assert.equal(request.maxOutputTokens, 256)
+      return { content: 'ok', toolCalls: [] }
+    } },
+    appendRecord: async () => {},
+  })
+  assert.equal(result.compacted, true)
+  assert.deepEqual(records, original)
+})
+
+test('oversized protected summary text fails before sending or rewriting the originals', async () => {
+  const records: SessionRecord[] = [{ type: 'message', id: 'u', role: 'user', content: 'keep'.repeat(10_000), createdAt: '' }]
+  await assert.rejects(compactNow({
+    records, model: 'm', tools: [], contextManagement: { contextWindow: 8_000, summaryOutputTokens: 256 },
+    provider: { name: 'm', createMessage: async () => assert.fail('protected text must not be cut or sent') },
+    appendRecord: async () => assert.fail('no boundary'),
+  }), /exceeds the model context window/)
 })
