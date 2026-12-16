@@ -4,7 +4,7 @@
  * outside the static system-prompt cache boundary.
  */
 
-import { wrapInSystemReminder } from './systemReminder.js'
+import { wrapInSystemReminder } from '../utils/systemReminder.js'
 
 export interface AttachmentDecisionState {
   active: boolean

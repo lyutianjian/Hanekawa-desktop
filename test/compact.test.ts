@@ -1338,3 +1338,19 @@ test('oversized protected summary text fails before sending or rewriting the ori
     appendRecord: async () => assert.fail('no boundary'),
   }), /exceeds the model context window/)
 })
+
+test('a single turn can compact settled tool work without repeating the empty boundary', async () => {
+  const records: SessionRecord[] = [
+    { type: 'message', id: 'u', role: 'user', content: 'question', createdAt: '' },
+    { type: 'tool_use', id: 't', tool: 'Read', input: {}, riskLevel: 'safe', createdAt: '' },
+  ]
+  const check = () => autoCompactIfNeeded({
+    records, model: 'm', tools: [], force: true, circuitKey: 'first-tool-group',
+    provider: { name: 'fake', async createMessage() { return { content: 'progress', toolCalls: [] } } },
+    appendRecord: async record => { records.push(record) },
+  })
+  assert.equal((await check()).compacted, false)
+  records.push({ type: 'tool_result', id: 'r', toolUseId: 't', tool: 'Read', ok: true, content: 'done', createdAt: '' })
+  assert.equal((await check()).compacted, true)
+  assert.equal((await check()).compacted, false)
+})

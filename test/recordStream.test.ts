@@ -1,5 +1,5 @@
 import { mkdtemp, rm } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { appendFileSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -62,4 +62,26 @@ test('JsonlRecordStream delegates records and metrics to SessionStore', async ()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('a compact boundary precedes the pending input on disk and preserves unrelated lines', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-window-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const store = new SessionStore(dir)
+  await store.init()
+  const session = await store.create()
+  const stream = new JsonlRecordStream(store, session.id)
+  await stream.append(message('prior', 'prior task'))
+  const file = path.join(getSessionsDir(dir), session.id + '.jsonl')
+  const extra = '  {"id":"future","type":"extra"}  \r\n{"broken":\n'
+  appendFileSync(file, extra)
+  await stream.append(message('current', 'new input'))
+  const boundary = {
+    type: 'compact_boundary', id: 'boundary', summary: 'done', preTokens: 99, createdAt: '',
+  } as const
+  await stream.append({ ...boundary, pendingInputIds: ['current'] })
+  await stream.update(boundary.id, record => ({ ...record, postCompactRestore: 'consumed' }))
+  assert.ok(readFileSync(file, 'utf8').includes(extra))
+  assert.deepEqual((await stream.load()).map(record => record.id), ['prior', 'future', 'boundary', 'current'])
+  await assert.rejects(stream.append({ ...boundary, id: 'late', pendingInputIds: ['prior'] }), /active window/)
 })

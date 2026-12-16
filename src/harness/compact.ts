@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { historicalInstruction, retainedInstructions } from './compactWindow.js'
+import { historicalInstruction, retainedInstructions } from '../utils/compactWindow.js'
 import type { ChatMessage, RetainedInstruction, CompactBoundaryRecord, ModelProvider, ModelRequest, ModelResponse, RequestUsageMeta, SessionRecord, Tool, TokenUsage } from './types.js'
 import type { ActiveModelRuntime } from './loop.js'
 import { EMPTY_TOKEN_USAGE, addTokenUsage } from './usage.js'
@@ -17,7 +17,7 @@ import {
 import { getRecordsAfterLastCompact } from './requestPrep.js'
 import type { ImageTokenStrategy } from '../media/imageTokens.js'
 import { compactCacheSource } from './cacheBreakDetection.js'
-import { isSystemReminderBlock } from './systemReminder.js'
+import { isSystemReminderBlock } from '../utils/systemReminder.js'
 import { getCompactPrompt, getSharedPrefixCompactPrompt, formatCompactSummary, type CompactPromptVariant } from '../prompts/compactPrompt.js'
 import {
   projectRecordsImagesToText,
@@ -167,7 +167,9 @@ async function autoCompactIfNeededOnce(input: CompactCheckInput, circuitKey: str
     return { compacted: false, usage: { ...EMPTY_TOKEN_USAGE } }
   }
 
-  if (!hasHistoryBeforeLatestUserMessage(compactableRecords)) {
+  if (!compactableRecords.some((record, index) =>
+    record.type === 'tool_result' || (index > 0 && record.type === 'message' && record.role === 'user'),
+  )) {
     return { compacted: false, usage: { ...EMPTY_TOKEN_USAGE } }
   }
   let spent: TokenUsage = { ...EMPTY_TOKEN_USAGE }
@@ -478,18 +480,6 @@ async function appendCompactFailureRecord(
   } catch {
     // Telemetry is best-effort; compact failure should not fail the user turn.
   }
-}
-
-function hasHistoryBeforeLatestUserMessage(records: SessionRecord[]): boolean {
-  return findLastRecordIndex(records, (record) => record.type === 'message' && record.role === 'user') > 0
-}
-
-function findLastRecordIndex(records: SessionRecord[], predicate: (record: SessionRecord) => boolean): number {
-  for (let index = records.length - 1; index >= 0; index--) {
-    const record = records[index]
-    if (record && predicate(record)) return index
-  }
-  return -1
 }
 
 // Budget the exact output limit the adapter will send, without changing the

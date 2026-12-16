@@ -1,3 +1,4 @@
+import { appendInWindow } from '../sessions/recordEdit.js'
 import type { RuntimeDiagnostic } from './diagnostics.js'
 import type { SessionMetricInput } from './metrics.js'
 import type { SessionRecord } from './types.js'
@@ -23,7 +24,7 @@ export class MemoryRecordStream implements RecordStream {
   }
 
   async append(record: SessionRecord): Promise<void> {
-    this.records.push(record)
+    appendInWindow(this.records, record)
   }
 
   async update(recordId: string, update: (record: SessionRecord) => SessionRecord): Promise<void> {

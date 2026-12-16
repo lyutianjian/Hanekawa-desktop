@@ -1,3 +1,4 @@
+import { appendInWindow } from '../sessions/recordEdit.js'
 import { buildSessionReferenceContextRecord } from './sessionReferences.js'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -21,6 +22,7 @@ import {
 import { autoCompactIfNeeded, selectEarlierInstructions, compactNow, summaryInputWindow, summarizeRecordsForContinuation, type CompactCheckInput, type CompactCheckResult } from './compact.js'
 import {
   prepareRecordsForRequestWithDiagnostics,
+  projectReasoningReplay,
   requestTokenCountFromUsage,
 } from './requestPrep.js'
 import { applyProgressiveCompaction } from './progressiveCompact.js'
@@ -99,7 +101,7 @@ import {
 import { ReadProjection } from './readProjection.js'
 import { ToolResultTrimState } from './toolResultTrimState.js'
 import { getToolResultSpillDir } from '../utils/paths.js'
-import { isSystemReminderBlock, wrapInSystemReminder } from './systemReminder.js'
+import { isSystemReminderBlock, wrapInSystemReminder } from '../utils/systemReminder.js'
 
 export interface ActiveModelRuntime {
   provider: ModelProvider
@@ -274,7 +276,10 @@ export interface AgentLoopOptions {
    * it was asked to do, and the last real instruction the summary compacted.
    * Supplied by the layer that owns the task record.
    */
-  taskRestore?(input: { lastInstruction?: { text: string; recordId: string } }): Promise<string | undefined>
+  taskRestore?(input: {
+    lastInstruction?: { text: string; recordId: string }
+    claimKickoff?(text: string): boolean
+  }): Promise<string | undefined>
 }
 
 const MAX_RECOVERY_COUNT = 3
@@ -317,6 +322,10 @@ export class AgentLoop {
     fallback?: ActiveModelRuntime
     fallbackActivatedAt?: number
   }
+  private unpersistedRestore?: Pick<CompactBoundaryRecord, 'id' | 'earlierInstructions' | 'restoredContinuity' | 'restoredFiles'>
+  // Keep only the snapshot preceding the first delta of the pending group.
+  // A fallback can add more deltas to the same group before it is submitted.
+  private pendingMemory?: { inputId?: string; updateId: string; before?: string }
   private recordsCache: SessionRecord[] | undefined
   private recordsCacheHasCleanToolProtocol = false
   private readonly reads = new ReadProjection()
@@ -436,7 +445,7 @@ export class AgentLoop {
   }
 
   noteRecordAppended(record: SessionRecord): void {
-    this.recordsCache?.push(record)
+    if (this.recordsCache) appendInWindow(this.recordsCache, record)
     if (record.type === 'compact_boundary') {
       // The last foreground count described the window this boundary replaced.
       // Estimate the new window locally until it has a foreground count of its own.
@@ -518,7 +527,7 @@ export class AgentLoop {
   async compact(instructions?: string, signal?: AbortSignal): Promise<CompactCheckResult> {
     return this.enqueue(async () => {
       const turnId = randomUUID()
-      const records = await this.loadPreparedRecords(turnId)
+      const records = await this.loadPreparedRecords(turnId, undefined, signal)
       const userMessageId = [...records].reverse().find((record) => record.type === 'message' && record.role === 'user')?.id ?? ''
       const cacheSource = this.options.cacheSource ?? agentCacheSource(this.options.toolContext.sessionId, this.dataRoot())
       return this.runCompaction(compactNow, records, turnId, userMessageId, cacheSource, {
@@ -732,17 +741,21 @@ export class AgentLoop {
   }
 
   /** Another session's change to the memory index, appended at a step boundary like a coordination update. */
-  private async takeMemoryUpdate(turnId: string): Promise<void> {
+  private async takeMemoryUpdate(turnId: string, inputId?: string): Promise<void> {
     try {
       const update = this.options.memoryIndexWatch?.peek()
       if (!update) return
+      const id = randomUUID()
       await this.appendRecord({
         type: 'memory_update',
-        id: randomUUID(),
+        id,
         content: update.content,
         turnId,
         createdAt: new Date().toISOString(),
       })
+      if (!this.pendingMemory || this.pendingMemory.inputId !== inputId) {
+        this.pendingMemory = { inputId, updateId: id, before: this.memoryRestore() }
+      }
       update.ack()
     } catch {
       // The next step retries against the last delivered snapshot.
@@ -765,14 +778,25 @@ export class AgentLoop {
     }
   }
 
-  private async taskRestore(
-    lastInstruction?: { text: string; recordId: string },
-  ): Promise<string | undefined> {
+  private async taskRestore(boundary: CompactBoundaryRecord): Promise<{ content?: string; earlier?: CompactBoundaryRecord['earlierInstructions'] }> {
+    const earlier = boundary.earlierInstructions
+    const lastInstruction = boundary.continuation?.lastInstruction
+    const first = this.recordsCache?.find(record => record.type === 'message' && record.role === 'user')
+    let claimedId: string | undefined
     try {
-      return await this.options.taskRestore?.({ ...(lastInstruction ? { lastInstruction } : {}) })
+      const content = await this.options.taskRestore?.(earlier ? {
+        // A protected latest kickoff already supplies the task. Otherwise the
+        // board owns it, so the optional history budget cannot drop it.
+        claimKickoff(text) {
+          if (first?.type !== 'message' || first.content !== text) return false
+          claimedId = first.id
+          return first.id === lastInstruction?.recordId
+        },
+      } : { lastInstruction })
+      return { content, earlier: content && claimedId ? earlier?.filter(item => item.recordId !== claimedId) : earlier }
     } catch {
       // A missing task record must not take the session's own summary with it.
-      return undefined
+      return { earlier }
     }
   }
 
@@ -826,6 +850,8 @@ export class AgentLoop {
         maxOutputTokensRecoveryCount = 0
       }
 
+      // A provider fallback retries the same submission, including any steering.
+      const pendingUserInputIds = [userMessage.id]
       for (let iteration = 0; maxTurns === undefined || iteration < maxTurns; iteration++) {
         // Check abort signal at the start of each iteration
         if (signal?.aborted) {
@@ -843,15 +869,14 @@ export class AgentLoop {
           })
         }
         await this.takeCoordinationUpdate(turnId)
-        await this.takeMemoryUpdate(turnId)
-        const steerInputIds = await this.takeSteerMessages(turnId, signal)
-        const pendingUserInputIds = iteration === 0 ? [userMessage.id, ...steerInputIds] : steerInputIds
+        await this.takeMemoryUpdate(turnId, pendingUserInputIds[0])
+        pendingUserInputIds.push(...await this.takeSteerMessages(turnId, signal))
         const pendingInputId = pendingUserInputIds[0]
         await this.options.planModeManager?.beforeTurn()
         if (this.syncRoleModel(cacheSource)) {
           resetModelRequestState()
         }
-        const preparedRecords = await this.loadPreparedRecords(turnId, userMessage.id)
+        const preparedRecords = await this.loadPreparedRecords(turnId, userMessage.id, signal)
         if (this.consumeImageRequestStateChanged()) resetModelRequestState(false)
         const imageTokenStrategy = resolveImageTokenStrategy(this.activeModel.providerName)
         const interruptionContext = await this.consumeTurnInterruptionContext(preparedRecords, userMessage.content)
@@ -886,7 +911,7 @@ export class AgentLoop {
             : `skipped model=${this.activeModel.model}`,
         }])
         if (compactResult.compacted) {
-          recordsBeforeCompact = await this.loadPreparedRecords(turnId, userMessage.id)
+          recordsBeforeCompact = await this.loadPreparedRecords(turnId, userMessage.id, signal)
         }
 
       if (this.retryPrimaryIfReady(cacheSource)) {
@@ -894,7 +919,7 @@ export class AgentLoop {
         if (this.syncRoleModel(cacheSource)) {
           resetModelRequestState()
         }
-        recordsBeforeCompact = await this.loadPreparedRecords(turnId, userMessage.id)
+        recordsBeforeCompact = await this.loadPreparedRecords(turnId, userMessage.id, signal)
         if (this.consumeImageRequestStateChanged()) resetModelRequestState(false)
       }
 
@@ -907,7 +932,8 @@ export class AgentLoop {
       const transientUserContext = () => tailContext ??=
         [this.options.planModeManager?.getActivePlanAttachment(), interruptionContext]
           .filter((item): item is string => Boolean(item))
-      const firstSubmission = iteration === 0 && !retrying
+      const firstSubmission = !retrying && pendingInputId === userMessage.id
+        && !records.some(record => record.type === 'responses_context' && record.userMessageId === userMessage.id)
       let built = await this.buildModelRequest(records, turnId, userMessage.id, cacheSource, {
         firstSubmission,
         pendingUserInputIds,
@@ -929,7 +955,7 @@ export class AgentLoop {
         }, signal)
         usage = addTokenUsage(usage, overflowCompact.usage)
         if (overflowCompact.compacted) {
-          records = await this.materializePostCompactRestore(await this.loadPreparedRecords(turnId, userMessage.id))
+          records = await this.materializePostCompactRestore(await this.loadPreparedRecords(turnId, userMessage.id, signal))
           built = await this.buildModelRequest(records, turnId, userMessage.id, cacheSource, {
             firstSubmission,
             pendingUserInputIds,
@@ -1008,6 +1034,8 @@ export class AgentLoop {
       if (new Set(response.toolCalls.map(call => call.id)).size !== response.toolCalls.length) {
         throw new Error('Duplicate tool call ID in model response.')
       }
+      pendingUserInputIds.length = 0
+      this.pendingMemory = undefined
       const assistantMessage: ChatMessage & { type: 'message' } = {
         type: 'message',
         id: randomUUID(),
@@ -1526,7 +1554,7 @@ export class AgentLoop {
     }
   }
 
-  private async loadPreparedRecords(turnId?: string, userMessageId?: string): Promise<SessionRecord[]> {
+  private async loadPreparedRecords(turnId: string, userMessageId: string | undefined, signal?: AbortSignal): Promise<SessionRecord[]> {
     const loaded = await this.loadRecordsOnce()
     const imageTokenStrategy = resolveImageTokenStrategy(this.activeModel.providerName)
     // Built from the log the first time through, before this turn's results
@@ -1550,7 +1578,11 @@ export class AgentLoop {
       this.recordsCacheHasCleanToolProtocol = true
     }
     logDiagnostics([...loaded.diagnostics, ...prepared.diagnostics])
-    if (!turnId) return prepared.records
+    // A standalone manual summary needs no authorization from the foreground account.
+    if (userMessageId !== undefined || this.compactSharesPrefix()) {
+      const { provider, model } = this.activeModel
+      prepared.records = await projectReasoningReplay(prepared.records, provider, model, signal)
+    }
     const stripped = stripExcessMediaItems(prepared.records, {
       currentTurnId: turnId,
       ...(userMessageId ? { currentUserMessageId: userMessageId } : {}),
@@ -2024,54 +2056,73 @@ export class AgentLoop {
    * Build the post-compact restore once and store it on the pending boundary,
    * so it becomes part of the durable, cached prefix instead of a one-request
    * tail. Returns `records` with the stored form applied — even when the write
-   * failed, this request still carries it (the next one rebuilds).
+   * failed, this request still carries it and the next one retries the same write.
    */
   private async materializePostCompactRestore(records: SessionRecord[]): Promise<SessionRecord[]> {
     const boundary = [...records].reverse().find(record => record.type === 'compact_boundary')
     if (!boundary || boundary.postCompactRestore !== 'pending') return records
 
-    // Modern boundaries replay the latest instruction separately from the board.
-    // Older ones still need the original thread restore to supply that text.
-    const leading = [
-      await this.coordinationRestore(),
-      await this.taskRestore(boundary.earlierInstructions ? undefined : boundary.continuation?.lastInstruction),
-      this.memoryRestore(),
-    ].filter(Boolean).join('\n\n')
-    const selection = this.toolsForRequest(records)
-    const overhead = await this.fixedRequestOverheadTokens(selection)
-    const suffix = records.slice(records.indexOf(boundary) + 1)
-    const available = getAvailableTokensForOverhead(this.activeContextManagement, overhead)
-      - countSessionRecordsTokens(suffix, undefined, resolveImageTokenStrategy(this.activeModel.providerName))
-    const mandatory = { ...boundary, earlierInstructions: boundary.earlierInstructions ? [] : undefined }
-    const continuity = await this.options.contextBuilder.buildPostCompactRestore(undefined, leading || undefined)
-    const earlierInstructions = boundary.earlierInstructions && selectEarlierInstructions(
-      boundary.earlierInstructions,
-      available - countSessionRecordTokens({ ...mandatory, restoredContinuity: continuity.continuity }),
-    )
-    const restored = await this.options.contextBuilder.buildPostCompactRestore(
-      { ...this.options.toolContext, discoveredToolNames: selection.discovered },
-      leading || undefined,
-      { availableTokens: Math.max(0, available - countSessionRecordTokens({ ...boundary, earlierInstructions })) },
-    )
+    const restore = this.unpersistedRestore?.id === boundary.id
+      ? this.unpersistedRestore
+      : await this.buildBoundaryRestore(boundary, records)
     const consume = (record: SessionRecord): SessionRecord => {
       if (record.id !== boundary.id || record.type !== 'compact_boundary' || record.postCompactRestore !== 'pending') return record
-      return {
-        ...record,
-        postCompactRestore: 'consumed',
-        ...(earlierInstructions ? { earlierInstructions } : {}),
-        ...(restored.continuity ? { restoredContinuity: restored.continuity } : {}),
-        ...(restored.files ? { restoredFiles: restored.files } : {}),
-      }
+      return { ...record, ...restore, postCompactRestore: 'consumed' }
     }
     try {
       await this.options.recordStream.update?.(boundary.id, consume)
       this.recordsCache = this.recordsCache?.map(consume)
+      this.unpersistedRestore = undefined
     } catch (error) {
+      // A later memory delta must not also enter this already-sent prefix.
+      this.unpersistedRestore = restore
       if (process.env.HANEKAWA_DEBUG_PROVIDER === '1') {
         console.error(`[hanekawa][compact] failed to persist consumed restore record ${boundary.id}:`, error)
       }
     }
     return records.map(consume)
+  }
+
+  private async buildBoundaryRestore(boundary: CompactBoundaryRecord, records: SessionRecord[]) {
+    const suffix = records.slice(records.indexOf(boundary) + 1)
+    // Every reader replays the original suffix. Only restore changes that
+    // precede it, even when a fallback recorded several updates in that suffix.
+    const snapshot = this.pendingMemory
+    const memory = snapshot && suffix.some(record => record.id === snapshot.updateId)
+      ? snapshot.before : this.memoryRestore()
+
+    // Modern boundaries replay the latest instruction separately from the board.
+    // Older ones still need the original thread restore to supply that text.
+    const task = await this.taskRestore(boundary)
+    const leading = [
+      await this.coordinationRestore(),
+      task.content,
+      memory,
+    ].filter(Boolean).join('\n\n')
+    const selection = this.toolsForRequest(records)
+    const overhead = await this.fixedRequestOverheadTokens(selection)
+    const available = getAvailableTokensForOverhead(this.activeContextManagement, overhead)
+      - countSessionRecordsTokens(suffix, undefined, resolveImageTokenStrategy(this.activeModel.providerName))
+    const mandatory = { ...boundary, earlierInstructions: boundary.earlierInstructions ? [] : undefined }
+    const continuity = await this.options.contextBuilder.buildPostCompactRestore(undefined, leading || undefined)
+    const earlierInstructions = task.earlier && selectEarlierInstructions(
+      task.earlier,
+      available - countSessionRecordTokens({ ...mandatory, restoredContinuity: continuity.continuity }),
+    )
+    const restored = await this.options.contextBuilder.buildPostCompactRestore(
+      { ...this.options.toolContext, discoveredToolNames: selection.discovered },
+      leading || undefined,
+      {
+        availableTokens: Math.max(0, available - countSessionRecordTokens({ ...boundary, earlierInstructions })),
+        mentionedFiles: new Set(suffix.flatMap(record => record.type === 'at_mention_context' ? record.files.map(file => file.path) : [])),
+      },
+    )
+    return {
+      id: boundary.id,
+      ...(earlierInstructions ? { earlierInstructions } : {}),
+      ...(restored.continuity ? { restoredContinuity: restored.continuity } : {}),
+      ...(restored.files ? { restoredFiles: restored.files } : {}),
+    }
   }
 
   private async runToolCallsInOrder(calls: ToolCall[], responseId: string, signal?: AbortSignal, turnId?: string): Promise<ToolResultRecord[]> {

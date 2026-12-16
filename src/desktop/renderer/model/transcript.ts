@@ -1038,7 +1038,7 @@ function applyRecord(
     ...(presentationIds ? { presentationIds } : {}) }
 }
 
-/** Mirror of `wrapInSystemReminder`'s output (`src/harness/systemReminder.ts`).
+/** Mirror of `wrapInSystemReminder`'s output (`src/utils/systemReminder.ts`).
  * The renderer may not import `harness/`, so the format check is duplicated here. */
 function isSystemReminderBlock(text: string): boolean {
   const trimmed = text.trim()

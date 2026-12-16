@@ -56,6 +56,8 @@ export interface ThreadTaskRestoreInput {
   brief: string
   background?: string
   branch?: string
+  /** True when the protected instruction already supplies the canonical kickoff. */
+  claimKickoff?(text: string): boolean
   /** The last real instruction the summary compacted, if one was captured. */
   lastInstruction?: { text: string; recordId: string }
 }
@@ -69,13 +71,17 @@ export interface ThreadTaskRestoreInput {
  * disagree, and compaction itself says nothing about the task being finished.
  */
 export function formatThreadTaskRestore(input: ThreadTaskRestoreInput): string {
-  const parts = [
-    `Task continuity for thread ${input.threadId} (${input.title}).`,
-    'Task originally assigned:',
-    input.brief,
-  ]
-  if (input.background?.trim()) parts.push('Background:', input.background)
-  if (input.branch) parts.push(`- Work in your git worktree; commit your changes to branch ${input.branch}.`)
+  const parts = [`Task continuity for thread ${input.threadId} (${input.title}).`]
+  const retained = input.claimKickoff?.(composeThreadKickoff({
+    brief: input.brief,
+    background: input.background ?? '',
+    ...(input.branch ? { worktree: { branch: input.branch } } : {}),
+  }))
+  if (!retained) {
+    parts.push('Task originally assigned:', input.brief)
+    if (input.background?.trim()) parts.push('Background:', input.background)
+    if (input.branch) parts.push(`- Work in your git worktree; commit your changes to branch ${input.branch}.`)
+  }
   if (input.lastInstruction?.text.trim()) {
     parts.push(
       'The latest instruction that followed the original task. It outranks the original brief wherever they differ, and a cancellation, a change of goal or a conclusion that the work is finished stands:',

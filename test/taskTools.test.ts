@@ -9,7 +9,7 @@ import { AgentLoop } from '../src/harness/loop.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import { PermissionGate } from '../src/harness/permissions.js'
 import { ToolRunner } from '../src/harness/toolRunner.js'
-import { wrapInSystemReminder } from '../src/harness/systemReminder.js'
+import { wrapInSystemReminder } from '../src/utils/systemReminder.js'
 import { z } from 'zod/v3'
 import type { ModelProvider, SessionRecord, Tool, ToolContext } from '../src/harness/types.js'
 

@@ -16,13 +16,13 @@ import {
   type ToolSchemaCost,
 } from '../prompts/budget.js'
 import { getCachedToolSchema } from './toolApiSchema.js'
-import { compactItems } from './compactWindow.js'
+import { compactItems } from '../utils/compactWindow.js'
 import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from './cacheControl.js'
 import { SystemPromptSectionCache } from './sections.js'
 import { captureReadFileStateFromStat, readFileAndRemember } from '../tools/fileState.js'
 import type { SkillDefinition } from '../services/skills/skillsService.js'
 import { permissionModeReminder, responsesContextChanges, responsesContextItems } from '../utils/responsesContext.js'
-import { isSystemReminderBlock, wrapInSystemReminder } from './systemReminder.js'
+import { isSystemReminderBlock, wrapInSystemReminder } from '../utils/systemReminder.js'
 
 const require = createRequire(import.meta.url)
 const picomatch = require('picomatch') as {
@@ -426,14 +426,14 @@ export class ContextBuilder {
     }
 
     let openingPolicy: ModelContextItem | undefined
-    let inputGroup: { id: string; index: number; opening: boolean } | undefined
+    let inputGroup: { id: string; turnId?: string; lastId: string; index: number; opening: boolean } | undefined
     const pending = new Map<string, { record: SessionRecord; fragment: HistoryFragment }>()
     for (let i = start; i < records.length; i++) {
       const record = records[i]!
       if (record.type === 'responses_context') {
         if (!responsesContext) continue
         const fragments = responsesContextItems(record)
-        // Only cross the target input and its own references. A missing anchor,
+        // Cross only the input, its references and step updates. A missing anchor,
         // intervening tool group or old window must never reorder history.
         const anchor = inputGroup && inputGroup.id === record.userMessageId ? inputGroup : undefined
         const index = anchor?.index ?? items.length
@@ -445,13 +445,22 @@ export class ContextBuilder {
       }
       if (responsesContext) {
         if (record.type === 'message' && record.role === 'user') {
-          inputGroup = {
-            id: record.id,
-            index: items.length,
-            opening: items.length === 0 || (i === start + 1 && records[start]?.type === 'compact_boundary'),
+          if (inputGroup && record.sourceQueuedMessageId && record.turnId && record.turnId === inputGroup.turnId) {
+            inputGroup.lastId = record.id
+          } else {
+            inputGroup = {
+              id: record.id,
+              turnId: record.turnId,
+              lastId: record.id,
+              index: items.length,
+              opening: items.length === 0 || (i === start + 1 && records[start]?.type === 'compact_boundary'),
+            }
           }
-        } else if ((record.type !== 'session_reference_context' && record.type !== 'at_mention_context')
-          || record.userMessageId !== inputGroup?.id) {
+        } else if (record.type === 'session_reference_context' || record.type === 'at_mention_context') {
+          if (record.userMessageId !== inputGroup?.lastId) inputGroup = undefined
+        } else if (record.type === 'memory_update' || record.type === 'coordination_update') {
+          if (record.turnId !== inputGroup?.turnId) inputGroup = undefined
+        } else {
           inputGroup = undefined
         }
       }
@@ -629,7 +638,7 @@ export class ContextBuilder {
   async buildPostCompactRestore(
     toolContext: ToolContext | undefined,
     leading?: string,
-    options: { availableTokens?: number } = {},
+    options: { availableTokens?: number; mentionedFiles?: ReadonlySet<string> } = {},
   ): Promise<{ continuity?: string; files?: string }> {
     const continuityText = wrapInSystemReminder([
       ...(leading?.trim() ? [leading.trim()] : []),
@@ -643,7 +652,7 @@ export class ContextBuilder {
       maxTokensPerEntry: 5_000,
       totalBudget: fileBudget,
     }
-    const restoredFiles = selectRestoreEntries(toolContext?.readFileState, fileRestoreLimits)
+    const restoredFiles = selectRestoreEntries(toolContext?.readFileState, fileRestoreLimits, options.mentionedFiles)
     const refreshed = await refreshRestoredFiles(restoredFiles, toolContext)
     const refreshedFiles = applyRestoreLimits(refreshed.files, fileRestoreLimits)
     const restoredSkills = selectRestoreEntries(toolContext?.invokedSkills, {
@@ -727,6 +736,7 @@ interface RestoreLimits {
 function selectRestoreEntries<T extends { content: string; timestamp: number; shownInContext?: true }>(
   entries: Map<string, T> | undefined,
   limits: RestoreLimits,
+  excluded?: ReadonlySet<string>,
 ): Array<{ name: string; content: string }> {
   if (!entries) return []
   const selected: Array<{ name: string; content: string }> = []
@@ -734,7 +744,7 @@ function selectRestoreEntries<T extends { content: string; timestamp: number; sh
 
   for (const [name, entry] of [...entries.entries()].sort((a, b) => b[1].timestamp - a[1].timestamp)) {
     if (selected.length >= limits.maxEntries) break
-    if (entry.shownInContext) continue
+    if (entry.shownInContext || excluded?.has(name)) continue
     const content = truncateToTokenBudget(entry.content, limits.maxTokensPerEntry)
     const tokens = countTextTokens(content)
     if (used + tokens > limits.totalBudget) continue

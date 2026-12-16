@@ -23,7 +23,7 @@ import type {
 import type { ToolDisplayDto } from '../src/runtime/protocol/wire.js'
 import type { SessionRecord, ToolErrorCode } from '../src/harness/types.js'
 import type { SessionEvent } from '../src/runtime/sessionController.js'
-import { wrapInSystemReminder } from '../src/harness/systemReminder.js'
+import { wrapInSystemReminder } from '../src/utils/systemReminder.js'
 import { taskListState } from '../src/desktop/renderer/model/tasks.js'
 import { summarizeRun } from '../src/desktop/renderer/model/thinking.js'
 import { subagentEntries } from '../src/desktop/renderer/model/subagentPanel.js'

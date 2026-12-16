@@ -7,8 +7,8 @@ import { AgentLoop } from '../src/harness/loop.js'
 import { PermissionGate } from '../src/harness/permissions.js'
 import { ToolRunner } from '../src/harness/toolRunner.js'
 import { autoCompactIfNeeded, resetAutoCompactFailureState } from '../src/harness/compact.js'
-import { wrapInSystemReminder } from '../src/harness/systemReminder.js'
-import { formatThreadTaskRestore } from '../src/runtime/coordination/messages.js'
+import { wrapInSystemReminder } from '../src/utils/systemReminder.js'
+import { composeThreadKickoff, formatThreadTaskRestore, type ThreadTaskRestoreInput } from '../src/runtime/coordination/messages.js'
 import type { RecordStream } from '../src/harness/recordStream.js'
 import type { CompactBoundaryRecord, ModelProvider, ModelRequest, SessionRecord, Tool } from '../src/harness/types.js'
 
@@ -121,12 +121,12 @@ function recordStreamFor(records: SessionRecord[]): RecordStream {
   }
 }
 
-const THREAD_RESTORE = async (input: { lastInstruction?: { text: string; recordId: string } }) => formatThreadTaskRestore({
+const THREAD_RESTORE = async (input: Pick<ThreadTaskRestoreInput, 'lastInstruction' | 'claimKickoff'>) => formatThreadTaskRestore({
   threadId: 'thr_000000000001',
   title: 'Continuity',
   brief: 'BRIEF-KEEP',
   background: 'BACKGROUND-KEEP',
-  ...(input.lastInstruction ? { lastInstruction: input.lastInstruction } : {}),
+  ...input,
 })
 
 /** A thread-shaped loop: tight window, its own task restore, no tools to call. */
@@ -284,4 +284,23 @@ test('a compacted thread reopens with the board and newest real instruction exac
   const text = requests.at(-1)!.messages.map(m => m.content).join('\n')
   assert.match(text, /FIRST-CONSTRAINT[\s\S]*BRIEF-KEEP[\s\S]*NEW-CONSTRAINT[\s\S]*SUMMARY/)
   assert.equal(text.split('NEW-CONSTRAINT').length, 2)
+})
+
+test('thread kickoff is restored once while distinct corrections retain their IDs', async () => {
+  const kickoff = composeThreadKickoff({ brief: 'BRIEF-KEEP', background: 'BACKGROUND-KEEP' })
+  const records: SessionRecord[] = [kickoff, 'cancel task', 'cancel task'].map((content, index) => ({
+    type: 'message', id: 'u' + index, role: 'user', content, createdAt: at,
+  }))
+  const requests: ModelRequest[] = []
+  const loop = threadLoop({ name: 'fake', async createMessage(request) {
+    requests.push(request)
+    return { content: 'progress', toolCalls: [] }
+  } }, records)
+  await loop.compact()
+  await loop.run({ text: 'confirm' })
+  const messages = requests.at(-1)!.messages
+  for (const marker of ['BRIEF-KEEP', 'BACKGROUND-KEEP']) {
+    assert.equal(messages.filter(message => message.content.includes(marker)).length, 1)
+  }
+  assert.equal(messages.filter(message => message.content.includes('cancel task')).length, 2)
 })

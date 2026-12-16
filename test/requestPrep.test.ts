@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ToolResultTrimState } from '../src/harness/toolResultTrimState.js'
-import { prepareRecordsForRequest, prepareRecordsForRequestWithDiagnostics } from '../src/harness/requestPrep.js'
-import { countTextTokens } from '../src/prompts/budget.js'
+import { prepareRecordsForRequest, prepareRecordsForRequestWithDiagnostics, projectReasoningReplay } from '../src/harness/requestPrep.js'
+import { countSessionRecordTokens, countTextTokens } from '../src/prompts/budget.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import { recordsAfterAreOnlyInterruptSynthetic } from '../src/runtime/interruptRollback.js'
 import type { SessionRecord } from '../src/harness/types.js'
@@ -660,4 +660,20 @@ test('trimmed fragments survive ordinary appends but follow later progressive co
   trimState.recordTrim(result, 'cleared')
   assert.equal(toolResultContent(replay(), 'old'), 'cleared')
   assert.equal(toolResultContent(first, 'old'), 'preview')
+})
+
+test('opaque replay and its summary cost follow the active source, without changing the transcript', async () => {
+  const record: SessionRecord = {
+    type: 'message', id: 'reply', role: 'assistant', content: 'visible', model: 'm', createdAt: '',
+    responseSource: 'first', reasoningContent: 'summary'.repeat(9000),
+    responseItems: [{ type: 'reasoning', encrypted_content: 'x'.repeat(60000) }],
+  }
+  const project = async (responseSource: string) => (await projectReasoningReplay([record], {
+    name: 'openai-responses', replaySources: async () => ({ responseSource }),
+    createMessage: async () => assert.fail('unexpected request'),
+  }, 'm'))[0]!
+  const foreign = await project('second')
+  assert.equal(countSessionRecordTokens(foreign), countSessionRecordTokens({ ...record, reasoningContent: undefined, responseItems: undefined }))
+  assert.equal(await project('first'), record)
+  assert.ok(countSessionRecordTokens(record) > 10_000)
 })

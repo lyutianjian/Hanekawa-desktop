@@ -9,7 +9,7 @@ import type {
   ToolContext,
   ToolResult,
 } from '../../harness/types.js'
-import { wrapInSystemReminder } from '../../harness/systemReminder.js'
+import { wrapInSystemReminder } from '../../utils/systemReminder.js'
 import { terminateProcessTree } from './processTree.js'
 import type { BashOutputStream, BashOutputTail } from '../../tools/BashTool/outputTail.js'
 import { OutputLines } from './outputLines.js'

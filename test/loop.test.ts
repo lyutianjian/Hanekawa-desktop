@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { copyFile, mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { z } from 'zod/v3'
@@ -17,6 +17,7 @@ import { createAgentTool } from '../src/tools/AgentTool/AgentTool.js'
 import { createBrowserTool } from '../src/tools/BrowserTool/BrowserTool.js'
 import { exitPlanModeTool } from '../src/tools/ExitPlanModeTool/ExitPlanModeTool.js'
 import { toolSearchTool } from '../src/tools/ToolSearchTool/ToolSearchTool.js'
+import { createMemoryIndexWatch } from '../src/services/memory/memoryIndexWatch.js'
 import { SessionStore } from '../src/sessions/service.js'
 import { clearAllPlanSlugs, writePlan } from '../src/utils/plans.js'
 import { getAutoCompactThreshold } from '../src/prompts/budget.js'
@@ -24,7 +25,7 @@ import { getCompactPrompt } from '../src/prompts/compactPrompt.js'
 import type { SessionMetricInput } from '../src/harness/metrics.js'
 import type { RecordStream } from '../src/harness/recordStream.js'
 import type { ChatMessage, ModelProvider, ModelRequest, ModelStreamEvent, PersistedQueuedMessage, SessionRecord, TokenUsage, Tool } from '../src/harness/types.js'
-import { wrapInSystemReminder } from '../src/harness/systemReminder.js'
+import { wrapInSystemReminder } from '../src/utils/systemReminder.js'
 import { TurnImageBlockError } from '../src/harness/turnImages.js'
 import { FallbackTriggeredError } from '../src/config/retry.js'
 import { resetAutoCompactFailureState } from '../src/harness/compact.js'
@@ -5262,3 +5263,69 @@ test('cold cross-protocol recovery retries a failed restore without another summ
     ['foreground', 'foreground', 'compact', 'foreground', 'foreground'])
   assert.equal(metrics.filter(m => m.event === 'compact').length, 1)
 })
+
+for (const name of ['anthropic', 'openai-responses']) {
+  test(`${name} fallback retains pending media, mentions and memory once through compaction`, async t => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), 'pending-fallback-'))
+    t.after(() => rm(cwd, { recursive: true, force: true }))
+    const records: SessionRecord[] = [
+      { type: 'message', id: 'prior', role: 'user', content: 'old', createdAt: '' },
+      { type: 'message', id: 'reply', role: 'assistant', content: 'x'.repeat(24000), createdAt: '' },
+    ]
+    const memoryIndexWatch = createMemoryIndexWatch(cwd, '')
+    await writeFile(path.join(cwd, 'MEMORY.md'), 'earlier-change')
+    memoryIndexWatch.peek()!.ack()
+    await writeFile(path.join(cwd, 'MEMORY.md'), 'earlier-change\nlatest-change')
+    await writeFile(path.join(cwd, 'note.txt'), 'mention-content')
+    const image = makeImageAttachmentRef({ id: 'img', ownerSessionId: name })
+    const requests: ModelRequest[] = []
+    const fallback: ModelProvider = { name, async createMessage(request) {
+      requests.push(request)
+      return { content: 'progress', toolCalls: [] }
+    } }
+    const stream = recordStreamFor(records)
+    const persist = stream.update!
+    let writes = 0
+    stream.update = async (id, update) => {
+      if (++writes === 1) throw new Error('temporary write failure')
+      await persist(id, update)
+    }
+    const loop = new AgentLoop({
+      provider: { name: 'primary', async createMessage() {
+        await writeFile(path.join(cwd, 'MEMORY.md'), 'earlier-change\nlatest-change\nfallback-change')
+        throw new FallbackTriggeredError(new Error('529 overloaded'), 3)
+      } },
+      fallbackModel: { provider: fallback, model: 'secondary', providerName: name, contextWindow: 10000 },
+      model: 'primary', tools: [], contextBuilder: cheapContextBuilder(), memoryIndexWatch,
+      contextManagement: { contextWindow: 120000, summaryOutputTokens: 1000 },
+      permissionMode: () => 'auto', projectContext: 'project-text',
+      toolContext: { cwd, sessionId: name, readFiles: new Set(), readFileState: new Map() },
+      toolRunner: new ToolRunner([], new PermissionGate(async () => true), { onRecord: async () => {} }),
+      recordStream: stream,
+      attachmentBytes: { readSendBytes: async () => ({
+        ok: true, value: { bytes: await loadFixtureBytes('transparent.png'), mimeType: 'image/png' },
+      }) },
+    })
+    await loop.run({ text: 'question @note.txt', images: [image] }, undefined, 'current')
+    assert.equal(requests.length, 2)
+    assert.equal(displayCacheSource(requests[0]!.cacheSource!), 'compact')
+    const messages = requests[1]!.messages
+    assert.deepEqual(messages.find(message => message.id === 'current')?.images, [image])
+    assert.equal(records.filter(record => record.type === 'memory_update').length, 2)
+    await writeFile(path.join(cwd, 'MEMORY.md'), 'earlier-change\nlatest-change\nfallback-change\nretry-change')
+    await loop.run({ text: 'continue' })
+    assert.equal(writes, 2)
+    const boundary = records.find(record => record.type === 'compact_boundary')
+    assert.match(boundary?.restoredContinuity ?? '', /earlier-change/)
+    assert.doesNotMatch(boundary?.restoredContinuity ?? '', /latest-change|fallback-change|retry-change/)
+    assert.equal(requests.at(-1)!.messages.filter(message => message.content.includes('retry-change')).length, 1)
+    for (const marker of ['earlier-change', 'latest-change', 'fallback-change', 'mention-content']) {
+      assert.equal(messages.filter(message => message.content.includes(marker)).length, 1, marker)
+    }
+    if (name === 'openai-responses') {
+      const pos = (marker: string) => messages.findIndex(message => message.content.includes(marker))
+      const policy = pos('Replace previous permission')
+      assert.ok(policy >= 0 && policy < pos('project-text') && pos('project-text') < pos('question'))
+    }
+  })
+}

@@ -13,12 +13,14 @@ export function createMemoryIndexWatch(memoryDir: string, opening: string, revis
   const notified = new Map<string, number>()
   let known = opening
   function update(previous: string, restore: boolean) {
-    const current = readMemoryIndex(memoryDir)
+    // A writer can advance again while the summary is running. Restore only
+    // the acknowledged snapshot; the next peek delivers the next change.
+    const current = restore ? known : readMemoryIndex(memoryDir)
     const header = restore ? 'has changed since the conversation began.' : 'changed since you last saw it.'
     const index = formatMemoryIndexChange(indexPath, header, previous, current)
     const changed = new Map<string, number>()
     for (const [file, readVersion] of seen) {
-      const version = revisions.get(file) ?? 0
+      const version = restore ? notified.get(file) ?? readVersion : revisions.get(file) ?? 0
       if (version !== readVersion && (restore || notified.get(file) !== version)) changed.set(file, version)
     }
     const files = changed.size ? 'Previously read memory files changed or were deleted. Read again before relying on them:\n'

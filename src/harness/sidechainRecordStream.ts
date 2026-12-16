@@ -1,5 +1,7 @@
-import { appendFileSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { editTranscript, type RecordEdit } from '../sessions/recordEdit.js'
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { RuntimeDiagnostic } from './diagnostics.js'
 import type { SessionMetricInput } from './metrics.js'
@@ -56,18 +58,24 @@ export class SidechainRecordStream implements RecordStream {
 
   async append(record: SessionRecord): Promise<void> {
     await mkdir(path.dirname(this.filePath), { recursive: true })
+    if (record.type === 'compact_boundary' && record.pendingInputIds?.length) {
+      this.edit(record)
+      return
+    }
     appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, { mode: 0o600 })
   }
 
   async update(recordId: string, update: (record: SessionRecord) => SessionRecord): Promise<void> {
-    const records = await this.load()
-    const index = records.findIndex((record) => record.id === recordId)
-    if (index < 0) return
-    const record = records[index]
-    if (!record) return
-    records[index] = update(record)
-    await mkdir(path.dirname(this.filePath), { recursive: true })
-    await writeFile(this.filePath, records.map((item) => JSON.stringify(item)).join('\n') + '\n', 'utf8')
+    this.edit({ id: recordId, update })
+  }
+
+  // Like append, keep the sidechain's single writer synchronous across the edit.
+  private edit(edit: RecordEdit): void {
+    const edited = editTranscript(readFileSync(this.filePath, 'utf8'), edit)
+    if (!edited) return
+    const temp = this.filePath + '.tmp.' + randomUUID()
+    writeFileSync(temp, edited.content, { mode: 0o600 })
+    renameSync(temp, this.filePath)
   }
 
   async appendMetric(_metric: SessionMetricInput): Promise<void> {}

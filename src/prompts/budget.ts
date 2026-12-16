@@ -1,4 +1,4 @@
-import { compactItems } from '../harness/compactWindow.js'
+import { compactItems } from '../utils/compactWindow.js'
 import { responsesContextItems } from '../utils/responsesContext.js'
 import type { ChatMessage, ModelContextItem, SessionRecord } from '../harness/types.js'
 import {

@@ -1,5 +1,5 @@
 import type { SessionRecord, TaskItem, ToolContext } from '../harness/types.js'
-import { isSystemReminderBlock } from '../harness/systemReminder.js'
+import { isSystemReminderBlock } from '../utils/systemReminder.js'
 import { normalizeToolInput } from './inputAliases.js'
 import { normalizeTask, sortedTasks } from './taskFormat.js'
 import {

@@ -13,6 +13,7 @@ import { EMPTY_TOKEN_USAGE, addTokenUsage, promptTokens } from '../harness/usage
 import { OtlpMetricExporter } from '../harness/otlp.js'
 import { checkSessionInvariants, ensureToolResultPairing } from './invariants.js'
 import { SqliteIndex, type IndexEntry, type TranscriptPosition } from './sqliteIndex.js'
+import { editTranscript, type RecordEdit } from './recordEdit.js'
 import { appendLine, positionOf, unchanged, readTail, transcriptBatches } from './transcript.js'
 import { withFileLock } from './fileLock.js'
 import { attachedPathName, splitAttachedPaths } from '../media/attachedPaths.js'
@@ -430,19 +431,15 @@ export class SessionStore {
       return
     }
 
-    // Lock the entire read-modify-write cycle to prevent concurrent overwrites.
-    await this.withJsonlLock(session.id, async () => {
-      await this.convertLegacy(session.id)
-      const jsonlPath = this.sessionJsonlPath(session.id)
-      const content = existsSync(jsonlPath) ? readFileSync(jsonlPath, 'utf-8') : ''
-      const records = parseJsonLines<SessionRecord>(content)
-      const index = records.findIndex((record) => record.id === recordId)
-      if (index < 0) return
+    await this.editRecord(session.id, { id: recordId, update })
+  }
 
-      const current = records[index]
-      if (!current) return
-      records[index] = update(current)
-      await this.rewrite(session.id, records)
+  async editRecord(sessionId: string, edit: RecordEdit): Promise<void> {
+    await this.withJsonlLock(sessionId, async () => {
+      await this.convertLegacy(sessionId)
+      const file = this.sessionJsonlPath(sessionId)
+      const edited = editTranscript(existsSync(file) ? readFileSync(file, 'utf-8') : '', edit)
+      if (edited) await this.rewrite(sessionId, edited.records, edited.content)
     })
   }
 

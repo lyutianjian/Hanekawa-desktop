@@ -1,6 +1,6 @@
 import type { ContextChatMessage, ResponsesContextRecord, SessionRecord } from '../harness/types.js'
 import type { PermissionMode } from '../harness/permissions.js'
-import { wrapInSystemReminder } from '../harness/systemReminder.js'
+import { wrapInSystemReminder } from './systemReminder.js'
 
 const PLAN_MODE_SYSTEM_REMINDER = 'Plan mode is active. The user indicated that they do not want you to execute yet -- you MUST NOT make any edits (with the exception of the plan file), run any non-readonly tools (including changing configs or making commits), or otherwise make any changes to the system. The harness refuses every file write except the plan file, and asks the user before any other call that is not read-only. This supercedes any other instructions you have received. To take action you must first present the plan to the user via ExitPlanMode. Your turn must end only by using AskUserQuestion for unresolved requirements, or by calling ExitPlanMode when the plan is ready for approval. Do NOT ask about plan approval via text or AskUserQuestion — always use ExitPlanMode.'
 

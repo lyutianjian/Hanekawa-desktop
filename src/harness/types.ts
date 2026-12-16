@@ -1162,6 +1162,8 @@ export interface ModelProvider {
   readonly supportsClientToolSearch?: boolean
   /** Native extension only, including endpoint and beta checks. */
   supportsDynamicToolSearch?(): boolean
+  /** Scope used to project opaque history before estimating this request. */
+  replaySources?(model: string, signal?: AbortSignal): Promise<Pick<ChatMessage, 'responseSource' | 'thinkingSource'>>
   /** Actual output reserve when the adapter overrides a requested limit. */
   resolveOutputTokens?(request: Pick<ModelRequest, 'maxOutputTokens' | 'thinking'>): number
   /**

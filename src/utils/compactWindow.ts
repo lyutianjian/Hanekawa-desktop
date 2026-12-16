@@ -1,4 +1,4 @@
-import type { CompactBoundaryRecord, ContextChatMessage, RetainedInstruction } from './types.js'
+import type { CompactBoundaryRecord, ContextChatMessage, RetainedInstruction } from '../harness/types.js'
 import { wrapInSystemReminder } from './systemReminder.js'
 
 export function historicalInstruction(item: RetainedInstruction, latest = false): string {

@@ -5,7 +5,7 @@ import {
   type ContextManagementConfig,
 } from '../prompts/budget.js'
 import type { ImageTokenStrategy } from '../media/imageTokens.js'
-import type { SessionRecord, ToolResultRecord, TokenUsage } from './types.js'
+import type { ModelProvider, SessionRecord, ToolResultRecord, TokenUsage } from './types.js'
 import { repairToolResultPairing } from '../sessions/invariants.js'
 import { buildOversizeReplacement, replaceToolResultContent, ToolResultTrimState } from './toolResultTrimState.js'
 import { promptTokens } from './usage.js'
@@ -47,6 +47,29 @@ export interface RequestPrepOptions {
   /** Where oversized outputs are spilled; absent means preview-only. */
   spillDir?: string
   turnId?: string
+}
+
+// Project only the request copy. Switching back to the original source must
+// still find the original items, and unchanged records retain fragment caches.
+export async function projectReasoningReplay(
+  records: SessionRecord[], provider: ModelProvider, model: string, signal?: AbortSignal,
+): Promise<SessionRecord[]> {
+  const hasReplay = records.some(record => record.type === 'message' && record.role === 'assistant'
+    && (record.responseItems || record.thinkingBlocks || record.reasoningContent || record.reasoningDetails))
+  if (!hasReplay) return records
+  const sources = await provider.replaySources?.(model, signal)
+  return records.map(record => {
+    if (record.type !== 'message' || record.role !== 'assistant') return record
+    if (!sources) return record.responseItems ? { ...record, responseItems: undefined } : record
+    const sameModel = record.model === model
+    const responseItems = sameModel && sources.responseSource && record.responseSource === sources.responseSource
+      ? record.responseItems : undefined
+    const thinkingBlocks = sameModel && sources.thinkingSource && record.thinkingSource === sources.thinkingSource
+      ? record.thinkingBlocks : undefined
+    if (responseItems === record.responseItems && thinkingBlocks === record.thinkingBlocks
+      && !record.reasoningDetails && (!record.reasoningContent || responseItems?.length)) return record
+    return { ...record, responseItems, thinkingBlocks, reasoningContent: undefined, reasoningDetails: undefined }
+  })
 }
 
 export function requestTokenCountFromUsage(usage?: TokenUsage): number | undefined {
@@ -144,8 +167,10 @@ export function getRecordsAfterLastCompact(records: readonly SessionRecord[]): S
     // Keep the boundary so ContextBuilder can render its summary into the next request.
     const boundary = records[index]
     if (boundary?.type !== 'compact_boundary') continue
-    if (!boundary.pendingInputIds?.length || index === 0) return records.slice(index)
-    // Automatic compaction appends to the log. Project just the unsent suffix
+    if (!boundary.pendingInputIds?.length || index === 0 || records[index + 1]?.id === boundary.pendingInputIds[0]) {
+      return records.slice(index)
+    }
+    // Earlier writers appended the boundary last. Project the unsent suffix
     // back into the active window without copying attachments or mutating history.
     const ids = new Set(boundary.pendingInputIds)
     const pending: SessionRecord[] = []

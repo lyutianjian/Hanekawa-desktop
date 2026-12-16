@@ -18,6 +18,10 @@ export class JsonlRecordStream implements RecordStream {
   }
 
   async append(record: SessionRecord): Promise<void> {
+    if (record.type === 'compact_boundary' && record.pendingInputIds?.length) {
+      await this.store.editRecord(this.sessionId, record)
+      return
+    }
     await this.store.appendRecord(this.sessionId, record)
   }
 

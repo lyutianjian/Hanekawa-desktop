@@ -1,4 +1,4 @@
-import { compactItems } from './compactWindow.js'
+import { compactItems } from '../utils/compactWindow.js'
 import { responsesContextItems } from '../utils/responsesContext.js'
 import type { ImageAttachmentRef } from '../media/types.js'
 import type { SessionRecord, Tool } from './types.js'

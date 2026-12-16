@@ -11,7 +11,7 @@ import {
   type TaskListState,
 } from '../src/desktop/renderer/model/tasks.js'
 import type { SessionRecord, TaskDisplayItem, TaskDisplaySnapshot } from '../src/harness/types.js'
-import { wrapInSystemReminder } from '../src/harness/systemReminder.js'
+import { wrapInSystemReminder } from '../src/utils/systemReminder.js'
 
 /**
  * The task card's view model. Everything the list knows comes from folding the

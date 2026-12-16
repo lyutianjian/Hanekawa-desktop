@@ -722,3 +722,13 @@ test('OAuth workspace switches drop both native replay and sticky turn state', a
   assert.deepEqual(sent[1]!.input, [developer, { role: 'assistant', content: 'Reading.' }])
   assert.equal((sent[1]!.headers as Record<string, string>)['x-codex-turn-state'], undefined)
 })
+
+test('stream errors naming only param disable that field after success', async () => {
+  const model = 'stream-param'
+  const provider = new ResponsesProvider({ provider: 'openai-responses', model, apiKey: 'fixture' })
+  const payloads = install(provider, body => body.include
+    ? [{ type: 'error', code: 'invalid_parameter', param: 'include', message: 'Unsupported parameter' }]
+    : [{ type: 'response.completed', response: finalResponse({ output: [messageItem] }) }])
+  for (let i = 0; i < 2; i++) await provider.createMessage(request({ model }))
+  assert.deepEqual(payloads.map(body => [!!body.include, !!body.reasoning]), [[true, true], [false, true], [false, true]])
+})

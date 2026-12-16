@@ -113,6 +113,17 @@ export class ResponsesProvider implements ModelProvider {
     return this.oauthTokenProvider.getAuthorization({ accountId: this.oauthAccountId, forceRefresh, signal })
   }
 
+  async replaySources(_model: string, signal?: AbortSignal) {
+    const auth = await this.resolveAuthorization(false, signal)
+    return { responseSource: this.responseSource(auth?.workspaceId) }
+  }
+
+  private responseSource(workspaceId?: string): string {
+    return createHash('sha256').update(JSON.stringify([
+      this.name, this.client.baseURL.replace(/\/+$/, ''), this.isChatGptOAuth, this.replayScope, workspaceId,
+    ])).digest('hex')
+  }
+
   private async sendMessage(
     request: ModelRequest,
     attempt: number,
@@ -122,9 +133,7 @@ export class ResponsesProvider implements ModelProvider {
   ): Promise<ModelResponse> {
     request.retry?.signal?.throwIfAborted()
     const auth = await this.resolveAuthorization(forceRefresh, request.retry?.signal)
-    const responseSource = createHash('sha256').update(JSON.stringify([
-      this.name, this.client.baseURL.replace(/\/+$/, ''), this.isChatGptOAuth, this.replayScope, auth?.workspaceId,
-    ])).digest('hex')
+    const responseSource = this.responseSource(auth?.workspaceId)
     const payload = buildResponsesPayload({ ...request, responseSource }, options)
     const conversationId = responsesConversationId(request)
     const turnState = this.turnStates.get(conversationId)
@@ -269,10 +278,10 @@ export class ResponsesStreamCollector {
       case 'response.failed': {
         this.final = event.response
         const failure = event.response.error
-        throw Object.assign(new Error(`Response failed${failure ? `: ${failure.code} ${failure.message}` : ''}`), { code: failure?.code })
+        throw Object.assign(new Error(`Response failed${failure ? `: ${failure.code} ${failure.message}` : ''}`), { code: failure?.code, param: failure && 'param' in failure ? failure.param : undefined })
       }
       case 'error':
-        throw Object.assign(new Error(event.message), { code: event.code })
+        throw Object.assign(new Error(event.message), { code: event.code, param: event.param })
       default:
         return
     }

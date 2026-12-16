@@ -145,12 +145,20 @@ export class AnthropicProvider implements ModelProvider {
     )
   }
 
-  private async sendMessage(request: ModelRequest, attempt: number, enableCaching: boolean): Promise<ModelResponse> {
-    const thinkingSource = this.replayScope
+  async replaySources(model: string) {
+    return { thinkingSource: this.thinkingSource(model) }
+  }
+
+  private thinkingSource(model: string) {
+    return this.replayScope
       ? createHash('sha256').update(JSON.stringify([
-          this.name, this.endpoint.replace(/\/+$/, ''), request.model, this.replayScope,
+          this.name, this.endpoint.replace(/\/+$/, ''), model, this.replayScope,
         ])).digest('hex')
       : undefined
+  }
+
+  private async sendMessage(request: ModelRequest, attempt: number, enableCaching: boolean): Promise<ModelResponse> {
+    const thinkingSource = this.thinkingSource(request.model)
     request = { ...request, thinkingSource }
     const dynamicToolSearch = this.supportsDynamicToolSearch()
     const payload = buildAnthropicPayload(request, this.maxOutputTokens, {

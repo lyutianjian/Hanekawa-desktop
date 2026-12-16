@@ -41,6 +41,7 @@ test('only a delivered snapshot is acknowledged when writers interleave', async 
   assert.equal(watch.peek()?.content, first.content)
   await writeFile(file, 'A\nB\nC')
   first.ack()
+  assert.match(watch.sinceOpening()!, /Added:\nB$/)
   assert.match(watch.peek()!.content, /Added:\nC$/)
 })
 

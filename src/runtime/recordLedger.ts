@@ -1,3 +1,4 @@
+import { appendInWindow } from '../sessions/recordEdit.js'
 import type { SessionRecord } from '../harness/types.js'
 
 /**
@@ -26,7 +27,7 @@ export class SessionRecordLedger {
   track(record: SessionRecord): boolean {
     if (this.ids.has(record.id)) return false
     this.ids.add(record.id)
-    this.records.push(record)
+    appendInWindow(this.records, record)
     return true
   }
 

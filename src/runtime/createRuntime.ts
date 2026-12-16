@@ -10,7 +10,7 @@ import { isSessionTitleOff, type RoutingRole } from '../config/routing.js'
 import { validateSettings, type HanekawaSettings } from '../config/settings.js'
 import { COORDINATOR_ROLE_PROMPT } from '../prompts/coordinatorPrompt.js'
 import { CoordinationStore } from '../services/coordination/threadStore.js'
-import { formatCoordinationUpdate, formatCoordinatorRestore, formatThreadTaskRestore } from './coordination/messages.js'
+import { formatCoordinationUpdate, formatCoordinatorRestore, formatThreadTaskRestore, type ThreadTaskRestoreInput } from './coordination/messages.js'
 import { createModelConfigPort } from './modelConfigPort.js'
 import { AgentLoop, type ActiveModelRuntime } from '../harness/loop.js'
 import { ContextBuilder } from '../harness/contextBuilder.js'
@@ -466,7 +466,7 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
       : coordStore && role === 'thread'
         ? {
             compactPromptVariant: 'thread' as const,
-            taskRestore: async (input: { lastInstruction?: { text: string; recordId: string } }) => {
+            taskRestore: async (input: Pick<ThreadTaskRestoreInput, 'lastInstruction' | 'claimKickoff'>) => {
               const { threads } = await coordStore.read()
               const thread = threads.find((row) => row.sessionId === runtimeSession.id)
               if (!thread) return undefined
@@ -476,7 +476,7 @@ export function createRuntimeFactory(deps: CreateRuntimeDeps): CreateRuntime {
                 brief: thread.brief,
                 ...(thread.background ? { background: thread.background } : {}),
                 ...(thread.worktree ? { branch: thread.worktree.branch } : {}),
-                ...(input.lastInstruction ? { lastInstruction: input.lastInstruction } : {}),
+                ...input,
               })
             },
           }

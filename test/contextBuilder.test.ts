@@ -1104,3 +1104,16 @@ test('Responses does not drag a later policy across a tool group or a missing in
   assert.deepEqual(built.contextItems.map(item => item.kind === 'message' ? item.message.id : item.kind),
     [INSTRUCTIONS_MESSAGE_ID, 'u', 'a', 'tool_use', 'tool_result', 'mid:policy', 'missing'])
 })
+
+test('opening policy precedes an input group with an index update and a queued correction', async () => {
+  const time = { createdAt: '', turnId: 'turn' }
+  const records: SessionRecord[] = [
+    { type: 'message', id: 'u', role: 'user', content: 'question', ...time },
+    { type: 'memory_update', id: 'memory', content: 'change', ...time },
+    { type: 'message', id: 'steer', role: 'user', sourceQueuedMessageId: 'queue', content: 'correction', ...time },
+    { type: 'at_mention_context', id: 'ref', userMessageId: 'steer', files: [], content: 'file', ...time },
+    { type: 'responses_context', id: 'ctx', permissionMode: 'auto', permission: '', userMessageId: 'u', ...time },
+  ]
+  const built = await new ContextBuilder().build({ records, tools: [], responsesContext: true, projectContext: 'project' })
+  assert.deepEqual(built.messages.map(message => message.id), ['ctx:policy', INSTRUCTIONS_MESSAGE_ID, 'u', 'memory', 'steer', 'ref'])
+})

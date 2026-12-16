@@ -9,7 +9,7 @@ import { validateToolInput, type ToolValidationError } from './toolValidation.js
 import { normalizeToolInput } from '../tools/inputAliases.js'
 import { describeToolError } from '../tools/fsErrors.js'
 import { countTextTokens } from '../prompts/budget.js'
-import { wrapInSystemReminder } from './systemReminder.js'
+import { wrapInSystemReminder } from '../utils/systemReminder.js'
 import { redactApiKeyFields, redactOutput } from '../config/apiKeys.js'
 import type { ImageAttachmentRef } from '../media/types.js'
 import type { ToolHooks } from './hooks.js'
