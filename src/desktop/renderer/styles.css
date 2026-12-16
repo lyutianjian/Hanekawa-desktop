@@ -8180,8 +8180,10 @@ body.projects-open #browser-resizer,
 
 .settings-model-table {
   display: grid;
-  --action-gutter: calc(var(--control-md) + var(--space-2));
-  grid-template-columns: var(--action-gutter) minmax(0, 1fr) minmax(0, .75fr) minmax(52px, .25fr) var(--action-gutter);
+  grid-template-columns:
+    calc(var(--control-md) + var(--space-2))
+    minmax(0, 1fr) minmax(0, .75fr) minmax(52px, .25fr)
+    calc(var(--control-md) + var(--space-2));
   column-gap: var(--space-2);
   /* The dialog body scrolls; the table must not shrink into a scroller of its own. */
   flex: 0 0 auto;
@@ -10193,7 +10195,7 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
 }
 
 .ud-rate-input {
-  width: 8ch;
+  width: 4rem;
   padding: 0;
   border: 0;
   background: none;
