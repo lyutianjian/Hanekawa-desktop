@@ -57,8 +57,10 @@ function fixture(cwd: string, calls: ToolCall[], options: {
   })
   const requests: ModelRequest[] = []
   const usage: TokenUsage[] = []
+  const batches: string[][] = []
   const loop = new AgentLoop({
     onUsage: event => usage.push(event.usage),
+    onStreamEvent: event => { if (event.type === 'tool_batch') batches.push(event.ids) },
     provider: { name: options.provider?.name ?? 'fake', async createMessage(request) {
       requests.push(request)
       if (options.provider) return options.provider.createMessage(request)
@@ -67,7 +69,7 @@ function fixture(cwd: string, calls: ToolCall[], options: {
     model: 'fake', tools, contextBuilder: new ContextBuilder(), toolRunner: runner,
     toolContext: context, recordStream: stream,
   })
-  return { context, stream, loop, requests, usage }
+  return { context, stream, loop, requests, usage, batches }
 }
 
 function checkReplay(request: ModelRequest, ids: string[]) {
@@ -132,7 +134,7 @@ test('independent edits overlap, a blocked edit waits, both diffs and rewind sur
   await history.init()
   await history.makeSnapshot('before')
   const calls = [read('ra', 'a'), read('rb', 'b'), edit('a1', 'a'), edit('a2', 'a', 'new', 'last'), edit('b1', 'b')]
-  const { loop, context, stream, requests } = fixture(cwd, calls)
+  const { loop, context, stream, requests, batches } = fixture(cwd, calls)
   const backups: string[] = []
   const approvals: string[] = []
   const both = latch()
@@ -147,6 +149,7 @@ test('independent edits overlap, a blocked edit waits, both diffs and rewind sur
     await history.trackEdit(file)
   }
   await loop.run({ text: 'edit' })
+  assert.deepEqual(batches, [['ra', 'rb'], ['a1', 'b1']])
   assert.deepEqual(approvals.sort(), ['a1', 'a2', 'b1'])
   assert.deepEqual(backups.slice(0, 2).sort(), ['a', 'b'])
   const records = await stream.load()

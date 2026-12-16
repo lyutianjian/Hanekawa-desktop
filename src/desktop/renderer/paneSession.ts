@@ -318,7 +318,8 @@ export interface PaneSessionDeps {
    * A project was chosen from the empty state: put the window in a session
    * there. Window-level, like「新会话」— this pane owns only the click.
    */
-  onSwitchProject?: (projectRoot: string) => void
+  onSwitchProject?: (projectRoot: string | undefined) => void
+  onOpenProject?: () => void
   /**
    * `/provider`. The endpoints/models/routing editor is the settings screen's
    * `provider` page, and that screen is window-level — one per window, pointable
@@ -677,11 +678,12 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
   let branchListToken = 0
   /**
    * The empty state's project switcher, per pane like the branch one. Only
-   * `open` and the cursor live here — the rows and the ticked project are read
+   * visibility, query and cursor live here — the rows and the ticked project are read
    * fresh at every paint by {@link projectPickerState}, because both belong to
    * `app.ts` and to `hello` rather than to this popover.
    */
   let projectPickerOpen = false
+  let projectQuery = ''
   let projectSelectedIndex = -1
   /**
    * Messages the host holds for the running turn's next step — a mirror of
@@ -780,7 +782,8 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
     return createProjectPickerState({
       open: projectPickerOpen,
       projects: deps.listProjects?.() ?? [],
-      current: ownProjectRoot,
+      current: projectGlobal ? undefined : ownProjectRoot,
+      query: projectPickerOpen ? projectQuery : '',
       selectedIndex: projectSelectedIndex,
     })
   }
@@ -793,6 +796,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
         // branch list open under a project list is two dialogs over one screen.
         branchPicker = createBranchPickerState()
         projectPickerOpen = true
+        projectQuery = ''
         projectSelectedIndex = -1
         renderTranscript()
         welcome.focusProjectPicker()
@@ -806,6 +810,11 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
         // where they were going anyway.
         deps.composer.focus()
         return
+      case 'search':
+        projectQuery = intent.query
+        projectSelectedIndex = -1
+        renderTranscript()
+        return
       case 'move':
         projectSelectedIndex = moveProjectSelection(
           projectPickerView(projectPickerState()),
@@ -813,6 +822,8 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
         )
         renderTranscript()
         return
+      case 'add':
+      case 'clear':
       case 'pick':
         // Closed before the switch rather than after it: opening a session is a
         // window-level act that ends with another pane on screen, and a popover
@@ -820,7 +831,8 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
         projectPickerOpen = false
         projectSelectedIndex = -1
         renderTranscript()
-        deps.onSwitchProject?.(intent.root)
+        if (intent.kind === 'add') deps.onOpenProject?.()
+        else deps.onSwitchProject?.(intent.kind === 'pick' ? intent.root : undefined)
         return
       case 'none':
         return
@@ -1007,7 +1019,7 @@ export function createPaneSession(deps: PaneSessionDeps): PaneSession {
       ...(approvals.length === 0 ? {} : { awaitingApproval: true }),
       ...(taskCount === 0 ? {} : { backgroundTasks: taskCount }),
       ...(transcript.phase ? { phase: transcript.phase } : {}),
-      ...(transcript.draftCall ? { draftCall: transcript.draftCall } : {}),
+      activity: transcript.activity,
       ...(card ? { taskCard: card } : {}),
     }, selectedSubagent, coordinator ? coordinatorWelcomeEl : undefined, threadChipEl)
     subagentList = undefined

@@ -1,4 +1,5 @@
 import type { ActivityStep } from './transcript.js'
+import { EDIT_TOOLS } from './thinking.js'
 import { BROWSER_TOOL, browserRow } from './browserSteps.js'
 import { COMPUTER_TOOL, computerRow } from './computerSteps.js'
 import { isMemoryIndex, memoryOp, memorySlug, type MemoryOp } from './memoryOps.js'
@@ -37,6 +38,29 @@ const PHRASES: Record<string, { readonly verb: string; readonly target?: 'file' 
   EnterPlanMode: { verb: '进入计划模式' },
   ExitPlanMode: { verb: '提出计划' },
   Config: { verb: '修改设置' },
+}
+
+export function batchPhrase(calls: readonly CallStep[]): string {
+  const names = new Set(calls.map(call => call.toolName))
+  const count = calls.length
+  if (names.size === 1) {
+    switch (calls[0]?.toolName) {
+      case 'Agent': return `运行了 ${count} 个子代理`
+      case 'Bash': return `运行 ${count} 个命令`
+      case 'Grep': return `执行 ${count} 项搜索`
+      case 'Glob': return '查找文件'
+    }
+  }
+  const reading = names.size === 1 && names.has('Read')
+  if (reading || calls.every(call => EDIT_TOOLS.has(call.toolName ?? ''))) {
+    const verb = reading ? '读取' : '修改'
+    const files = new Set(calls.map(call => call.tool.useSummary.split(' · ')[0].trim()))
+    if (files.has('')) return `${verb}文件`
+    return files.size === 1 ? callPhrase(calls[0]!) : `${verb} ${files.size} 个文件`
+  }
+  if (calls.every(call => ['Read', 'Grep', 'Glob'].includes(call.toolName ?? ''))) return '探索代码'
+  if (calls.every(call => call.toolName === 'WebSearch' || call.toolName === 'WebFetch')) return '查阅网页'
+  return `执行 ${count} 项操作`
 }
 
 const TARGET_MAX = 40

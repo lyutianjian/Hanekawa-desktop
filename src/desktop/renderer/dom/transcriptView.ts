@@ -40,11 +40,10 @@ import type { ToolErrorCode } from '../../../harness/types.js'
 import {
   activityCarrier,
   rowLabel as statusLabel,
-  settleLabel,
+  settleRow,
   statusMeta,
   turnActivity,
   WAITING_CLOCK_AFTER_MS,
-  type LabelGate,
   type WaitingInput,
   type WaitingRow,
 } from '../model/waiting.js'
@@ -451,8 +450,8 @@ export function createTranscriptView(
   let metaWidth: WidthTween | undefined
   let labelNode: HTMLElement | undefined
   let labelFromWidth: number | undefined
+  let groupSuffix: string | undefined
   let status: { readonly row: WaitingRow; readonly tokens: number | undefined } | undefined
-  let gate: LabelGate | undefined
   let secondsNode: HTMLElement | undefined
   let tokenNode: HTMLElement | undefined
   let secondsShown = ''
@@ -505,9 +504,13 @@ export function createTranscriptView(
     if (!status || !labelNode || !clockNode) return
     const { row, tokens } = status
     const now = Date.now()
-    const settled = settleLabel(gate, statusLabel(row, now), row.startedAt, now, row.timing)
-    gate = settled.gate
-    textSwap(labelNode).set(settled.label, labelFromWidth)
+    const label = statusLabel(row, now)
+    textSwap(labelNode).set(label, labelFromWidth)
+    const head = labelNode.parentElement
+    if (groupSuffix !== undefined && head && head.title !== label + groupSuffix) {
+      head.title = label + groupSuffix
+      head.setAttribute('aria-label', head.title)
+    }
     labelFromWidth = undefined
     // Empty under the model's threshold: a short wait is not worth a number.
     const meta = row.startedAt === undefined ? [] : statusMeta(now - row.startedAt, tokens)
@@ -551,8 +554,8 @@ export function createTranscriptView(
   /**
    * 100ms, so the sub-second tenth `formatWorkedDuration` prints actually moves;
    * above a second the string only changes once a second, and a write is skipped
-   * while what is shown is what it would say. It also carries the label gate's
-   * recheck, so the gate needs no timer of its own.
+   * while what is shown is what it would say. The same tick handles idle text
+   * and the last running tool without scheduling a timer per delta.
    *
    * Restarted only when the turn it counts changed, or a still-running clock
    * would be torn down and rebuilt once per repaint. `unref` is Node's, not the
@@ -792,7 +795,7 @@ export function createTranscriptView(
         refs.clear()
         clockNode = labelNode = markHost = metaHost = undefined
         statusEpoch = undefined
-        status = gate = undefined
+        status = undefined
         resetStatusMeta()
         anchorId = undefined
         find?.close()
@@ -862,7 +865,6 @@ export function createTranscriptView(
       const carrierId = card ? undefined : activityCarrier(entries, live)
       const epoch = carrierId ?? (live.mark?.state === 'blocked' ? 'blocked' : 'waiting')
       const shownLabelWidth = statusEpoch !== epoch ? labelNode?.getBoundingClientRect().width : undefined
-      if (statusEpoch !== epoch || clockFrom !== activity?.startedAt) gate = undefined
       statusEpoch = epoch
       const afterPaint: Array<() => void> = []
       // A paint that draws no status hands nothing over, and nothing stale stays live.
@@ -882,7 +884,7 @@ export function createTranscriptView(
         carrierId,
         activityLabel: live.row?.label,
         keepClock: (span, host) => { clockNode = span; metaHost = host },
-        keepLabel: (span) => { labelNode = span },
+        keepLabel: (span, suffix) => { labelNode = span; groupSuffix = suffix },
         swapText: (host, text) => afterPaint.push(() => textSwap(host).set(text)),
         keepMark: (host) => { markHost = host },
         locateTaskCard,
@@ -899,7 +901,7 @@ export function createTranscriptView(
       const nodes = entries.map((entry, index) => entryNode(painter, entry, footers.get(index), activity !== undefined, cards.get(index)))
       const row = live.row
       status = row ? {
-        row,
+        row: settleRow(row, status?.row, Date.now()),
         tokens: activity?.outputTokens,
       } : undefined
       if (card) nodes.push(taskCardNode(painter, card))
@@ -917,7 +919,6 @@ export function createTranscriptView(
         nodes.push(waiting)
       }
       else if (tasks > 0 && painter.onOpenBackgroundTasks) nodes.push(idleStatusNode(painter, tasks))
-      if (!row) gate = undefined
       labelFromWidth = labelNode !== shownLabel ? shownLabelWidth : undefined
       if (clockNode !== shownClock) resetStatusMeta()
       let index = 0
@@ -1056,9 +1057,9 @@ function waitingNode(
 }
 
 /** One live seat, shared by collapsed groups, opened steps and thinking rows. */
-function activityPieces(painter: Painter, id: string, key: string): HTMLElement[] | undefined {
+function activityPieces(painter: Painter, id: string, key: string, suffix?: string): HTMLElement[] | undefined {
   if (painter.carrierId !== id) return undefined
-  return [markNode(painter, 'activity'), labelNode(painter, key), elapsedNode(painter, 'activity')]
+  return [markNode(painter, 'activity'), labelNode(painter, key, suffix), elapsedNode(painter, 'activity')]
 }
 
 /** The status line between turns: no mark, no clock, only the button for tasks that outlived the turn. */
@@ -1109,9 +1110,9 @@ function elapsedNode(painter: Painter, key: string): HTMLElement {
 }
 
 /** The status words' span, empty as painted: the clock writes them (`paintStatus`). */
-function labelNode(painter: Painter, key: string): HTMLElement {
+function labelNode(painter: Painter, key: string, suffix?: string): HTMLElement {
   const node = painter.node(`${key}:text`, 'line-text text-swap', [], () => [], () => el('span'))
-  painter.keepLabel(node)
+  painter.keepLabel(node, suffix)
   return node
 }
 
@@ -1158,7 +1159,7 @@ interface LivePaint {
   /** Handed the elapsed span whichever carrier built it, so the clock can fill it. */
   keepClock(span: HTMLElement, host: HTMLElement): void
   /** Likewise the span for the status words. */
-  keepLabel(span: HTMLElement): void
+  keepLabel(span: HTMLElement, suffix?: string): void
   /** Morph text after reconciliation, when its host can be measured. */
   swapText(host: HTMLElement, text: string): void
   /** Likewise the mark's carrier, so the view can move its mark in. */
@@ -1391,10 +1392,11 @@ function runLine(
 ): HTMLElement {
   const headKey = `run-head:${run.id}`
   const ref = painter.ref(headKey, expanded)
-  const active = activityPieces(painter, run.id, headKey)
-  const text = active ? painter.activityLabel! : summary.text
   const failed = summary.failed > 0 ? failureLabel(summary.failed) : undefined
-  const name = [text, failed, summary.aborted ? '已中断' : undefined].filter(Boolean).join(' · ')
+  const suffix = (failed ? ` · ${failed}` : '') + (summary.aborted ? ' · 已中断' : '')
+  const active = activityPieces(painter, run.id, headKey, suffix)
+  const text = active ? painter.activityLabel! : summary.text
+  const name = text + suffix
   const { diff } = summary
   return painter.node(
     headKey,
@@ -1438,7 +1440,7 @@ function thinkingLine(
   if (step.pending === true) classes.push('live')
   const headKey = `thinking-head:${step.id}`
   const ref = painter.ref(headKey, expanded)
-  const active = activityPieces(painter, step.id, headKey)
+  const active = activityPieces(painter, step.id, headKey, '')
   const label = active ? painter.activityLabel!
     : step.pending === true && !step.text.trim() ? THINKING_LIVE_LABEL : thoughtLabel(step.text)
   const rest = thoughtRest(step.text)

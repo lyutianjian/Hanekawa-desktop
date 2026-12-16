@@ -192,6 +192,7 @@ export class AnthropicProvider implements ModelProvider {
 
     request.retry?.signal?.throwIfAborted()
     const timing = new StreamTiming(request.model)
+    request.onStreamEvent?.({ type: 'request_start' })
     const stream = this.client.messages.stream(
       payload as unknown as Anthropic.Messages.MessageStreamParams,
       betas.length > 0
@@ -414,6 +415,7 @@ function extractModelStreamEvents(
     if (index !== undefined && blockType) blockTypes.set(index, blockType)
     if (index !== undefined && blockType === 'tool_use' && typeof typed.content_block?.name === 'string') {
       toolNames.set(index, typed.content_block.name)
+      events.push({ type: 'tool_input_start', index, name: typed.content_block.name })
     }
     if (blockType === 'thinking') {
       events.push({ type: 'thinking_start', index, redacted: false })
@@ -444,6 +446,7 @@ function extractModelStreamEvents(
       blockTypes.delete(index)
       toolNames.delete(index)
     }
+    if (blockType === 'text') events.push({ type: 'text_stop', index })
     if (blockType === 'thinking' || blockType === 'redacted_thinking') {
       events.push({ type: 'thinking_stop', index })
     }

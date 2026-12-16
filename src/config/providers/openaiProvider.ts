@@ -101,6 +101,7 @@ export class OpenAIProvider implements ModelProvider {
     const collector = new ChatStreamCollector(request, timing.output)
     let failure: unknown
     try {
+      request.onStreamEvent?.({ type: 'request_start' })
       const stream = await this.client.chat.completions.create(
         payload as OpenAI.Chat.ChatCompletionCreateParamsStreaming,
         request.retry?.signal ? { signal: request.retry.signal } : undefined,
@@ -206,8 +207,7 @@ export class ChatStreamCollector {
       this.usageComplete = !!choice.finish_reason
     }
     if (choice.finish_reason) this.finishReason = choice.finish_reason
-    const delta = choice.delta as (OpenAI.Chat.ChatCompletionChunk.Choice.Delta & Record<string, unknown>) | undefined
-    if (!delta) return
+    const delta = (choice.delta ?? {}) as OpenAI.Chat.ChatCompletionChunk.Choice.Delta & Record<string, unknown>
 
     // Reasoning before content: a proxy can fold both into one delta.
     const reasoning = [delta.reasoning_content, delta.reasoning, delta.reasoning_text]
@@ -255,6 +255,7 @@ export class ChatStreamCollector {
       if (!call.id && toolDelta.id) call.id = toolDelta.id
       if (!call.name && toolDelta.function?.name) {
         call.name = toolDelta.function.name
+        this.emit({ type: 'tool_input_start', index: 2 + index, name: call.name })
       }
       const args = toolDelta.function?.arguments
       if (args) {
@@ -262,6 +263,7 @@ export class ChatStreamCollector {
         this.emit({ type: 'tool_input_delta', index: 2 + index, ...(call.name ? { name: call.name } : {}), partialJson: args })
       }
     }
+    if (choice.finish_reason && this.text) this.emit({ type: 'text_stop', index: 1 })
   }
 
   getUsage(): TokenUsage | undefined {

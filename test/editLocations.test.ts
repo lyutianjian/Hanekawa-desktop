@@ -48,6 +48,51 @@ for (const name of ['Edit', 'MultiEdit']) {
     assert.deepEqual(await readFile(file), bytes)
   })
 
+  test(name + ' previews and writes the same uniform space shift', async t => {
+    const { cwd, run } = await setup(t)
+    const filePath = path.join(cwd, 'provider.ts')
+    const assignment = 'call.name = toolDelta.function.name'
+    for (const [text, oldString, newString, expected] of [
+      [`        ${assignment}`, `          ${assignment}`, `          ${assignment}\n            emit()`, `        ${assignment}\n          emit()`],
+      ['    if (x)\n      f()\n', '  if (x)\n    f()\n', '  if (x)\n\n    g()\n', '    if (x)\n\n      g()\n'],
+      ['  remove()\n', '    remove()\n', '', ''],
+    ] as const) {
+      await writeFile(filePath, 'before\n' + text + '\nafter')
+      const item = edit(oldString, newString)
+      const input = name === 'Edit' ? { filePath, ...item } : { filePath, edits: [edit('before', 'start'), item] }
+      const output = (name === 'Edit' ? 'before' : 'start') + '\n' + expected + '\nafter'
+      const preview = buildFileToolPreview(name, input, { cwd })
+      assert.ok(preview?.kind === 'diff')
+      assert.equal(preview.newText, output)
+      const result = await run(name, input)
+      assert.ok(result.ok, result.content)
+      assert.equal(await readFile(filePath, 'utf8'), output)
+    }
+  })
+
+  test(name + ' refuses unsafe indentation shifts', async t => {
+    const { cwd, run } = await setup(t)
+    const filePath = path.join(cwd, 'code.ts')
+    for (const [text, oldString, newString, replaceAll = false] of [
+      ['  f()\n f()', '    f()', '    g()'],
+      ['  f()\n   g()', '    f()\n    g()', '    h()'],
+      ['  f()', '    f()', '    g()\nh()'],
+      ['  f()', '    f()', '    g()', true],
+      ['\tf()', '    f()', '    g()'],
+      ['  f()', '    f()', '\tg()'],
+      ['  f() extra', '    f()', '    g()'],
+      ['  f() ', '    f()', '    g()'],
+      ['  f()', '    f()\n', '    g()'],
+    ] as const) {
+      const original = 'before\n' + text
+      await writeFile(filePath, original)
+      const item = { ...edit(oldString, newString), replaceAll }
+      const input = name === 'Edit' ? { filePath, ...item } : { filePath, edits: [edit('before'), item] }
+      assert.equal((await run(name, input)).ok, false, text)
+      assert.equal(await readFile(filePath, 'utf8'), original)
+    }
+  })
+
   test(name + ' rejects ambiguous, partial or sensitive matches before backup', async t => {
     const { cwd, context, run } = await setup(t)
     let backups = 0
@@ -100,6 +145,15 @@ for (const name of ['Edit', 'MultiEdit']) {
     assert.equal(await readFile(file, 'utf8'), 'alpha  \nbeta')
   })
 }
+
+test('MultiEdit checks overlaps against the actual indented range', async t => {
+  const { file, run } = await setup(t)
+  await writeFile(file, '  f()')
+  const result = await run('MultiEdit', { filePath: file, edits: [edit('    f()', '    g()'), edit('  ')] })
+  assert.equal(result.ok, false)
+  assert.match(result.content, /Overlapping edits/)
+  assert.equal(await readFile(file, 'utf8'), '  f()')
+})
 
 test('MultiEdit combines indexed failures, including nested overlaps in surplus spaces, with bounded excerpts', async t => {
   const { file, context, run } = await setup(t)

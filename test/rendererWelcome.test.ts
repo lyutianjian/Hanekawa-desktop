@@ -109,10 +109,10 @@ test('the project pill names the project, and falls back before hello answers', 
   assert.equal(welcomeView(stateWith({ projectName: undefined })).pills[0]?.label, WELCOME_PROJECT_FALLBACK)
 })
 
-test('the global workspace does not show a project directory pill', () => {
+test('the global workspace offers project selection without a directory name', () => {
   const view = welcomeView(stateWith({ global: true }))
   assert.equal(view.visible, true)
-  assert.deepEqual(view.pills, [])
+  assert.equal(view.pills[0]?.label, '选择项目')
 })
 
 // --- pills -------------------------------------------------------------------
@@ -129,27 +129,20 @@ test('a known branch adds a second pill carrying its name', () => {
   assert.equal(view.pills[1]?.label, 'master')
 })
 
-test('a pill is a control exactly when its switcher has somewhere to go', () => {
-  // No other project known yet, so only the branch pill is a control.
+test('only the branch control depends on switching capability', () => {
   const view = welcomeView(stateWith({ branch: 'master' }))
-  assert.deepEqual(view.pills.map((pill) => pill.interactive), [false, true])
-  // Nothing to switch in the home workspace, and a pane may not have been given
-  // the popover at all — either way the pill goes back to being plain text.
+  assert.deepEqual(view.pills.map((pill) => pill.interactive), [true, true])
   const fixed = welcomeView(stateWith({ branch: 'master', canSwitchBranch: false }))
-  assert.deepEqual(fixed.pills.map((pill) => pill.interactive), [false, false])
+  assert.deepEqual(fixed.pills.map((pill) => pill.interactive), [true, false])
   const switchable = welcomeView(stateWith({ branch: 'master', projectPicker: projects() }))
   assert.deepEqual(switchable.pills.map((pill) => pill.interactive), [true, true])
 })
 
-test('a project list holding only the current project is not a switcher', () => {
-  // One row, ticked, and picking it would close the popover it opened. The pill
-  // stays a span rather than a button that cannot go anywhere.
+test('a single project still offers add and clear actions', () => {
   const alone = projects({ projects: [{ root: '/repos/hanekawa', name: 'Hanekawa-main' }] })
-  assert.equal(welcomeView(stateWith({ projectPicker: alone })).pills[0]?.interactive, false)
-  // …and a popover left open in that state is forced shut, the way an invisible
-  // screen's is: there is no control on screen that could have opened it.
+  assert.equal(welcomeView(stateWith({ projectPicker: alone })).pills[0]?.interactive, true)
   const open = { ...alone, open: true }
-  assert.equal(welcomeView(stateWith({ projectPicker: open })).projectPicker.open, false)
+  assert.equal(welcomeView(stateWith({ projectPicker: open })).projectPicker.open, true)
 })
 
 test('the project popover cannot outlive the screen it hangs off', () => {
@@ -159,10 +152,10 @@ test('the project popover cannot outlive the screen it hangs off', () => {
   assert.equal(welcomeView(stateWith({ projectPicker: open })).projectPicker.open, true)
 })
 
-test('the global workspace keeps the project picker closed even with added projects', () => {
+test('the global workspace can open the project picker', () => {
   const view = welcomeView(stateWith({ global: true, projectPicker: projects({ current: undefined, open: true }) }))
-  assert.deepEqual(view.pills, [])
-  assert.equal(view.projectPicker.open, false)
+  assert.equal(view.projectPicker.global, true)
+  assert.equal(view.projectPicker.open, true)
 })
 
 test('the branch popover cannot outlive the screen it hangs off', () => {

@@ -257,6 +257,8 @@ test('Anthropic stream names the tool whose arguments are streaming', async () =
   const events: unknown[] = []
   const responsePromise = streamWithTimeout(stream, undefined, 1000, undefined, (event) => events.push(event), 0)
   const emit = (event: unknown) => (stream as unknown as { listeners: Set<(event: unknown) => void> }).listeners.forEach((listener) => listener(event))
+  emit({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+  emit({ type: 'content_block_stop', index: 0 })
   emit({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', name: 'Write' } })
   emit({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"filePath"' } })
   emit({ type: 'content_block_stop', index: 1 })
@@ -264,6 +266,8 @@ test('Anthropic stream names the tool whose arguments are streaming', async () =
   stream.finish()
   await responsePromise
   assert.deepEqual(events, [
+    { type: 'text_stop', index: 0 },
+    { type: 'tool_input_start', index: 1, name: 'Write' },
     { type: 'tool_input_delta', index: 1, name: 'Write', partialJson: '{"filePath"' },
     { type: 'tool_input_delta', index: 1, partialJson: 'x' },
   ])

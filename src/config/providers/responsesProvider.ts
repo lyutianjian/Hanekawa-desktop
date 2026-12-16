@@ -158,6 +158,7 @@ export class ResponsesProvider implements ModelProvider {
     let failure: unknown
     let retryingAfter401 = false
     try {
+      request.onStreamEvent?.({ type: 'request_start' })
       const { data: stream, response: httpResponse } = await this.client.responses.create(
         payload as OpenAI.Responses.ResponseCreateParamsStreaming,
         {
@@ -240,7 +241,10 @@ export class ResponsesStreamCollector {
     switch (event.type) {
       case 'response.output_item.added':
         if (event.item.type === 'reasoning') this.emit({ type: 'thinking_start', index: event.output_index, redacted: false })
-        if (event.item.type === 'function_call') this.toolNames.set(event.output_index, event.item.name)
+        if (event.item.type === 'function_call') {
+          this.toolNames.set(event.output_index, event.item.name)
+          this.emit({ type: 'tool_input_start', index: event.output_index, name: event.item.name })
+        }
         return
       case 'response.reasoning_summary_part.added':
         if (event.summary_index > 0) this.emit({ type: 'thinking_delta', index: event.output_index, thinking: '\n\n' })
@@ -254,6 +258,9 @@ export class ResponsesStreamCollector {
         return
       case 'response.output_item.done':
         if (event.item.type === 'reasoning') this.emit({ type: 'thinking_stop', index: event.output_index })
+        return
+      case 'response.output_text.done':
+        this.emit({ type: 'text_stop', index: event.output_index })
         return
       case 'response.output_text.delta':
         if (!event.delta) return

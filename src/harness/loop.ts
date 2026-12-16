@@ -2148,6 +2148,7 @@ export class AgentLoop {
         context.readFileState ??= new Map()
         context.taskState ??= new Map()
         context.invokedSkills ??= new Map()
+        this.options.onStreamEvent?.({ type: 'tool_batch', ids: positions.map(position => pending[position]!.call.id) })
       }
       // Progress and the append-only log are live. In particular, never buffer
       // approvals or result acknowledgements behind a slower sibling.

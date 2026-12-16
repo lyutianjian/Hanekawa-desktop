@@ -5,7 +5,7 @@ import {
   type WelcomeView,
 } from '../model/welcome.js'
 import { BRANCH_PICKER_LABEL, type BranchPickerIntent } from '../model/branchPicker.js'
-import { PROJECT_PICKER_LABEL, type ProjectPickerIntent } from '../model/projectPicker.js'
+import { PROJECT_PICKER_CLEAR, PROJECT_PICKER_LABEL, type ProjectPickerIntent } from '../model/projectPicker.js'
 import { createBranchPickerView, type BranchPickerDom } from './branchPickerView.js'
 import { createProjectPickerView, type ProjectPickerDom } from './projectPickerView.js'
 import { createUsageCard } from './usageCardView.js'
@@ -137,6 +137,7 @@ export function createWelcomeView(
     }
     const { label, toggle } = opener(pill.kind, open)
     const node = button(`welcome-pill ${pill.kind}`, pill.label, label, toggle, { icon: pill.icon })
+    if (pill.kind === 'branch') node.removeAttribute('title')
     node.setAttribute('aria-haspopup', 'dialog')
     node.setAttribute('aria-expanded', String(open))
     return node
@@ -213,7 +214,15 @@ export function createWelcomeView(
       const rendered: HTMLElement[] = []
       for (const pill of view.pills) {
         const home = pill.kind === 'branch' ? branch : project
-        replace(home.slot, pillNode(pill, pill.kind === 'branch' ? branchOpen : projectOpen))
+        const trigger = pillNode(pill, pill.kind === 'branch' ? branchOpen : projectOpen)
+        if (pill.kind === 'project' && pill.interactive && !view.projectPicker.global) {
+          trigger.removeAttribute('title')
+          const clear = button('welcome-project-clear', '', PROJECT_PICKER_CLEAR,
+            () => handlers.onProjectIntent({ kind: 'clear' }), { icon: 'close' })
+          replace(home.slot, trigger, clear)
+        } else {
+          replace(home.slot, trigger)
+        }
         rendered.push(home.anchor)
       }
       // `reconcile`, not `replace`: the anchors are in this list, and detaching

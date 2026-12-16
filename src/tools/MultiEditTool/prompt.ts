@@ -9,5 +9,5 @@ Usage:
 - Every edit is validated against the CURRENT file on disk before any replacements, not against the result of the edits before it. Changes elsewhere are preserved. Two edits must not target overlapping text.
 - All or nothing: if one edit fails to match, or matches more than once without \`replaceAll: true\`, nothing is written.
 - Each \`oldString\` follows the same rules as Edit: use non-empty exact text, indentation included, \\n for line breaks, no Read line-number prefixes.
-- As in Edit, quote style may be matched, or unique whole lines in .txt may ignore trailing ASCII spaces without replaceAll. Failures include bounded indexed diagnostics.
+- As in Edit, quote style may be matched. Without replaceAll, unique whole lines may shift leading spaces uniformly in both strings or, separately in .txt only, ignore trailing ASCII spaces. Failures include bounded indexed diagnostics.
 - Use Edit for a single replacement and Write when you are replacing the whole file.`

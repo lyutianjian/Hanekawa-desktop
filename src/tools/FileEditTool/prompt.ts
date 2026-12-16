@@ -9,7 +9,7 @@ Usage:
 - In global config.json/settings.json, match the displayed [REDACTED] API-key placeholders as shown. Existing keys are preserved when other fields change; to rename an endpoint/model, use Settings to carry its key over.
 - \`oldString\` should match the file exactly, including indentation. Strip Read's line-number prefix before matching, and write line breaks as \\n.
 - Matching runs on LF-normalized content, so a CRLF file matches an LF \`oldString\`; the file's original line endings and encoding are restored on write.
-- Only after an exact miss: curly/straight quote matching preserves file style. Separately, in .txt only, a unique whole-line match may ignore trailing ASCII spaces unless replaceAll is true. No indentation correction.
+- Only after an exact miss: curly/straight quote matching preserves file style. Without replaceAll, unique whole lines may match with a uniform leading-space shift (also applied to newString) or, separately in .txt only, ignoring trailing ASCII spaces.
 - Only UTF-8 and BOM-marked UTF-16LE text are editable. Binary files and unsupported encodings are rejected.
 - The edit FAILS unless \`oldString\` occurs exactly once. Either widen it with surrounding lines until it is unique, or pass \`replaceAll: true\` to change every occurrence (the right choice for renaming a symbol).
 - Prefer the smallest unique \`oldString\` — usually two to four adjacent lines.

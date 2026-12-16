@@ -10,13 +10,12 @@ import {
 import {
   activityCarrier,
   rowLabel,
-  settleLabel,
+  settleRow,
   statusMeta,
   thinkingPhaseLabel,
   turnActivity,
   waitingElapsedLabel,
   WAITING_CLOCK_AFTER_MS,
-  type LabelGate,
   type WaitingInput,
 } from '../src/desktop/renderer/model/waiting.js'
 
@@ -67,9 +66,9 @@ test('what the status reads, by priority', () => {
   const cases: Array<[string, string | undefined, readonly TranscriptItem[], Partial<WaitingInput>?, boolean?]> = [
     ['before the first step', '处理中', [USER], {}, true],
     ['a thought in progress', '先看看。', turn([THINKING])],
-    ['between two tools', '跑测试', turn([DONE_BASH])],
-    ['before visible prose', '跑测试', turn([DONE_BASH, DRAFT('  ')])],
-    ['streaming after a tool', '正在输出', turn([DONE_BASH, DRAFT('测试通过了')])],
+    ['between two tools', '处理中', turn([DONE_BASH])],
+    ['before visible prose', '等待响应', turn([DONE_BASH, DRAFT('  ')]), { activity: { kind: 'requesting' } }],
+    ['streaming after a tool', '', turn([DONE_BASH, DRAFT('测试通过了')]), { activity: { kind: 'responding' } }],
     ['after a paragraph', '处理中', turn([DONE_BASH, said])],
     ['a finished thought', '处理中', turn([{ ...THINKING, pending: false }])],
     ['a running call, in words', '跑测试', turn([THINKING, RUNNING_BASH])],
@@ -80,10 +79,10 @@ test('what the status reads, by priority', () => {
     ['a tool with no phrase of its own says only that a tool runs', '正在运行工具', turn([mcp])],
     ['an approval outranks running calls', '等待你确认 · 写入 a.ts', turn([asking, RUNNING_BASH])],
     ['a real prompt with no matching record still waits for the user', '等待你确认', turn([RUNNING_BASH]), { awaitingApproval: true }],
-    ['a question outranks an approval', '正在提问 · 数据库', turn([asking]), { asking: '数据库' }],
-    ['a compaction outranks a question', '正在压缩上下文', turn([RUNNING_BASH]), { asking: '数据库', phase: { kind: 'compacting' } }],
+    ['a question outranks an approval', '等待你回答 · 数据库', turn([asking]), { asking: '数据库' }],
+    ['a question outranks a compaction', '等待你回答 · 数据库', turn([RUNNING_BASH]), { asking: '数据库', phase: { kind: 'compacting' } }],
     ['a retry names its ordinal', '服务过载 · 第 2 次重试', turn([RUNNING_BASH]), { phase: { kind: 'retrying', attempt: 2, reason: 'overload' } }],
-    ['a draft that is arriving', '正在输出', [USER, DRAFT('好的')], {}, true],
+    ['draft alone is not a stream signal', '处理中', [USER, DRAFT('好的')], {}, true],
     ['an empty draft is still the gap', '处理中', [USER, DRAFT('')], {}, true],
     ['a whitespace draft is still the gap', '处理中', [USER, DRAFT('  \n')], {}, true],
   ]
@@ -92,7 +91,14 @@ test('what the status reads, by priority', () => {
   }
 })
 
-test('a batch follows its newest running call, then falls back to work still running', () => {
+test('queued sends do not displace ongoing work, detached agents do not own it', () => {
+  const queued: TranscriptItem = { ...USER, id: 'queued', delivery: 'queued', turnId: undefined }
+  assert.equal(activity(turn([RUNNING_BASH, queued])).row?.label, '跑测试')
+  const detached = { ...DONE_BASH, toolName: 'Agent', tool: { ...DONE_BASH.tool!, detached: true } }
+  assert.equal(activity(turn([detached]), true, TURN, { activity: { kind: 'requesting' } }).row?.label, '等待响应')
+})
+
+test('without batch information the newest running call represents the work', () => {
   const two = turn([RUNNING_BASH, read('r1', 'a.ts')])
   assert.equal(activity(two).row?.label, '读取 a.ts')
   assert.deepEqual(activity(two).mark, { body: 'read', state: 'working' }, 'the words and the mark describe the same call')
@@ -113,11 +119,11 @@ test('the status is there only while the turn is running, and an old run is not 
 test('a draft that moved on to a tool call’s arguments names the call being written', () => {
   let state = createTranscriptState()
   const apply = (event: Parameters<typeof applySessionEvent>[1]) => { state = applySessionEvent(state, event).state }
-  const label = () => activity([USER, ...state.items], true, undefined, state.draftCall ? { draftCall: state.draftCall } : {}).row?.label
+  const label = () => activity([USER, ...state.items], true, undefined, { activity: state.activity }).row?.label
   apply({ type: 'stream', event: { type: 'text_delta', text: '先读一下文件' } })
-  assert.equal(label(), '正在输出')
+  assert.equal(label(), '')
   apply({ type: 'stream', event: { type: 'tool_input_delta', partialJson: '{"file' } })
-  assert.equal(label(), '处理中')
+  assert.equal(label(), '正在准备工具')
   apply({ type: 'stream', event: { type: 'tool_input_delta', name: 'Edit', partialJson: '{"filePath":' } })
   assert.equal(label(), '正在编写文件')
   apply({ type: 'stream', event: { type: 'tool_input_delta', name: 'Edit', partialJson: '"/repo/src/a.ts","oldString":"x' } })
@@ -125,7 +131,7 @@ test('a draft that moved on to a tool call’s arguments names the call being wr
   apply({ type: 'stream', event: { type: 'tool_input_delta', name: 'Bash', index: 1, partialJson: '{"command":"ls' } })
   assert.equal(label(), '正在准备命令')
   apply({ type: 'stream', event: { type: 'tool_input_delta', name: 'Read', index: 2, partialJson: '{"filePath":"a.ts"' } })
-  assert.equal(label(), '处理中')
+  assert.equal(label(), '准备读取文件')
 })
 
 test('a retry backoff and a compaction are over when their event says so', () => {
@@ -196,13 +202,12 @@ test('the working mark follows what the status is about', () => {
   assert.equal(activity([USER, DONE_BASH], false).mark, undefined)
   assert.deepEqual(activity([USER, DRAFT('好的')], true, undefined).mark, plain)
   assert.deepEqual(activity([USER], true, undefined).mark, plain)
-  // The last call holds the mark through the gap until visible prose arrives.
-  assert.deepEqual(activity(turn([DONE_BASH])).mark, code)
+  assert.deepEqual(activity(turn([DONE_BASH])).mark, plain)
   assert.deepEqual(activity(turn([DONE_BASH, DRAFT('测试通过了')])).mark, plain)
   assert.deepEqual(activity(turn([THINKING])).mark, think)
   assert.deepEqual(activity(turn([THINKING, RUNNING_BASH])).mark, code)
   assert.deepEqual(activity(turn([asking, RUNNING_BASH])).mark, { body: 'write', state: 'blocked' })
-  assert.deepEqual(activity(turn([DONE_BASH]), true, TURN, { draftCall: { name: 'Write', input: '{"filePath":"a.md"' } }).mark,
+  assert.deepEqual(activity(turn([DONE_BASH]), true, TURN, { activity: { kind: 'tool-input', call: { name: 'Write', input: '{"filePath":"a.md"' } } }).mark,
     { body: 'compose', state: 'working' })
   assert.deepEqual(activity(turn([RUNNING_BASH]), true, TURN, { phase: { kind: 'compacting' } }).mark, plain)
   assert.deepEqual(activity(turn([RUNNING_BASH]), true, TURN, { asking: '数据库' }).mark, { body: 'default', state: 'blocked' })
@@ -213,44 +218,74 @@ test('the streaming call is remembered until its message lands', () => {
   const apply = (event: Parameters<typeof applySessionEvent>[1]) => { state = applySessionEvent(state, event).state }
   apply({ type: 'stream', event: { type: 'tool_input_delta', index: 1, name: 'Write', partialJson: '{"filePath":' } })
   apply({ type: 'stream', event: { type: 'tool_input_delta', index: 1, name: 'Write', partialJson: '"a.md"' } })
-  assert.deepEqual(state.draftCall, { name: 'Write', index: 1, input: '{"filePath":"a.md"' })
+  assert.deepEqual(state.activity, { kind: 'tool-input', call: { name: 'Write', index: 1, input: '{"filePath":"a.md"' } })
   apply({ type: 'stream', event: { type: 'tool_input_delta', index: 2, name: 'Bash', partialJson: '{"c' } })
-  assert.deepEqual(state.draftCall, { name: 'Bash', index: 2, input: '{"c' })
+  assert.deepEqual(state.activity, { kind: 'tool-input', call: { name: 'Bash', index: 2, input: '{"c' } })
   apply({ type: 'stream', event: { type: 'tool_input_delta', index: 2, name: 'Bash', partialJson: 'x'.repeat(5000) } })
   const capped = state
   apply({ type: 'stream', event: { type: 'tool_input_delta', index: 2, name: 'Bash', partialJson: 'more' } })
   assert.equal(state, capped, 'past the peek a delta changes nothing')
   apply({ type: 'record', record: { type: 'message', id: 'a1', role: 'assistant', content: [] } as never })
-  assert.equal(state.draftCall, undefined)
+  assert.equal(state.activity, undefined)
 })
 
-test('work-line text settles for 250ms and tool labels stay readable for two seconds', () => {
-  let gate = settleLabel(undefined, '读取 a.ts', STARTED_AT, 0, 'tool').gate
-  const next = settleLabel(gate, '读取 b.ts', STARTED_AT, 100, 'tool')
-  assert.equal(next.label, '读取 a.ts')
-  assert.equal(next.recheckAt, 2_000)
-  gate = next.gate
-  assert.equal(settleLabel(gate, '读取 b.ts', STARTED_AT, 1_999, 'tool').label, '读取 a.ts')
-  assert.equal(settleLabel(gate, '读取 b.ts', STARTED_AT, 2_000, 'tool').label, '读取 b.ts')
-  assert.equal(settleLabel(gate, '读取 a.ts', STARTED_AT, 500, 'tool').gate.pending, undefined)
+test('only a generic gap waits; it never repeats the old action', () => {
+  const tool = activity(turn([RUNNING_BASH])).row!
+  const gap = activity(turn([DONE_BASH])).row!
+  const pending = settleRow(gap, tool, 100)
+  assert.equal(rowLabel(pending, 349), '')
+  assert.equal(rowLabel(settleRow(gap, pending, 220), 350), '处理中')
+  assert.equal(settleRow(tool, pending, 150), tool)
+  assert.equal(settleRow({ ...gap, startedAt: STARTED_AT + 1 }, pending, 150).label, '处理中')
 })
 
-test('requests and failures bypass the hold; a new turn never inherits it', () => {
-  const gate = settleLabel(undefined, '读取 a.ts', STARTED_AT, 0, 'tool').gate
-  for (const label of ['等待你确认', '正在提问', '请求失败 · 第 1 次重试', '处理中']) {
-    assert.equal(settleLabel(gate, label, STARTED_AT, 10, 'immediate').label, label)
+test('request boundaries, silent reasoning, late stops and resumed prose follow live events', () => {
+  let state = createTranscriptState()
+  const send = (event: import('../src/harness/types.js').ModelStreamEvent, now = 100) => {
+    state = applySessionEvent(state, { type: 'stream', event }, undefined, now).state
+    return activity(turn(state.items), true, TURN, { activity: state.activity, phase: state.phase }).row!
   }
-  assert.equal(settleLabel(gate, '处理中', STARTED_AT + 1, 10, 'gap').label, '处理中')
-  const gap = settleLabel(gate, '正在输出', STARTED_AT, 10, 'gap')
-  assert.equal(gap.recheckAt, 260, 'the fallback does not inherit the tool minimum')
-  assert.equal(settleLabel(gap.gate, '正在输出', STARTED_AT, 260, 'gap').label, '正在输出')
+  assert.equal(send({ type: 'request_start' }).label, '等待响应')
+  assert.equal(send({ type: 'message_start' }).label, '等待响应')
+  send({ type: 'thinking_delta', index: 0, thinking: '先检查' })
+  const prose = send({ type: 'text_delta', index: 1, text: '第一段' })
+  assert.equal(state.items[0]?.pending, undefined, 'prose pauses reasoning even without an explicit stop')
+  assert.equal(rowLabel(prose, 1599), '')
+  assert.equal(rowLabel(prose, 1600), '处理中')
+  assert.equal(send({ type: 'thinking_start', index: 2 }, 1700).thinkingSince, 1700)
+  assert.equal(send({ type: 'text_stop', index: 1 }).label, '正在思考')
+  assert.equal(send({ type: 'thinking_stop', index: 2 }).label, '处理中')
+  assert.equal(send({ type: 'text_delta', index: 3, text: '第二段' }, 2000).label, '')
+  assert.equal(state.items.at(-1)?.text, '第一段第二段')
+  assert.equal(send({ type: 'text_stop', index: 3 }).label, '处理中')
+  assert.equal(send({ type: 'tool_input_start', index: 4, name: 'Read' }).label, '准备读取文件')
+  assert.equal(send({ type: 'message_stop' }).label, '处理中')
+  send({ type: 'retry', attempt: 1, reason: 'overload', delayMs: 10 })
+  assert.equal(send({ type: 'request_start' }).label, '等待响应')
+  send({ type: 'message_start' })
+  send({ type: 'text_delta', text: '新请求' })
+  assert.equal(send({ type: 'message_stop' }).label, '处理中')
+  assert.equal(state.items.at(-1)?.pending, undefined)
 })
 
-test('the carrier follows the running step, holds through results, and releases on exceptional states', () => {
+test('only the dispatched batch aggregates, then names its last survivor after 650ms', () => {
+  const reads = ['a', 'b', 'c'].map(id => read(id, `${id}.ts`))
+  const batch = { kind: 'batch' as const, ids: ['a', 'b', 'c'], lastResultAt: 100 }
+  const live = (items: TranscriptItem[]) => activity(turn([DONE_BASH, ...items]), true, TURN, { activity: batch }).row!
+  assert.equal(live(reads).label, '读取 3 个文件')
+  assert.equal(live(reads.map(item => ({ ...item, toolName: 'Agent' }))).label, '运行了 3 个子代理')
+  assert.equal(live(reads.map(item => ({ ...item, toolName: item.id === 'b' ? 'Grep' : 'Read' }))).label, '探索代码')
+  const last = live(reads.map(item => ({ ...item, pending: item.id === 'a' })))
+  assert.equal(rowLabel(last, 749), '读取 3 个文件')
+  assert.equal(rowLabel(last, 750), '读取 a.ts')
+  assert.equal(live(reads.map(item => ({ ...item, pending: false }))).label, '处理中')
+})
+
+test('the carrier follows the running step, releases on results and exceptional states', () => {
   const state = turn([RUNNING_BASH, read('r', 'a.ts')])
   const current = activity(state)
   assert.deepEqual(current.carrier, { runId: 'run:call-1', stepId: 'r' })
-  assert.deepEqual(activity(turn([DONE_BASH])).carrier, { runId: 'run:call-1', stepId: 'call-1' })
+  assert.equal(activity(turn([DONE_BASH])).carrier, undefined)
   assert.equal(activity(turn([DONE_BASH, said])).carrier, undefined)
   assert.equal(activity(state, true, TURN, { awaitingApproval: true }).carrier, undefined)
   assert.equal(activity(state, true, TURN, { asking: '选一个' }).carrier, undefined)
@@ -291,7 +326,6 @@ test('thinking status follows only the current segment’s first sentence as it 
     const current = activity(turn([{ ...THINKING, text }]))
     assert.equal(current.row?.label, label)
     assert.equal(current.row?.thinkingSince, undefined)
-    assert.equal(current.row?.timing, 'immediate')
     assert.deepEqual(current.carrier, { runId: 'run:thinking-0', stepId: 'thinking-0' }, 'the thought itself carries the expandable status')
   }
 })

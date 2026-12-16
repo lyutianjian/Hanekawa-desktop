@@ -2338,9 +2338,10 @@ body.resizing #browser-resizer::after { opacity: 1; }
 .sidebar-nav-item:hover:enabled:not(.on) { color: var(--text-primary); background: var(--surface-hover); }
 .sidebar-nav-item.on { color: var(--text-primary); background: var(--surface-active); }
 .sidebar-nav-item:disabled { opacity: var(--opacity-disabled); cursor: default; }
-/* The footer settings entry: gear + name, sized to its content. */
 .sidebar-settings {
-  display: inline-flex;
+  display: flex;
+  flex: 1;
+  justify-content: flex-start;
   align-items: center;
   gap: var(--space-2);
   background: transparent;
@@ -2454,7 +2455,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   font-size: var(--type-micro);
   line-height: 18px;
 }
-.sidebar-footer-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); }
+.sidebar-footer-row { display: flex; align-items: center; gap: var(--space-1); }
 .sidebar-help {
   display: inline-flex;
   align-items: center;
@@ -4454,30 +4455,60 @@ button.receipt-head:hover { background: var(--surface-hover); }
 .welcome-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 12px;
-  background: var(--surface-card);
+  min-width: 0;
+  gap: var(--space-2);
+  padding: 4px 9px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-row);
-  color: var(--text-secondary);
-  font-size: var(--type-meta);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--type-ui);
 }
 .welcome-pill-label,
-.welcome-pill .btn-label { white-space: nowrap; }
-button.welcome-pill {
-  font: inherit;
-  font-size: var(--type-meta);
-  cursor: pointer;
-}
-button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-primary); }
-/* A switcher's anchor: `position: relative` is the whole point, since the
-   popover is placed against this box by the stylesheet and nothing in the
-   renderer measures or writes geometry. Both pills carry one — the kind-specific
-   class beside it (`.welcome-branch-anchor`, `.welcome-project-anchor`) is there
-   for tests and for the DOM to read, not for this. */
+.welcome-pill .btn-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .welcome-pill-anchor,
-.welcome-pill-slot { display: inline-flex; }
-.welcome-pill-anchor { position: relative; }
+.welcome-pill-slot { position: relative; display: inline-flex; max-width: 100%; min-width: 0; }
+button.welcome-pill { cursor: pointer; }
+.welcome-project-slot:not(:has(.welcome-project-clear)) .project { color: var(--text-tertiary); }
+.welcome-pill-slot:hover button.welcome-pill,
+button.welcome-pill[aria-expanded="true"] {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.welcome-project-clear {
+  position: absolute;
+  left: 6px;
+  inset-block: 0;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+}
+.welcome-project-clear .icon { border-radius: var(--radius-pill); color: var(--surface-card); background: var(--text-tertiary); }
+.welcome-project-clear:hover .icon { background: var(--text-secondary); }
+.welcome-project-slot:is(:hover, :focus-within) .welcome-project-clear { opacity: 1; pointer-events: auto; }
+.welcome-project-slot:has(.welcome-project-clear):is(:hover, :focus-within) .project .icon { opacity: 0; }
+.welcome-pill-slot:has(.welcome-project-clear, .branch) button.welcome-pill[aria-expanded="false"]:hover::after {
+  content: attr(aria-label);
+  position: absolute;
+  bottom: calc(100% + var(--space-1));
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  color: var(--surface-card);
+  background: var(--text-primary);
+  box-shadow: var(--shadow-float);
+  white-space: nowrap;
+  pointer-events: none;
+}
 /* The two switchers. A menu, so they take the menu depth — `--radius-md` and
    `--shadow-float` — rather than inventing a third step. They open *upward*: the
    pills sit just above the composer, and a popover hanging below them would
@@ -4518,6 +4549,38 @@ button.welcome-pill:hover { background: var(--surface-hover); color: var(--text-
   text-align: left;
   cursor: pointer;
 }
+.project-picker { width: 17rem; max-height: min(52vh, 24rem); padding: 6px; }
+.project-picker-body { min-height: 0; overflow: hidden; }
+.project-picker-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 var(--space-2) var(--space-1);
+  padding: 6px 0 10px;
+  color: var(--text-tertiary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.project-picker-input {
+  min-width: 0;
+  flex: 1;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  font-size: var(--type-ui);
+  color: var(--text-primary);
+}
+.project-picker-list { overflow-y: auto; overscroll-behavior: contain; }
+.project-picker-row { width: 100%; }
+.project-picker-actions { flex: none; }
+.project-picker-actions::before {
+  content: '';
+  display: block;
+  margin: var(--space-1) var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+.project-picker-actions .project-picker-row:first-child { color: var(--text-secondary); }
 .branch-picker-row .icon,
 .project-picker-row .icon { flex: 0 0 auto; color: var(--text-secondary); }
 /* The name takes the row so a long branch truncates instead of pushing the tick

@@ -170,7 +170,7 @@ test('Anthropic tool block stop does not commit an interrupted message', async (
   stream.emit('streamEvent', { type: 'content_block_stop', index: 0 })
   rejectFinal(new Error('connection dropped'))
   await assert.rejects(pending, /connection dropped/)
-  assert.deepEqual(events, ['tool_input_delta'])
+  assert.deepEqual(events, ['tool_input_start', 'tool_input_delta'])
   assert.equal(stream.listenerCount('streamEvent'), 0)
 })
 

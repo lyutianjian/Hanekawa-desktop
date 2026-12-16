@@ -372,9 +372,15 @@ export interface TranscriptState {
   readonly liveThinkingId?: string
   /** A wait the loop announced that no record shows: a compaction or a retry backoff (`model/waiting.ts`). */
   readonly phase?: TurnPhase
-  /** The tool call whose arguments are streaming in, before its record exists. */
-  readonly draftCall?: DraftCall
+  readonly activity?: LiveActivity
 }
+
+export type LiveActivity =
+  | { readonly kind: 'requesting' }
+  | { readonly kind: 'thinking'; readonly index?: number; readonly startedAt?: number }
+  | { readonly kind: 'responding'; readonly index?: number; readonly lastTextAt?: number }
+  | { readonly kind: 'tool-input'; readonly call: DraftCall }
+  | { readonly kind: 'batch'; readonly ids: readonly string[]; readonly lastResultAt?: number }
 
 export interface DraftCall {
   readonly name: string
@@ -601,12 +607,18 @@ export function applySessionEvent(
       }
 
     case 'record': {
-      // The assistant message carries the call the arguments were streaming for.
-      const committed = event.record.type === 'message' && event.record.role !== 'user' && state.draftCall !== undefined
-      // The compaction's outcome replaces its live line; the post-compact hooks still to run are not compaction.
-      const compacted = event.record.type === 'compact_boundary' || event.record.type === 'compact_attempt_failed'
-      const base = committed ? { ...state, draftCall: undefined } : compacted ? endCompaction(state) : state
-      return { state: applyRecord(base, event.record, toolDisplays) }
+      const { record } = event
+      let base = state
+      if (record.type === 'message' && record.role !== 'user') {
+        base = { ...state, activity: undefined, isThinking: false }
+      } else if (record.type === 'compact_boundary' || record.type === 'compact_attempt_failed') {
+        base = endCompaction(state)
+      } else if (record.type === 'tool_use' && state.activity?.kind === 'batch' && !state.activity.ids.includes(record.id)) {
+        base = { ...state, activity: undefined }
+      } else if (record.type === 'tool_result' && state.activity?.kind === 'batch' && state.activity.ids.includes(record.toolUseId)) {
+        base = { ...state, activity: { ...state.activity, lastResultAt: now } }
+      }
+      return { state: applyRecord(base, record, toolDisplays) }
     }
 
     case 'stream':
@@ -696,7 +708,7 @@ export function applySessionEvent(
           lastTurnId: state.turnId,
           liveThinkingId: undefined,
           phase: undefined,
-          draftCall: undefined,
+          activity: undefined,
         },
       }
     }
@@ -751,6 +763,15 @@ function closeSegment(item: TranscriptItem): TranscriptItem {
 
 function applyStream(state: TranscriptState, event: Extract<SessionEvent, { type: 'stream' }>['event'], now?: number): TranscriptState {
   switch (event.type) {
+    case 'tool_batch':
+      return { ...state, activity: { kind: 'batch', ids: event.ids } }
+    case 'request_start':
+      return {
+        ...state,
+        isThinking: false,
+        activity: { kind: 'requesting' },
+        phase: state.phase?.kind === 'retrying' ? undefined : state.phase,
+      }
     case 'text_delta': {
       const fresh = indexOfItem(state.items, DRAFT_ID) === -1
       let presentationIds = state.presentationIds
@@ -759,51 +780,78 @@ function applyStream(state: TranscriptState, event: Extract<SessionEvent, { type
         next.set(DRAFT_ID, `__streamed-text-${state.draftCount ?? 0}`)
         presentationIds = next
       }
+      const visible = event.text.trim().length > 0 || state.activity?.kind === 'responding'
+      const items = visible && state.isThinking ? pauseThinking(state, stampThinkingDuration(state, now)) : state.items
       return {
         ...state,
-        isThinking: false,
-        items: appendToLive(state.items, DRAFT_ID, 'assistant', event.text, state.turnId),
+        isThinking: !visible && state.isThinking,
+        activity: visible ? { kind: 'responding', index: event.index, lastTextAt: now } : state.activity,
+        items: appendToLive(items, DRAFT_ID, 'assistant', event.text, state.turnId),
         presentationIds,
         draftCount: (state.draftCount ?? 0) + (fresh ? 1 : 0),
       }
     }
-    case 'tool_input_delta': {
-      // The text has stopped; the model is now writing a tool call's arguments,
-      // which can take as long as the file it is writing. The draft is no longer
-      // arriving, so the status row comes back (`model/waiting.ts`).
+    case 'text_stop':
+      if (state.activity?.kind !== 'responding' || state.activity.index !== event.index) return state
+      return { ...settleDraft(state), activity: undefined }
+    case 'message_stop': {
       const settled = settleDraft(state)
-      if (event.name === undefined) return settled
-      const prior = state.draftCall?.name === event.name && state.draftCall.index === event.index ? state.draftCall : undefined
-      if (prior && prior.input.length >= DRAFT_CALL_PEEK) return settled
-      const input = ((prior?.input ?? '') + event.partialJson).slice(0, DRAFT_CALL_PEEK)
-      return { ...settled, draftCall: { name: event.name, ...(event.index === undefined ? {} : { index: event.index }), input } }
+      return { ...settled, activity: undefined, isThinking: false, items: pauseThinking(state, settled.items) }
+    }
+    case 'tool_input_start':
+    case 'tool_input_delta': {
+      const call = state.activity?.kind === 'tool-input' ? state.activity.call : undefined
+      const prior = event.type === 'tool_input_delta' && call?.index === event.index ? call : undefined
+      const name = event.name ?? prior?.name ?? ''
+      if (prior && prior.input.length >= DRAFT_CALL_PEEK && prior.name === name) return state
+      const input = event.type === 'tool_input_start' ? '' : ((prior?.input ?? '') + event.partialJson).slice(0, DRAFT_CALL_PEEK)
+      const settled = call ? state : settleDraft(state)
+      return {
+        ...settled,
+        items: state.isThinking ? pauseThinking(settled, stampThinkingDuration(settled, now)) : settled.items,
+        isThinking: false,
+        activity: { kind: 'tool-input', call: { name, index: event.index, input } },
+      }
     }
     case 'retry':
       // A stream that failed partway leaves its draft pending; settled, so the
       // row can say the request is being sent again.
       return {
-        ...settleDraft(state),
+        ...state,
         items: settleDraft(state).items.filter((item) => item.id !== state.liveThinkingId),
         liveThinkingId: undefined,
-        draftCall: undefined,
+        isThinking: false,
+        activity: undefined,
         phase: { kind: 'retrying', attempt: event.attempt, reason: event.reason },
       }
     case 'compact':
       if (event.phase === 'end') return endCompaction(state)
       return {
         ...state,
+        activity: undefined,
         phase: { kind: 'compacting' },
         items: [...state.items, { id: COMPACTING_ID, kind: 'compaction', text: '正在压缩上下文', pending: true }],
       }
-    case 'thinking_delta':
-      return appendThinking(state, event.thinking, now)
+    case 'thinking_start':
+    case 'thinking_delta': {
+      const current = state.activity
+      const continuing = event.type === 'thinking_delta' && current?.kind === 'thinking' && current.index === event.index
+      const thinking = continuing ? state : {
+        ...settleDraft(state),
+        isThinking: true,
+        activity: { kind: 'thinking' as const, index: event.index, startedAt: now },
+      }
+      if (event.type === 'thinking_start') return thinking
+      return appendThinking(thinking, event.thinking, continuing ? current.startedAt : now)
+    }
     case 'context_trim_notice':
       return {
         ...state,
         items: [...state.items, { id: `context-trim-${state.items.length}`, kind: 'notice', text: event.message, turnId: state.turnId }],
       }
     case 'thinking_stop':
-      return { ...state, isThinking: false, items: pauseThinking(state, stampThinkingDuration(state, now)) }
+      if (state.activity?.kind !== 'thinking' || state.activity.index !== event.index) return state
+      return { ...state, activity: undefined, isThinking: false, items: pauseThinking(state, stampThinkingDuration(state, now)) }
     case 'message_start': {
       // One model request is one thinking segment (§4.2): a second request within
       // the turn — a tool round trip — closes the open segment and the next delta
@@ -817,7 +865,8 @@ function applyStream(state: TranscriptState, event: Extract<SessionEvent, { type
         ...(phase?.kind === 'compacting' ? { phase } : {}),
         items: closeThinkingSegments(state.items.filter((item) => item.id !== DRAFT_ID)),
         liveThinkingId: undefined,
-        draftCall: undefined,
+        activity: { kind: 'requesting' },
+        isThinking: false,
       }
     }
     default:
@@ -872,7 +921,7 @@ function appendToLive(
   }
   const next = [...items]
   const existing = next[index]!
-  next[index] = { ...existing, text: existing.text + text }
+  next[index] = { ...existing, text: existing.text + text, pending: true }
   return next
 }
 
@@ -894,7 +943,6 @@ function appendThinking(state: TranscriptState, text: string, now?: number): Tra
     const id = `thinking-${state.thinkingCount}`
     return {
       ...state,
-      isThinking: true,
       thinkingCount: state.thinkingCount + 1,
       liveThinkingId: id,
       items: [...state.items, {
@@ -910,7 +958,7 @@ function appendThinking(state: TranscriptState, text: string, now?: number): Tra
   const items = [...state.items]
   const existing = items[index]!
   items[index] = { ...existing, text: existing.text + text, pending: true }
-  return { ...state, isThinking: true, items }
+  return { ...state, items }
 }
 
 /**

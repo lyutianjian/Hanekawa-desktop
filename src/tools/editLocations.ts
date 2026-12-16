@@ -2,7 +2,8 @@
 export interface EditLocation {
   start: number
   end: number
-  method: 'exact' | 'quotes' | 'trailing-spaces'
+  method: 'exact' | 'quotes' | 'trailing-spaces' | 'indent'
+  adjustedText?: string
 }
 
 export interface StringEdit {
@@ -33,8 +34,12 @@ export function locateEdit(filePath: string, text: string, edit: StringEdit): Ed
     const quotes = literalLocations(normalized, key, 'quotes')
     if (quotes.length) return quotes
   }
-  if (edit.replaceAll || !/\.txt$/i.test(filePath)) return []
-  return wholeLinesIgnoringTrailingSpaces(text, search)
+  if (edit.replaceAll) return []
+  if (/\.txt$/i.test(filePath)) {
+    const trailing = wholeLinesIgnoringTrailingSpaces(text, search)
+    if (trailing.length) return trailing
+  }
+  return locateIndentedEdit(text, edit)
 }
 
 function wholeLinesIgnoringTrailingSpaces(text: string, search: string): EditLocation[] {
@@ -45,6 +50,35 @@ function wholeLinesIgnoringTrailingSpaces(text: string, search: string): EditLoc
   const wanted = (terminated ? search.slice(0, -1) : search).split('\n')
   const keys = wanted.map(line => line.trimEnd())
   if (keys.some(line => !line || /^ *\d/.test(line) || line.endsWith('\\'))) return []
+  return wholeLineMatches(text, search, keys, 'trailing-spaces')
+}
+
+function locateIndentedEdit(text: string, edit: StringEdit): EditLocation[] {
+  const terminated = edit.oldString.endsWith('\n')
+  const wanted = (terminated ? edit.oldString.slice(0, -1) : edit.oldString).split('\n')
+  const keys = wanted.map(line => line.trimStart())
+  if (keys.some(key => !key)) return []
+  const matches = wholeLineMatches(text, edit.oldString, keys, 'indent')
+  if (matches.length !== 1) return []
+
+  const match = matches[0]!
+  const actual = text.slice(match.start, match.end).split('\n')
+  const shift = actual[0]!.length - wanted[0]!.length
+  if (!shift || wanted.some((line, i) => actual[i]!.length - line.length !== shift)) return []
+  const next = edit.newString.split('\n')
+  const hasOtherIndent = (line: string) => line.trimStart().length !== line.replace(/^ +/, '').length
+  if (wanted.some(hasOtherIndent) || actual.some(hasOtherIndent) || next.some(hasOtherIndent)) return []
+  const prefix = ' '.repeat(Math.abs(shift))
+  if (shift < 0 && next.some(line => line && !line.startsWith(prefix))) return []
+  match.adjustedText = next.map(line => {
+    if (!line) return ''
+    return shift > 0 ? prefix + line : line.slice(-shift)
+  }).join('\n')
+  return matches
+}
+
+function wholeLineMatches(text: string, search: string, keys: string[], method: 'indent' | 'trailing-spaces'): EditLocation[] {
+  const terminated = search.endsWith('\n')
   const lines = text.split('\n')
   const matches: EditLocation[] = []
   let start = 0
@@ -56,10 +90,12 @@ function wholeLinesIgnoringTrailingSpaces(text: string, search: string): EditLoc
       const line = lines[i + k]!
       budget -= line.length + 1
       if (budget < 0) return []
-      if (line.trimEnd() !== keys[k]) break
+      const key = method === 'indent' ? line.trimStart() : line.trimEnd()
+      if (key !== keys[k]) break
       end += line.length + 1
       if (k === keys.length - 1 && (!terminated || end <= text.length)) {
-        matches.push({ start, end: terminated ? end : end - 1, method: 'trailing-spaces' })
+        if (method === 'indent' && matches.length) return []
+        matches.push({ start, end: terminated ? end : end - 1, method })
       }
     }
     start += lines[i]!.length + 1
@@ -70,7 +106,7 @@ function wholeLinesIgnoringTrailingSpaces(text: string, search: string): EditLoc
 export function replacement(text: string, location: EditLocation, edit: StringEdit): string {
   return location.method === 'quotes'
     ? preserveQuoteStyle(edit.oldString, text.slice(location.start, location.end), edit.newString)
-    : edit.newString
+    : location.adjustedText ?? edit.newString
 }
 
 export function spliceEdit(text: string, location: EditLocation, value: string): string {

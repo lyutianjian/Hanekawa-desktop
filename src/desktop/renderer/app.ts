@@ -545,15 +545,19 @@ function attachPaneSession(lane: string): void {
       return result.paths
     },
     onClosed: () => removePaneSession(lane),
-    // The empty state's project pill lists what the sidebar lists, minus the
-    // global workspace: 最近 is a place for sessions that belong to no project,
-    // not a project to start one in. Read per paint rather than captured — a
-    // project can be added or removed while a Hero is on screen.
+    onOpenProject: () => runSidebarIntent({ kind: 'open-project' }),
     listProjects: () =>
       projects
         .filter((project) => project.isGlobal !== true)
         .map((project) => ({ root: project.projectRoot, name: project.projectName })),
     onSwitchProject: (root) => {
+      if (root === undefined) {
+        if (globalRoot !== undefined) runSidebarIntent(newSessionIntent(globalRoot))
+        else void shellClient.listSessions()
+          .then(result => runSidebarIntent(newSessionIntent(result.globalRoot)))
+          .catch(error => reportError({ action: '不在项目中工作' }, error))
+        return
+      }
       // The rail first: the group the new session lands in has to be visible, or
       // the switch leaves the user looking at a sidebar that never moved.
       revealProject(root)
@@ -766,6 +770,7 @@ function reportError(site: ErrorSite, error: unknown): void {
 
 /** History, as last pulled. Kept so a repaint never has to reach the host. */
 let projects: readonly SidebarProjectSessions[] = []
+let globalRoot: string | undefined
 /** What the user last asked the rail to be. */
 let collapsed = false
 /** Where the rail has got to. Lags `collapsed` by one animation. */
@@ -890,6 +895,7 @@ async function refreshSessions(): Promise<void> {
       sessionsAgain = false
       const result = await shellClient.listSessions()
       projects = result.projects
+      globalRoot = result.globalRoot
       listLoad = 'ready'
       // A removed project takes its thread table, and so its pinned row and card, with it.
       for (const root of coordinationByRoot.keys()) {

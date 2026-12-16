@@ -805,8 +805,8 @@ test('a streamed response assembles reasoning, text and fragmented tool argument
     assert.equal(response.requestId, 'chatcmpl_stream')
     assert.deepEqual(response.usage, { inputTokens: 10, cacheReadInputTokens: 0, outputTokens: 5 })
     assert.deepEqual(events, [
-      'message_start', 'thinking_start', 'thinking_delta', 'thinking_delta', 'thinking_stop',
-      'text_delta', 'tool_input_delta', 'tool_input_delta', 'message_stop',
+      'request_start', 'message_start', 'thinking_start', 'thinking_delta', 'thinking_delta', 'thinking_stop',
+      'text_delta', 'tool_input_start', 'tool_input_delta', 'tool_input_delta', 'text_stop', 'message_stop',
     ])
   } finally {
     resetCacheBreakDetection(source)

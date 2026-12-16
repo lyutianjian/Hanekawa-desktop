@@ -218,7 +218,7 @@ test('a switchable project pill opens its own popover and lists the added projec
   assert.deepEqual(intents, [])
 
   rerender(welcomeViewFixture({ pills, projectPicker: projectFixture({ open: true }) }))
-  const rows = child(view(), 'project-picker-body').children
+  const rows = child(view(), 'project-picker-list').children
   assert.deepEqual(rows.map((row) => row.text), ['Hanekawa-main', 'side'])
   assert.deepEqual(rows.map((row) => row.classes.includes('current')), [true, false])
 
@@ -229,6 +229,25 @@ test('a switchable project pill opens its own popover and lists the added projec
     // The project this pane is already in is not a destination.
     { kind: 'close' },
   ])
+})
+
+test('the clear button and footer switch workspaces independently of the trigger', (t) => {
+  const pills = [{ kind: 'project', label: 'side', icon: 'folder', interactive: true }] as const
+  const { view, stub, projectIntents, rerender } = render(t, welcomeViewFixture({ pills }))
+  stub.click(child(view(), 'welcome-project-clear').node)
+  rerender(welcomeViewFixture({ pills, projectPicker: projectFixture({ open: true }) }))
+  const actions = child(view(), 'project-picker-actions').children
+  assert.deepEqual(actions.map(row => row.text), ['新建项目', '不在项目中工作'])
+  stub.click(actions[0]!.node)
+  stub.click(actions[1]!.node)
+  assert.deepEqual(projectIntents, [{ kind: 'clear' }, { kind: 'add' }, { kind: 'clear' }])
+  rerender(welcomeViewFixture({ pills, projectPicker: projectFixture({ current: undefined }) }))
+  assert.equal(find(view(), 'welcome-project-clear'), undefined)
+  rerender(welcomeViewFixture({ pills, projectPicker: projectFixture({ current: undefined, open: true }) }))
+  const global = child(view(), 'project-picker-actions').children[1]!
+  assert.equal(global.attributes.get('aria-current'), 'true')
+  stub.click(global.node)
+  assert.deepEqual(projectIntents.at(-1), { kind: 'close' })
 })
 
 test('a pill whose popover is open collapses it when pressed again', (t) => {

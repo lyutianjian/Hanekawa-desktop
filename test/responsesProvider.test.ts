@@ -401,6 +401,7 @@ test('a streamed reply emits live events and is read off the terminal response',
     { type: 'response.reasoning_summary_text.delta', output_index: 0, delta: 'plan' },
     { type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning' } },
     { type: 'response.output_text.delta', output_index: 1, delta: 'Reading.' },
+    { type: 'response.output_text.done', output_index: 1, text: 'Reading.' },
     { type: 'response.output_item.added', output_index: 2, item: { type: 'function_call', name: 'Read' } },
     { type: 'response.function_call_arguments.delta', output_index: 2, delta: '{"file_path":"a.ts"}' },
     {
@@ -416,7 +417,8 @@ test('a streamed reply emits live events and is read off the terminal response',
   resetCacheBreakDetection(SOURCE)
 
   assert.deepEqual(events, [
-    'message_start', 'thinking_start', 'thinking_delta', 'thinking_stop', 'text_delta', 'tool_input_delta', 'message_stop',
+    'request_start', 'message_start', 'thinking_start', 'thinking_delta', 'thinking_stop', 'text_delta', 'text_stop',
+    'tool_input_start', 'tool_input_delta', 'message_stop',
   ])
   assert.equal(response.content, 'Reading.')
   assert.deepEqual(response.toolCalls, [{ id: 'call_1', name: 'Read', input: { file_path: 'a.ts' } }])

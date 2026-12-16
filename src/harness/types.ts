@@ -21,6 +21,8 @@ export interface ThinkingBlock {
 }
 
 export type ModelStreamEvent =
+  | { type: 'request_start' }
+  | { type: 'tool_batch'; ids: string[] }
   | { type: 'message_start' }
   | { type: 'thinking_start'; index?: number; redacted?: boolean }
   | { type: 'thinking_delta'; index?: number; thinking: string }
@@ -28,6 +30,8 @@ export type ModelStreamEvent =
   | { type: 'thinking_stop'; index?: number }
   | { type: 'redacted_thinking'; index?: number }
   | { type: 'text_delta'; index?: number; text: string }
+  | { type: 'text_stop'; index?: number }
+  | { type: 'tool_input_start'; index?: number; name: string }
   /** `name` is the tool whose arguments these are, when the provider announced it. */
   | { type: 'tool_input_delta'; index?: number; name?: string; partialJson: string }
   | { type: 'message_stop' }

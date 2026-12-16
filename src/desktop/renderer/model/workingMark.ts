@@ -199,17 +199,13 @@ interface CallHints {
   readonly description?: string
 }
 
-/** A running write to a document composes; settled, it is plain writing again. */
-function callBody(name: string | undefined, hints: CallHints, running: boolean): MarkBody {
+/** A running write to a document composes. */
+function callBody(name: string | undefined, hints: CallHints): MarkBody {
   if (!name) return 'default'
   if (name === 'Bash') return bashBody(hints.description)
   const body = TOOL_BODIES[name] ?? nameBody(name)
   const doc = hints.path !== undefined && DOC_FILE.test(hints.path) && !NOT_A_DOC.test(hints.path)
-  return body === 'write' && running && doc ? 'compose' : body
-}
-
-function stepBody(step: CallStep, running: boolean): MarkBody {
-  return callBody(step.toolName, { path: step.tool.useSummary, description: step.tool.description }, running)
+  return body === 'write' && doc ? 'compose' : body
 }
 
 /** A string field the arguments have already closed. */
@@ -229,23 +225,21 @@ export function peekField(json: string, key: string): string | undefined {
  *
  * A call waiting on the user's approval outranks the others, and is the same
  * call `runActivity` names; then the last running call, then the call being
- * written. With nothing running the mark holds the turn's latest call's body;
- * `think` only while a thought is streaming, and `default` otherwise.
+ * written. Settled calls never own the next request's mark.
  */
 export function markSpecFor(run: ActivityRun | undefined, draft?: DraftCall): MarkSpec {
   const running = (run?.steps ?? []).filter((step): step is CallStep => (step.kind === 'tool' || step.kind === 'task') && step.pending === true)
   const waiting = running.filter((step) => step.tool.awaitingApproval === true).at(-1)
   const call = waiting ?? running.at(-1)
-  if (call !== undefined) return { body: stepBody(call, true), state: waiting ? 'blocked' : 'working' }
+  if (call !== undefined) {
+    const body = callBody(call.toolName, { path: call.tool.useSummary, description: call.tool.description })
+    return { body, state: waiting ? 'blocked' : 'working' }
+  }
   if (draft !== undefined) {
     const path = peekField(draft.input, 'filePath') ?? peekField(draft.input, 'file_path')
     const hints = { path, description: peekField(draft.input, 'description') }
-    return { body: callBody(draft.name, hints, true), state: 'working' }
+    return { body: callBody(draft.name, hints), state: 'working' }
   }
-  for (const step of [...(run?.steps ?? [])].reverse()) {
-    if (step.kind === 'thinking') return { body: step.pending === true ? 'think' : 'default', state: 'working' }
-    if (step.kind === 'tool' || step.kind === 'task') return { body: stepBody(step, false), state: 'working' }
-    if (step.kind === 'subagent') return { body: 'default', state: 'working' }
-  }
-  return { body: 'default', state: 'working' }
+  const last = run?.steps.at(-1)
+  return { body: last?.kind === 'thinking' && last.pending ? 'think' : 'default', state: 'working' }
 }

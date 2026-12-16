@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  canSwitchProject,
   createProjectPickerState,
   moveProjectSelection,
   projectPickerKeyToIntent,
@@ -36,18 +35,17 @@ test('every added project is a row and the current one is marked', () => {
   const view = projectPickerView(stateWith())
   assert.deepEqual(view.rows.map((row) => row.name), ['Hanekawa-main', 'side'])
   assert.deepEqual(view.rows.map((row) => row.current), [true, false])
-  assert.equal(view.empty, false)
+  assert.equal(view.global, false)
 })
 
-test('the pill is a control only when some row is not the current project', () => {
-  assert.equal(canSwitchProject(stateWith()), true)
-  // The global workspace: no row is current, and every one of them is somewhere
-  // to go.
-  assert.equal(canSwitchProject(stateWith({ current: undefined })), true)
-  const alone = stateWith({ projects: [{ root: '/repos/hanekawa', name: 'Hanekawa-main' }] })
-  assert.equal(canSwitchProject(alone), false)
-  assert.equal(canSwitchProject(stateWith({ projects: [] })), false)
-  assert.equal(projectPickerView(stateWith({ projects: [] })).empty, true)
+test('search filters keyboard destinations without changing the current workspace', () => {
+  const result = projectPickerView(stateWith({ query: ' SID ', selectedIndex: 0 }))
+  assert.deepEqual(result.rows.map(row => row.name), ['side'])
+  assert.equal(result.global, false)
+  assert.deepEqual(projectPickerKeyToIntent({ key: 'Enter' }, result), { kind: 'pick', root: '/repos/side' })
+  const empty = projectPickerView(stateWith({ current: undefined, query: 'missing' }))
+  assert.equal(empty.global, true)
+  assert.deepEqual(empty.rows, [])
 })
 
 test('the cursor clamps at both ends rather than wrapping', () => {

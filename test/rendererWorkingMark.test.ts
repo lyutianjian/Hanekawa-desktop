@@ -145,11 +145,11 @@ test('markSpecFor: a call awaiting approval outranks later calls and blocks the 
   assert.deepEqual(spec, { body: 'write', state: 'blocked' })
 })
 
-test('markSpecFor: with nothing running the mark holds the latest call; think only while a thought streams', () => {
+test('markSpecFor: settled calls release the mark; think only while a thought streams', () => {
   const working = (body: MarkBody) => ({ body, state: 'working' })
   assert.deepEqual(markSpecFor(run(call('Read', 'a', { pending: false }), thinking(true))), working('think'))
   assert.deepEqual(markSpecFor(run(thinking(false))), working('default'))
-  assert.deepEqual(markSpecFor(run(thinking(false), call('Read', 'a', { pending: false }))), working('read'))
+  assert.deepEqual(markSpecFor(run(thinking(false), call('Read', 'a', { pending: false }))), working('default'))
   assert.deepEqual(markSpecFor(undefined), working('default'))
 })
 
@@ -162,7 +162,7 @@ test('markSpecFor: Bash reads its description\'s verb', () => {
   assert.equal(bash('跑测试'), 'code')
 })
 
-test('markSpecFor: a running write to a document composes; settled, it writes', () => {
+test('markSpecFor: a running document write composes until it settles', () => {
   const write = (useSummary: string, pending = true) =>
     markSpecFor(run(call('Write', 'w', { useSummary, pending }))).body
   assert.equal(write('docs/guide.md'), 'compose')
@@ -171,7 +171,7 @@ test('markSpecFor: a running write to a document composes; settled, it writes', 
   assert.equal(write('AGENTS.md'), 'write')
   assert.equal(write('pkg/CLAUDE.local.md'), 'write')
   assert.equal(write('.hanekawa/rules/style.md'), 'write')
-  assert.equal(write('docs/guide.md', false), 'write')
+  assert.equal(write('docs/guide.md', false), 'default')
 })
 
 test('markSpecFor: the call whose arguments are streaming shows before its record', () => {

@@ -7,7 +7,6 @@ import {
   type BranchPickerView,
 } from './branchPicker.js'
 import {
-  canSwitchProject,
   createProjectPickerState,
   projectPickerSignature,
   projectPickerView,
@@ -176,12 +175,11 @@ export function createWelcomeState(overrides: Partial<WelcomeState> = {}): Welco
 }
 
 export function welcomeView(state: WelcomeState): WelcomeView {
-  const canSwitchProjects = !state.global && canSwitchProject(state.projectPicker)
-  const pills: WelcomePill[] = state.global ? [] : [{
+  const pills: WelcomePill[] = [{
     kind: 'project',
-    label: state.projectName ?? WELCOME_PROJECT_FALLBACK,
+    label: state.global ? '选择项目' : state.projectName ?? WELCOME_PROJECT_FALLBACK,
     icon: 'folder',
-    interactive: canSwitchProjects,
+    interactive: true,
   }]
   // Absent rather than hidden: a pill with nothing to say is not drawn, so the
   // view has no `hidden` state for `dom/` to interpret.
@@ -205,11 +203,8 @@ export function welcomeView(state: WelcomeState): WelcomeView {
     branchPicker: branchPickerView(
       visible ? state.branchPicker : { ...state.branchPicker, open: false },
     ),
-    // Forced shut off screen for the same reason, and also when the pill it
-    // hangs off is not a control: a list with nothing but the current project in
-    // it has no row anyone could pick.
     projectPicker: projectPickerView(
-      visible && canSwitchProjects ? state.projectPicker : { ...state.projectPicker, open: false },
+      visible ? state.projectPicker : { ...state.projectPicker, open: false },
     ),
   }
 }
@@ -229,5 +224,5 @@ export function welcomeRenderSignature(view: WelcomeView): string {
     // the same failure an unsigned `menuOpen` is in `sidebarRenderSignature`.
     branchPickerSignature(view.branchPicker),
     projectPickerSignature(view.projectPicker),
-  ].join(' ')
+  ].join('\0')
 }

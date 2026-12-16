@@ -892,36 +892,44 @@ test('a collapsed tool group owns the live status and retains its disclosure', (
   assert.deepEqual(view.toggled, [[RUN, false]])
 })
 
-test('a single tool holds its live status through the request gap, then settles immediately', (t) => {
+test('a completed tool releases the same mark to the next request immediately', (t) => {
   const view = mount(t)
   view.render(transcript(turnItems({ pending: true })), NO_DISCLOSURE, RUNNING_T1)
   const row = rowOf(view).node
   const mark = findView(rowOf(view), 'mark')!.node
-  view.render(transcript(turnItems()), NO_DISCLOSURE, RUNNING_T1)
+  view.render(transcript(turnItems()), NO_DISCLOSURE, { ...RUNNING_T1, activity: { kind: 'requesting' } })
   assert.equal(rowOf(view).node, row)
-  assert.equal(findView(rowOf(view), 'mark')!.node, mark)
-  assert.equal(rowOf(view).children[0]!.classes.includes('activity-line'), true)
-  assert.equal(view.items().some((entry) => entry.classes.includes('waiting')), false)
+  assert.equal(findView(view.items().at(-1)!, 'mark')!.node, mark)
+  assert.equal(rowOf(view).children[0]!.classes.includes('activity-line'), false)
+  assert.equal(statusText(view.items().at(-1)!).label, '等待响应')
   view.render(transcript(turnItems()), NO_DISCLOSURE, IDLE_ACTIVITY)
   assert.equal(rowOf(view).node, row)
   assert.equal(rowOf(view).children[0]!.classes.includes('activity-line'), false)
   assert.equal(findView(view.column(), 'line-mark'), undefined)
 })
 
-test('visible prose moves the live status from the completed tool to the transcript tail', (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+test('prose keeps the mark and clock, shows a silent gap and resumes without remounting', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 1_700_000_000_000 })
   const view = mount(t)
   const activity = { ...RUNNING_T1, startedAt: Date.now() - 3_000, outputTokens: 123 }
   const items = turnItems()
-  view.render(transcript(items), NO_DISCLOSURE, activity)
+  view.render(transcript(turnItems({ pending: true })), NO_DISCLOSURE, activity)
   const mark = findView(rowOf(view), 'mark')!.node
   const draft: TranscriptItem = { id: '__draft__', kind: 'assistant', turnId: 't1', pending: true, text: '读完了' }
-  view.render(transcript([...items, draft]), NO_DISCLOSURE, activity)
+  const write = () => view.render(transcript([...items, draft]), NO_DISCLOSURE, {
+    ...activity, activity: { kind: 'responding', lastTextAt: Date.now() },
+  })
+  write()
   assert.ok(!findView(runOf(view), 'activity-line'))
   const tail = view.items().at(-1)!
   assert.ok(tail.classes.includes('waiting'))
   assert.equal(findView(tail, 'mark')!.node, mark)
-  assert.deepEqual(statusText(tail), { label: '正在输出', meta: ['3 秒', '·', '123 token'] })
+  assert.deepEqual(statusText(tail), { label: '', meta: ['3 秒', '·', '123 token'] })
+  t.mock.timers.tick(1500)
+  assert.equal(statusText(view.items().at(-1)!).label, '处理中')
+  write()
+  assert.equal(statusText(view.items().at(-1)!).label, '')
+  assert.equal(findView(view.items().at(-1)!, 'mark')!.node, mark)
 
   const settled = transcript([...items, { ...draft, pending: false }])
   view.render(settled, NO_DISCLOSURE, activity)
@@ -2649,13 +2657,18 @@ test('tool labels settle inside the same collapsed group without a duplicate bot
   const a: TranscriptItem = { id: 'a', kind: 'tool', text: '', turnId: 't1', toolName: 'Read', pending: false, tool: { displayName: 'Read', useSummary: 'a.ts' } }
   const b = { ...a, id: 'b', pending: true, tool: { ...a.tool!, useSummary: 'b.ts' } }
   const c = { ...b, id: 'c', tool: { ...a.tool!, useSummary: 'c.ts' } }
-  view.render(transcript([a, b]), NO_DISCLOSURE, activity)
+  const batch = { kind: 'batch' as const, ids: ['b', 'c'] }
+  view.render(transcript([a, b, c]), NO_DISCLOSURE, { ...activity, activity: batch })
   const head = runOf(view).children[0]!.node
+  assert.equal(statusText(runOf(view)).label, '读取 2 个文件')
   t.mock.timers.tick(100)
-  view.render(transcript([a, { ...b, pending: false }, c]), NO_DISCLOSURE, activity)
-  assert.equal(statusText(runOf(view)).label, '读取 b.ts')
-  t.mock.timers.tick(1_900)
+  view.render(transcript([a, { ...b, pending: false }, c]), NO_DISCLOSURE,
+    { ...activity, activity: { ...batch, lastResultAt: Date.now() } })
+  t.mock.timers.tick(600)
+  assert.equal(statusText(runOf(view)).label, '读取 2 个文件')
+  t.mock.timers.tick(100)
   assert.equal(statusText(runOf(view)).label, '读取 c.ts')
+  assert.equal(runOf(view).children[0]!.attributes.get('aria-label'), '读取 c.ts')
   assert.equal(runOf(view).children[0]!.node, head)
   assert.equal(findView(view.column(), 'waiting'), undefined)
 })
