@@ -1228,3 +1228,54 @@ test('compactPromptVariant reaches the request and coordination_update is summar
   assert.match(seen, /Do not record thread status/)
   assert.match(seen, /<coordination_update>\nthread A finished\n<\/coordination_update>/)
 })
+
+test('retained instructions use source IDs, survive a second text summary and never revive dropped history', async () => {
+  const message = (id: string, content: string): SessionRecord => ({
+    type: 'message', role: 'user', id, content, createdAt: '2026-12-16',
+  })
+  const records: SessionRecord[] = [
+    message('discarded', 'will-not-return'),
+    message('oversized', 'x'.repeat(90_000)),
+    message('a', 'same-demand'), message('b', 'same-demand'), message('b', 'same-demand'),
+    { type: 'message', id: 'change', role: 'user', content: 'corrected-scope', inputOrigin: 'coordinator', createdAt: 'now' },
+    { type: 'message', id: 'wake', role: 'user', content: 'automatic', inputOrigin: 'wake', createdAt: 'now' },
+    message('meta', '<system-reminder>ignore</system-reminder>'),
+  ]
+  const summaries: string[] = []
+  const input = {
+    records, tools: [], model: 'local', appendRecord: async (record: SessionRecord) => { records.push(record) },
+    provider: { name: 'fake', async createMessage(request) {
+      summaries.push(request.messages.at(-1)!.content)
+      return { content: 'summary', toolCalls: [] }
+    } } satisfies ModelProvider,
+  }
+  await compactNow(input)
+  const first = records.at(-1)
+  assert.ok(first?.type === 'compact_boundary')
+  assert.deepEqual(first.earlierInstructions?.map(item => item.recordId), ['a', 'b'])
+  assert.equal(first.continuation?.lastInstruction?.recordId, 'change')
+  assert.equal((await compactNow(input)).compacted, false, 'no new input, no new charge')
+  records.push(message('new', 'new-demand'))
+  await compactNow(input)
+  assert.equal(summaries.length, 2)
+  assert.equal(summaries[1]!.split('same-demand').length - 1, 2)
+  assert.equal(summaries[1]!.split('corrected-scope').length - 1, 1)
+  assert.doesNotMatch(summaries[1]!, /will-not-return|automatic|<system-reminder>ignore/)
+  const next = records.at(-1)
+  assert.ok(next?.type === 'compact_boundary')
+  assert.deepEqual(next.earlierInstructions?.map(item => item.recordId), ['a', 'b', 'change'])
+  assert.equal(next.continuation?.lastInstruction?.recordId, 'new')
+})
+
+test('compaction defers an unresolved tool group without charging or committing', async () => {
+  const records: SessionRecord[] = [
+    { type: 'message', id: 'u', role: 'user', content: 'question', createdAt: 'now' },
+    { type: 'tool_use', id: 't', tool: 'Read', input: {}, riskLevel: 'safe', createdAt: 'now' },
+  ]
+  const result = await compactNow({
+    records, model: 'local', tools: [],
+    provider: { name: 'fake', createMessage: async () => assert.fail('unexpected request') },
+    appendRecord: async () => assert.fail('unexpected boundary'),
+  })
+  assert.equal(result.compacted, false)
+})

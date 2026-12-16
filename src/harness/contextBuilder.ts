@@ -16,7 +16,7 @@ import {
   type ToolSchemaCost,
 } from '../prompts/budget.js'
 import { getCachedToolSchema } from './toolApiSchema.js'
-import { compactBoundaryToMessage } from './compact.js'
+import { compactItems } from './compactWindow.js'
 import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from './cacheControl.js'
 import { SystemPromptSectionCache } from './sections.js'
 import { captureReadFileStateFromStat, readFileAndRemember } from '../tools/fileState.js'
@@ -648,11 +648,20 @@ export class ContextBuilder {
       ...restoredSkills.map((entry) => `# restoredSkill ${entry.name}\n${entry.content}`),
       ...(discoveredBlock ? [discoveredBlock] : []),
     ]
+    // The headers, notices, skills and files all spend the same budget.
+    const accepted: string[] = []
+    let remaining = fileBudget - countTextTokens(wrapInSystemReminder(''))
+    for (const block of fileBlocks) {
+      const cost = countTextTokens(block) + (accepted.length ? countTextTokens('\n\n') : 0)
+      if (cost > remaining) continue
+      accepted.push(block)
+      remaining -= cost
+    }
     const hasContinuity = Boolean(leading?.trim())
-    if (fileBlocks.length === 0 && !hasContinuity) return {}
+    if (accepted.length === 0 && !hasContinuity) return {}
     return {
       continuity: continuityText,
-      ...(fileBlocks.length > 0 ? { files: wrapInSystemReminder(fileBlocks.join('\n\n')) } : {}),
+      ...(accepted.length > 0 ? { files: wrapInSystemReminder(accepted.join('\n\n')) } : {}),
     }
   }
 }
@@ -767,23 +776,6 @@ function truncateToTokenBudget(content: string, maxTokens: number): string {
   if (countTextTokens(content) <= maxTokens) return content
   const approximateChars = Math.max(0, maxTokens * 4)
   return `${content.slice(0, approximateChars)}\n\n[... restored content truncated for context budget ...]`
-}
-
-function compactItems(record: Extract<SessionRecord, { type: 'compact_boundary' }>): ModelContextItem[] {
-  const items: ModelContextItem[] = [{ kind: 'message', message: compactBoundaryToMessage(record), pinned: true }]
-  const restored = (id: string, content: string): ChatMessage => ({
-    id: record.id + id, role: 'user', content, createdAt: record.createdAt,
-  })
-  // Continuity stays pinned with the summary. Restored file bodies yield to the budget.
-  if (record.restoredContinuity) {
-    items.push({ kind: 'message', message: restored(':restore', record.restoredContinuity), pinned: true })
-  }
-  if (record.restoredFiles) {
-    items.push({ kind: 'message', message: restored(':restore-files', record.restoredFiles) })
-  } else if (!record.restoredContinuity && record.restoredContext) {
-    items.push({ kind: 'message', message: restored(':restore', record.restoredContext) })
-  }
-  return items
 }
 
 function recordItem(record: SessionRecord): ModelContextItem | undefined {

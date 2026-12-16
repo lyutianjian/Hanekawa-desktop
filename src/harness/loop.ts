@@ -18,7 +18,7 @@ import {
   promptTokens,
   reportsCacheCreation,
 } from './usage.js'
-import { autoCompactIfNeeded, compactBoundaryToMessage, compactNow, summarizeRecordsForContinuation, type CompactCheckInput, type CompactCheckResult } from './compact.js'
+import { autoCompactIfNeeded, selectEarlierInstructions, compactNow, summarizeRecordsForContinuation, type CompactCheckInput, type CompactCheckResult } from './compact.js'
 import {
   prepareRecordsForRequestWithDiagnostics,
   requestTokenCountFromUsage,
@@ -36,6 +36,8 @@ import { FallbackTriggeredError } from '../config/retry.js'
 import type { EffortLevel } from '../config/effort.js'
 import {
   countMessageTokens,
+  countSessionRecordTokens,
+  countSessionRecordsTokens,
   countTextTokens,
   getAvailableTokensForOverhead,
   getAutoCompactThreshold,
@@ -608,6 +610,7 @@ export class AgentLoop {
       ...fields,
       role: 'user',
       content: userInput.text,
+      ...(this.activeRunOverrides?.origin === 'wake' && !fields.sourceQueuedMessageId ? { inputOrigin: 'wake' } : {}),
       ...(turnImages && turnImages.length > 0 ? { images: turnImages } : {}),
       turnId,
       createdAt: new Date().toISOString(),
@@ -655,15 +658,16 @@ export class AgentLoop {
    * in order. A message the gates refuse, and everything behind it,
    * stay queued for the queue pump once the turn is over.
    */
-  private async takeSteerMessages(turnId: string, signal?: AbortSignal): Promise<void> {
+  private async takeSteerMessages(turnId: string, signal?: AbortSignal): Promise<string | undefined> {
+    let firstId: string | undefined
     const steer = this.options.steer
-    if (!steer) return
+    if (!steer) return firstId
     for (const message of steer.pending()) {
       // The message this turn started from; its removal may still be in flight.
       if (message.id === this.activeRunOverrides?.sourceQueuedMessageId) continue
       // A coordinator message never joins a turn someone else is driving; it
       // stays queued (and keeps the order) for the pump.
-      if (message.origin === 'coordinator' && this.activeRunOverrides?.origin !== 'coordinator') return
+      if (message.origin === 'coordinator' && this.activeRunOverrides?.origin !== 'coordinator') return firstId
       if (steer.claim?.(message.id) === false) continue
       try {
         let userMessage: ChatMessage & { type: 'message' }
@@ -674,14 +678,16 @@ export class AgentLoop {
             { id: randomUUID(), sourceQueuedMessageId: message.id },
           )
         } catch {
-          return
+          return firstId
         }
+        firstId ??= userMessage.id
         await steer.consume(message.id)
         await this.runUserPromptSubmitHooks(userMessageInput(userMessage), turnId, signal)
       } finally {
         steer.release?.(message.id)
       }
     }
+    return firstId
   }
 
   /**
@@ -831,7 +837,8 @@ export class AgentLoop {
         }
         await this.takeCoordinationUpdate(turnId)
         await this.takeMemoryUpdate(turnId)
-        await this.takeSteerMessages(turnId, signal)
+        const firstSteer = await this.takeSteerMessages(turnId, signal)
+        const pendingInputId = iteration === 0 ? userMessage.id : firstSteer
         await this.options.planModeManager?.beforeTurn()
         if (this.syncRoleModel(cacheSource)) {
           resetModelRequestState()
@@ -855,6 +862,7 @@ export class AgentLoop {
         await this.appendPendingTrimRecords()
         let recordsBeforeCompact = progressive.records
         const compactResult = await this.runCompaction(autoCompactIfNeeded, recordsBeforeCompact, turnId, userMessage.id, cacheSource, {
+          pendingInputId,
           lastResponseTokenCount: progressive.lastResponseTokenCount,
           lastResponseRecordCount: this.responseBaseline?.recordCount,
           lastResponseRecordId: this.responseBaseline?.recordId,
@@ -907,6 +915,7 @@ export class AgentLoop {
         || (this.responseBaseline === undefined && built.inputTokens >= getAutoCompactThreshold(this.activeContextManagement))
       if (needsFullRequestCompact && !compactedThisStep && !compactResult.attempted) {
         const overflowCompact = await this.runCompaction(autoCompactIfNeeded, recordsBeforeCompact, turnId, userMessage.id, cacheSource, {
+          pendingInputId,
           fixedOverheadTokens: built.overhead.total,
           lastResponseTokenCount: progressive.lastResponseTokenCount,
           lastResponseRecordCount: this.responseBaseline?.recordCount,
@@ -1882,8 +1891,8 @@ export class AgentLoop {
       setCompactFailureCount: this.options.setCompactFailureCount,
       ...(this.compactSharesPrefix()
         ? {
-            summarizeWithSharedPrefix: (prompt: string, onUsage: CompactCheckInput['onUsage']) =>
-              this.summarizeWithSharedPrefix(records, prompt, turnId, userMessageId, signal, onUsage),
+            summarizeWithSharedPrefix: (prompt, onUsage, completed) =>
+              this.summarizeWithSharedPrefix(completed, prompt, turnId, userMessageId, signal, onUsage),
           }
         : {}),
       ...(signal ? { signal } : {}),
@@ -1972,49 +1981,48 @@ export class AgentLoop {
    * failed, this request still carries it (the next one rebuilds).
    */
   private async materializePostCompactRestore(records: SessionRecord[]): Promise<SessionRecord[]> {
-    const pending = (this.recordsCache ?? records)
-      .filter((record): record is CompactBoundaryRecord => record.type === 'compact_boundary' && record.postCompactRestore === 'pending')
-    if (pending.length === 0) return records
-    const pendingIds = new Set(pending.map((record) => record.id))
+    const boundary = [...records].reverse().find(record => record.type === 'compact_boundary')
+    if (!boundary || boundary.postCompactRestore !== 'pending') return records
 
-    // The summary may drop delivered memory updates; the opening index still
-    // stands in the prefix, so restate everything since it.
-    const lastInstruction = pending.at(-1)?.continuation?.lastInstruction
+    // Modern boundaries replay the latest instruction separately from the board.
+    // Older ones still need the original thread restore to supply that text.
     const leading = [
       await this.coordinationRestore(),
-      await this.taskRestore(lastInstruction),
+      await this.taskRestore(boundary.earlierInstructions ? undefined : boundary.continuation?.lastInstruction),
       this.memoryRestore(),
     ].filter(Boolean).join('\n\n')
-    // The summary and the continuation are kept whatever else has to go, so the
-    // file bodies are built against what is left of the window, not a fixed cap.
-    const summaryTokens = pending.reduce((sum, record) => sum
-      + countTextTokens(compactBoundaryToMessage(record).content), 0)
     const selection = this.toolsForRequest(records)
     const overhead = await this.fixedRequestOverheadTokens(selection)
+    const suffix = records.slice(records.indexOf(boundary) + 1)
+    const available = getAvailableTokensForOverhead(this.activeContextManagement, overhead)
+      - countSessionRecordsTokens(suffix, undefined, resolveImageTokenStrategy(this.activeModel.providerName))
+    const mandatory = { ...boundary, earlierInstructions: boundary.earlierInstructions ? [] : undefined }
+    const continuity = await this.options.contextBuilder.buildPostCompactRestore(undefined, leading || undefined)
+    const earlierInstructions = boundary.earlierInstructions && selectEarlierInstructions(
+      boundary.earlierInstructions,
+      available - countSessionRecordTokens({ ...mandatory, restoredContinuity: continuity.continuity }),
+    )
     const restored = await this.options.contextBuilder.buildPostCompactRestore(
       { ...this.options.toolContext, discoveredToolNames: selection.discovered },
       leading || undefined,
-      { availableTokens: Math.max(0, getAvailableTokensForOverhead(this.activeContextManagement, overhead) - summaryTokens) },
+      { availableTokens: Math.max(0, available - countSessionRecordTokens({ ...boundary, earlierInstructions })) },
     )
     const consume = (record: SessionRecord): SessionRecord => {
-      if (!pendingIds.has(record.id) || record.type !== 'compact_boundary' || record.postCompactRestore !== 'pending') return record
+      if (record.id !== boundary.id || record.type !== 'compact_boundary' || record.postCompactRestore !== 'pending') return record
       return {
         ...record,
         postCompactRestore: 'consumed',
+        ...(earlierInstructions ? { earlierInstructions } : {}),
         ...(restored.continuity ? { restoredContinuity: restored.continuity } : {}),
         ...(restored.files ? { restoredFiles: restored.files } : {}),
       }
     }
-    for (const recordId of pendingIds) {
-      try {
-        await this.options.recordStream.update?.(recordId, consume)
-        // Only update in-memory cache if persistence succeeded, to avoid
-        // state divergence between memory and disk.
-        this.recordsCache = this.recordsCache?.map((record) => record.id === recordId ? consume(record) : record)
-      } catch (error) {
-        if (process.env.HANEKAWA_DEBUG_PROVIDER === '1') {
-          console.error(`[hanekawa][compact] failed to persist consumed restore record ${recordId}:`, error)
-        }
+    try {
+      await this.options.recordStream.update?.(boundary.id, consume)
+      this.recordsCache = this.recordsCache?.map(consume)
+    } catch (error) {
+      if (process.env.HANEKAWA_DEBUG_PROVIDER === '1') {
+        console.error(`[hanekawa][compact] failed to persist consumed restore record ${boundary.id}:`, error)
       }
     }
     return records.map(consume)

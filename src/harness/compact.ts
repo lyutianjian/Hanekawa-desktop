@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import type { ChatMessage, CompactBoundaryRecord, ModelProvider, RequestUsageMeta, SessionRecord, Tool, TokenUsage } from './types.js'
+import { historicalInstruction, retainedInstructions } from './compactWindow.js'
+import type { ChatMessage, RetainedInstruction, CompactBoundaryRecord, ModelProvider, RequestUsageMeta, SessionRecord, Tool, TokenUsage } from './types.js'
 import type { ActiveModelRuntime } from './loop.js'
 import { EMPTY_TOKEN_USAGE, addTokenUsage } from './usage.js'
 import { requestModel } from './requestUsage.js'
@@ -8,12 +9,13 @@ import {
   countSessionRecordTokens,
   countSessionRecordsTokens,
   getAutoCompactThreshold,
+  getAvailableTokensForOverhead,
   type ContextManagementConfig,
 } from '../prompts/budget.js'
 import { getRecordsAfterLastCompact } from './requestPrep.js'
 import type { ImageTokenStrategy } from '../media/imageTokens.js'
 import { compactCacheSource } from './cacheBreakDetection.js'
-import { isSystemReminderBlock, wrapInSystemReminder } from './systemReminder.js'
+import { isSystemReminderBlock } from './systemReminder.js'
 import { getCompactPrompt, getSharedPrefixCompactPrompt, formatCompactSummary, type CompactPromptVariant } from '../prompts/compactPrompt.js'
 import {
   projectRecordsImagesToText,
@@ -59,6 +61,8 @@ export interface CompactCheckInput {
   compactPromptVariant?: CompactPromptVariant
   /** Skips only the threshold check; the circuit breaker and history checks still apply. */
   force?: boolean
+  /** First unsubmitted message, with its following attachments and steering. */
+  pendingInputId?: string
   /**
    * Resolves attachment facts so summarized images name their cache location
    * (design §11.3). Optional: without it the placeholder names the attachment
@@ -74,7 +78,7 @@ export interface CompactCheckInput {
    * conversation goes out as text. A failure or an empty answer falls back to
    * that text path.
    */
-  summarizeWithSharedPrefix?(prompt: string, onUsage?: (usage: TokenUsage, model: string, meta?: RequestUsageMeta) => void): Promise<{ content: string; usage?: TokenUsage }>
+  summarizeWithSharedPrefix?(prompt: string, onUsage: NonNullable<CompactCheckInput['onUsage']>, records: SessionRecord[]): Promise<{ content: string; usage?: TokenUsage }>
   /** Cancels the entire summary chain, including fallback and retry waits. */
   signal?: AbortSignal
   appendRecord(record: SessionRecord): Promise<void>
@@ -160,9 +164,6 @@ async function autoCompactIfNeededOnce(input: CompactCheckInput, circuitKey: str
   if (!hasHistoryBeforeLatestUserMessage(compactableRecords)) {
     return { compacted: false, usage: { ...EMPTY_TOKEN_USAGE } }
   }
-  // Everything goes into the summary, the latest user message and this turn's
-  // work included: the boundary lands after all of it, so whatever the summary
-  // leaves out is gone from every later request.
   let spent: TokenUsage = { ...EMPTY_TOKEN_USAGE }
   try {
     return await compactRecords({ ...input, onUsage: (usage, model, meta) => {
@@ -198,6 +199,21 @@ async function compactRecords(
   trigger: CompactHookEvent['trigger'],
   circuitKey: string,
 ): Promise<CompactCheckResult> {
+  // Appending a boundary must not absorb an input the model has not seen.
+  const split = input.pendingInputId === undefined ? recordsToCompact.length
+    : recordsToCompact.findIndex(record => record.type === 'message' && record.id === input.pendingInputId)
+  const pending = recordsToCompact.slice(split)
+  const completed = recordsToCompact.slice(0, split)
+  const outstanding = new Set<string>()
+  for (const record of completed) {
+    if (record.type === 'tool_use') outstanding.add(record.id)
+    if (record.type === 'tool_result') outstanding.delete(record.toolUseId)
+  }
+  if (split <= 0 || outstanding.size || pending.some(r => r.type === 'tool_use' || r.type === 'tool_result')
+    || !completed.some(r => r.type === 'message' || r.type === 'tool_result')) {
+    return { compacted: false, usage: { ...EMPTY_TOKEN_USAGE } }
+  }
+  recordsToCompact = completed
   const compactStartedAt = Date.now()
   throwIfCancelled(input.signal)
   await runBeforeCompactHook(input, { trigger, preTokens: tokenCount, recordCount: recordsToCompact.length })
@@ -209,20 +225,31 @@ async function compactRecords(
   const compactDurationMs = Date.now() - compactStartedAt
   // Captured before the records are summarized away: a thread's task outlives
   // the boundary, and the latest real instruction outranks the original brief.
-  const lastInstruction = findLastUserInstruction(recordsToCompact)
-  await input.appendRecord({
+  const candidates = instructionHistory(recordsToCompact)
+  // A still-unsubmitted real instruction already occupies the protected live
+  // slot. In that case every completed instruction belongs to the older budget.
+  const lastInstruction = findLastUserInstruction(pending) ? undefined : candidates.pop()
+  const boundary: CompactBoundaryRecord = {
     id: randomUUID(),
     type: 'compact_boundary',
     summary: summary.content,
     preTokens: tokenCount,
     postCompactRestore: 'pending',
+    earlierInstructions: [],
+    ...(pending.length ? { pendingInputIds: pending.map(r => r.id) } : {}),
     ...(lastInstruction ? { continuation: { lastInstruction } } : {}),
     ...(input.turnId ? { turnId: input.turnId } : {}),
     ...(input.discoveredToolNames && input.discoveredToolNames.size > 0
       ? { preCompactDiscoveredTools: [...input.discoveredToolNames] }
       : {}),
     createdAt: new Date().toISOString(),
-  })
+  }
+  const available = getAvailableTokensForOverhead(input.contextManagement, input.fixedOverheadTokens ?? countTextTokens(input.system ?? ''))
+  const mandatory = countSessionRecordTokens(boundary) + countSessionRecordsTokens(pending, undefined, input.imageTokenStrategy)
+  // Optional originals should not make the new window immediately compact again.
+  const beforeTrigger = getAutoCompactThreshold(input.contextManagement) - (input.fixedOverheadTokens ?? 0)
+  boundary.earlierInstructions = selectEarlierInstructions(candidates, Math.min(available, beforeTrigger) - mandatory)
+  await input.appendRecord(boundary)
   compactFailuresByKey.delete(circuitKey)
   await setCompactFailureCount(input, circuitKey, 0)
   await runAfterCompactHook(input, {
@@ -258,7 +285,7 @@ async function summarizeForAutoCompact(
         reported = true
         sharedUsage = addTokenUsage(sharedUsage ?? EMPTY_TOKEN_USAGE, usage)
         input.onUsage?.(usage, model, meta)
-      })
+      }, recordsToCompact)
       if (!reported && response.usage) {
         sharedUsage = response.usage
         input.onUsage?.(response.usage, input.model)
@@ -511,7 +538,10 @@ function formatRecordsForSummary(records: SessionRecord[]): string {
     }
 
     if (record.type === 'compact_boundary') {
-      return `<compact_summary>\n${record.summary}\n</compact_summary>`
+      return [
+        ...retainedInstructions(record).map(item => historicalInstruction(item)),
+        `<compact_summary>\n${record.summary}\n</compact_summary>`,
+      ].join('\n\n')
     }
 
     if (record.type === 'tool_use_summary') {
@@ -544,22 +574,34 @@ function formatRecordsForSummary(records: SessionRecord[]): string {
 export function findLastUserInstruction(
   records: readonly SessionRecord[],
 ): { text: string; recordId: string } | undefined {
-  for (let index = records.length - 1; index >= 0; index--) {
-    const record = records[index]
-    if (record?.type !== 'message' || record.role !== 'user') continue
-    if (record.transient || !record.content.trim() || isSystemReminderBlock(record.content)) continue
-    return { text: record.content, recordId: record.id }
-  }
-  return undefined
+  return instructionHistory(records).at(-1)
 }
 
-export function compactBoundaryToMessage(record: CompactBoundaryRecord): ChatMessage {
-  return {
-    id: record.id,
-    role: 'user',
-    content: wrapInSystemReminder(`Prior conversation was compacted. Continue from this summary:\n\n${record.summary}`),
-    createdAt: record.createdAt,
+function instructionHistory(records: readonly SessionRecord[]): RetainedInstruction[] {
+  const byId = new Map<string, RetainedInstruction>()
+  for (const record of records) {
+    if (record.type === 'compact_boundary') {
+      byId.clear()
+      for (const item of retainedInstructions(record)) byId.set(item.recordId, item)
+    } else if (record.type === 'message' && record.role === 'user' && record.inputOrigin !== 'wake'
+      && !record.transient && record.content.trim() && !isSystemReminderBlock(record.content)) {
+      byId.set(record.id, { text: record.content, recordId: record.id })
+    }
   }
+  return [...byId.values()]
+}
+
+/** Keep a contiguous suffix of whole instructions, in their original order. */
+export function selectEarlierInstructions(items: RetainedInstruction[], remaining: number): RetainedInstruction[] {
+  let budget = Math.min(20_000, Math.floor(Math.max(0, remaining) / 4))
+  let start = items.length
+  while (start > 0) {
+    const cost = countTextTokens(historicalInstruction(items[start - 1]!))
+    if (cost > budget) break
+    budget -= cost
+    start--
+  }
+  return items.slice(start)
 }
 
 function formatCompactError(error: unknown): string {

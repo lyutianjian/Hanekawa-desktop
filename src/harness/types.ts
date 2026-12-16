@@ -57,6 +57,8 @@ export interface ChatMessage {
   content: string
   /** Whether this assistant response ended without a tool call (absent in older records). */
   completesStepWithoutTools?: boolean
+  /** Automatic wake text is state, not a human instruction to retain across windows. */
+  inputOrigin?: TurnOrigin
   displayContent?: string
   createdAt: string
   turnId?: string
@@ -170,6 +172,11 @@ export interface ToolApprovalRecord {
   turnId?: string
 }
 
+export interface RetainedInstruction {
+  recordId: string
+  text: string
+}
+
 export interface CompactBoundaryRecord {
   id: string
   type: 'compact_boundary'
@@ -194,7 +201,11 @@ export interface CompactBoundaryRecord {
    * latest real user or coordinator instruction, which outranks the task a
    * thread was originally given.
    */
-  continuation?: { lastInstruction?: { text: string; recordId: string } }
+  continuation?: { lastInstruction?: RetainedInstruction }
+  /** Present (even when empty) for windows replaying originals separately from task restore. */
+  earlierInstructions?: RetainedInstruction[]
+  /** Already recorded but not yet submitted: replay the original records after this boundary. */
+  pendingInputIds?: string[]
   createdAt: string
   turnId?: string
   /** Deferred names discovered by search or direct call before compaction. */
@@ -1032,6 +1043,8 @@ export interface ContextChatMessage {
    * it silently changes what the model is working on.
    */
   pinned?: boolean
+  restoredFiles?: boolean
+  retainedInstruction?: boolean
 }
 
 export interface ContextToolUse {

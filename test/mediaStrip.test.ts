@@ -508,7 +508,8 @@ test('estimateRequestTextBytes counts system, record contents, structure, and to
   assert.ok(withTools > withoutTools, 'tool schemas are part of the estimate')
   assert.equal(
     withoutTools,
-    Buffer.byteLength('sys', 'utf8') + '"four"'.length + '"summary text"'.length + '{}'.length + 256 * 3,
+    Buffer.byteLength('sys', 'utf8') + '"four"'.length + '{}'.length + 256 * 3
+      + JSON.stringify('<system-reminder>\nPrior conversation was compacted. Continue from this summary:\n\nsummary text\n</system-reminder>').length,
   )
   assert.equal(estimateRequestTextBytes([]), 0)
 })

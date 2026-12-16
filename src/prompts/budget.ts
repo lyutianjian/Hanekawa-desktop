@@ -1,3 +1,4 @@
+import { compactItems } from '../harness/compactWindow.js'
 import { responsesContextItems } from '../utils/responsesContext.js'
 import type { ChatMessage, ModelContextItem, SessionRecord } from '../harness/types.js'
 import {
@@ -344,12 +345,18 @@ export function planContextItems(
   let used = pinnedTokens
   let keptTrimmable = 0
 
+  // Restored files are optional even relative to older verbatim instructions.
+  const files: number[] = []
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]!
     if (kept.has(item)) continue
+    if (item.kind === 'message' && item.restoredFiles) {
+      files.push(i)
+      continue
+    }
     const tokens = cost(i)
     if (used + tokens > availableTokens) {
-      if (keptTrimmable > 0) break
+      if (keptTrimmable > 0 || (item.kind === 'message' && item.retainedInstruction)) break
       continue
     }
     kept.add(item)
@@ -357,6 +364,11 @@ export function planContextItems(
     keptTrimmable += 1
   }
 
+  for (const index of files) {
+    if (used + cost(index) > availableTokens) continue
+    kept.add(items[index]!)
+    used += cost(index)
+  }
   const itemsKept = repairToolPairing(items.filter((item) => kept.has(item)))
   return {
     items: itemsKept,
@@ -445,7 +457,7 @@ export function countSessionRecordTokens(
   }
 
   if (record.type === 'compact_boundary') {
-    return countTextTokens(record.summary) + (record.restoredContext ? countTextTokens(record.restoredContext) : 0)
+    return compactItems(record).reduce((sum, item) => sum + countContextItemTokens(item, imageTokenStrategy), 0)
   }
 
   if (record.type === 'responses_context') {

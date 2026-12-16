@@ -142,7 +142,19 @@ function orderModelCalls(records: SessionRecord[]): void {
 export function getRecordsAfterLastCompact(records: SessionRecord[]): SessionRecord[] {
   for (let index = records.length - 1; index >= 0; index--) {
     // Keep the boundary so ContextBuilder can render its summary into the next request.
-    if (records[index]?.type === 'compact_boundary') return records.slice(index)
+    const boundary = records[index]
+    if (boundary?.type !== 'compact_boundary') continue
+    if (!boundary.pendingInputIds?.length || index === 0) return records.slice(index)
+    // Automatic compaction appends to the log. Project just the unsent suffix
+    // back into the active window without copying attachments or mutating history.
+    const ids = new Set(boundary.pendingInputIds)
+    const pending: SessionRecord[] = []
+    for (let i = index - 1; i >= 0 && ids.size; i--) {
+      const record = records[i]!
+      if (record.type === 'compact_boundary') break
+      if (ids.delete(record.id)) pending.push(record)
+    }
+    return [boundary, ...pending.reverse(), ...records.slice(index + 1)]
   }
   return [...records]
 }

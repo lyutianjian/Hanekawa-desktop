@@ -1,3 +1,4 @@
+import { compactItems } from './compactWindow.js'
 import { responsesContextItems } from '../utils/responsesContext.js'
 import type { ImageAttachmentRef } from '../media/types.js'
 import type { SessionRecord, Tool } from './types.js'
@@ -421,8 +422,9 @@ export function estimateRequestTextBytes(
 ): number {
   let bytes = Buffer.byteLength(options.system ?? '', 'utf8')
   for (const record of records) {
-    if (record.type === 'responses_context') {
-      for (const item of responsesContextItems(record)) {
+    if (record.type === 'responses_context' || record.type === 'compact_boundary') {
+      const items = record.type === 'responses_context' ? responsesContextItems(record) : compactItems(record)
+      for (const item of items) {
         bytes += 256 + Buffer.byteLength(JSON.stringify(item.message.content), 'utf8')
       }
       continue
@@ -433,13 +435,11 @@ export function estimateRequestTextBytes(
         ? [record.input]
         : record.type === 'tool_result'
           ? [record.content, record.apiResultBlock]
-          : record.type === 'compact_boundary'
-            ? [record.summary, record.restoredContext]
-            : record.type === 'tool_use_summary'
-              ? [record.summary]
-              : record.type === 'coordination_update' || record.type === 'memory_update' || record.type === 'at_mention_context' || record.type === 'session_reference_context'
-                ? [record.content]
-                : []
+          : record.type === 'tool_use_summary'
+            ? [record.summary]
+            : record.type === 'coordination_update' || record.type === 'memory_update' || record.type === 'at_mention_context' || record.type === 'session_reference_context'
+              ? [record.content]
+              : []
     // Per-record JSON structure (ids, timestamps, wrapper objects).
     bytes += 256
     for (const part of parts) {

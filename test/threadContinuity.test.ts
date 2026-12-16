@@ -247,3 +247,41 @@ test('a failed automatic compaction still leaves the task and the summary in the
   assert.match(sent, /BRIEF-KEEP/)
   assert.match(sent, /LATEST-INSTRUCTION/)
 })
+test('restoring a modern window protects only the latest original and drops files before earlier instructions', async () => {
+  const record: CompactBoundaryRecord = {
+    type: 'compact_boundary', id: 'b', summary: 'SUMMARY', preTokens: 44, createdAt: at,
+    earlierInstructions: [{ recordId: 'old', text: 'EARLY '.repeat(150) }],
+    continuation: { lastInstruction: { recordId: 'u', text: 'LAST-WORD' } },
+    restoredContinuity: 'TASK', restoredFiles: 'FILE '.repeat(220),
+  }
+  for (const responsesContext of [true, false]) {
+    const builder = new ContextBuilder()
+    const input = { records: [record], tools: [], responsesContext, includeUserContext: false }
+    const full = await builder.build(input)
+    const tight = await builder.build({ ...input, contextManagement: contextWindow(full.inputTokens + 999) })
+    const sent = tight.messages.map(m => m.content).join('\n')
+    assert.match(sent, /EARLY[\s\S]*TASK[\s\S]*LAST-WORD[\s\S]*SUMMARY/)
+    assert.doesNotMatch(sent, /FILE/)
+    assert.equal(sent.split('LAST-WORD').length, 2)
+    const tiny = await builder.build({ ...input, contextManagement: contextWindow(1_000) })
+    assert.ok(tiny.selection.overflowTokens > 0)
+    assert.match(JSON.stringify(tiny.messages), /LAST-WORD/)
+  }
+})
+
+test('a compacted thread reopens with the board and newest real instruction exactly once', async () => {
+  const records: SessionRecord[] = [
+    { type: 'message', role: 'user', id: 'first', content: 'FIRST-CONSTRAINT', createdAt: at },
+    { type: 'message', role: 'user', id: 'new', content: 'NEW-CONSTRAINT', createdAt: at },
+  ]
+  const requests: ModelRequest[] = []
+  const provider: ModelProvider = { name: 'fake', createMessage: async request => {
+    requests.push(request)
+    return { content: 'SUMMARY', toolCalls: [] }
+  } }
+  await threadLoop(provider, records).compact()
+  await threadLoop(provider, records).run({ text: 'continue' })
+  const text = requests.at(-1)!.messages.map(m => m.content).join('\n')
+  assert.match(text, /FIRST-CONSTRAINT[\s\S]*BRIEF-KEEP[\s\S]*NEW-CONSTRAINT[\s\S]*SUMMARY/)
+  assert.equal(text.split('NEW-CONSTRAINT').length, 2)
+})
