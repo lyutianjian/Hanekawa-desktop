@@ -1162,6 +1162,8 @@ export interface ModelProvider {
   readonly supportsClientToolSearch?: boolean
   /** Native extension only, including endpoint and beta checks. */
   supportsDynamicToolSearch?(): boolean
+  /** Actual output reserve when the adapter overrides a requested limit. */
+  resolveOutputTokens?(request: Pick<ModelRequest, 'maxOutputTokens' | 'thinking'>): number
   /**
    * This adapter's own per-request image-count limit, when it declares one
    * below the local default (design §8). `undefined` means "no adapter limit

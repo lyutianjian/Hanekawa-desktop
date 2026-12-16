@@ -18,7 +18,7 @@ import {
   promptTokens,
   reportsCacheCreation,
 } from './usage.js'
-import { autoCompactIfNeeded, selectEarlierInstructions, compactNow, summarizeRecordsForContinuation, type CompactCheckInput, type CompactCheckResult } from './compact.js'
+import { autoCompactIfNeeded, selectEarlierInstructions, compactNow, summaryInputWindow, summarizeRecordsForContinuation, type CompactCheckInput, type CompactCheckResult } from './compact.js'
 import {
   prepareRecordsForRequestWithDiagnostics,
   requestTokenCountFromUsage,
@@ -1958,8 +1958,9 @@ export class AgentLoop {
       compactCacheSource(this.dataRoot()),
       { includeUserContext: false },
     )
+    const inputWindow = summaryInputWindow(this.activeModel.provider, this.activeContextManagement, built.request.thinking)
     if (built.selection.trimmed.count > 0 || built.selection.overflowTokens > 0
-      || built.inputTokens + countTextTokens(prompt) > getEffectiveContextWindowSize(this.activeContextManagement)) {
+      || built.inputTokens + countTextTokens(prompt) > inputWindow) {
       throw new Error('The shared-prefix request would omit history; summarize the complete records as text instead.')
     }
     const base = built.request

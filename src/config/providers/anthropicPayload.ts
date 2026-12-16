@@ -289,6 +289,13 @@ export function buildAnthropicTools(
   })
 }
 
+export function anthropicOutputTokens(maxOutputTokens?: number, thinking?: ModelRequest['thinking']): number {
+  const limit = getMaxOutputTokens(maxOutputTokens)
+  return thinking?.type === 'enabled' && thinking.budgetTokens >= limit
+    ? thinking.budgetTokens + 1024
+    : limit
+}
+
 export interface AnthropicPayloadOptions {
   promptCaching?: boolean
   dynamicToolSearch?: boolean
@@ -313,12 +320,6 @@ export function buildAnthropicPayload(request: ModelRequest, maxOutputTokens?: n
     thinking = { type: 'adaptive' }
   }
 
-  const maxOutput = getMaxOutputTokens(maxOutputTokens ?? request.maxOutputTokens)
-  const thinkingBudget = thinking?.type === 'enabled' ? thinking.budget_tokens : 0
-  const finalMaxOutput = thinkingBudget > 0 && maxOutput <= thinkingBudget
-    ? thinkingBudget + 1024
-    : maxOutput
-
   // Build output_config with effort if specified
   const outputConfig = request.effort
     ? { effort: request.effort }
@@ -326,7 +327,7 @@ export function buildAnthropicPayload(request: ModelRequest, maxOutputTokens?: n
 
   const payload = {
     model: request.model,
-    max_tokens: finalMaxOutput,
+    max_tokens: anthropicOutputTokens(maxOutputTokens ?? request.maxOutputTokens, request.thinking),
     messages: addCacheBreakpoints(messages, enableCaching, request.cacheRuntime) as unknown as Anthropic.Messages.MessageParam[],
     ...(systemBlocks.length > 0
       ? {

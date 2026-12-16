@@ -10,7 +10,7 @@ import {
   requireCacheSource,
 } from '../../harness/cacheBreakDetection.js'
 import { withRetry } from '../retry.js'
-import { buildAnthropicPayload, getAnthropicBetaHeaders, getAnthropicCacheScope } from './anthropicPayload.js'
+import { anthropicOutputTokens, buildAnthropicPayload, getAnthropicBetaHeaders, getAnthropicCacheScope } from './anthropicPayload.js'
 import {
   assertFinalImageRequestLimits,
   assertRequestImageCapability,
@@ -87,6 +87,10 @@ export class AnthropicProvider implements ModelProvider {
   }
 
   readonly supportsClientToolSearch = true
+
+  resolveOutputTokens(request: Pick<ModelRequest, 'maxOutputTokens' | 'thinking'>): number {
+    return anthropicOutputTokens(this.maxOutputTokens ?? request.maxOutputTokens, this.thinkingOff ? undefined : request.thinking)
+  }
 
   supportsDynamicToolSearch(): boolean {
     return this.nativeToolSearch && !isExperimentalToolSearchBetaDisabled()

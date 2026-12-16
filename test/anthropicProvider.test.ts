@@ -11,7 +11,7 @@ import type { ChatMessage, ModelContextItem, ModelRequest, RequestImageBytes, To
 import type { ImageAttachmentRef, ImageMimeType } from '../src/media/types.js'
 
 const cacheEnvironment = new Map(
-  ['HANEKAWA_DISABLE_PROMPT_CACHING', 'HANEKAWA_DEBUG_PROVIDER'].map((key) => [key, process.env[key]]),
+  ['HANEKAWA_DISABLE_PROMPT_CACHING', 'HANEKAWA_DEBUG_PROVIDER', 'HANEKAWA_MAX_OUTPUT_TOKENS'].map((key) => [key, process.env[key]]),
 )
 
 beforeEach(() => {
@@ -1195,4 +1195,103 @@ test('Anthropic accepts SDK objects or encoded arguments without retaining malfo
     { id: 'encoded', name: 'Read', input: { path: 'b' } },
     { id: 'bad', name: 'Read', input: {}, inputError: 'invalid_json' },
   ])
+})
+
+test('Messages compaction checks the SDK output limit and reuses only durable cache anchors', async (t) => {
+  const { AgentLoop } = await import('../src/harness/loop.js')
+  const { ContextBuilder } = await import('../src/harness/contextBuilder.js')
+  const { MemoryRecordStream } = await import('../src/harness/recordStream.js')
+  const { ToolRunner } = await import('../src/harness/toolRunner.js')
+  const { PermissionGate } = await import('../src/harness/permissions.js')
+  const model = 'claude-sonnet'
+  const opaque = [
+    { type: 'thinking', thinking: 'fixture reasoning', signature: 'fixture-signature' },
+    { type: 'redacted_thinking', data: 'fixture-redacted' },
+  ]
+  const sent: Array<{
+    system: unknown; tools?: unknown[]; max_tokens: number; thinking?: { type: string }
+    messages: Array<{ role: string; content: Array<Record<string, unknown>> }>
+  }> = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)))
+    const events = [
+      { type: 'message_start', message: { id: 'msg_test', model, type: 'message', role: 'assistant', content: [], usage: { input_tokens: 10, output_tokens: 0 } } },
+      ...opaque.flatMap((content_block, index) => [
+        { type: 'content_block_start', index, content_block },
+        { type: 'content_block_stop', index },
+      ]),
+      { type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'fixture answer' } },
+      { type: 'content_block_stop', index: 2 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 3 } },
+      { type: 'message_stop' },
+    ]
+    return new Response(events.map(e => 'event: ' + e.type + '\ndata: ' + JSON.stringify(e) + '\n\n').join(''),
+      { headers: { 'Content-Type': 'text/event-stream' } })
+  })
+
+  const setup = (contextWindow: number, maxOutputTokens?: number) => {
+    const recordStream = new MemoryRecordStream()
+    const provider = new AnthropicProvider({ model, apiKey: 'fixture', baseUrl: 'https://test.invalid', maxOutputTokens })
+    const tools = cacheRequest().tools!
+    return new AgentLoop({
+      provider, model, tools, contextBuilder: new ContextBuilder(), recordStream, contextWindow,
+      thinking: { type: 'enabled', budgetTokens: 20_000 },
+      contextManagement: { contextWindow, summaryOutputTokens: 1024 },
+      toolRunner: new ToolRunner(tools, new PermissionGate(async () => true), { onRecord: r => recordStream.append(r) }),
+      toolContext: { cwd: process.cwd(), sessionId: 'messages-compact-' + sent.length, readFiles: new Set() },
+    })
+  }
+
+  const small = setup(16_000)
+  await small.run({ text: 'original task' })
+  await small.compact()
+  const fallback = sent.at(-1)!
+  assert.equal(fallback.tools, undefined, 'shared prompt plus the actual thinking reserve cannot fit')
+  assert.doesNotMatch(JSON.stringify(fallback), /fixture-signature|fixture-redacted|fixture reasoning/)
+  assert.equal(fallback.max_tokens, 1024)
+  assert.equal(fallback.thinking?.type, 'adaptive')
+  assert.equal(collectCacheControlTelemetry(fallback).total, 0)
+
+  const capped = setup(16_000, 18_000)
+  await capped.run({ text: 'another task' })
+  const count = sent.length
+  await assert.rejects(capped.compact(), /exceeds the model context window/)
+  assert.equal(sent.length, count, 'even the independent route cannot fit the configured output limit')
+
+  const roomy = setup(64_000)
+  await roomy.run({ text: 'keep this task' })
+  const main = sent.at(-1)!
+  await roomy.compact('keep this note')
+  const shared = sent.at(-1)!
+  assert.deepEqual(shared.system, main.system)
+  assert.deepEqual(shared.tools, main.tools)
+  assert.equal(shared.max_tokens, 21_024)
+  assert.equal(shared.thinking?.type, 'enabled')
+  assert.deepEqual(shared.messages[0], main.messages[0])
+  assert.deepEqual(shared.messages.find(m => m.role === 'assistant')?.content.slice(0, 2), opaque)
+  assert.equal(collectCacheControlTelemetry(shared).total, 4)
+  assert.match(JSON.stringify(shared.messages.at(-1)), /keep this note/)
+  assert.doesNotMatch(JSON.stringify(shared.messages.at(-1)), /cache_control/)
+  await roomy.run({ text: 'follow up' })
+  const restored = JSON.stringify(sent.at(-1)!.messages)
+  assert.equal(restored.split('keep this task').length - 1, 1)
+  assert.equal(restored.split('# currentDate').length - 1, 1)
+  assert.doesNotMatch(restored, /fixture-signature|fixture-redacted|keep this note|__hanekawaTransient|responses_context|"role":"developer"/)
+})
+
+test('Messages preflight honors model-level thinking disablement and the configured output override', async () => {
+  const provider = new AnthropicProvider({
+    model: 'claude-sonnet', apiKey: 'fixture', maxOutputTokens: 4096, thinking: { type: 'disabled' },
+  })
+  const requests = captureRequests(provider, () => ({ input_tokens: 1, output_tokens: 1 }))
+  const request = cacheRequest({ maxOutputTokens: 1024, thinking: { type: 'enabled', budgetTokens: 8192 } })
+  for (const limit of [4096, 2048]) {
+    if (limit === 2048) process.env.HANEKAWA_MAX_OUTPUT_TOKENS = String(limit)
+    await provider.createMessage(request)
+    const payload = requests.at(-1)!.payload
+    assert.equal(payload.thinking, undefined)
+    assert.equal(payload.max_tokens, limit)
+    assert.equal(provider.resolveOutputTokens(request), payload.max_tokens)
+  }
 })

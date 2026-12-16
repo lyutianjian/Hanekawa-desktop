@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { historicalInstruction, retainedInstructions } from './compactWindow.js'
-import type { ChatMessage, RetainedInstruction, CompactBoundaryRecord, ModelProvider, RequestUsageMeta, SessionRecord, Tool, TokenUsage } from './types.js'
+import type { ChatMessage, RetainedInstruction, CompactBoundaryRecord, ModelProvider, ModelRequest, RequestUsageMeta, SessionRecord, Tool, TokenUsage } from './types.js'
 import type { ActiveModelRuntime } from './loop.js'
 import { EMPTY_TOKEN_USAGE, addTokenUsage } from './usage.js'
 import { requestModel } from './requestUsage.js'
@@ -474,6 +474,18 @@ function findLastRecordIndex(records: SessionRecord[], predicate: (record: Sessi
   return -1
 }
 
+// Budget the exact output limit the adapter will send, without changing the
+// requested limit or inheriting foreground thinking on the standalone route.
+export function summaryInputWindow(
+  provider: ModelProvider,
+  config: Partial<ContextManagementConfig>,
+  thinking?: ModelRequest['thinking'],
+): number {
+  const requested = config.summaryOutputTokens ?? MAX_OUTPUT_TOKENS_FOR_SUMMARY
+  const reserve = provider.resolveOutputTokens?.({ maxOutputTokens: requested || undefined, thinking }) ?? requested
+  return getEffectiveContextWindowSize({ ...config, summaryOutputTokens: reserve })
+}
+
 export async function summarizeRecordsForContinuation(input: ContinuationSummaryInput): Promise<ContinuationSummaryResult> {
   throwIfCancelled(input.signal)
   const tokenCount = input.preTokens ?? countSessionRecordsTokens(input.records)
@@ -495,7 +507,12 @@ export async function summarizeRecordsForContinuation(input: ContinuationSummary
     '<conversation>',
   ].join('\n')
   const suffix = '</conversation>'
-  const budget = config ? getEffectiveContextWindowSize(config) - countTextTokens(system + prefix + suffix + '\n\n') : Infinity
+  const runtime = input.compactRuntime
+  const provider = runtime?.provider ?? input.provider
+  const model = runtime?.model ?? input.model
+  const promptCacheRetention = runtime?.promptCacheRetention ?? input.promptCacheRetention
+
+  const budget = config ? summaryInputWindow(provider, config) - countTextTokens(system + prefix + suffix + '\n\n') : Infinity
   const projected = projectRecordsImagesToText(input.records, facts)
   const content = [prefix, formatRecordsForSummary(projected, budget), suffix].join('\n')
 
@@ -505,11 +522,6 @@ export async function summarizeRecordsForContinuation(input: ContinuationSummary
     content,
     createdAt: new Date().toISOString(),
   }
-
-  const runtime = input.compactRuntime
-  const provider = runtime?.provider ?? input.provider
-  const model = runtime?.model ?? input.model
-  const promptCacheRetention = runtime?.promptCacheRetention ?? input.promptCacheRetention
 
   const { response, usage } = await requestModel(provider, {
     system,

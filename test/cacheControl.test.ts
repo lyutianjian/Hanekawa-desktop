@@ -190,7 +190,7 @@ test('addCacheBreakpoints anchors ahead of trailing transient messages', () => {
   const marked = result.flatMap((msg, index) =>
     (msg.content as Array<Record<string, unknown>>).some((b) => b.cache_control) ? [index] : [],
   )
-  assert.deepEqual(marked, [1])
+  assert.deepEqual(marked, [0, 1])
   for (const msg of result) {
     assert.ok(!(TRANSIENT_MESSAGE_KEY in msg), 'transient marker must not survive into the payload')
   }

@@ -126,7 +126,9 @@ function findAnchorIndex(messages: ContentMessage[]): number {
  * previous write turns that lookback into a direct hit. -1 when there is none.
  */
 function findPreviousAnchorIndex(messages: ContentMessage[], anchorIndex: number): number {
-  let index = anchorIndex - 1
+  // A shared summary can end in the assistant reply itself, followed
+  // only by the transient instruction. Its preceding request still counts.
+  let index = anchorIndex
   while (index >= 0 && messages[index]?.role !== 'assistant') index--
   for (index--; index >= 0; index--) {
     if (messages[index]?.[TRANSIENT_MESSAGE_KEY] !== true) return index
