@@ -70,14 +70,13 @@ interface QueryOutcome {
 
 export interface WebSearchToolOptions {
   providers?: SearchProvider[]
-  env?: NodeJS.ProcessEnv
   /** Injectable clock, so the skip window can be tested without waiting. */
   now?: () => number
 }
 
 /** How long an engine that could not be reached is skipped. */
 const UNREACHABLE_SKIP_MS = 120_000
-/** How long an engine that answered with its bot challenge is skipped. */
+/** How long an engine that was blocked or rate limited is skipped. */
 const BLOCKED_SKIP_MS = 60_000
 
 /**
@@ -114,7 +113,7 @@ function createProviderHealth(now: () => number): ProviderHealth {
       if (kind === 'network') {
         skipUntil.set(providerId, { until: now() + UNREACHABLE_SKIP_MS, reason: 'unreachable a moment ago' })
       } else if (kind === 'blocked') {
-        skipUntil.set(providerId, { until: now() + BLOCKED_SKIP_MS, reason: 'challenged a moment ago' })
+        skipUntil.set(providerId, { until: now() + BLOCKED_SKIP_MS, reason: 'blocked or rate limited a moment ago' })
       }
     },
     recordSuccess(providerId) {
@@ -280,14 +279,11 @@ function formatTotalFailure(outcomes: QueryOutcome[]): string {
     ...(filtered.length > 0
       ? ['', 'A `domains` filter is enforced strictly: engines honour `site:` only loosely, so a domain that does not carry the answer turns every result away. Try the query without it.']
       : []),
-    '',
-    'If this network blocks the built-in engines, point HANEKAWA_SEARCH_URL at a SearXNG instance or set HANEKAWA_BRAVE_API_KEY, and the search will use it first.',
   ].join('\n')
 }
 
 export function createWebSearchTool(options: WebSearchToolOptions = {}): Tool {
-  const resolveProviders = (): SearchProvider[] =>
-    options.providers ?? defaultSearchProviders(options.env ?? process.env)
+  const providers = options.providers ?? defaultSearchProviders()
   const health = createProviderHealth(options.now ?? Date.now)
 
   return {
@@ -329,7 +325,6 @@ export function createWebSearchTool(options: WebSearchToolOptions = {}): Tool {
       }
 
       const maxResults = parsed.data.maxResults ?? DEFAULT_RESULTS
-      const providers = resolveProviders()
       const startedAt = Date.now()
       const outcomes = await Promise.all(specs.map((spec) => runQuery(spec, providers, maxResults, context, health)))
       const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1)

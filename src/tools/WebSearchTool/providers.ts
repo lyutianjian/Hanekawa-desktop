@@ -69,19 +69,21 @@ const PROVIDER_TIMEOUT_MS = 5_000
 export const QUERY_DEADLINE_MS = 18_000
 const ACCEPT_HTML = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
 
-async function httpGet(
+async function requestSearch(
   url: string,
   context: SearchRequestContext,
-  options: { accept?: string; headers?: Record<string, string> } = {},
+  options: { accept?: string; body?: string } = {},
 ): Promise<Response> {
   try {
     return await fetch(url, {
+      method: options.body ? 'POST' : 'GET',
+      body: options.body,
       signal: timeoutSignal(context.signal, PROVIDER_TIMEOUT_MS),
       headers: {
         'user-agent': BROWSER_USER_AGENT,
         'accept': options.accept ?? ACCEPT_HTML,
         'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        ...options.headers,
+        ...(options.body && { 'content-type': 'application/json' }),
       },
       redirect: 'follow',
     })
@@ -131,18 +133,79 @@ function ddgDateRange(days: number): string {
   return 'y'
 }
 
-function searxTimeRange(days: number): string {
-  if (days <= 1) return 'day'
-  if (days <= 7) return 'week'
-  if (days <= 31) return 'month'
-  return 'year'
+// --- Exa hosted MCP -------------------------------------------------------
+
+function exaProvider(): SearchProvider {
+  return {
+    id: 'exa',
+    label: 'Exa',
+    async search(spec, context) {
+      const objective = [
+        'Find primary sources with passages directly answering the query.',
+        spec.recencyDays && `Only include pages published in the past ${spec.recencyDays} days.`,
+      ].filter(Boolean).join(' ')
+      const body = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'web_search_exa',
+          arguments: { query: scopedQuery(spec), objective, numResults: Math.min(context.maxResults, 20) },
+        },
+      })
+      const url = 'https://mcp.exa.ai/mcp'
+      const response = await requestSearch(url, context, {
+        body,
+        accept: 'application/json, text/event-stream',
+      })
+      if (response.status === 429) throw new SearchProviderError('blocked', 'rate limited (HTTP 429)')
+      requireOk(response, url)
+      return parseExaResponse(await response.text())
+    },
+  }
 }
 
-function braveFreshness(days: number): string {
-  if (days <= 1) return 'pd'
-  if (days <= 7) return 'pw'
-  if (days <= 31) return 'pm'
-  return 'py'
+// The hosted tool returns a JSON-RPC reply either directly or in an SSE message.
+function parseExaResponse(body: string): SearchHit[] {
+  const messages = body.trimStart().startsWith('{')
+    ? [body]
+    : body.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/)
+      .filter(line => line.startsWith('data:'))
+      .map(line => line.slice(5).trimStart()).join('\n'))
+  for (const message of messages) {
+    if (!message) continue
+    const reply = JSON.parse(message)
+    if (reply.id !== 1) continue
+    const content = reply.result?.content
+    const text = Array.isArray(content)
+      ? content.flatMap(part => part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n')
+      : ''
+    if (reply.error || reply.result?.isError || (!text.startsWith('Title:') && /rate.?limit|too many requests/i.test(text))) {
+      const reason = singleLine(reply.error?.message || text || 'Exa MCP error', 180)
+      throw new SearchProviderError(/rate.?limit|too many requests|429/i.test(reason) ? 'blocked' : 'http', reason)
+    }
+    const hits = parseExaPages(text)
+    if (hits.length) return hits
+    break
+  }
+  throw new SearchProviderError('parse', 'no usable Exa results')
+}
+
+function parseExaPages(text: string): SearchHit[] {
+  const hits: SearchHit[] = []
+  for (const page of text.split(/\r?\n(?:---\s*)?(?=Title: )/)) {
+    const header = /^Title: (.*)\r?\nURL: (https?:\/\/\S+)/.exec(page)
+    if (!header || !hostOf(header[2]!)) continue
+    const published = /^Published: (.+)$/m.exec(page)?.[1]?.trim()
+    const highlights = /^Highlights:\s*([\s\S]*)/m.exec(page)?.[1] ?? ''
+    hits.push({
+      title: header[1]!.trim(),
+      url: header[2]!,
+      snippet: singleLine(highlights, 800),
+      ...(published && published !== 'N/A' ? { published } : {}),
+    })
+  }
+  return hits
 }
 
 // --- DuckDuckGo -----------------------------------------------------------
@@ -160,7 +223,7 @@ function duckDuckGoProvider(): SearchProvider {
       const params = new URLSearchParams({ q: spec.q, kl: 'wt-wt' })
       if (spec.recencyDays) params.set('df', ddgDateRange(spec.recencyDays))
       const url = `https://html.duckduckgo.com/html/?${params.toString()}`
-      const response = await httpGet(url, context)
+      const response = await requestSearch(url, context)
       if (response.status === 202) {
         throw new SearchProviderError('blocked', 'answered with an anti-bot challenge (HTTP 202)')
       }
@@ -235,7 +298,7 @@ function bingProvider(): SearchProvider {
     async search(spec, context) {
       const params = new URLSearchParams({ q: scopedQuery(spec), count: String(Math.max(context.maxResults, 10)) })
       const url = `https://www.bing.com/search?${params.toString()}`
-      const response = await httpGet(url, context)
+      const response = await requestSearch(url, context)
       requireOk(response, url)
       const html = await bodyText(response)
       const hits = parseBing(html)
@@ -299,7 +362,7 @@ function baiduProvider(): SearchProvider {
     async search(spec, context) {
       const params = new URLSearchParams({ wd: spec.q, ie: 'utf-8', rn: '20' })
       const url = `https://www.baidu.com/s?${params.toString()}`
-      const response = await httpGet(url, context)
+      const response = await requestSearch(url, context)
       requireOk(response, url)
       const html = await bodyText(response)
       const hits = parseBaidu(html)
@@ -385,101 +448,6 @@ function absoluteUrl(href: string, base: string): string | undefined {
   }
 }
 
-// --- SearXNG --------------------------------------------------------------
-
-/**
- * A SearXNG instance the user runs (`HANEKAWA_SEARCH_URL`). It is tried first
- * because it is the one engine whose availability the user controls: a
- * self-hosted metasearch reaches Google, Bing and DuckDuckGo from a network
- * that blocks them.
- */
-function searxngProvider(base: string): SearchProvider {
-  return {
-    id: 'searxng',
-    label: 'SearXNG',
-    async search(spec, context) {
-      const url = new URL('/search', base.endsWith('/') ? base : `${base}/`)
-      url.searchParams.set('q', scopedQuery(spec))
-      url.searchParams.set('format', 'json')
-      if (spec.recencyDays) url.searchParams.set('time_range', searxTimeRange(spec.recencyDays))
-      const response = await httpGet(url.href, context, { accept: 'application/json, text/html;q=0.9' })
-      requireOk(response, url.href)
-      const text = await bodyText(response)
-      if (text.trimStart().startsWith('{')) {
-        const data = JSON.parse(text) as { results?: Array<{ title?: string; url?: string; content?: string; publishedDate?: string }> }
-        const hits = (data.results ?? [])
-          .filter((result) => typeof result.url === 'string' && result.url !== '')
-          .map((result) => ({
-            title: htmlToText(result.title ?? result.url ?? ''),
-            url: result.url!,
-            snippet: singleLine(htmlToText(result.content ?? '')),
-            ...(result.publishedDate ? { published: result.publishedDate } : {}),
-          }))
-        if (hits.length === 0) throw new SearchProviderError('parse', 'returned no results')
-        return hits.slice(0, context.maxResults)
-      }
-      // Many instances turn the JSON API off; their HTML is still parseable.
-      const hits = parseSearxngHtml(text)
-      if (hits.length === 0) throw new SearchProviderError('parse', 'returned a page with no results in it')
-      return hits.slice(0, context.maxResults)
-    },
-  }
-}
-
-export function parseSearxngHtml(html: string): SearchHit[] {
-  const blocks = html.split(/(?=<article[^>]+class="[^"]*result|<div[^>]+class="[^"]*result)/)
-  const hits: SearchHit[] = []
-  for (const block of blocks) {
-    const anchor = block.match(/<h3[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/)
-    if (!anchor?.[1]) continue
-    const title = htmlToText(anchor[2] ?? '')
-    if (!title) continue
-    const snippet = block.match(/<p[^>]*class="[^"]*content[^"]*"[^>]*>([\s\S]*?)<\/p>/)?.[1] ?? ''
-    hits.push({
-      title,
-      url: decodeHtmlEntities(anchor[1]),
-      snippet: singleLine(htmlToText(snippet)),
-    })
-  }
-  return hits
-}
-
-// --- Brave ----------------------------------------------------------------
-
-/** Brave's search API (`HANEKAWA_BRAVE_API_KEY`): one key, real relevance. */
-function braveProvider(apiKey: string): SearchProvider {
-  return {
-    id: 'brave',
-    label: 'Brave',
-    async search(spec, context) {
-      const url = new URL('https://api.search.brave.com/res/v1/web/search')
-      url.searchParams.set('q', scopedQuery(spec))
-      url.searchParams.set('count', String(Math.min(Math.max(context.maxResults, 5), 20)))
-      if (spec.recencyDays) url.searchParams.set('freshness', braveFreshness(spec.recencyDays))
-      const response = await httpGet(url.href, context, {
-        accept: 'application/json',
-        headers: { 'x-subscription-token': apiKey },
-      })
-      if (response.status === 401 || response.status === 403) {
-        throw new SearchProviderError('blocked', 'rejected the Brave API key')
-      }
-      requireOk(response, url.href)
-      const data = await response.json() as {
-        web?: { results?: Array<{ title?: string; url?: string; description?: string; age?: string }> }
-      }
-      return (data.web?.results ?? [])
-        .filter((result) => typeof result.url === 'string' && result.url !== '')
-        .map((result) => ({
-          title: htmlToText(result.title ?? result.url ?? ''),
-          url: result.url!,
-          snippet: singleLine(htmlToText(result.description ?? '')),
-          ...(result.age ? { published: result.age } : {}),
-        }))
-        .slice(0, context.maxResults)
-    },
-  }
-}
-
 // --- Wikipedia ------------------------------------------------------------
 
 /**
@@ -501,7 +469,7 @@ function wikipediaProvider(): SearchProvider {
       url.searchParams.set('srlimit', String(Math.min(context.maxResults, 20)))
       url.searchParams.set('srprop', 'snippet')
       url.searchParams.set('srsearch', spec.q)
-      const response = await httpGet(url.href, context, { accept: 'application/json' })
+      const response = await requestSearch(url.href, context, { accept: 'application/json' })
       requireOk(response, url.href)
       const data = await response.json() as { query?: { search?: Array<{ title?: string; snippet?: string }> } }
       return (data.query?.search ?? [])
@@ -636,47 +604,17 @@ export function resultQuality(hits: SearchHit[], tokens: readonly string[]): num
 
 // --- The chain ------------------------------------------------------------
 
-/**
- * The engines this process can use, in the order they are tried. A configured
- * instance or key comes first; the free engines follow; Wikipedia catches what
- * they miss.
- */
-export function defaultSearchProviders(env: NodeJS.ProcessEnv = process.env): SearchProvider[] {
-  const providers: SearchProvider[] = []
-  const searxng = env.HANEKAWA_SEARCH_URL?.trim()
-  if (searxng) providers.push(searxngProvider(searxng))
-  const braveKey = (env.HANEKAWA_BRAVE_API_KEY ?? env.BRAVE_API_KEY)?.trim()
-  if (braveKey) providers.push(braveProvider(braveKey))
-  // Best answers first, dependable fallbacks after. DuckDuckGo is the best free
-  // index where it is reachable (behind a proxy, for instance); Bing is the one
-  // that almost always answers; Baidu returns deep pages where Bing is shallow;
-  // Wikipedia never blocks but only knows encyclopaedic subjects.
-  providers.push(duckDuckGoProvider(), bingProvider(), baiduProvider(), wikipediaProvider())
-  return providers
+export function defaultSearchProviders(): SearchProvider[] {
+  return [exaProvider(), bingProvider(), duckDuckGoProvider(), baiduProvider(), wikipediaProvider()]
 }
 
-/**
- * The engines the user configured outrank the built-in ones: someone who set up
- * a SearXNG instance or bought a Brave key did it because they want that index.
- */
-const CONFIGURED_IDS = new Set(['searxng', 'brave'])
-
-/**
- * Chinese queries go to Baidu before the western engines: it is the one engine
- * that reliably returns query-specific Chinese results from a mainland
- * network, where DuckDuckGo is challenged and Bing's China endpoint answers
- * with a region-filtered feed.
- *
- * Only the order *among the free engines* changes. A configured instance stays
- * first, because reordering it would override the user's own choice.
- */
-export function orderedProviders(providers: readonly SearchProvider[], query: string): SearchProvider[] {
-  const configured = providers.filter((provider) => CONFIGURED_IDS.has(provider.id))
-  const builtin = providers.filter((provider) => !CONFIGURED_IDS.has(provider.id))
-  if (!hasCjk(query)) return [...configured, ...builtin]
-  const baidu = builtin.filter((provider) => provider.id === 'baidu')
-  const rest = builtin.filter((provider) => provider.id !== 'baidu')
-  return [...configured, ...baidu, ...rest]
+export function orderedProviders(providers: readonly SearchProvider[], query: string): readonly SearchProvider[] {
+  if (!hasCjk(query)) return providers
+  return [
+    ...providers.filter(provider => provider.id === 'exa'),
+    ...providers.filter(provider => provider.id === 'baidu'),
+    ...providers.filter(provider => provider.id !== 'exa' && provider.id !== 'baidu'),
+  ]
 }
 
 /** Why an engine produced nothing, in words the model and the user can act on. */

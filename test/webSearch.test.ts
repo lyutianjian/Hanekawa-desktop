@@ -10,7 +10,6 @@ import {
   parseBaidu,
   parseBing,
   parseDuckDuckGo,
-  parseSearxngHtml,
   queryTokens,
   rankHits,
   scopedQuery,
@@ -112,16 +111,62 @@ test('Baidu prefers the real target in `mu` and drops ad modules', () => {
   assert.equal(hits[0]!.snippet, '一段摘要')
 })
 
-test('SearXNG HTML is parsed when the instance has the JSON API turned off', () => {
-  const html = `
-    <article class="result result-default">
-      <h3><a href="https://example.com/a" class="url_header">Result A</a></h3>
-      <p class="content">Text A</p>
-    </article>`
+test('Exa sends scoped queries to the keyless MCP and reads SSE highlights', async t => {
+  const text = [
+    'Title: 文档\nURL: https://example.com/docs\nPublished: N/A\nAuthor: N/A\nHighlights:\n第一行\n第二行',
+    'Title: 更新\nURL: https://example.com/news\nPublished: 2026-01-02\nHighlights:\n发布说明',
+  ].join('\n\n---\n\n')
+  const reply = JSON.stringify({ id: 1, result: { content: [{ type: 'text', text }] } })
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () =>
+    new Response(`event: message\r\ndata: ${reply}\r\n\r\n`))
+  const result = await createWebSearchTool().execute({
+    queries: ['文档'], domains: ['example.com'], recencyDays: 7,
+  }, context())
+  const [url, init] = fetchMock.mock.calls[0]!.arguments
+  assert.equal(url, 'https://mcp.exa.ai/mcp')
+  const request = JSON.parse(String(init?.body))
+  assert.equal(request.params.name, 'web_search_exa')
+  assert.equal(request.params.arguments.query, '文档 site:example.com')
+  assert.match(request.params.arguments.objective, /7 days/)
+  assert.match(result.content, /2 results from Exa/)
+  assert.match(result.content, /第一行 第二行/)
+  assert.match(result.content, /发布说明 \(2026-01-02\)/)
+  assert.doesNotMatch(result.content, /N\/A/)
+})
 
-  const hits = parseSearxngHtml(html)
-  assert.equal(hits.length, 1)
-  assert.deepEqual(hits[0], { title: 'Result A', url: 'https://example.com/a', snippet: 'Text A' })
+test('Exa HTTP and MCP rate limits skip Exa until cooldown, then accept JSON again', async t => {
+  let clock = 0
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => {
+    if (clock === 0) return new Response(null, { status: 429 })
+    const isError = clock < 120_000
+    const text = isError ? 'Rate limit exceeded' : 'Title: 示例\nURL: https://example.com/docs/example\nHighlights:\n正文'
+    return Response.json({ id: 1, result: { isError, content: [{ type: 'text', text }] } })
+  })
+  const tool = createWebSearchTool({
+    now: () => clock,
+    providers: [defaultSearchProviders()[0]!, answers('baidu', [hit('https://example.com/fallback')])],
+  })
+  for (clock of [0, 30_000, 60_000, 90_000, 120_000]) {
+    const result = await tool.execute({ queries: ['示例'] }, context())
+    assert.match(result.content, clock < 120_000 ? /from baidu/ : /from Exa/)
+  }
+  assert.equal(fetchMock.mock.callCount(), 3)
+})
+
+test('Exa timeouts fall through and temporarily skip the unreachable endpoint', async t => {
+  const hosts: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const host = new URL(url).hostname
+    hosts.push(host)
+    if (host === 'mcp.exa.ai') throw new DOMException('Timed out', 'TimeoutError')
+    return new Response('<ol><li class="b_algo"><h2><a href="https://example.com/article">Rust async</a></h2></li></ol>')
+  })
+  const tool = createWebSearchTool()
+  for (const query of ['rust async', 'async rust']) {
+    const result = await tool.execute({ queries: [query] }, context())
+    assert.match(result.content, /from Bing/)
+  }
+  assert.deepEqual(hosts, ['mcp.exa.ai', 'www.bing.com', 'www.bing.com'])
 })
 
 // --- relevance and scope --------------------------------------------------
@@ -248,7 +293,6 @@ test('a total failure names every engine and what it said', async () => {
   assert.match(result.content, /no engine returned results/)
   assert.match(result.content, /duckduckgo: blocked/)
   assert.match(result.content, /bing: unreachable/)
-  assert.match(result.content, /HANEKAWA_SEARCH_URL/)
 })
 
 test('several queries are answered in one call, each under its own heading', async () => {
@@ -324,22 +368,13 @@ test('a call without queries is rejected without pretending to search', async ()
 })
 // --- ordering and the reachability memo -----------------------------------
 
-test('the best free engine is tried first, with Bing behind it as the fallback', () => {
-  const ids = defaultSearchProviders({}).map((entry) => entry.id)
-  assert.deepEqual(ids, ['duckduckgo', 'bing', 'baidu', 'wikipedia'])
-  // A configured instance or key outranks every built-in engine.
-  const configured = defaultSearchProviders({ HANEKAWA_SEARCH_URL: 'https://searx.test', HANEKAWA_BRAVE_API_KEY: 'k' })
-    .map((entry) => entry.id)
-  assert.deepEqual(configured.slice(0, 2), ['searxng', 'brave'])
-})
-
-test('a Chinese query moves Baidu up among the free engines, but not above a configured one', () => {
-  const providers = defaultSearchProviders({ HANEKAWA_SEARCH_URL: 'https://searx.test' })
+test('Exa falls back to Bing by default and Baidu for Chinese queries', () => {
+  const providers = defaultSearchProviders()
   assert.deepEqual(orderedProviders(providers, 'rust 异步编程').map((entry) => entry.id), [
-    'searxng', 'baidu', 'duckduckgo', 'bing', 'wikipedia',
+    'exa', 'baidu', 'bing', 'duckduckgo', 'wikipedia',
   ])
   assert.deepEqual(orderedProviders(providers, 'rust async').map((entry) => entry.id), [
-    'searxng', 'duckduckgo', 'bing', 'baidu', 'wikipedia',
+    'exa', 'bing', 'duckduckgo', 'baidu', 'wikipedia',
   ])
 })
 

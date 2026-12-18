@@ -685,7 +685,7 @@ Grep 优先使用 ripgrep。未安装时，内置搜索也支持跨行匹配，`
 - 文件：`Read`、`Write`、`Edit`、`MultiEdit`、`Delete`、`NotebookEdit`、`Grep`、`Glob`
 - Shell：`Bash`、`KillShell`。后台命令的输出边跑边写进会话的 tool-results 目录（超过 5 MB 只保留开头和结尾），模型用 `Read` 读取；命令结束时通知会附上最后 20 行，并唤醒空闲的会话，所以不需要轮询。命令卡在前台时你也可以直接发消息：仍在跑的命令会移到后台继续跑，你的消息在模型下一步开始时并入这一轮，不必等命令结束
 - 监控：`Monitor` 在后台跑一个脚本，它 stdout 的每一行是一个事件，在模型下一步开始时合并送进对话（每个监控最多带最近 50 行，多出的只留计数和输出文件路径）。事件只在模型工作时送达：会话空闲时不唤醒，攒到用户下一条消息一起带上；工作中一次送达就超出上限的监控会被自动停掉。默认 5 分钟后结束，最长 1 小时，`persistent` 不限时；用 `KillShell` 停止。命令按 Bash 的分级和 `Bash(...)` 规则判定，子代理不提供
-- 网络：`WebFetch`、`WebSearch`。`WebFetch` 抓一个 URL 并返回正文 markdown：先删掉脚本、样式、导航、cookie 横幅、侧栏和页脚再转换，`<script>` 里的代码不会再混进结果（实测 qq.com 从 12.6 万字符 HTML 降到 1.7 千字符正文）；表格转成 GFM 表格，相对链接改写成绝对地址，GBK/Big5/Shift_JIS 按页面声明的编码解码，不再出现乱码。`pattern` 只回命中行（带行号与两行上下文），`offset` 按行翻页，单次约 4 万字符，页尾会写明下一页从哪一行开始；PDF 与二进制会直接说明原因，并指向 `Browser` 或 `pdftotext`。同一页面 15 分钟内重复读取走缓存。`WebSearch` 一次可发 1–4 条 query（每条可带 `recencyDays`、`domains`，整轮可带 `blockedDomains`），按引擎链逐个尝试（DuckDuckGo → Bing → Baidu → Wikipedia，中文 query 先问 Baidu；配了 `HANEKAWA_SEARCH_URL` / `HANEKAWA_BRAVE_API_KEY` 时它们排最前）。刚连不上的引擎会被跳过约 2 分钟、被反爬挑战的跳过约 1 分钟，所以开着代理时直接用上好引擎，代理关掉时也只白等一次超时而不是每条 query 都等；窗口过期后会自动重试，不用重启。结果还要校验确实提到了 query——引擎对不上的 query 会拿兜底结果充数，这种结果会被判掉而不是当成答案；全部失败时逐条列出每个引擎失败的原因
+- 网络：`WebFetch`、`WebSearch`。`WebFetch` 抓一个 URL 并返回正文 markdown：先删掉脚本、样式、导航、cookie 横幅、侧栏和页脚再转换，`<script>` 里的代码不会再混进结果（实测 qq.com 从 12.6 万字符 HTML 降到 1.7 千字符正文）；表格转成 GFM 表格，相对链接改写成绝对地址，GBK/Big5/Shift_JIS 按页面声明的编码解码，不再出现乱码。`pattern` 只回命中行（带行号与两行上下文），`offset` 按行翻页，单次约 4 万字符，页尾会写明下一页从哪一行开始；PDF 与二进制会直接说明原因，并指向 `Browser` 或 `pdftotext`。同一页面 15 分钟内重复读取走缓存。`WebSearch` 一次可发 1–4 条 query（每条可带 `recencyDays`、`domains`，整轮可带 `blockedDomains`），默认把查询发给免登录、免 Key 的 Exa 托管 MCP，返回链接和相关正文片段。没有合适结果或请求失败时，依次尝试 Bing、DuckDuckGo、百度、Wikipedia，中文查询则先试百度，再试 Bing、DuckDuckGo、Wikipedia。网络不可达的引擎会跳过约 2 分钟，触发反爬或 Exa 限流时跳过约 1 分钟。域名限制在本地严格执行，时间范围仅作检索提示，引用前请核对原文日期。
 - 规划与交互：`EnterPlanMode`、`ExitPlanMode`、`AskUserQuestion`、`TaskCreate`、`TaskList`、`TaskGet`、`TaskUpdate`
 - 其他：`Agent`、`SendMessage`、`Skill`、`ToolSearch`、`Config`
 
@@ -910,7 +910,5 @@ npm test -- test/config.test.ts test/cacheBreakDetection.test.ts
 - `HANEKAWA_STREAM_IDLE_WARNING_MS=N`：流空闲多久发出警告（默认 90 秒；旧名 `HANEKAWA_STREAM_IDLE_TIMEOUT_MS` 仍可用）
 - `HANEKAWA_STREAM_IDLE_HARD_TIMEOUT_MS=N`：流空闲多久中止请求（默认 10 分钟）
 - `HANEKAWA_SUBAGENT_MODEL` / `HANEKAWA_SUBAGENT_MODEL_<TYPE>`：覆盖子代理使用的模型
-- `HANEKAWA_SEARCH_URL`：`WebSearch` 优先使用的 SearXNG 地址（JSON API 关闭时会退回解析它的 HTML）。自建实例是唯一能自己控制的检索源，在网络封锁了内置引擎时最有用
-- `HANEKAWA_BRAVE_API_KEY`（或 `BRAVE_API_KEY`）：设置后 Brave Search 排在引擎链最前
 - `HANEKAWA_BASH_PATH`：指定 Bash 可执行文件（仅 Windows 生效）
 - ToolSearch 相关变量见上文「ToolSearch」
