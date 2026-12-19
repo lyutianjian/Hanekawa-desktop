@@ -576,81 +576,48 @@ test('autoCompactIfNeeded records telemetry and degrades when summary fails', as
   assert.match(telemetry?.type === 'compact_attempt_failed' ? telemetry.error : '', /compact model unavailable/)
 })
 
-test('autoCompactIfNeeded ignores pre-compact hook failures', async () => {
-  resetAutoCompactFailureState()
-  const records = compactableRecords()
-  const appended: SessionRecord[] = []
-  let persistedFailureCount = 0
-  let calls = 0
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      calls += 1
-      return { content: 'summary after hook failure', toolCalls: [] }
-    },
-  }
+for (const hook of ['onBeforeCompact', 'onAfterCompact'] as const) {
+  test(`a failure in ${hook} still commits a single boundary without triggering the circuit breaker`, async () => {
+    resetAutoCompactFailureState()
+    const records = compactableRecords()
+    const appended: SessionRecord[] = []
+    let persistedFailureCount = 0
+    let calls = 0
+    let hookCalls = 0
+    const provider: ModelProvider = {
+      name: 'fake',
+      async createMessage() {
+        calls += 1
+        return { content: 'summary', toolCalls: [] }
+      },
+    }
 
-  const result = await autoCompactIfNeeded({
-    records,
-    provider,
-    model: 'fake-model',
-    tools: [],
-    circuitKey: 'compact-pre-hook-failure-test',
-    getCompactFailureCount: async () => persistedFailureCount,
-    setCompactFailureCount: async (count) => {
-      persistedFailureCount = count
-    },
-    contextManagement: compactTestBudget(),
-    appendRecord: async (record) => { appended.push(record) },
-    onBeforeCompact: async () => {
-      throw new Error('pre hook append failed')
-    },
+    const result = await autoCompactIfNeeded({
+      records,
+      provider,
+      model: 'fake-model',
+      tools: [],
+      circuitKey: `compact-${hook}-failure`,
+      getCompactFailureCount: async () => persistedFailureCount,
+      setCompactFailureCount: async (count) => {
+        persistedFailureCount = count
+      },
+      contextManagement: compactTestBudget(),
+      appendRecord: async (record) => { appended.push(record) },
+      [hook]: async () => {
+        hookCalls++
+        throw new Error('hook failed')
+      },
+    })
+
+    assert.equal(result.compacted, true)
+    assert.equal(hookCalls, 1)
+    assert.equal(calls, 1)
+    assert.equal(persistedFailureCount, 0)
+    assert.equal(appended.filter((record) => record.type === 'compact_attempt_failed').length, 0)
+    assert.equal(appended.filter((record) => record.type === 'compact_boundary').length, 1)
   })
-
-  assert.equal(result.compacted, true)
-  assert.equal(calls, 1)
-  assert.equal(persistedFailureCount, 0)
-  assert.equal(appended.filter((record) => record.type === 'compact_attempt_failed').length, 0)
-  assert.equal(appended.filter((record) => record.type === 'compact_boundary').length, 1)
-})
-
-test('autoCompactIfNeeded ignores post-compact hook failures after recording boundary', async () => {
-  resetAutoCompactFailureState()
-  const records = compactableRecords()
-  const appended: SessionRecord[] = []
-  let persistedFailureCount = 0
-  let calls = 0
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      calls += 1
-      return { content: 'summary before hook failure', toolCalls: [] }
-    },
-  }
-
-  const result = await autoCompactIfNeeded({
-    records,
-    provider,
-    model: 'fake-model',
-    tools: [],
-    circuitKey: 'compact-post-hook-failure-test',
-    getCompactFailureCount: async () => persistedFailureCount,
-    setCompactFailureCount: async (count) => {
-      persistedFailureCount = count
-    },
-    contextManagement: compactTestBudget(),
-    appendRecord: async (record) => { appended.push(record) },
-    onAfterCompact: async () => {
-      throw new Error('post hook append failed')
-    },
-  })
-
-  assert.equal(result.compacted, true)
-  assert.equal(calls, 1)
-  assert.equal(persistedFailureCount, 0)
-  assert.equal(appended.filter((record) => record.type === 'compact_attempt_failed').length, 0)
-  assert.equal(appended.filter((record) => record.type === 'compact_boundary').length, 1)
-})
+}
 
 test('autoCompactIfNeeded opens circuit after three consecutive summary failures', async () => {
   resetAutoCompactFailureState()

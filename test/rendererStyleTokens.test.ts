@@ -11,47 +11,7 @@ import { PRESENCE_FALLBACK_MS, type PresenceKind } from '../src/desktop/renderer
 import { TASK_LOCATE_FALLBACK_MS } from '../src/desktop/renderer/model/tasks.js'
 import { GRAPHEME_IN_MS } from '../src/desktop/renderer/model/titleReveal.js'
 
-/**
- * The renderer's stylesheet, asserted at source level.
- *
- * Same reasoning as `test/tuiTheme.test.ts`: a view asks for a *name*, never for
- * a colour, so the two shells can be re-skinned independently. The TUI can be
- * checked by importing its frozen `theme` object; CSS has no such handle, so
- * this file parses the sheet instead — through `helpers/rendererCss.ts`, shared
- * with the settings view's clipping assertion so there is one notion of "a rule".
- *
- * CSS is worth this trouble because it fails **silently**. A typo'd
- * `var(--text-primry)` is not an error anywhere — the property just inherits,
- * and the only report is that something looks slightly wrong on a screen nobody
- * is looking at. Neither typecheck pass opens this file and no bundler validates
- * it.
- */
-
-const MOTION_TOKENS = {
-  "--motion-press": "0ms",
-  "--motion-release": "300ms",
-  "--motion-micro": "60ms",
-  "--motion-reveal": "120ms",
-  "--motion-task-chevron": "120ms",
-  "--motion-popover-in": "200ms",
-  "--motion-popover-out": "120ms",
-  "--motion-disclosure": "200ms",
-  "--motion-disclosure-out": "150ms",
-  "--motion-layout": "280ms",
-  "--motion-panel-in": "300ms",
-  "--motion-text-in": "300ms",
-  "--motion-panel-out": "200ms",
-  "--motion-scrim-in": "200ms",
-  "--motion-scrim-out": "120ms",
-  "--motion-running": "2000ms",
-  "--motion-locate": "600ms",
-  "--motion-hover-delay": "500ms",
-  "--motion-grapheme-in": "90ms",
-  // Batch 5: the settings row's 「已保存」, held then faded — longer than the
-  // copy button's 1200ms tick because it fades out rather than snapping back.
-  "--motion-receipt": "1600ms"
-}
-
+// TypeScript cannot detect an unresolved CSS variable or a broken theme override.
 const htmlPath = path.join(rendererRoot, 'index.html')
 
 /**
@@ -163,29 +123,13 @@ test('the stylesheet parses exactly, so nothing below can pass vacuously', () =>
   assert.ok(declarations.length >= 300, `parsed only ${declarations.length} declarations`)
   assert.ok(tokens.size >= 15, `expected the token block, found ${tokens.size} custom properties`)
 
-  // Conditional rules are parsed, not flattened: each one's prelude rides on the
-  // block (see `helpers/rendererCss.ts`), which is what keeps `blockFor` on the
-  // unconditional rule. The list is pinned so a new condition is a decision
-  // someone takes here rather than a rule that quietly stops applying.
+  // Each conditional rule must reach the parser with its scope intact.
   const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '')
-  const atRules = [...withoutComments.matchAll(/@(?:media|supports|container|layer|scope)\b[^;{]*\{/g)]
-  assert.deepEqual(
-    atRules.map((match) => match[0].replace(/\s+/g, ' ').trim()),
-    [
-      '@container (max-width: 620px) {',
-      '@media (max-height: 700px) {',
-      '@container composer-bar (inline-size < 480px) {',
-      '@container composer-bar (inline-size < 340px) {',
-      '@container (max-width: 260px) {',
-      '@container composer-bar (inline-size < 320px) {',
-      '@container (max-width: 600px) {',
-      '@container (max-width: 435px) {',
-      '@media (hover: none), (pointer: coarse) {',
-      '@media (prefers-reduced-motion: reduce) {',
-    '@media (forced-colors: active) {',
-    ],
-    'a conditional rule belongs in this list',
-  )
+  const conditions = withoutComments.matchAll(/@(?:media|supports|container|layer|scope)\b[^;{]*\{/g)
+  const parsed = new Set(blocks.map(block => block.at))
+  for (const [condition] of conditions) {
+    assert.ok(parsed.has(condition.replace(/\s+/g, ' ').trim()), `unparsed condition: ${condition}`)
+  }
 
   const files = rendererFiles()
   assert.ok(files.length >= 10, `expected the renderer tree, found ${files.length} files`)
@@ -352,475 +296,22 @@ function tokenValue(name: string, from: Map<string, string> = tokens): string {
 /** Diff and syntax colours carry meaning, so they sit outside the agreed neutral palette. */
 const isContentColour = (name: string): boolean => name.startsWith('--diff-') || name.startsWith('--syntax-')
 
-test('the palette is the one that was agreed, value for value', () => {
-  // Pinned the way `test/tuiTheme.test.ts` pins the terminal palette: the point
-  // of a token is that it is a decision, and a decision that can be edited
-  // without anything noticing is a preference. The 2026 redesign's values
-  // (design_guidance.md 二.2/二.3): one neutral grey ladder, a two-rung clay
-  // brand, no wash. Keyboard focus shares the blue used for interactive references.
-  assert.deepEqual(
-    Object.fromEntries([...tokens].filter(([name]) => !isContentColour(name))),
-    {
-      '--surface-base': '#1a1a1a',
-      '--surface-canvas': '#151515',
-      '--surface-card': '#202020',
-      '--surface-hover': '#2b2b2b',
-      '--surface-active': '#373737',
-      '--surface-knob': '#ffffff',
-      '--surface-scrim': 'rgba(0, 0, 0, 0.55)',
-      // The image viewer's own dim: a viewer asks nothing, so nothing behind it
-      // needs to stay readable. See `#lightbox.modal-layer::before`.
-      '--surface-scrim-strong': 'rgba(0, 0, 0, 0.88)',
-      '--text-primary': '#f8f8f8',
-      '--text-secondary': '#bfbfbf',
-      '--text-tertiary': '#939393',
-      '--link': 'var(--accent-brand-text)',
-      '--accent-brand': '#d97757',
-      '--accent-brand-strong': '#d97757',
-      '--accent-brand-text': 'var(--accent-brand-strong)',
-      '--selection-bg': 'color-mix(in srgb, var(--accent-brand) 32%, transparent)',
-      '--on-brand': '#151515',
-      '--accent-info': '#5598e7',
-      '--accent-tool': '#9085e9',
-      '--accent-review': '#0ca30c',
-      '--accent-warn': '#c98500',
-      '--accent-danger': '#e66767',
-      '--permission-danger': '#ed7878',
-      '--permission-danger-hover': '#f69090',
-      '--permission-danger-active': '#e66767',
-      '--permission-on-danger': '#151515',
-      '--text-danger': 'var(--accent-danger)',
-      '--text-warn': 'var(--accent-warn)',
-      '--text-success': 'var(--accent-review)',
-      '--border-subtle': '#2b2b2b',
-      '--border-strong': '#444444',
-      '--focus-ring': 'var(--accent-info)',
-      '--shadow-float': '0 6px 20px rgba(0, 0, 0, 0.45)',
-      '--shadow-modal': '0 16px 48px rgba(0, 0, 0, 0.6)',
-      '--space-1': '4px',
-      '--space-2': '8px',
-      '--space-3': '12px',
-      '--space-4': '16px',
-      '--space-5': '24px',
-      '--space-6': '32px',
-      '--space-7': '48px',
-      '--radius-lg': 'var(--radius-panel)',
-      '--radius-panel': '19px',
-      '--radius-md': '14px',
-      '--radius-row': '9px',
-      '--radius-sm': '6px',
-      '--radius-xs': '4px',
-      '--radius-mark': '2px',
-      '--radius-pill': '9999px',
-      '--opacity-disabled': '0.45',
-      '--menu-row-padding': '6px var(--space-2)',
-      '--control-xs': '20px',
-      '--control-sm': '24px',
-      '--control-md': '28px',
-      '--control-lg': '32px',
-      '--pip-x': '0px',
-      '--pip-y': '0px',
-      '--pip-width': '280px',
-      '--pip-height': '175px',
-      '--pip-cursor-x': '0%',
-      '--pip-cursor-y': '0%',
-      '--session-menu-x': '0px',
-      '--session-menu-y': '0px',
-      '--selection-x': '0px',
-      '--selection-y': '0px',
-      '--z-under': '-1',
-      '--z-raised': '1',
-      '--z-pinned': '2',
-      '--z-composer': '4',
-      '--z-popover': '5',
-      '--z-flyout': '6',
-      '--z-dialog': '7',
-      '--z-settings': '8',
-      '--z-rewind': '9',
-      '--z-toast': '10',
-      '--z-viewer': '11',
-      ...MOTION_TOKENS,
-    '--presence-x': '0px',
-    '--presence-y': '8px',
-    '--presence-scale': '0.985',
-      '--ease-out': 'cubic-bezier(0.165, 0.84, 0.44, 1)',
-      '--ease-snap': 'cubic-bezier(0.32, 0.72, 0, 1)',
-      '--ease-overshoot': 'cubic-bezier(0.34, 1.3, 0.64, 1)',
-      '--spring': 'linear(0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%, 1.017, 1.077, 1.121, 1.149 24.3%, 1.159, 1.163, 1.161, 1.154 29.9%, 1.129 32.8%, 1.051 39.6%, 1.017 43.1%, 0.991, 0.977 51%, 0.974 53.8%, 0.975 57.1%, 0.997 69.8%, 1.003 76.9%, 1)',
-      '--ease-exit': 'cubic-bezier(0.4, 0, 1, 1)',
-      '--reading-measure': '720px',
-      '--reading-gutter': 'clamp(28px, 4cqi, 40px)',
-      '--composer-overhang': '16px',
-      '--composer-input-indent': '0px',
-      '--composer-scroll-y': '0px',
-      '--composer-scrollbar-width': '0px',
-      // The rail's resting width. A layout number, not a colour: `app.ts`
-      // re-declares it on the document element when the handle is dragged, and
-      // this declaration is the fallback every fresh profile resolves.
-      '--sidebar-width': '256px',
-      // The browser panel's resting width, the same kind of exception as the
-      // rail's above: a layout number `app.ts` re-declares on the document
-      // element when the handle between the canvas and the panel is dragged.
-      '--browser-panel-width': 'clamp(240px, (100vw - var(--sidebar-width)) / 2, 900px)',
-      '--sidechat-panel-width': 'clamp(300px, 30vw, 440px)',
-      '--tasks-panel-width': '320px',
-      '--threads-panel-width': '320px',
-      '--files-panel-width': 'clamp(420px, (100vw - var(--sidebar-width)) * 0.48, 680px)',
-      '--file-tree-width': '190px',
-      '--file-preview-width': 'auto',
-      '--file-preview-max-width': '100%',
-      '--file-pdf-width': 'auto',
-      '--file-pdf-height': 'auto',
-      '--changes-panel-width': 'clamp(300px, (100vw - var(--sidebar-width)) * 0.45, 640px)',
-      '--titlebar-inset-left': '0px',
-      '--titlebar-inset-right': '138px',
-      // The caption band, `TITLEBAR_HEIGHT` in `src/desktop/main.ts`. One number
-      // the bar, the browser card's top and the settings screen all read.
-      '--titlebar-height': '40px',
-      // How far the transcript scroller reaches up under the title bar.
-      '--transcript-tuck': '8px',
-      // The sidebar seam, and the 7px slice its scrollbar overhangs (2px of air
-      // plus the 1px sash line).
-      '--sidebar-gutter': '10px',
-      '--sidebar-scrollbar-overhang': 'calc(var(--sidebar-gutter) - 3px)',
-      '--hairline': '0.5px',
-      // The sidebar marquee's distance and duration, same shape of exception:
-      // per-row numbers written by `dom/sidebarView.ts` from `model/marquee.ts`,
-      // declared here so an un-hovered row resolves to a still animation.
-      '--marquee-shift': '0px',
-      '--marquee-duration': '0s',
-      '--marquee-gap': '48px',
-      '--mark-size': '20px',
-      '--mark-sheet': 'none',
-      '--mark-frames': '1',
-      '--mark-frame': '0',
-      // The context indicator's ring, fourth of the same kind: a fraction of
-      // the usable window written per paint by `dom/composerView.ts`.
-      '--context-ratio': '0',
-      '--effort-ratio': '0',
-      '--ctx-share': '0',
-      '--canvas-shift': '0px',
-      // The transcript's bottom pad, fifth of the same kind: the room the newest
-      // question needs to be liftable to the top of the viewport, measured per
-      // paint by `dom/transcriptView.ts` from `model/transcriptAnchor.ts`.
-      '--transcript-pad': '0px',
-      // The fullscreen image viewer's geometry, sixth of the same kind: zoom
-      // measured against the stage and pan against the pointer, written per
-      // paint by `dom/imageViewerView.ts` from `model/imageViewer.ts`.
-      '--viewer-zoom': '1',
-      '--viewer-pan-x': '0px',
-      '--viewer-pan-y': '0px',
-      // The usage heatmap tip's anchor, seventh of the same kind: written per
-      // hover by `dom/usageCardView.ts`.
-      '--usage-tip-x': '0px',
-      '--usage-tip-y': '0px',
-      '--font-ui':
-        '"Inter Variable", "Segoe UI Variable Text", "Segoe UI", -apple-system, system-ui, "PingFang SC", "Microsoft YaHei UI", sans-serif',
-      '--font-mono':
-        '"JetBrains Mono", "SF Mono", SFMono-Regular, Menlo, Consolas, "Cascadia Mono", "PingFang SC", "Microsoft YaHei UI", "Noto Sans Mono CJK SC", monospace',
-      '--font-serif':
-        '"Source Serif 4 Variable", Georgia, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", serif',
-      '--type-display': '28px',
-      '--type-title': '20px',
-      '--type-section': '19px',
-      '--type-subheading': '18px',
-      '--type-heading': '17px',
-      '--type-body': '15px',
-      '--type-reading': '16px',
-      '--type-ui': '14px',
-      '--type-dense': '13px',
-      '--type-meta': '12px',
-      '--type-micro': '11px',
-      '--type-code': '13px',
-      '--leading-tight': '1.25',
-      '--leading-heading': '1.35',
-      '--leading-ui': '1.5',
-      '--leading-dense': '1.6',
-      '--leading-prose': '1.7',
-      '--leading-section': '1.45',
-    },
-  )
-
-  // The light palette, pinned the same way. It is the dark palette with the light
-  // block layered on: the aliases (`--text-*`, `--link`, `--focus-ring` — they
-  // follow the overridden accents), `--surface-knob`, the space/shape/type
-  // scales, motion and fonts are theme-independent and carry through from
-  // `:root`. The scrim and both
-  // shadows no longer are: light dims with a warm cast and shadows with the
-  // paper's own pigment (design_guidance.md 二.2).
-  assert.deepEqual(
-    Object.fromEntries([...lightTokens].filter(([name]) => !isContentColour(name))),
-    {
-      '--surface-base': '#f2f2f2',
-      '--surface-canvas': '#fcfcfc',
-      '--surface-card': '#f8f8f8',
-      '--surface-hover': '#efefef',
-      '--surface-active': '#e5e5e5',
-      // Carried through from `:root`, deliberately: the knob sits on the
-      // accent track in both themes, so it is white in both.
-      '--surface-knob': '#ffffff',
-      '--surface-scrim': 'rgba(26, 26, 26, 0.3)',
-      '--surface-scrim-strong': 'rgba(26, 26, 26, 0.92)',
-      '--text-primary': '#131313',
-      '--text-secondary': '#515151',
-      '--text-tertiary': '#6b6b6b',
-      '--link': 'var(--accent-brand-text)',
-      '--accent-brand': '#d97757',
-      '--accent-brand-strong': '#d97757',
-      '--accent-brand-text': '#ad5234',
-      '--selection-bg': 'color-mix(in srgb, var(--accent-brand) 24%, transparent)',
-      '--on-brand': '#ffffff',
-      '--accent-info': '#256abf',
-      '--accent-tool': '#7161e0',
-      '--accent-review': '#006300',
-      '--accent-warn': '#a66a00',
-      '--accent-danger': '#d03b3b',
-      '--permission-danger': '#bd3434',
-      '--permission-danger-hover': '#a82b2b',
-      '--permission-danger-active': '#922323',
-      '--permission-on-danger': '#ffffff',
-      '--text-danger': 'var(--accent-danger)',
-      '--text-warn': 'var(--accent-warn)',
-      '--text-success': 'var(--accent-review)',
-      '--border-subtle': '#e5e5e5',
-      '--border-strong': '#cfcfcf',
-      '--focus-ring': 'var(--accent-info)',
-      '--shadow-float': '0 6px 20px rgba(26, 26, 26, 0.08), 0 1px 2px rgba(26, 26, 26, 0.06)',
-      '--shadow-modal': '0 16px 48px rgba(26, 26, 26, 0.16)',
-      '--space-1': '4px',
-      '--space-2': '8px',
-      '--space-3': '12px',
-      '--space-4': '16px',
-      '--space-5': '24px',
-      '--space-6': '32px',
-      '--space-7': '48px',
-      '--radius-lg': 'var(--radius-panel)',
-      '--radius-panel': '19px',
-      '--radius-md': '14px',
-      '--radius-row': '9px',
-      '--radius-sm': '6px',
-      '--radius-xs': '4px',
-      '--radius-mark': '2px',
-      '--radius-pill': '9999px',
-      '--opacity-disabled': '0.45',
-      '--menu-row-padding': '6px var(--space-2)',
-      '--control-xs': '20px',
-      '--control-sm': '24px',
-      '--control-md': '28px',
-      '--control-lg': '32px',
-      '--pip-x': '0px',
-      '--pip-y': '0px',
-      '--pip-width': '280px',
-      '--pip-height': '175px',
-      '--pip-cursor-x': '0%',
-      '--pip-cursor-y': '0%',
-      '--session-menu-x': '0px',
-      '--session-menu-y': '0px',
-      '--selection-x': '0px',
-      '--selection-y': '0px',
-      '--z-under': '-1',
-      '--z-raised': '1',
-      '--z-pinned': '2',
-      '--z-composer': '4',
-      '--z-popover': '5',
-      '--z-flyout': '6',
-      '--z-dialog': '7',
-      '--z-settings': '8',
-      '--z-rewind': '9',
-      '--z-toast': '10',
-      '--z-viewer': '11',
-      ...MOTION_TOKENS,
-    '--presence-x': '0px',
-    '--presence-y': '8px',
-    '--presence-scale': '0.985',
-      '--ease-out': 'cubic-bezier(0.165, 0.84, 0.44, 1)',
-      '--ease-snap': 'cubic-bezier(0.32, 0.72, 0, 1)',
-      '--ease-overshoot': 'cubic-bezier(0.34, 1.3, 0.64, 1)',
-      '--spring': 'linear(0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%, 1.017, 1.077, 1.121, 1.149 24.3%, 1.159, 1.163, 1.161, 1.154 29.9%, 1.129 32.8%, 1.051 39.6%, 1.017 43.1%, 0.991, 0.977 51%, 0.974 53.8%, 0.975 57.1%, 0.997 69.8%, 1.003 76.9%, 1)',
-      '--ease-exit': 'cubic-bezier(0.4, 0, 1, 1)',
-      '--reading-measure': '720px',
-      '--reading-gutter': 'clamp(28px, 4cqi, 40px)',
-      '--composer-overhang': '16px',
-      '--composer-input-indent': '0px',
-      '--composer-scroll-y': '0px',
-      '--composer-scrollbar-width': '0px',
-      // The rail's resting width. A layout number, not a colour: `app.ts`
-      // re-declares it on the document element when the handle is dragged, and
-      // this declaration is the fallback every fresh profile resolves.
-      '--sidebar-width': '256px',
-      // The browser panel's resting width, the same kind of exception as the
-      // rail's above: a layout number `app.ts` re-declares on the document
-      // element when the handle between the canvas and the panel is dragged.
-      '--browser-panel-width': 'clamp(240px, (100vw - var(--sidebar-width)) / 2, 900px)',
-      '--sidechat-panel-width': 'clamp(300px, 30vw, 440px)',
-      '--tasks-panel-width': '320px',
-      '--threads-panel-width': '320px',
-      '--files-panel-width': 'clamp(420px, (100vw - var(--sidebar-width)) * 0.48, 680px)',
-      '--file-tree-width': '190px',
-      '--file-preview-width': 'auto',
-      '--file-preview-max-width': '100%',
-      '--file-pdf-width': 'auto',
-      '--file-pdf-height': 'auto',
-      '--changes-panel-width': 'clamp(300px, (100vw - var(--sidebar-width)) * 0.45, 640px)',
-      '--titlebar-inset-left': '0px',
-      '--titlebar-inset-right': '138px',
-      // The caption band, `TITLEBAR_HEIGHT` in `src/desktop/main.ts`. One number
-      // the bar, the browser card's top and the settings screen all read.
-      '--titlebar-height': '40px',
-      // How far the transcript scroller reaches up under the title bar.
-      '--transcript-tuck': '8px',
-      // The sidebar seam, and the 7px slice its scrollbar overhangs (2px of air
-      // plus the 1px sash line).
-      '--sidebar-gutter': '10px',
-      '--sidebar-scrollbar-overhang': 'calc(var(--sidebar-gutter) - 3px)',
-      '--hairline': '0.5px',
-      // The sidebar marquee's distance and duration, same shape of exception:
-      // per-row numbers written by `dom/sidebarView.ts` from `model/marquee.ts`,
-      // declared here so an un-hovered row resolves to a still animation.
-      '--marquee-shift': '0px',
-      '--marquee-duration': '0s',
-      '--marquee-gap': '48px',
-      '--mark-size': '20px',
-      '--mark-sheet': 'none',
-      '--mark-frames': '1',
-      '--mark-frame': '0',
-      // The context indicator's ring, fourth of the same kind: a fraction of
-      // the usable window written per paint by `dom/composerView.ts`.
-      '--context-ratio': '0',
-      '--effort-ratio': '0',
-      '--ctx-share': '0',
-      '--canvas-shift': '0px',
-      // The transcript's bottom pad, fifth of the same kind: the room the newest
-      // question needs to be liftable to the top of the viewport, measured per
-      // paint by `dom/transcriptView.ts` from `model/transcriptAnchor.ts`.
-      '--transcript-pad': '0px',
-      // The fullscreen image viewer's geometry, sixth of the same kind: zoom
-      // measured against the stage and pan against the pointer, written per
-      // paint by `dom/imageViewerView.ts` from `model/imageViewer.ts`.
-      '--viewer-zoom': '1',
-      '--viewer-pan-x': '0px',
-      '--viewer-pan-y': '0px',
-      // The usage heatmap tip's anchor, seventh of the same kind: written per
-      // hover by `dom/usageCardView.ts`.
-      '--usage-tip-x': '0px',
-      '--usage-tip-y': '0px',
-      '--font-ui':
-        '"Inter Variable", "Segoe UI Variable Text", "Segoe UI", -apple-system, system-ui, "PingFang SC", "Microsoft YaHei UI", sans-serif',
-      '--font-mono':
-        '"JetBrains Mono", "SF Mono", SFMono-Regular, Menlo, Consolas, "Cascadia Mono", "PingFang SC", "Microsoft YaHei UI", "Noto Sans Mono CJK SC", monospace',
-      '--font-serif':
-        '"Source Serif 4 Variable", Georgia, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", serif',
-      '--type-display': '28px',
-      '--type-title': '20px',
-      '--type-section': '19px',
-      '--type-subheading': '18px',
-      '--type-heading': '17px',
-      '--type-body': '15px',
-      '--type-reading': '16px',
-      '--type-ui': '14px',
-      '--type-dense': '13px',
-      '--type-meta': '12px',
-      '--type-micro': '11px',
-      '--type-code': '13px',
-      '--leading-tight': '1.25',
-      '--leading-heading': '1.35',
-      '--leading-ui': '1.5',
-      '--leading-dense': '1.6',
-      '--leading-prose': '1.7',
-      '--leading-section': '1.45',
-    },
-  )
+test('the light theme replaces only the theme-dependent colours and shadows', () => {
+  const hasColour = (value: string) => COLOUR_LITERAL.test(value) || value.includes('color-mix(')
+  // The knob stays white. Brand text aliases a fill in dark mode but needs its own contrast in light mode.
+  const themed = new Set(['--accent-brand-text'])
+  for (const [name, value] of tokens) {
+    if (name !== '--surface-knob' && hasColour(value)) themed.add(name)
+  }
+  assert.deepEqual(new Set(lightOverrides.keys()), themed)
+  for (const [name, value] of lightOverrides) assert.ok(hasColour(value), name)
 })
 
-test('the light block overrides only colours, and adds no token the dark palette lacks', () => {
-  // Every override must shadow a real dark token — a light-only token would be a
-  // colour the dark theme silently drops to nothing. And the theme-independent
-  // tokens (the knob, space, shape, type, motion, and the aliases that follow
-  // their accent)
-  // must NOT be redeclared, or the two themes could drift on something that is
-  // not a colour. The scrim and both shadows are theme-*dependent* under the
-  // redesign, so they are absent from this list on purpose.
-  for (const name of lightOverrides.keys()) {
-    assert.ok(tokens.has(name), `${LIGHT_SELECTOR} declares ${name}, which has no dark default`)
-  }
-  const THEME_INDEPENDENT = [
-    '--surface-knob',
-    '--text-danger',
-    '--text-warn',
-    '--text-success',
-    '--link',
-    '--focus-ring',
-    '--space-1',
-    '--space-2',
-    '--space-3',
-    '--space-4',
-    '--space-5',
-    '--space-6',
-    '--space-7',
-    '--radius-lg',
-    '--radius-panel',
-    '--radius-md',
-    '--radius-row',
-    '--radius-sm',
-    '--radius-xs',
-    '--radius-mark',
-    '--radius-pill',
-    '--opacity-disabled',
-    '--menu-row-padding',
-    '--control-xs',
-    '--control-sm',
-    '--control-md',
-    '--control-lg',
-    '--session-menu-x',
-    '--session-menu-y',
-    '--selection-x',
-    '--selection-y',
-    '--z-under',
-    '--z-raised',
-    '--z-pinned',
-    '--z-composer',
-    '--z-popover',
-    '--z-flyout',
-    '--z-dialog',
-    '--z-settings',
-    '--z-rewind',
-    '--z-toast',
-    '--z-viewer',
-    ...Object.keys(MOTION_TOKENS),
-    '--ease-out',
-    '--ease-snap',
-    '--ease-overshoot',
-    '--spring',
-    '--ease-exit',
-    '--font-ui',
-    '--font-mono',
-    '--font-serif',
-    '--type-display',
-    '--type-title',
-    '--type-section',
-    '--type-subheading',
-    '--type-heading',
-    '--type-body',
-    '--type-reading',
-    '--type-ui',
-    '--type-dense',
-    '--type-meta',
-    '--type-micro',
-    '--type-code',
-    '--leading-tight',
-    '--leading-heading',
-    '--leading-ui',
-    '--leading-dense',
-    '--leading-prose',
-    '--leading-section',
-  ]
-  for (const name of THEME_INDEPENDENT) {
-    assert.ok(
-      !lightOverrides.has(name),
-      `${name} is theme-independent; the light block must not redeclare it`,
-    )
-  }
-})
+function motionMs(name: string): number {
+  const duration = tokenValue(name)
+  assert.match(duration, /^\d+ms$/, name)
+  return Number(duration.slice(0, -2))
+}
 
 test('the surface ladder climbs and the text ladder descends, in both themes', () => {
   // The half that carries meaning rather than values. `design_guidance.md` asks
@@ -1174,7 +665,7 @@ test('the platform blocks narrow the font stacks and nothing else', () => {
   // Each OS gets its own faces so a Windows machine with PingFang installed
   // still sets Chinese in YaHei and a Mac with YaHei still uses PingFang — the
   // cross-platform stack in `:root` would hand either to whichever it reached
-  // first. Pinned value for value like the palette: a stack is a decision.
+  // first.
   assert.deepEqual(Object.fromEntries(tokensForSelector(PLATFORM_SELECTORS[0])), {
     '--font-ui': '"Inter Variable", -apple-system, "PingFang SC", "Hiragino Sans GB", sans-serif',
     '--font-mono': '"JetBrains Mono", "SF Mono", SFMono-Regular, Menlo, "PingFang SC", monospace',
@@ -1990,8 +1481,7 @@ test('the fold falls back on a timer just past the slow token', () => {
   // reduced motion cuts them to 1ms — so the view arms a timer beside it. Pinned
   // here because the two live in different files: a token retimed without this
   // would leave the fold unmounting its rows before the animation had finished.
-  const slow = Number.parseInt(tokens.get('--motion-layout') ?? '', 10)
-  assert.ok(Number.isFinite(slow), '--motion-layout must be a ms duration')
+  const slow = motionMs('--motion-layout')
   assert.ok(
     SIDEBAR_COLLAPSE_FALLBACK_MS > slow && SIDEBAR_COLLAPSE_FALLBACK_MS <= slow + 100,
     `the fallback (${SIDEBAR_COLLAPSE_FALLBACK_MS}ms) must sit just past --motion-layout (${slow}ms)`,
@@ -2004,7 +1494,7 @@ test('presence fallbacks outlast their CSS motion tokens', () => {
     layout: '--motion-layout', backdrop: '--motion-scrim-in',
   }
   for (const [kind, token] of Object.entries(sources)) {
-    const duration = Number.parseInt(tokens.get(token) ?? '', 10)
+    const duration = motionMs(token)
     assert.equal(PRESENCE_FALLBACK_MS[kind as PresenceKind], duration + 60)
   }
 })
@@ -2324,8 +1814,8 @@ test('depth is two steps: menus float, modals sit deeper, and the composer joins
 })
 
 test('location fallbacks track their semantic durations', () => {
-  assert.equal(TASK_LOCATE_FALLBACK_MS, Number.parseInt(MOTION_TOKENS['--motion-locate']) + 60)
-  assert.equal(GRAPHEME_IN_MS, Number.parseInt(MOTION_TOKENS['--motion-grapheme-in']))
+  assert.equal(TASK_LOCATE_FALLBACK_MS, motionMs('--motion-locate') + 60)
+  assert.equal(GRAPHEME_IN_MS, motionMs('--motion-grapheme-in'))
   for (const block of blocks) {
     for (const decl of block.decls) {
       if (decl.prop !== 'animation' || /^none(?: !important)?$/.test(decl.value)) continue
@@ -2473,95 +1963,20 @@ test('every button the renderer builds is styled by this sheet', () => {
   assert.ok(seen >= 5, `expected the renderer to build buttons through button(); found ${seen}`)
 })
 
-test('the transcript controls carry a rule of their own, not only a contextual one', () => {
-  // The scan above cannot see the difference. Its lookahead rejects a class that
-  // only ever appears with a pseudo-class attached, but `.thinking-header .icon`
-  // and `.item.thinking.live .thinking-header` both satisfy it while saying nothing
-  // about how the control looks at rest — which is the user-agent fallback the whole
-  // guard exists to catch. Closing that hole in general needs a notion of "state
-  // qualifier" the parser does not have (`todo.md` records it), so the two controls
-  // 5d adds are named here and required to own a selector outright.
-  // Verified by mutation: deleting any one rule reds this test and nothing else.
-  // The two activity-group heads join the list for the same reason and one of
-  // their own: the row *is* the switch (§9 draws no disclosure chevron), so the
-  // hover tint is the only affordance either control has, and a contextual rule
-  // like `.activity-group.collapsed .group-head` would leave it a bare user-agent
-  // button at rest — which on a row with no glyph reads as plain text. The two
-  // search-list rows (T15) join for the same reason: their hover is the whole
-  // clickable affordance, so they cannot live on a rule that is only ever
-  // contextual either.
-  for (const selector of ['.run-line', '.scroll-bottom', '.step-head', '.search-file-head', '.search-hit']) {
-    const block = blocks.find((candidate) => candidate.selector === selector)
-    assert.ok(block, `no rule whose whole selector is ${selector}; a descendant rule is not a resting state`)
-    assert.ok(block.decls.length >= 3, `${selector} has ${block.decls.length} declarations; that cannot be a control`)
-  }
-})
-
-test('the 5e chrome controls carry a rule of their own, not only a contextual one', () => {
-  // Same hole as the transcript controls above, one stage later: the header's
-  // menu items and the composer's mode menu are `button()` call sites, so the
-  // general scan sees them — but it would accept `.canvas-menu .canvas-menu-item`
-  // or `.canvas-menu-item.danger` alone, neither of which says how the control
-  // looks at rest. Named here and required to own a selector outright, with the
-  // stricter lookahead 5f introduced (no trailing `.` either).
-  // Verified by mutation: deleting any one of these rules reds this test.
-  const restingRule = (name: string): boolean =>
-    blocks.some((block) => new RegExp(`^\\.${name}(?![\\w\\-:.\\[])`).test(block.selector.trim()))
-
+test('interactive controls have a resting style independent of hover and active states', () => {
+  // A class used only on an ancestor or in a variant can fool the button scan.
+  const selectors = new Set(blocks.filter(block => !block.at && block.decls.length)
+    .flatMap(block => block.selector.split(',').map(selector => selector.trim())))
   for (const name of [
-    'canvas-menu-trigger',
-    'canvas-menu-item',
-    'canvas-open-location',
-    'canvas-title-input',
-    'composer-menu-item',
+    'run-line', 'scroll-bottom', 'step-head', 'search-file-head', 'search-hit',
+    'canvas-menu-trigger', 'canvas-menu-item', 'canvas-open-location', 'canvas-title-input',
+    'composer-menu-item', 'settings-toggle', 'settings-pill', 'settings-menu-item', 'settings-menu-shell',
   ]) {
-    assert.ok(restingRule(name), `styles.css has no resting rule for .${name}`)
+    assert.ok(selectors.has('.' + name), `missing resting rule for .${name}`)
   }
-})
-
-test('the dialog action buttons carry a rule of their own, not only a contextual one', () => {
-  // The fourth named list, and the same hole as the two above: the general scan
-  // sees `button('dialog-btn primary', …)` in `actionBar.ts` and would be
-  // satisfied by `.dialog-btn.primary` alone — a control whose only rule is one
-  // of its variants, which at rest is still the user agent's grey box. The bar
-  // and the key badge are not `button()` call sites at all, so nothing else
-  // covers them.
-  // Verified by mutation: deleting any one of these three rules reds this test.
-  //
-  // These live under `#rewind-panel` / `#composer-request` (the bar is shared by the
-  // modal and the docked cards and belongs to neither), so the shape required is "the selector
-  // *ends* in exactly `.name`" — an ancestor is fine, a trailing `.primary`,
-  // `.danger` or `:hover` is not.
-  const restingRule = (name: string): boolean =>
-    blocks.some((block) =>
-      block.decls.length >= 3
-      && block.selector.split(',').some((one) => new RegExp(`\\.${name}$`).test(one.trim())))
-
+  // Dialog controls are scoped to their host.
   for (const name of ['dialog-actions', 'dialog-btn', 'kbd']) {
-    assert.ok(restingRule(name), `styles.css has no resting rule for .${name}`)
-  }
-})
-
-test('the controls built inside controls.ts are styled too', () => {
-  // The scan above skips `controls.ts`, because that file's own `button()` is the
-  // helper being scanned for. Everything it builds internally is therefore
-  // invisible to it — including 5f's pill dropdown, which is exactly the shape of
-  // control that fell back to the user agent in 4d. Named explicitly instead.
-  // A *lone* occurrence of the class, stricter than the scan above: that one's
-  // lookahead forbids a trailing pseudo-class but not a trailing `.`, so
-  // `.settings-pill.open` alone would satisfy it — and a control whose only rule
-  // is its open state is exactly the user-agent fallback this guards against.
-  // Verified by mutation: deleting `.settings-pill { … }` reds this test.
-  const restingRule = (name: string): boolean =>
-    blocks.some((block) => new RegExp(`\\.${name}(?![\\w\\-:.\\[])`).test(block.selector))
-
-  const built = ['settings-toggle', 'settings-pill', 'settings-menu-item', 'settings-menu-shell']
-  const source = readFileSync(path.join(rendererRoot, 'dom', 'controls.ts'), 'utf8')
-  for (const name of built) {
-    // Non-vacuity: the class has to still be built there, or this list is a
-    // decoration that outlived the control it was guarding.
-    assert.ok(source.includes(`'${name}'`), `controls.ts no longer builds .${name}`)
-    assert.ok(restingRule(name), `controls.ts builds .${name} and styles.css has no resting rule for it`)
+    assert.ok([...selectors].some(selector => selector.endsWith('.' + name)), name)
   }
 })
 

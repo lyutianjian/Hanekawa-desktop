@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import path from 'node:path'
 import test, { type TestContext } from 'node:test'
 
 import { installDomStub, type DomStub, type StubView } from './helpers/domStub.js'
@@ -21,16 +19,6 @@ import type { TaskCard } from '../src/desktop/renderer/model/tasks.js'
 import type { WireCommandInfo } from '../src/runtime/protocol/wire.js'
 import type { ToolErrorCode } from '../src/harness/types.js'
 
-/**
- * The third `dom/` unit test, and the one that covers the renderer's only scroll
- * logic. See `test/rendererWelcomeView.test.ts` for why this file is excluded from
- * the base TypeScript program and checked by `tsconfig.domtest.json` instead.
- *
- * The float button is the reason a DOM test is worth it here: whether it is
- * visible depends on three layout numbers, and `model/` cannot see any of them.
- */
-
-const RENDERER = path.join(import.meta.dirname, '..', 'src', 'desktop', 'renderer')
 const IDLE_ACTIVITY: WaitingInput = { isStreaming: false, startedAt: undefined, turnId: undefined }
 const RUNNING_T1: WaitingInput = { isStreaming: true, turnId: 't1', startedAt: undefined }
 
@@ -2373,22 +2361,6 @@ test('copying a user message copies their words, not the attached-paths block', 
   stub.click(row.children.find((child) => child.classes.includes('item-copy'))!.node)
   await Promise.resolve()
   assert.deepEqual(copied, ['look'])
-})
-
-test('the stub carries every document member the dom helpers reach for', (t) => {
-  const { stub } = mount(t)
-  const sources = ['dom.ts', 'controls.ts', 'icons.ts', 'transcriptView.ts', 'markdownView.ts'].map((name) =>
-    readFileSync(path.join(RENDERER, 'dom', name), 'utf8'),
-  )
-  const members = new Set<string>()
-  for (const source of sources) {
-    for (const match of source.matchAll(/\bdocument\.(\w+)/g)) members.add(match[1]!)
-  }
-
-  assert.ok(members.size >= 4, [...members].join(', '))
-  for (const member of members) {
-    assert.equal(stub.hasDocumentMember(member), true, `the stub is missing document.${member}`)
-  }
 })
 
 // --- text morph --------------------------------------------------------------

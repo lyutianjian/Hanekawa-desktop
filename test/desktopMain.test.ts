@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { createUiBridges } from '../src/runtime/bridges.js'
 import { CommandRegistry } from '../src/commands/registry.js'
@@ -886,10 +885,6 @@ test('single window: two lanes on one transport, opened, listed, closed through 
   assert.equal(workspace.list().length, 0)
 })
 
-/**
- * The quit gate. `main.ts` cannot be imported here, so its two handlers are
- * reproduced over a fake app; the gate is the same one `main.ts` uses.
- */
 test('quit gate holds every before-quit until teardown settles, then releases once', async () => {
   let finishTeardown!: () => void
   let teardowns = 0
@@ -907,8 +902,6 @@ test('quit gate holds every before-quit until teardown settles, then releases on
   })
 
   assert.equal(gate.isQuitting(), false, 'a running app is not quitting')
-  // The user's quit, then `window-all-closed`'s own `app.quit()` while the
-  // drain is still in flight, then another quit request.
   assert.equal(gate.onBeforeQuit(), true)
   assert.equal(gate.isQuitting(), true)
   assert.equal(gate.onBeforeQuit(), true)
@@ -920,6 +913,9 @@ test('quit gate holds every before-quit until teardown settles, then releases on
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(releases, 1, 'exactly one app.quit() follows the drain')
   assert.equal(gate.onBeforeQuit(), false, 'the released quit is let through')
+  assert.equal(gate.onBeforeQuit(), false)
+  assert.equal(teardowns, 1, 'later quits cannot restart teardown')
+  assert.equal(releases, 1)
 })
 
 test('a failing teardown is reported once, then the quit is still released', async () => {
@@ -946,89 +942,6 @@ test('a failing teardown is reported once, then the quit is still released', asy
   assert.equal(errors.length, 1)
   assert.equal(releases, 1, 'a failed drain still has to end the process')
   assert.equal(gate.onBeforeQuit(), false)
-})
-
-test('the quit gate keeps letting quit requests through after release', () => {
-  let releases = 0
-  const gate = new QuitCoordinator({
-    teardown: async () => undefined,
-    release: () => {
-      releases += 1
-    },
-  })
-
-  return new Promise<void>((resolve) => {
-    assert.equal(gate.onBeforeQuit(), true)
-    setImmediate(() => {
-      assert.equal(releases, 1)
-      assert.equal(gate.onBeforeQuit(), false)
-      assert.equal(gate.onBeforeQuit(), false)
-      assert.equal(releases, 1, 'later quit events never drain again')
-      resolve()
-    })
-  })
-})
-
-test('main wiring cancels every quit source while a deferred drain runs', async () => {
-  let finishTeardown!: () => void
-  let teardowns = 0
-  let releases = 0
-  const gate = new QuitCoordinator({
-    teardown: () => {
-      teardowns += 1
-      return new Promise<void>((resolve) => {
-        finishTeardown = resolve
-      })
-    },
-    release: () => {
-      releases += 1
-    },
-  })
-
-  const app = new EventEmitter()
-  let prevented = 0
-  app.on('before-quit', (event: { preventDefault: () => void }) => {
-    if (gate.onBeforeQuit()) event.preventDefault()
-  })
-  app.on('window-all-closed', () => {
-    app.emit('before-quit', { preventDefault: () => { prevented += 1 } })
-  })
-  const quit = (): void => {
-    app.emit('before-quit', { preventDefault: () => { prevented += 1 } })
-  }
-
-  quit()
-  quit()
-  app.emit('window-all-closed')
-  quit()
-  assert.equal(prevented, 4, 'every request during the drain was cancelled')
-  assert.equal(teardowns, 1)
-  assert.equal(releases, 0)
-
-  finishTeardown()
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(releases, 1)
-  quit()
-  assert.equal(prevented, 4, 'the released quit is not cancelled')
-})
-
-test('regression basis: the retired single-flag handler let a second request through', () => {
-  // The pre-fix `before-quit` body, kept as the contrast for the gate test:
-  // the flag was set before the drain, so later events returned without
-  // cancelling. The gate's "all four cancelled" assertion is the change.
-  let quitting = false
-  let prevented = 0
-  const neverDrains = new Promise<void>(() => undefined)
-  const oldBeforeQuit = (event: { preventDefault: () => void }): void => {
-    if (quitting) return
-    quitting = true
-    event.preventDefault()
-    void neverDrains
-  }
-
-  oldBeforeQuit({ preventDefault: () => { prevented += 1 } })
-  oldBeforeQuit({ preventDefault: () => { prevented += 1 } })
-  assert.equal(prevented, 1, 'the old code did not cancel the second request')
 })
 
 test('a deferred startup preparation blocks concurrent bootstraps and runs once', async () => {

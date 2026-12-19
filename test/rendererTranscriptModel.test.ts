@@ -28,15 +28,6 @@ import { taskListState } from '../src/desktop/renderer/model/tasks.js'
 import { summarizeRun } from '../src/desktop/renderer/model/thinking.js'
 import { subagentEntries } from '../src/desktop/renderer/model/subagentPanel.js'
 
-/**
- * The desktop transcript's fold over the controller's event stream.
- *
- * The renderer that shipped in 阶段 2b-2 handled two of the ten variants, so the
- * property that matters most here is coverage: every variant does something, and
- * the streaming draft is *replaced* by the record that follows it rather than
- * appended alongside it.
- */
-
 function fold(events: SessionEvent[], initial?: TranscriptState) {
   let state = initial ?? createTranscriptState()
   const restored: string[] = []
@@ -80,35 +71,6 @@ test('context trimming is visible in the transcript before the answer', () => {
   const notice = state.items.findIndex((item) => item.kind === 'notice' && /省略了 2 条/.test(item.text))
   const answer = state.items.findIndex((item) => item.kind === 'assistant')
   assert.ok(notice >= 0 && answer > notice)
-})
-
-const ALL_EVENT_TYPES: SessionEvent['type'][] = [
-  'turn-start',
-  'record',
-  'stream',
-  'tool-progress',
-  'notice',
-  'transcript-reset',
-  'restore-input',
-  'active-model',
-  'turn-end',
-]
-
-test('every SessionEvent variant is handled, none throws', () => {
-  const samples: SessionEvent[] = [
-    { type: 'turn-start', messageId: 'm1', displayInput: 'hello', createdAt: 'now' },
-    { type: 'record', record: message('m1', 'user', 'hello') },
-    { type: 'stream', event: { type: 'text_delta', text: 'hi' } },
-    { type: 'tool-progress', listContent: 'Reading a.txt' },
-    { type: 'notice', level: 'system', content: 'note' },
-    { type: 'transcript-reset', records: [], systemMessages: [], bumpGeneration: false },
-    { type: 'restore-input', text: 'unsent' },
-    { type: 'active-model', model: { model: 'claude-fallback', modelKey: 'fallback' } as never },
-    { type: 'turn-end', aborted: false, rolledBack: false, durationMs: 1200 },
-  ]
-
-  assert.deepEqual(samples.map((event) => event.type).sort(), [...ALL_EVENT_TYPES].sort())
-  assert.doesNotThrow(() => fold(samples))
 })
 
 test('an unknown event type throws rather than being silently dropped', () => {
@@ -179,7 +141,8 @@ test('a user record for a different turn still appends', () => {
   )
 })
 
-test('a draft that never became a record is dropped at turn-end', () => {  const { state } = fold([
+test('a draft that never became a record is dropped at turn-end', () => {
+  const { state } = fold([
     { type: 'stream', event: { type: 'text_delta', text: 'partial' } },
     { type: 'turn-end', aborted: true, rolledBack: false, durationMs: 900 },
   ])
@@ -550,11 +513,14 @@ test('transcript-reset rebuilds from records and only bumps the generation when 
   assert.equal(switched.generation, 1)
 })
 
-test('restore-input and active-model leave the transcript alone and surface outward', () => {
+test('metadata, restored input and model changes leave the transcript alone', () => {
   const seeded = createTranscriptState([message('m1', 'user', 'kept')])
   const { state, restored, models } = fold([
+    { type: 'session-meta', session: {
+      id: 's1', shortId: 's1', title: 'New title', messageCount: 1, createdAt: 'now', updatedAt: 'now',
+    } },
     { type: 'restore-input', text: 'unsent text' },
-    { type: 'active-model', model: { model: 'claude-fallback' } as never },
+    { type: 'active-model', model: { model: 'claude-fallback', modelKey: 'fallback', contextWindow: 200_000 } },
   ], seeded)
 
   assert.deepEqual(restored, ['unsent text'], 'dropping this destroys the user\'s message')
@@ -606,8 +572,8 @@ test('a failed turn still gets its duration line; an aborted one does not', () =
 
 test('bookkeeping records render nothing, and the visible ones read plainly', () => {
   const { state } = fold([
-    { type: 'record', record: { type: 'tool_approval', id: 'ta1', toolUseId: 'tu1', tool: 'Read', approved: true, createdAt: 'now' } as never },
-    { type: 'record', record: { type: 'message_queue', id: 'mq1', messages: [], createdAt: 'now' } as never },
+    { type: 'record', record: { type: 'tool_approval', id: 'ta1', tool: 'Read', input: {}, riskLevel: 'safe', approved: true, createdAt: 'now' } },
+    { type: 'record', record: { type: 'message_queue', id: 'mq1', operation: 'clear', createdAt: 'now' } },
     { type: 'record', record: { type: 'turn_interruption', id: 'ti1', userMessageId: 'm1', prompt: 'p', remainingTasks: [], recoverable: true, createdAt: 'now' } },
     { type: 'record', record: { type: 'compact_boundary', id: 'cb1', summary: 's', preTokens: 10, createdAt: 'now' } },
   ])

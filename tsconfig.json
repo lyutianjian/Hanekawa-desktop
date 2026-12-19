@@ -34,7 +34,6 @@
     "test/rendererSettingsView.test.ts",
     "test/rendererSidebarView.test.ts",
     "test/rendererStatusView.test.ts",
-    "test/rendererTaskPanelView.test.ts",
     "test/rendererToastView.test.ts",
     "test/rendererFailureFeedback.test.ts",
     "test/rendererFullAccessConfirm.test.ts",

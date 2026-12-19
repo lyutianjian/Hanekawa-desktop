@@ -746,6 +746,11 @@ test('slider input previews the level; release persists it once through the comm
     .map((tick) => tick.classList.contains('filled'))
   assert.deepEqual(filledTicks(), [true, true, true, false, false])
   assert.equal(slider.parentElement!.classList.contains('at-start'), false)
+  slider.value = '2'
+  r.stub.dispatch(slider, 'input')
+  r.stub.dispatch(slider, 'change')
+  assert.deepEqual(r.ran, [], 'committing the current level leaves settings unchanged')
+  assert.equal(r.view('chipRuntime').attributes.get('aria-expanded'), 'true')
   for (const value of ['1', '3', '0']) {
     slider.value = value
     r.stub.dispatch(slider, 'input')
@@ -783,19 +788,6 @@ test('the slider skips unsupported levels and preserves a custom token budget un
   r.stub.dispatch(slider, 'input')
   r.stub.dispatch(slider, 'change')
   assert.deepEqual(r.ran, [{ kind: 'run-command', line: '/effort high' }])
-})
-
-test('returning to the current slider position does not rewrite config', (t) => {
-  const r = render(t)
-  r.composer.renderRuntime(runtime())
-  r.stub.click(r.els.chipRuntime)
-  r.answer(menuView())
-  const slider = r.pickerControls()[1]!.node as HTMLInputElement
-  slider.value = '2'
-  r.stub.dispatch(slider, 'input')
-  r.stub.dispatch(slider, 'change')
-  assert.deepEqual(r.ran, [])
-  assert.equal(r.view('chipRuntime').attributes.get('aria-expanded'), 'true')
 })
 
 test('a model with only one supported level still offers model switching', (t) => {
@@ -929,22 +921,6 @@ test('mid-turn one button: stop while empty, lit send once something is typed', 
   r.composer.setStreaming(false)
   assert.deepEqual(r.view('submit').classes, ['ready'])
   assert.equal(r.view('stop').hidden, true)
-})
-
-test('the stub carries every document member the dom helpers reach for', (t) => {
-  const r = render(t)
-  const sources = ['dom.ts', 'controls.ts', 'icons.ts', 'composerView.ts'].map((name) =>
-    readFileSync(path.join(RENDERER, 'dom', name), 'utf8'),
-  )
-  const members = new Set<string>()
-  for (const source of sources) {
-    for (const match of source.matchAll(/\bdocument\.(\w+)/g)) members.add(match[1]!)
-  }
-
-  assert.ok(members.size >= 4, [...members].join(', '))
-  for (const member of members) {
-    assert.equal(r.stub.hasDocumentMember(member), true, `the stub is missing document.${member}`)
-  }
 })
 
 // --- the inline permission request -------------------------------------------

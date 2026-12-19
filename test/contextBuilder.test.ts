@@ -838,10 +838,8 @@ test('ContextBuilder omits environment context when env is not provided', async 
     now: new Date('2026-05-10T12:00:00.000Z'),
   })
 
-  const first = built.contextItems[0]
-  assert.equal(first?.kind, 'message')
-  assert.doesNotMatch(first.message.content, /# Environment/)
-  assert.doesNotMatch(first.message.content, /Primary working directory/)
+  assert.doesNotMatch(built.system ?? '', /# Environment|Primary working directory/)
+  assert.equal(built.environmentContext, undefined)
 })
 
 test('Responses updates only changed sections and restores a fresh snapshot after compaction', async () => {

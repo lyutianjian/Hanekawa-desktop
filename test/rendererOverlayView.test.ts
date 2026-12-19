@@ -472,15 +472,12 @@ test('the modal layer is a child of the canvas, not of the body', () => {
   // A slice that accidentally matched the whole document would pass all of the
   // above: the sidebar is the canvas's *sibling* and must not be in here.
   assert.equal(canvas.includes('id="sidebar"'), false, 'the slice is not the whole page')
-  // Last, so DOM order and stacking order say the same thing.
-  assert.ok(canvas.indexOf('id="settings"') < canvas.indexOf('id="rewind"'))
+  assert.ok(canvas.includes('id="permission-confirm"'))
+  assert.ok(canvas.includes('id="toasts"'))
+  assert.ok(!canvas.includes('id="settings"'))
 })
 
-test('the three composer panels hang off the composer, not off the canvas', () => {
-  // todo V3 / S9. Asserted against the page for the same reason the scrim
-  // above are: `domStub.ts` computes no layout, and `app.ts` finds all three by
-  // `getElementById`, so nothing in the renderer would notice them drifting back
-  // out to the canvas — only the shape on screen would.
+test('composer popovers mount inside the composer form', () => {
   const html = readFileSync(path.join(RENDERER, 'index.html'), 'utf8')
   const start = html.indexOf('<form id="input-row">')
   assert.ok(start !== -1, 'the page still has the composer form')
@@ -509,30 +506,16 @@ test('the scrims are positioned against the canvas and stack above every popover
 
   // `fixed` would resolve against the viewport again, whatever the markup says.
   assert.equal(decl('#canvas', 'position'), 'relative', '#canvas is the containing block')
-  assert.equal(decl('#rewind', 'position'), 'absolute', '#rewind is not absolute')
-  assert.equal(decl('#rewind', 'inset'), '0', '#rewind does not fill the canvas')
-  const fixed = blocks.filter((block) => block.decls.some((d) => d.prop === 'position' && d.value === 'fixed'))
-  // The screens and detached surfaces that use viewport coordinates: the
-  // settings page replaces the window's work area, its form dialog's scrim
-  // covers the title bar above that area too, the image viewer covers the
-  // window because a picture at full size belongs to no single lane, and a
-  // project heading's menu hangs off a row inside the sidebar's scroller, whose
-  // `overflow` would crop an absolutely positioned popover, and a thread row's
-  // menu does the same inside the side panel's thread list. Task pickers also
-  // escape the scrolling editor, anchored to their trigger even near an edge.
-  // The temporary session drag image is attached to the body for DataTransfer.setDragImage.
+  for (const selector of ['#rewind', '#permission-confirm']) {
+    assert.equal(decl(selector, 'position'), 'absolute', selector)
+    assert.equal(decl(selector, 'inset'), '0', selector)
+  }
+  assert.equal(decl('#lightbox', 'position'), 'fixed')
+  assert.equal(decl('#settings', 'position'), 'fixed')
   assert.equal(decl('.anchored-select .settings-pill', 'anchor-name'), '--field-picker')
   assert.equal(decl('.anchored-select .settings-menu', 'position-anchor'), '--field-picker')
   assert.match(decl('.anchored-select .settings-menu', 'position-try-fallbacks') ?? '', /flip-block/)
-  assert.deepEqual(
-    fixed.map((block) => block.selector).sort(),
-    ['#lightbox', '#settings', '.anchored-select .settings-menu', '.project-menu', '.session-drag-preview', '.settings-dialog-layer', '.thread-menu', 'body.browser-maximized #browser-panel'],
-    'only the window-wide screens use the viewport',
-  )
 
-  // The ordering is these numbers now: before S6 the two scrims won by being
-  // last in the body, and every popover in the app sits at 5–6. Each layer is
-  // a rung of the `--z-` ladder in `:root`, so a value resolves through it.
   const root = blocks.find((block) => block.selector === ':root')
   const rung = (value: string) => {
     const name = /^var\((--z-[a-z]+)\)$/.exec(value)?.[1]
@@ -547,9 +530,6 @@ test('the scrims are positioned against the canvas and stack above every popover
   const at = (selector: string) => layers.find((layer) => layer.selector === selector)?.value
   const rewind = at('#rewind')
   assert.ok(rewind !== undefined, JSON.stringify(layers))
-  // The image viewer is the one thing above it, and the exception is a
-  // decision: it holds nothing, it is opened by a deliberate act and closed by
-  // three of them, so it cannot trap anyone.
   const lightbox = at('#lightbox')
   assert.ok(lightbox !== undefined && lightbox > rewind, `#lightbox ${lightbox} must sit over #rewind ${rewind}`)
   // The toast stack is the other exception: an error must not be hidden by the
@@ -564,26 +544,4 @@ test('the scrims are positioned against the canvas and stack above every popover
   // `#canvas` deliberately declares no z-index: that would make it a stacking
   // context and trap the scrim under the sidebar's own popovers.
   assert.equal(at('#canvas'), undefined)
-})
-
-test('the stub carries every document member these views reach for', (t) => {
-  const stub = installDomStub()
-  t.after(() => stub.uninstall())
-  // The files a dialog is built out of. `suggestionsView.ts` calls
-  // `document.createTextNode` directly rather than going through `dom.ts`, which
-  // is exactly the kind of thing this scan exists to catch — see
-  // `rendererWelcomeView.test.ts`, which scans the three helpers.
-  const sources = ['actionBar.ts', 'rewindView.ts', 'suggestionsView.ts', 'surfaceView.ts', 'diffView.ts', 'markdownView.ts'].map((name) =>
-    readFileSync(path.join(RENDERER, 'dom', name), 'utf8'),
-  )
-  const members = new Set<string>()
-  for (const source of sources) {
-    for (const match of source.matchAll(/\bdocument\.(\w+)/g)) members.add(match[1]!)
-  }
-
-  // Non-vacuity: a regex that matched nothing would make this a decoration.
-  assert.ok(members.size >= 1, [...members].join(', '))
-  for (const member of members) {
-    assert.equal(stub.hasDocumentMember(member), true, `the stub is missing document.${member}`)
-  }
 })

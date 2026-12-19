@@ -7,6 +7,7 @@ import { ConfigService, carryJsonOnlyModelFields, type ModelConfig } from '../sr
 import {
   loadMergedSettings,
   loadSettingsLayers,
+  setThinkingForUser,
   localSettingsPath,
   trustMcpServerLocally,
   validateSettings,
@@ -36,6 +37,7 @@ import { getAllTools, getBuiltinTools } from '../src/tools/index.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import { resetCacheTTLEvaluation, SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from '../src/harness/cacheControl.js'
 import type { ModelRequest } from '../src/harness/types.js'
+import { getGlobalHanekawaDir } from '../src/utils/paths.js'
 import { tmpdir } from 'node:os'
 import { mkdtempSync, existsSync } from 'node:fs'
 
@@ -774,6 +776,34 @@ test('validateSettings checks the disabled skill list', () => {
   )
 })
 
+test('thinking is one global boolean that merges and validates', async (t) => {
+  assert.equal(validateSettings({ thinking: false }).valid, true)
+  const invalid = validateSettings({ thinking: 'off' } as never)
+  assert.equal(invalid.valid, false)
+  assert.ok(invalid.errors.some((error) => error.includes('thinking must be a boolean')))
+
+  const cwd = await mkdtemp(path.join(tmpdir(), 'thinking-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  await mkdir(path.join(cwd, '.hanekawa'))
+  // A checked-in layer that pins thinking is ignored: the switch lives on the
+  // 通用 page as one value for every project.
+  await writeFile(
+    path.join(cwd, '.hanekawa', 'settings.json'),
+    JSON.stringify({ thinking: false }),
+    'utf-8',
+  )
+  assert.equal('thinking' in await loadMergedSettings(cwd), false)
+
+  await setThinkingForUser(true)
+  // The write is a real boolean rather than a deleted key.
+  const user = JSON.parse(await readFile(path.join(getGlobalHanekawaDir(), 'settings.json'), 'utf-8'))
+  assert.equal(user.thinking, true)
+  assert.equal((await loadMergedSettings(cwd)).thinking, true)
+
+  await setThinkingForUser(false)
+  assert.equal((await loadMergedSettings(cwd)).thinking, false)
+})
+
 test('validateSettings rejects a defaultModel that names no configured model', () => {
   // With tiers gone, `defaultModel` can only be a model key, so a name that is
   // not one is a typo rather than a routing shorthand.
@@ -1334,60 +1364,45 @@ test('Anthropic payload replays signature-less thinking with an empty signature'
   ])
 })
 
-test('buildAnthropicMessages includes tool use and tool results', () => {
-  const request: ModelRequest = {
-    cacheSource: 'agent:test',
-    model: 'fake-model',
-    system: 'system text',
-    messages: [],
-    contextItems: [
-      {
-        kind: 'message',
-        message: {
-          id: 'u1',
-          role: 'user',
-          content: 'hello',
-          createdAt: new Date().toISOString(),
-        },
-      },
-      {
-        kind: 'tool_use',
-        id: 'call-1',
-        tool: 'Read',
-        input: { filePath: 'a.txt' },
-      },
-      {
-        kind: 'tool_result',
-        toolUseId: 'call-1',
-        tool: 'Read',
-        ok: true,
-        content: 'file body',
-      },
-    ],
-  }
-
-  const messages = buildAnthropicMessages(request)
-  assert.equal(messages.length, 3)
-  assert.equal(messages[0]?.role, 'user')
-  assert.deepEqual(messages[0]?.content, [{
-    type: 'text',
-    text: 'hello',
-  }])
-  assert.equal(messages[1]?.role, 'assistant')
-  assert.deepEqual(messages[1]?.content, [{
-    type: 'tool_use',
-    id: 'call-1',
-    name: 'Read',
-    input: { filePath: 'a.txt' },
-  }])
-  assert.equal(messages[2]?.role, 'user')
-  assert.deepEqual(messages[2]?.content, [{
-    type: 'tool_result',
-    tool_use_id: 'call-1',
-    content: 'file body',
-    is_error: false,
-  }])
-})
+for (const withText of [false, true]) {
+  test(`provider messages preserve tool calls ${withText ? 'merged with assistant text' : 'and their results'}`, () => {
+    const createdAt = new Date().toISOString()
+    const input = { filePath: 'a.txt' }
+    const contextItems: NonNullable<ModelRequest['contextItems']> = [
+      { kind: 'message', message: { id: 'u1', role: 'user', content: 'hello', createdAt } },
+    ]
+    if (withText) contextItems.push({
+      kind: 'message', message: { id: 'a1', role: 'assistant', content: 'Reading', createdAt },
+    })
+    contextItems.push({ kind: 'tool_use', id: 'call-1', tool: 'Read', input })
+    if (!withText) contextItems.push({
+      kind: 'tool_result', toolUseId: 'call-1', tool: 'Read', ok: true, content: 'file body',
+    })
+    const request: ModelRequest = { cacheSource: 'agent:test', model: 'fake-model', messages: [], contextItems }
+    const anthropic = buildAnthropicMessages(request)
+    const openai = buildOpenAIMessages(request)
+    assert.deepEqual(anthropic.map(m => m.role), withText ? ['user', 'assistant'] : ['user', 'assistant', 'user'])
+    assert.deepEqual(openai.map(m => m.role), withText ? ['user', 'assistant'] : ['user', 'assistant', 'tool'])
+    assert.deepEqual(anthropic[0]?.content, [{ type: 'text', text: 'hello' }])
+    assert.deepEqual(anthropic[1]?.content, [
+      ...(withText ? [{ type: 'text', text: 'Reading' }] : []),
+      { type: 'tool_use', id: 'call-1', name: 'Read', input },
+    ])
+    const assistant = openai[1]
+    assert.ok(assistant?.role === 'assistant')
+    assert.deepEqual(assistant.tool_calls, [{
+      id: 'call-1', type: 'function', function: { name: 'Read', arguments: JSON.stringify(input) },
+    }])
+    if (withText) {
+      assert.equal(assistant.content, 'Reading')
+    } else {
+      assert.deepEqual(anthropic[2]?.content, [{
+        type: 'tool_result', tool_use_id: 'call-1', content: 'file body', is_error: false,
+      }])
+      assert.deepEqual(openai[2], { role: 'tool', tool_call_id: 'call-1', content: 'file body' })
+    }
+  })
+}
 
 test('buildAnthropicMessages uses a readable placeholder when context is empty', () => {
   const request: ModelRequest = {
@@ -1639,30 +1654,19 @@ test('buildAnthropicPayload omits all cache markers when caching is disabled', (
   assert.equal(JSON.stringify(payload).includes('cache_control'), false)
 })
 
-test('normalizeAnthropicUsage maps cache and output tokens', () => {
-  assert.deepEqual(normalizeAnthropicUsage({
-    input_tokens: 100,
-    cache_creation_input_tokens: 20,
-    cache_read_input_tokens: 300,
-    output_tokens: 40,
-  }), {
-    cacheReadInputTokens: 300,
-    cacheCreationInputTokens: 20,
-    inputTokens: 100,
-    outputTokens: 40,
-  })
-})
-
-test('normalizeAnthropicUsage keeps cache writes out of the input count', () => {
-  // Folded into `inputTokens`, a write read as a cache miss in the hit rate and
-  // as ordinary input in the cost, which bills writes above the input rate.
+test('Anthropic cache writes count toward the prompt separately from uncached input', () => {
   const usage = normalizeAnthropicUsage({
     input_tokens: 100,
     cache_creation_input_tokens: 20,
     cache_read_input_tokens: 300,
     output_tokens: 40,
   })
-  assert.equal(usage.inputTokens, 100)
+  assert.deepEqual(usage, {
+    cacheReadInputTokens: 300,
+    cacheCreationInputTokens: 20,
+    inputTokens: 100,
+    outputTokens: 40,
+  })
   assert.equal(promptTokens(usage), 420)
   assert.equal(cacheHitRate(usage), 300 / 420)
 })
@@ -1678,7 +1682,7 @@ test('normalizeAnthropicUsage falls back to the per-TTL cache_creation breakdown
   }).cacheCreationInputTokens, 1000)
 })
 
-test('normalizeOpenAIUsage reports no cache-write count at all', () => {
+test('OpenAI usage preserves unreported cache writes and splits cached prompt tokens', () => {
   // `prompt_tokens` already covers the whole prompt: absent means "this protocol
   // has no such field", which is not the same answer as zero writes.
   const usage = normalizeOpenAIUsage({
@@ -1687,7 +1691,7 @@ test('normalizeOpenAIUsage reports no cache-write count at all', () => {
     completion_tokens: 50,
   })
   assert.equal(usage.cacheCreationInputTokens, undefined)
-  assert.equal(usage.inputTokens, 600)
+  assert.deepEqual(usage, { inputTokens: 600, cacheReadInputTokens: 400, outputTokens: 50 })
   assert.equal(promptTokens(usage), 1000)
 })
 
@@ -1705,105 +1709,23 @@ test('normalizeOpenAIUsage reads each server\'s cache fields and keeps writes ou
   assert.equal(normalizeOpenAIUsage({ prompt_tokens: 100, cached_tokens: 70, completion_tokens: 1 }).cacheReadInputTokens, 70)
 })
 
-test('normalizeOpenAIUsage splits cached and uncached prompt tokens', () => {
-  assert.deepEqual(normalizeOpenAIUsage({
-    prompt_tokens: 500,
-    completion_tokens: 60,
-    prompt_tokens_details: {
-      cached_tokens: 200,
-    },
-  }), {
-    cacheReadInputTokens: 200,
-    inputTokens: 300,
-    outputTokens: 60,
-  })
-})
-
-test('buildOpenAIMessages includes tool call history and tool results', () => {
+test('plain text payloads omit tool fields and use protocol-specific caching', () => {
   const request: ModelRequest = {
     cacheSource: 'agent:test',
     model: 'fake-model',
-    messages: [],
-    contextItems: [
-      {
-        kind: 'message',
-        message: {
-          id: 'u1',
-          role: 'user',
-          content: 'hello',
-          createdAt: new Date().toISOString(),
-        },
-      },
-      {
-        kind: 'tool_use',
-        id: 'call-1',
-        tool: 'Grep',
-        input: { pattern: 'hello' },
-      },
-      {
-        kind: 'tool_result',
-        toolUseId: 'call-1',
-        tool: 'Grep',
-        ok: true,
-        content: 'a.txt:1: hello',
-      },
-    ],
+    messages: [{ id: 'u1', role: 'user', content: 'hello', createdAt: new Date().toISOString() }],
   }
-
-  const messages = buildOpenAIMessages(request)
-  assert.equal(messages.length, 3)
-  assert.equal(messages[0]?.role, 'user')
-  assert.equal(messages[1]?.role, 'assistant')
-  assert.deepEqual((messages[1] as { tool_calls: unknown }).tool_calls, [{
-    id: 'call-1',
-    type: 'function',
-    function: {
-      name: 'Grep',
-      arguments: JSON.stringify({ pattern: 'hello' }),
-    },
-  }])
-  assert.equal(messages[2]?.role, 'tool')
-  assert.equal((messages[2] as { tool_call_id: string }).tool_call_id, 'call-1')
-})
-
-test('buildAnthropicPayload omits tool fields for plain-text requests', () => {
-  const request: ModelRequest = {
-    cacheSource: 'agent:test',
-    model: 'fake-model',
-    messages: [{
-      id: 'u1',
-      role: 'user',
-      content: 'hello',
-      createdAt: new Date().toISOString(),
-    }],
+  const anthropic = buildAnthropicPayload(request)
+  const openai = buildOpenAIPayload(request, { cacheKey: true })
+  for (const payload of [anthropic, openai]) {
+    assert.equal(payload.model, request.model)
+    assert.ok(Array.isArray(payload.messages))
+    assert.ok(!('tools' in payload))
+    assert.ok(!('tool_choice' in payload))
   }
-
-  const payload = buildAnthropicPayload(request) as Record<string, unknown>
-  assert.equal(payload.model, 'fake-model')
-  assert.ok(Array.isArray(payload.messages))
-  assert.ok(!('tools' in payload))
-  assert.ok(!('tool_choice' in payload))
-  assert.ok(!('system' in payload))
-})
-
-test('buildOpenAIPayload omits tools for plain-text requests', () => {
-  const request: ModelRequest = {
-    cacheSource: 'agent:test',
-    model: 'fake-model',
-    messages: [{
-      id: 'u1',
-      role: 'user',
-      content: 'hello',
-      createdAt: new Date().toISOString(),
-    }],
-  }
-
-  const payload = buildOpenAIPayload(request, { cacheKey: true }) as Record<string, unknown>
-  assert.equal(payload.model, 'fake-model')
-  assert.ok(Array.isArray(payload.messages))
-  assert.ok(!('tools' in payload))
-  assert.equal(JSON.stringify(payload).includes('cache_control'), false)
-  assert.equal(typeof payload.prompt_cache_key, 'string')
+  assert.ok(!('system' in anthropic))
+  assert.ok(!JSON.stringify(openai).includes('cache_control'))
+  assert.equal(typeof openai.prompt_cache_key, 'string')
 })
 
 test('buildOpenAIPayload does not inject ToolSearch discovery hints and keeps full tools', () => {
@@ -1975,103 +1897,6 @@ test('every builtin publishes an object at the API schema root', async () => {
   for (const tool of openai) assert.equal(tool.function.parameters.type, 'object', tool.function.name)
 })
 
-test('buildAnthropicMessages merges assistant text with following tool use', () => {
-  const request: ModelRequest = {
-    cacheSource: 'agent:test',
-    model: 'fake-model',
-    messages: [],
-    contextItems: [
-      {
-        kind: 'message',
-        message: {
-          id: 'u1',
-          role: 'user',
-          content: 'read the file',
-          createdAt: new Date().toISOString(),
-        },
-      },
-      {
-        kind: 'message',
-        message: {
-          id: 'a1',
-          role: 'assistant',
-          content: 'I will read it now.',
-          createdAt: new Date().toISOString(),
-        },
-      },
-      {
-        kind: 'tool_use',
-        id: 'call-1',
-        tool: 'Read',
-        input: { filePath: 'src/config/providers.ts' },
-      },
-    ],
-  }
-
-  const messages = buildAnthropicMessages(request)
-  assert.equal(messages.length, 2)
-  assert.equal(messages[1]?.role, 'assistant')
-  assert.deepEqual(messages[1]?.content, [
-    {
-      type: 'text',
-      text: 'I will read it now.',
-    },
-    {
-      type: 'tool_use',
-      id: 'call-1',
-      name: 'Read',
-      input: { filePath: 'src/config/providers.ts' },
-    },
-  ])
-})
-
-test('buildOpenAIMessages merges assistant text with following tool call', () => {
-  const request: ModelRequest = {
-    cacheSource: 'agent:test',
-    model: 'fake-model',
-    messages: [],
-    contextItems: [
-      {
-        kind: 'message',
-        message: {
-          id: 'u1',
-          role: 'user',
-          content: 'search for hello',
-          createdAt: new Date().toISOString(),
-        },
-      },
-      {
-        kind: 'message',
-        message: {
-          id: 'a1',
-          role: 'assistant',
-          content: 'I will search the codebase.',
-          createdAt: new Date().toISOString(),
-        },
-      },
-      {
-        kind: 'tool_use',
-        id: 'call-1',
-        tool: 'Grep',
-        input: { pattern: 'hello' },
-      },
-    ],
-  }
-
-  const messages = buildOpenAIMessages(request)
-  assert.equal(messages.length, 2)
-  assert.equal(messages[1]?.role, 'assistant')
-  assert.equal((messages[1] as { content: string }).content, 'I will search the codebase.')
-  assert.deepEqual((messages[1] as { tool_calls: unknown }).tool_calls, [{
-    id: 'call-1',
-    type: 'function',
-    function: {
-      name: 'Grep',
-      arguments: JSON.stringify({ pattern: 'hello' }),
-    },
-  }])
-})
-
 test('buildAnthropicPayload uses the flat max_tokens default regardless of model name', () => {
   const build = (model: string) => {
     const request: ModelRequest = {
@@ -2093,40 +1918,18 @@ test('buildAnthropicPayload uses the flat max_tokens default regardless of model
   assert.equal(build('glm-5.3'), 128_000)
 })
 
-test('buildAnthropicPayload includes thinking parameter when enabled', () => {
+test('Anthropic thinking defaults to adaptive, respects opt-out and reserves the requested budget', () => {
   const request: ModelRequest = {
     cacheSource: 'agent:test',
     model: 'claude-opus-4-7',
-    messages: [],
-    contextItems: [
-      {
-        kind: 'message',
-        message: { id: 'u1', role: 'user', content: 'hi', createdAt: new Date().toISOString() },
-      },
-    ],
-    thinking: { type: 'enabled', budgetTokens: 5000 },
+    messages: [{ id: 'u1', role: 'user', content: 'hi', createdAt: new Date().toISOString() }],
+    maxOutputTokens: 4096,
   }
-
-  const payload = buildAnthropicPayload(request) as { thinking?: unknown; max_tokens: number }
-  assert.deepEqual(payload.thinking, { type: 'enabled', budget_tokens: 5000 })
-  assert.ok(payload.max_tokens > 5000)
-})
-
-test('buildAnthropicPayload defaults to adaptive thinking when not specified', () => {
-  const request: ModelRequest = {
-    cacheSource: 'agent:test',
-    model: 'claude-opus-4-7',
-    messages: [],
-    contextItems: [
-      {
-        kind: 'message',
-        message: { id: 'u1', role: 'user', content: 'hi', createdAt: new Date().toISOString() },
-      },
-    ],
-  }
-
-  const payload = buildAnthropicPayload(request) as Record<string, unknown>
-  assert.deepEqual(payload.thinking, { type: 'adaptive' })
+  assert.deepEqual(buildAnthropicPayload(request).thinking, { type: 'adaptive' })
+  assert.ok(!('thinking' in buildAnthropicPayload({ ...request, thinking: { type: 'disabled' } })))
+  const enabled = buildAnthropicPayload({ ...request, thinking: { type: 'enabled', budgetTokens: 5000 } })
+  assert.deepEqual(enabled.thinking, { type: 'enabled', budget_tokens: 5000 })
+  assert.ok(Number(enabled.max_tokens) > 5000)
 })
 
 test('buildAnthropicMessages prepends thinking blocks before assistant content', () => {

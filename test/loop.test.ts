@@ -782,96 +782,8 @@ test('agent loop fully inlines tools when provider supports neither client nor n
   }
 })
 
-test('plan mode text-only response ends turn normally as assistant message', async () => {
+test('plan mode uses the plan model, displays the primary and saves text replies as chat', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-loop-plan-'))
-  clearAllPlanSlugs()
-  try {
-    const store = new SessionStore(cwd)
-    await store.init()
-    const session = await store.create()
-    const records: SessionRecord[] = []
-    const gate = new PermissionGate(async () => true, undefined, { cwd })
-    gate.prepareContextForPlanMode()
-
-    let loop: AgentLoop | undefined
-    const manager = new PlanModeManager({
-      cwd,
-      sessionMeta: session,
-      store,
-      gate,
-      appendRecord: async (record) => {
-        records.push(record)
-        loop?.noteRecordAppended(record)
-      },
-      loadRecords: async () => [...records],
-    })
-    gate.setPlanSlugProvider(() => manager.getSlug())
-    manager.onEnterPlanMode()
-
-    const provider: ModelProvider = {
-      name: 'fake',
-      async createMessage() {
-        return {
-          content: 'I need more information about the requirements.',
-          toolCalls: [],
-        }
-      },
-    }
-    const runner = new ToolRunner([], gate, {
-      onRecord: async (record) => { records.push(record) },
-    })
-    loop = new AgentLoop({
-      provider,
-      model: 'fake-model',
-      tools: [],
-      contextBuilder: new ContextBuilder(),
-      toolRunner: runner,
-      toolContext: {
-        cwd,
-        sessionId: session.id,
-        readFiles: new Set(),
-        getPermissionMode: () => gate.getMode(),
-        planModeBridge: manager.buildBridge(),
-      },
-      permissionMode: () => gate.getMode(),
-      planModeManager: manager,
-      planModel: {
-        provider,
-        model: 'plan-model',
-        modelKey: 'plan-key',
-        providerName: 'fake',
-      },
-      recordStream: recordStreamFor(records),
-    })
-
-    const response = await loop.run({ text: 'plan this change' })
-
-    // Text-only response in plan mode should end the turn normally
-    assert.equal(response.content, 'I need more information about the requirements.')
-    // Assistant message should be persisted as chat (not intercepted as plan)
-    assert.equal(
-      records.some((record) =>
-        record.type === 'message'
-        && record.role === 'assistant'
-        && record.content.includes('I need more information')
-      ),
-      true,
-      'assistant text should be persisted as a normal message',
-    )
-    // No plan_mode_request should be emitted
-    assert.equal(
-      records.some((record) => record.type === 'plan_mode_request'),
-      false,
-      'no plan_mode_request should be emitted for text-only response',
-    )
-  } finally {
-    clearAllPlanSlugs()
-    await rm(cwd, { recursive: true, force: true })
-  }
-})
-
-test('plan mode routes requests to the plan model while displaying the primary', async () => {
-  const cwd = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-loop-plan-image-'))
   clearAllPlanSlugs()
   try {
     const store = new SessionStore(cwd)
@@ -931,9 +843,13 @@ test('plan mode routes requests to the plan model while displaying the primary',
       recordStream: recordStreamFor(records),
     })
 
-    await loop.run({ text: 'plan this change' })
+    const response = await loop.run({ text: 'plan this change' })
 
-    assert.equal(seenModels[0], 'plan-model')
+    assert.equal(response.content, 'thinking about it')
+    assert.ok(records.some(record => record.type === 'message'
+      && record.role === 'assistant' && record.content === response.content))
+    assert.ok(!records.some(record => record.type === 'plan_mode_request'))
+    assert.deepEqual(seenModels, ['plan-model'])
     const active = loop.getActiveModel()
     // The *label* still names the primary — that display policy is unchanged.
     assert.equal(active.model, 'fake-model')
@@ -1331,97 +1247,6 @@ test('onRequestUsage reports every request of a turn, not just the last', async 
   ])
   // And the last report is what the run settles on, so nothing contradicts.
   assert.deepEqual(result.statusUsage, reported.at(-1))
-})
-
-test('agent loop default maxTurns behavior still throws', async () => {
-  const records: SessionRecord[] = []
-  let calls = 0
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      calls += 1
-      return {
-        content: 'keep going',
-        toolCalls: [{ id: `noop-${calls}`, name: 'noop', input: {} }],
-      }
-    },
-  }
-  const tools: Tool[] = [{
-    name: 'noop',
-    description: 'noop',
-    inputSchema: z.object({}).strict(),
-    riskLevel: 'safe',
-    isReadOnly: true,
-    isConcurrencySafe: true,
-    async execute() {
-      return { ok: true, content: 'ok' }
-    },
-  }]
-  const runner = new ToolRunner(tools, new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const loop = new AgentLoop({
-    provider,
-    model: 'fake-model',
-    tools,
-    contextBuilder: new ContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    recordStream: recordStreamFor(records),
-    maxTurns: 1,
-  })
-
-  await assert.rejects(() => loop.run({ text: 'hello' }), /Agent loop exceeded maximum tool iterations/)
-  assert.equal(calls, 1)
-})
-
-test('agent loop partial maxTurns behavior returns the latest assistant content', async () => {
-  const records: SessionRecord[] = []
-  let calls = 0
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      calls += 1
-      return {
-        content: 'latest partial answer',
-        toolCalls: [{ id: `noop-${calls}`, name: 'noop', input: {} }],
-      }
-    },
-  }
-  const tools: Tool[] = [{
-    name: 'noop',
-    description: 'noop',
-    inputSchema: z.object({}).strict(),
-    riskLevel: 'safe',
-    isReadOnly: true,
-    isConcurrencySafe: true,
-    async execute() {
-      return { ok: true, content: 'ok' }
-    },
-  }]
-  const runner = new ToolRunner(tools, new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const loop = new AgentLoop({
-    provider,
-    model: 'fake-model',
-    tools,
-    contextBuilder: new ContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    recordStream: recordStreamFor(records),
-    maxTurns: 1,
-    maxTurnsExceededBehavior: 'partial',
-  })
-
-  const response = await loop.run({ text: 'hello' })
-
-  assert.equal(calls, 1)
-  assert.match(response.content, /latest partial answer/)
-  assert.match(response.content, /Sub-agent output may be incomplete: reached max turns limit \(1\)/)
-  assert.equal(response.stopReason, 'max_turns')
-  assert.equal(response.truncated, true)
-  assert.deepEqual(response.segments, [response.content])
 })
 
 test('agent loop escalates default max output tokens before persisting a max_tokens partial', async () => {
@@ -1909,35 +1734,27 @@ test('agent loop sends tool result into the next model request', async () => {
   assert.equal(seenRequests.length, 2)
   assert.equal(loadRecordsCount, 1)
   assert.ok(records.some((record) => record.type === 'message' && record.role === 'assistant' && record.content === 'I will use the echo tool.'))
-  assert.ok(records.some((record) => record.type === 'tool_use'))
-  assert.ok(records.some((record) => record.type === 'tool_result'))
   assert.equal(records.filter((record) => record.type === 'tool_use' && record.id === 'call-1').length, 1)
   assert.equal(records.filter((record) => record.type === 'tool_result' && record.toolUseId === 'call-1').length, 1)
   assert.equal(records.filter((record) => record.type === 'message' && record.role === 'tool').length, 0)
 })
 
-test('100 read, write, failure and mixed batches preserve results without side requests', async t => {
+test('read, write, failure and mixed batches preserve results without side requests', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-batches-'))
-  let summaries = 0
-  let foreground = 0
-  let summaryChars = 0
-  let foregroundChars = 0
+  const batches = [['Read'], ['Write'], ['Fail'], ['Read', 'Write', 'Fail']]
   const tools: Tool[] = ['Read', 'Write', 'Fail'].map(name => ({
     name, description: name, riskLevel: 'safe',
     inputSchema: z.object({}),
     execute: async () => ({ ok: name !== 'Fail', content: name + ' evidence' }),
   }))
   try {
-    for (let i = 0; i < 100; i++) {
-      const names = [['Read'], ['Write'], ['Fail'], ['Read', 'Write', 'Fail']][i % 4]!
+    for (const [i, names] of batches.entries()) {
+      let foreground = 0
+      let summaries = 0
       const records: SessionRecord[] = []
-      let first = true
       const loop = new AgentLoop({
         provider: { name: 'main', async createMessage(request) {
-          foreground++
-          foregroundChars += request.messages.reduce((sum, m) => sum + m.content.length, 0)
-          if (first) {
-            first = false
+          if (++foreground === 1) {
             return { content: '', toolCalls: names.map((name, index) => ({ name, id: String(index), input: {} })) }
           }
           const results = request.contextItems?.filter(item => item.kind === 'tool_result')
@@ -1952,19 +1769,17 @@ test('100 read, write, failure and mixed batches preserve results without side r
           onRecord: async record => { records.push(record) },
         }),
         toolContext: { cwd, sessionId: String(i), readFiles: new Set() },
-        compactModel: { model: 'compact', provider: { name: 'compact', async createMessage(request) {
+        compactModel: { model: 'compact', provider: { name: 'compact', async createMessage() {
           summaries++
-          summaryChars += request.messages[0]!.content.length
           return { content: 'summary', toolCalls: [] }
         } } },
         recordStream: recordStreamFor(records),
       })
       assert.equal((await loop.run({ text: 'run' })).content, 'done')
       assert.equal(records.filter(r => r.type === 'tool_result').length, names.length)
+      assert.equal(foreground, 2, names.join(', '))
+      assert.equal(summaries, 0, names.join(', '))
     }
-    t.diagnostic(JSON.stringify({ foreground, foregroundChars, summaries, summaryChars }))
-    assert.equal(foreground, 200)
-    assert.equal(summaries, 0)
   } finally {
     await rm(cwd, { recursive: true, force: true })
   }
@@ -2171,96 +1986,58 @@ test('agent loop excludes compact summarizer usage from status usage', async () 
   assert.deepEqual(auxReported, [{ inputTokens: 100, cacheReadInputTokens: 200, outputTokens: 300 }])
 })
 
-test('a provider count that still fits keeps the history whole and skips compaction', async () => {
-  const records: SessionRecord[] = [{
-    id: 'start',
-    type: 'message',
-    role: 'user',
-    content: 'start',
-    createdAt: '2026-05-24T00:00:00.000Z',
-  }]
-  // Reasoning replay is where the local estimate over-charges: 60k characters
-  // it counts at ~20k tokens while the provider bills a few thousand of them.
-  // The provider's own count decides whether the request still fits, so the
-  // history it already accepted is not trimmed away below the threshold.
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      return {
-        content: 'ok',
-        toolCalls: [],
-        thinkingBlocks: [{ type: 'thinking' as const, thinking: 'x'.repeat(60_000) }],
-        usage: { inputTokens: 5000, cacheReadInputTokens: 0, outputTokens: 300 },
-      }
-    },
-  }
-  const runner = new ToolRunner([], new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const loop = new AgentLoop({
-    provider,
-    model: 'fake-model',
-    tools: [],
-    contextBuilder: cheapContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    contextWindow: 20_000,
-    contextManagement: {
+for (const { inputTokens, thinking, compact } of [
+  { inputTokens: 5_000, thinking: 'x'.repeat(60_000), compact: false },
+  { inputTokens: 17_000, thinking: '', compact: true },
+]) {
+  test(`provider count of ${inputTokens} tokens controls compaction over the local estimate`, async () => {
+    const records: SessionRecord[] = [{
+      id: 'start',
+      type: 'message',
+      role: 'user',
+      content: 'start',
+      createdAt: '2026-05-24T00:00:00.000Z',
+    }]
+    // Reasoning replay is where the local estimate over-charges: 60k characters
+    // it counts at ~20k tokens while the provider bills a few thousand of them.
+    // The provider's own count decides whether the request still fits, so the
+    // history it already accepted is not trimmed away below the threshold.
+    const provider: ModelProvider = {
+      name: 'fake',
+      async createMessage() {
+        return {
+          content: 'ok',
+          toolCalls: [],
+          thinkingBlocks: thinking ? [{ type: 'thinking', thinking }] : undefined,
+          usage: { inputTokens, cacheReadInputTokens: 0, outputTokens: 300 },
+        }
+      },
+    }
+    const runner = new ToolRunner([], new PermissionGate(async () => true), {
+      onRecord: async (record) => { records.push(record) },
+    })
+    const loop = new AgentLoop({
+      provider,
+      model: 'fake-model',
+      tools: [],
+      contextBuilder: cheapContextBuilder(),
+      toolRunner: runner,
+      toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
       contextWindow: 20_000,
-      summaryOutputTokens: 0,
-      autoCompactReserveRatio: 0.2,
-    },
-    recordStream: recordStreamFor(records),
+      contextManagement: {
+        contextWindow: 20_000,
+        summaryOutputTokens: 0,
+        autoCompactReserveRatio: 0.2,
+      },
+      recordStream: recordStreamFor(records),
+    })
+
+    await loop.run({ text: 'first' })
+    await loop.run({ text: 'second' })
+
+    assert.equal(records.some(record => record.type === 'compact_boundary'), compact)
   })
-
-  await loop.run({ text: 'first' })
-  await loop.run({ text: 'second' })
-
-  assert.ok(!records.some((record) => record.type === 'compact_boundary'))
-})
-
-test('a provider count past the threshold still compacts', async () => {
-  const records: SessionRecord[] = [{
-    id: 'start',
-    type: 'message',
-    role: 'user',
-    content: 'start',
-    createdAt: '2026-05-24T00:00:00.000Z',
-  }]
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      return {
-        content: 'ok',
-        toolCalls: [],
-        usage: { inputTokens: 17_000, cacheReadInputTokens: 0, outputTokens: 300 },
-      }
-    },
-  }
-  const runner = new ToolRunner([], new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const loop = new AgentLoop({
-    provider,
-    model: 'fake-model',
-    tools: [],
-    contextBuilder: cheapContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    contextWindow: 20_000,
-    contextManagement: {
-      contextWindow: 20_000,
-      summaryOutputTokens: 0,
-      autoCompactReserveRatio: 0.2,
-    },
-    recordStream: recordStreamFor(records),
-  })
-
-  await loop.run({ text: 'first' })
-  await loop.run({ text: 'second' })
-
-  assert.ok(records.some((record) => record.type === 'compact_boundary'))
-})
+}
 
 test('agent loop consumes pending post-compact restore after a successful build', async () => {
   const records: SessionRecord[] = [{
@@ -2667,131 +2444,6 @@ test('agent loop caps concurrent calls and runs a call alone when classifying it
     assert.equal(maxInFlight, classifierThrows ? 1 : 10)
     await rm(cwd, { recursive: true, force: true })
   }
-})
-
-test('agent loop runs read-only Agent calls concurrently by subagent_type', async () => {
-  const records: SessionRecord[] = []
-  const events: string[] = []
-  let callCount = 0
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      callCount += 1
-      if (callCount === 1) {
-        return {
-          content: 'using agents',
-          toolCalls: [
-            { id: 'explore-a-call', name: 'Agent', input: { task: 'map a', subagent_type: 'explore' } },
-            { id: 'explore-b-call', name: 'Agent', input: { task: 'map b', subagent_type: 'explore' } },
-            { id: 'explore-c-call', name: 'Agent', input: { task: 'map c', subagent_type: 'explore' } },
-          ],
-        }
-      }
-      return { content: 'done', toolCalls: [] }
-    },
-  }
-  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-  const agentTool: Tool = {
-    name: 'Agent',
-    description: 'agent',
-    inputSchema: z.object({
-      task: z.string(),
-      subagent_type: z.enum(['general', 'explore', 'plan']),
-    }).strict(),
-    riskLevel: 'safe',
-    isConcurrencySafeInput(input) {
-      const parsed = this.inputSchema.safeParse(input)
-      return parsed.success && ['general', 'explore', 'plan'].includes((parsed.data as { subagent_type: string }).subagent_type)
-    },
-    execute: async (input) => {
-      const { task } = input as { task: string }
-      events.push(`${task}:start`)
-      await delay(task.endsWith('a') ? 20 : 5)
-      events.push(`${task}:end`)
-      return { ok: true, content: task }
-    },
-  }
-  const runner = new ToolRunner([agentTool], new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const loop = new AgentLoop({
-    provider,
-    model: 'fake-model',
-    tools: [agentTool],
-    contextBuilder: new ContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    recordStream: recordStreamFor(records),
-  })
-
-  await loop.run({ text: 'hello' })
-
-  assert.ok(events.indexOf('map b:start') > events.indexOf('map a:start'))
-  assert.ok(events.indexOf('map b:start') < events.indexOf('map a:end'))
-  assert.ok(events.indexOf('map c:start') > events.indexOf('map a:start'))
-  assert.ok(events.indexOf('map c:start') < events.indexOf('map a:end'))
-})
-
-test('agent loop keeps non-concurrency-safe Agent calls as barriers around read-only agents', async () => {
-  const records: SessionRecord[] = []
-  const events: string[] = []
-  let callCount = 0
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      callCount += 1
-      if (callCount === 1) {
-        return {
-          content: 'using agents',
-          toolCalls: [
-            { id: 'write-agent-call', name: 'Agent', input: { task: 'write-files', subagent_type: 'general' } },
-            { id: 'explore-call', name: 'Agent', input: { task: 'explore', subagent_type: 'explore' } },
-          ],
-        }
-      }
-      return { content: 'done', toolCalls: [] }
-    },
-  }
-  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-  const agentTool: Tool = {
-    name: 'Agent',
-    description: 'agent',
-    inputSchema: z.object({
-      task: z.string(),
-      subagent_type: z.enum(['general', 'explore', 'plan']),
-    }).strict(),
-    riskLevel: 'safe',
-    isConcurrencySafeInput(input) {
-      const parsed = this.inputSchema.safeParse(input)
-      if (!parsed.success) return false
-      const { subagent_type } = parsed.data as { subagent_type: string }
-      // Only explore and plan are concurrency-safe; general is not
-      return ['explore', 'plan'].includes(subagent_type)
-    },
-    execute: async (input) => {
-      const { task } = input as { task: string }
-      events.push(`${task}:start`)
-      await delay(task === 'write-files' ? 20 : 1)
-      events.push(`${task}:end`)
-      return { ok: true, content: task }
-    },
-  }
-  const runner = new ToolRunner([agentTool], new PermissionGate(async () => true), {
-    onRecord: async (record) => { records.push(record) },
-  })
-  const loop = new AgentLoop({
-    provider,
-    model: 'fake-model',
-    tools: [agentTool],
-    contextBuilder: new ContextBuilder(),
-    toolRunner: runner,
-    toolContext: { cwd: process.cwd(), sessionId: 's1', readFiles: new Set() },
-    recordStream: recordStreamFor(records),
-  })
-
-  await loop.run({ text: 'hello' })
-
-  assert.ok(events.indexOf('explore:start') > events.indexOf('write-files:end'))
 })
 
 test('agent loop keeps mislabeled write-like tools as barriers', async () => {

@@ -14,6 +14,7 @@ import {
   type PermissionRule,
 } from '../src/harness/permissions.js'
 import { localSettingsPath, persistPermissionRule } from '../src/config/settings.js'
+import { exitPlanModeTool } from '../src/tools/ExitPlanModeTool/ExitPlanModeTool.js'
 import { bashTool } from '../src/tools/BashTool/BashTool.js'
 import type { Tool } from '../src/harness/types.js'
 import { getProjectPlansDir } from '../src/utils/paths.js'
@@ -681,31 +682,25 @@ test('isProtectedPath does not over-match safe filenames', () => {
   assert.equal(isProtectedPath('keymap.ts'), false)
 })
 
-test('PermissionGate prompts before fsWrite to .bashrc', async () => {
-  let prompted = false
-  const gate = new PermissionGate(async () => {
-    prompted = true
-    return false
+for (const [tool, input] of [
+  [fsWriteTool, { path: '/home/me/.bashrc' }],
+  [fsWriteTool, { filePath: '.bashrc' }],
+  [bashTool, { command: 'echo data > .git/config' }],
+  [bashTool, { command: Array.from({ length: 51 }, (_, index) => `echo ${index}`).join(' && ') }],
+  [bashTool, { command: 'zmodload zsh/system' }],
+  [bashTool, { command: 'rm "" -rf tmp' }],
+  [bashTool, { command: "rm '' -rf tmp" }],
+] as const) {
+  test(`PermissionGate prompts before ${tool.name} ${JSON.stringify(input).slice(0, 60)}`, async () => {
+    let prompts = 0
+    const gate = new PermissionGate(async () => {
+      prompts++
+      return false
+    })
+    assert.equal(await gate.approve(tool, input), false)
+    assert.equal(prompts, 1)
   })
-
-  const approved = await gate.approve(fsWriteTool, { path: '/home/me/.bashrc' })
-
-  assert.equal(approved, false)
-  assert.equal(prompted, true)
-})
-
-test('PermissionGate prompts before a bash command writing into .git', async () => {
-  let prompted = false
-  const gate = new PermissionGate(async () => {
-    prompted = true
-    return false
-  })
-
-  const approved = await gate.approve(bashTool, { command: 'echo data > .git/config' })
-
-  assert.equal(approved, false)
-  assert.equal(prompted, true)
-})
+}
 
 test('PermissionGate allows bash reading .gitconfig without prompting', async () => {
   let prompted = false
@@ -774,58 +769,6 @@ test('PermissionGate checks protected paths in each bash segment', async () => {
   prompted = false
   assert.equal(await gate.approve(bashTool, { command: 'echo ok && cat .gitconfig' }), true)
   assert.equal(prompted, false)
-})
-
-test('PermissionGate prompts for bash commands with too many segments', async () => {
-  let prompted = false
-  const gate = new PermissionGate(async () => {
-    prompted = true
-    return false
-  })
-  const command = Array.from({ length: 51 }, (_, index) => `echo ${index}`).join(' && ')
-
-  const approved = await gate.approve(bashTool, { command })
-
-  assert.equal(approved, false)
-  assert.equal(prompted, true)
-})
-
-test('PermissionGate prompts for zsh dangerous builtins', async () => {
-  let prompted = false
-  const gate = new PermissionGate(async () => {
-    prompted = true
-    return false
-  })
-
-  const approved = await gate.approve(bashTool, { command: 'zmodload zsh/system' })
-
-  assert.equal(approved, false)
-  assert.equal(prompted, true)
-})
-
-test('PermissionGate prompts for standalone empty quoted arguments', async () => {
-  let prompted = false
-  const gate = new PermissionGate(async () => {
-    prompted = true
-    return false
-  })
-
-  assert.equal(await gate.approve(bashTool, { command: 'rm "" -rf tmp' }), false)
-  assert.equal(await gate.approve(bashTool, { command: "rm '' -rf tmp" }), false)
-  assert.equal(prompted, true)
-})
-
-test('PermissionGate catches protected filePath inputs', async () => {
-  let prompted = false
-  const gate = new PermissionGate(async () => {
-    prompted = true
-    return false
-  })
-
-  const approved = await gate.approve(fsWriteTool, { filePath: '.bashrc' })
-
-  assert.equal(approved, false)
-  assert.equal(prompted, true)
 })
 
 const webFetchTestTool: Tool = {
@@ -1049,26 +992,9 @@ test('PermissionGate restores the mode that was active before plan mode', () => 
   assert.equal(gate.getMode(), 'auto')
 })
 
-test('PermissionGate plan mode allows read tools without prompting', async () => {
-  let prompted = false
-  const gate = new PermissionGate(
-    async () => {
-      prompted = true
-      return false
-    },
-    [],
-    { mode: 'plan' },
-  )
-
-  const approved = await gate.approve(readFileTool, { filePath: 'src/index.ts' })
-
-  assert.equal(approved, true)
-  assert.equal(prompted, false)
-})
-
-test('PermissionGate plan mode allows tools marked read-only by metadata', async () => {
-  let prompted = false
-  const readOnlyTool: Tool = {
+test('plan mode allows built-in and metadata-declared reads and plan submission without prompting', async () => {
+  const gate = new PermissionGate(async () => assert.fail('unexpected prompt'), [], { mode: 'plan' })
+  const search: Tool = {
     name: 'mcp__server__search',
     description: 'Search remote state',
     riskLevel: 'confirm',
@@ -1076,19 +1002,9 @@ test('PermissionGate plan mode allows tools marked read-only by metadata', async
     inputSchema: z.object({}).strict(),
     execute: async () => ({ ok: true, content: '' }),
   }
-  const gate = new PermissionGate(
-    async () => {
-      prompted = true
-      return false
-    },
-    [],
-    { mode: 'plan' },
-  )
-
-  const approved = await gate.approve(readOnlyTool, {})
-
-  assert.equal(approved, true)
-  assert.equal(prompted, false)
+  assert.equal(await gate.approve(readFileTool, { filePath: 'src/index.ts' }), true)
+  assert.equal(await gate.approve(search, {}), true)
+  assert.equal(await gate.approve(exitPlanModeTool, { plan: 'Do the thing.' }), true)
 })
 
 test('PermissionGate plan mode allows session plan file writes despite protected plan dir', async (t) => {
@@ -1136,30 +1052,6 @@ test('PermissionGate clearPlanSlugProvider only uninstalls the provider it was h
 
   gate.clearPlanSlugProvider(provider)
   assert.equal(await gate.approve(writeFileTool, { path: planPath }), false)
-  assert.equal(prompted, false)
-})
-
-test('PermissionGate plan mode allows exitPlanMode without prompting', async () => {
-  let prompted = false
-  const exitPlanModeTool: Tool = {
-    name: 'ExitPlanMode',
-    description: 'Exit plan mode',
-    riskLevel: 'safe',
-    inputSchema: z.object({ plan: z.string() }).strict(),
-    execute: async () => ({ ok: true, content: '' }),
-  }
-  const gate = new PermissionGate(
-    async () => {
-      prompted = true
-      return false
-    },
-    [],
-    { mode: 'plan' },
-  )
-
-  const approved = await gate.approve(exitPlanModeTool, { plan: 'Do the thing.' })
-
-  assert.equal(approved, true)
   assert.equal(prompted, false)
 })
 

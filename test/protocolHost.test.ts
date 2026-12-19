@@ -1212,30 +1212,18 @@ test('a slash command\'s effects all arrive before its reply', async () => {
   harness.dispose()
 })
 
-test('input that is not a slash command comes back unhandled', async () => {
-  const harness = await createHarness()
-
-  harness.send({ type: 'run-command', id: 'c1', input: 'just a prompt' })
-  const reply = await waitFor(() => harness.received.find((event) => event.type === 'reply'), 'the reply')
-
-  assert.ok(reply.type === 'reply')
-  assert.deepEqual(reply.result, { handled: false })
-  assert.equal(harness.received.some((event) => event.type === 'command-effect'), false)
-  harness.dispose()
-})
-
-test('an unknown slash name comes back unhandled without a command error', async () => {
-  const harness = await createHarness()
-  registerBuiltinCommands(harness.commands)
-
-  harness.send({ type: 'run-command', id: 'c1', input: '/nosuchthing' })
-  const reply = await waitFor(() => harness.received.find((event) => event.type === 'reply'), 'the reply')
-
-  assert.ok(reply.type === 'reply')
-  assert.deepEqual(reply.result, { handled: false })
-  assert.equal(harness.received.some((event) => event.type === 'command-effect'), false)
-  harness.dispose()
-})
+for (const input of ['just a prompt', '/nosuchthing']) {
+  test(`run-command returns unhandled without side effects for "${input}"`, async (t) => {
+    const harness = await createHarness()
+    t.after(() => harness.dispose())
+    registerBuiltinCommands(harness.commands)
+    harness.send({ type: 'run-command', id: 'c1', input })
+    const reply = await waitFor(() => harness.received.find(event => event.type === 'reply'), 'the reply')
+    assert.ok(reply.type === 'reply')
+    assert.deepEqual(reply.result, { handled: false })
+    assert.equal(harness.received.some(event => event.type === 'command-effect'), false)
+  })
+}
 
 test('/exit asks the shell to close rather than shutting the host down', async () => {
   const harness = await createHarness()

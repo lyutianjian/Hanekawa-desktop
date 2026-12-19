@@ -41,8 +41,8 @@ export interface Block {
  * rule that only applies inside `@container …` can never be mistaken for the
  * unconditional rule of the same name. `@keyframes` parses the same way, its
  * percentage steps arriving as `at`-tagged blocks.
- * `rendererStyleTokens.test.ts`'s "the stylesheet parses exactly" pins the list
- * of at-rules in the sheet, and is also the non-vacuity guard for this function.
+ * `rendererStyleTokens.test.ts`'s "the stylesheet parses exactly" checks the parsed
+ * conditional scopes, and is also the non-vacuity guard for this function.
  *
  * Values are whitespace-collapsed so a declaration that wraps across lines (the
  * font stacks do) compares as the one string it means.

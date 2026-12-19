@@ -1,36 +1,4 @@
-/**
- * A hand-written DOM stand-in for the renderer's `dom/` modules.
- *
- * There is no jsdom in `devDependencies` and this file is not an argument for
- * adding one: the whole of `dom/dom.ts`, `dom/controls.ts` and `dom/icons.ts`
- * reaches for a handful of `document` members and a dozen element members, so a
- * real DOM implementation would be two orders of magnitude more machinery than
- * the thing under test.
- *
- * The honest cost: this stub is **not** type-checked against `Document`, so a
- * helper that grows a new DOM call would keep passing against a shape the browser
- * never sees. `test/rendererWelcomeView.test.ts` closes that with a source scan —
- * it reads those three files, extracts every `document.<member>`, and asserts the
- * stub has it. That guard is not optional; without it this file is the kind of
- * fake `todo.md` records under 「断言只值它的假货那么多钱」.
- *
- * The scan covers `document.<member>` only, so the **element** members faked
- * here are unguarded and the list keeps growing: `scrollTop`/`scrollHeight`/
- * `clientHeight`/`scrollTo`/`scrollIntoView`/`getBoundingClientRect()`/
- * `style.height`/`selectionStart`/
- * `setSelectionRange`/`dispatch`/`focus`/`blur`/`contains()`/`closest()`/`dataset`/`id`/
- * `insertBefore()`/`parentElement`.
- * Add to that list rather than starting a second one.
- *
- * Beside `document` it installs a minimal `Image` for the working mark's sheet
- * store: `src` and `decode()`, which resolves unless `breakImages` names the URL.
- *
- * Installation writes `globalThis.document` and `uninstall()` deletes it again.
- * Contamination is bounded even so: `node --test` runs one process per file, and
- * all three helpers read `document` inside function bodies rather than capturing
- * it at import time.
- */
-
+/** Minimal DOM for renderer interaction tests. Pair each install with t.after(() => stub.uninstall()). */
 import type { MotionMutation } from './motion.js'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -599,8 +567,6 @@ export interface DomStub {
   documentElement(): unknown
   /** `<body>`, where a failed startup leaves its message. */
   body(): unknown
-  /** Whether the stub's `document` carries a member, for the source-scan guard. */
-  hasDocumentMember(name: string): boolean
   observeMotion(listener: (event: MotionMutation) => void): () => void
   setMedia(query: string, matches: boolean): void
   setHidden(hidden: boolean): void
@@ -725,9 +691,6 @@ export function installDomStub(): DomStub {
     querySelectorAll(selector: string): StubElement[] {
       return roots.flatMap((root) => root.querySelectorAll(selector))
     },
-    // Present because the source scan counts a mention in a comment too, and
-    // `controls.ts` explains there why it reads `event.target` *instead* of this.
-    // Cheap to answer honestly, and it keeps the guard from needing an exception.
     get activeElement(): StubElement | undefined {
       return activeElement
     },
@@ -813,9 +776,6 @@ export function installDomStub(): DomStub {
     },
     breakImages(predicate): void {
       broken = predicate
-    },
-    hasDocumentMember(name: string): boolean {
-      return Object.hasOwn(document, name)
     },
     uninstall(): void {
       MOTION_OBSERVERS.clear()

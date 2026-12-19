@@ -754,40 +754,7 @@ test('a run that produced no response keeps the last request rather than falling
   assert.deepEqual(harness.controller.getSnapshot().usage.lastRequest, usage(1500, 4))
 })
 
-test('lastRequest is restored from the metrics sidecar for a session this process never ran', async () => {
-  const harness = await createHarness()
-  const resumed = await harness.store.create('resumed session')
-  await harness.store.appendRecord(resumed.id, {
-    id: randomUUID(),
-    type: 'message',
-    role: 'user',
-    content: 'earlier',
-    createdAt: new Date().toISOString(),
-  })
-  await harness.store.appendMetric(resumed.id, {
-    event: 'turn',
-    model: 'test-model',
-    input_tokens: 19_000,
-    response_tokens: 120,
-    cache_read_tokens: 5_000,
-    cache_hit_rate: null,
-    tool_calls: 0,
-    duration_ms: 10,
-  })
-
-  harness.controller.retarget(resumed, [])
-  // The read is fire-and-forget — the switch does not wait on the disk.
-  for (let attempt = 0; attempt < 50 && !harness.controller.getSnapshot().usage.lastRequest; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-
-  assert.deepEqual(
-    harness.controller.getSnapshot().usage.lastRequest,
-    { inputTokens: 19_000, cacheReadInputTokens: 5_000, outputTokens: 120 },
-  )
-})
-
-test('the running total is restored from the sidecar too, not just the last request', async () => {
+test('retarget restores the cumulative usage and last request synchronously', async () => {
   // Left at zero, a resumed session's hit rate was computed over whatever had
   // been sent since the window opened — and the first request after a resume is
   // mostly cache writes, so a warm session read as a cold one.
@@ -817,11 +784,6 @@ test('the running total is restored from the sidecar too, not just the last requ
   })
 
   harness.controller.retarget(resumed, [])
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    if (harness.controller.getSnapshot().usage.total.inputTokens > 0) break
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-
   assert.deepEqual(harness.controller.getSnapshot().usage.total, {
     inputTokens: 1_200,
     cacheCreationInputTokens: 550,
@@ -853,6 +815,9 @@ test('a request immediately after resume adds to history exactly once', async ()
   })
 
   harness.controller.retarget(resumed, [])
+  assert.deepEqual(harness.controller.getSnapshot().usage.lastRequest, {
+    inputTokens: 9_000, cacheReadInputTokens: 1_000, outputTokens: 100,
+  })
   harness.proxy.onRequestUsage(usage(42, 7))
   assert.deepEqual(harness.controller.getSnapshot().usage.total, {
     inputTokens: 9042, cacheReadInputTokens: 1000, outputTokens: 107,

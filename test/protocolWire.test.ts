@@ -26,46 +26,34 @@ const message: SessionRecord = {
   createdAt: new Date().toISOString(),
 }
 
-const allEventVariants: SessionEvent[] = [
-  { type: 'turn-start', messageId: 'm1', displayInput: 'hi', createdAt: new Date().toISOString() },
-  { type: 'record', record: message, approvalToolUseId: 'tu1', subagentProgress: 'Exploring' },
-  { type: 'tool-progress', listContent: 'Bash, Read' },
-  { type: 'stream', event: { type: 'text_delta', index: 0, text: 'chunk' } },
-  { type: 'stream', event: { type: 'idle_warning', idleMs: 1000 } },
-  { type: 'notice', level: 'error', content: 'boom' },
-  { type: 'transcript-reset', records: [message], systemMessages: ['note'], bumpGeneration: true },
-  { type: 'restore-input', text: 'draft' },
-  { type: 'active-model', model: { model: 'm', modelKey: 'main', contextWindow: 200_000 } },
-  {
+const allEventVariants = {
+  'turn-start': { type: 'turn-start', messageId: 'm1', displayInput: 'hi', createdAt: new Date().toISOString() },
+  'record': { type: 'record', record: message, approvalToolUseId: 'tu1', subagentProgress: 'Exploring' },
+  'tool-progress': { type: 'tool-progress', listContent: 'Bash, Read' },
+  'stream': { type: 'stream', event: { type: 'text_delta', index: 0, text: 'chunk' } },
+  'notice': { type: 'notice', level: 'error', content: 'boom' },
+  'transcript-reset': { type: 'transcript-reset', records: [message], systemMessages: ['note'], bumpGeneration: true },
+  'restore-input': { type: 'restore-input', text: 'draft' },
+  'active-model': { type: 'active-model', model: { model: 'm', modelKey: 'main', contextWindow: 200_000 } },
+  'session-meta': {
+    type: 'session-meta',
+    session: { id: 's1', shortId: 's1', title: 'Updated', createdAt: 'now', updatedAt: 'now', messageCount: 1 },
+  },
+  'turn-end': {
     type: 'turn-end',
     aborted: false,
     rolledBack: false,
     durationMs: 12,
     usage: { inputTokens: 1, cacheReadInputTokens: 2, outputTokens: 3 },
   },
-]
+} satisfies { [K in SessionEvent['type']]: Extract<SessionEvent, { type: K }> }
 
 test('every SessionEvent variant survives structuredClone unchanged', () => {
-  for (const event of allEventVariants) {
+  const warning: SessionEvent = { type: 'stream', event: { type: 'idle_warning', idleMs: 1000 } }
+  for (const event of [...Object.values(allEventVariants), warning]) {
     const cloned = structuredClone(event)
     assert.deepEqual(cloned, event, `${event.type} lost data crossing the boundary`)
   }
-})
-
-test('the event union covers every variant the controller can emit', () => {
-  // Guards against a new variant being added without a serializability check.
-  const covered = new Set(allEventVariants.map((event) => event.type))
-  assert.deepEqual([...covered].sort(), [
-    'active-model',
-    'notice',
-    'record',
-    'restore-input',
-    'stream',
-    'tool-progress',
-    'transcript-reset',
-    'turn-end',
-    'turn-start',
-  ])
 })
 
 test('the tool display projection is three strings, so it clones by construction', () => {
@@ -157,7 +145,7 @@ test('every UiResponse variant survives structuredClone unchanged', () => {
 
 test('the UI request union covers every kind the host can ask', () => {
   const covered = new Set(allUiRequestVariants.map((request) => request.kind))
-  assert.deepEqual([...covered].sort(), ['ask-user-question', 'enter-plan', 'exit-plan', 'permission'])
+  assert.deepEqual(new Set(allUiResponseVariants.map(response => response.kind)), covered)
   assert.deepEqual(
     [...covered].sort(),
     Object.keys(UI_REQUEST_FALLBACKS).sort(),
@@ -167,7 +155,7 @@ test('the UI request union covers every kind the host can ask', () => {
 
 test('UI request fallbacks are asymmetric: only entering plan mode approves', () => {
   const permission = UI_REQUEST_FALLBACKS.permission()
-  assert.equal(permission.kind === 'permission' && permission.approved, false)
+  assert.ok(permission.kind === 'permission' && !permission.approved)
 
   const enterPlan = UI_REQUEST_FALLBACKS['enter-plan']()
   assert.equal(enterPlan.kind === 'enter-plan' && enterPlan.approved, true,

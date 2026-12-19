@@ -440,7 +440,7 @@ test('a model row rejects an empty id and a non-numeric limit', () => {
   assert.ok('error' in fresh({ maxOutputTokens: '-5' }))
 })
 
-test('both context window inputs accept K/M and save numeric token counts', () => {
+test('general and model token limits accept K/M and save numeric token counts', () => {
   const snapshot = snapshotOf()
   const cases = [
     ['272000', 272000, '272K'],
@@ -453,40 +453,7 @@ test('both context window inputs accept K/M and save numeric token counts', () =
     [' 272k ', 272000, '272K'],
   ] as const
 
-  for (const [typed, contextWindow, preview] of cases) {
-    const general = applySettingsIntent(openState({ category: 'general', snapshot }), {
-      kind: 'set-context-value', field: 'contextWindow', value: typed,
-    })
-    assert.deepEqual(general.changes, [
-      { scope: 'general', kind: 'set-context-management', field: 'contextWindow', value: contextWindow },
-    ], typed)
-
-    const model = apply(editMain(snapshot), {
-      kind: 'model-row-field', rowId: 'saved-0', field: 'contextWindow', value: typed,
-    })
-    assert.equal(providerForm(model).models[0]!.context, preview, typed)
-    assert.equal(providerForm(model).models[0]!.contextWindow, typed)
-    const changes = draftToChanges(model.draft!, snapshot)
-    assert.ok(Array.isArray(changes))
-    assert.deepEqual(changes, [
-      { scope: 'provider', kind: 'set-model', key: 'big', model: 'claude-big', endpoint: 'main', contextWindow },
-    ], typed)
-    assert.equal(projectSnapshot(snapshot, pendingOf(...changes)).models[0]!.contextWindow, contextWindow)
-  }
-})
-
-test('all manual token count settings accept K/M and save numeric counts', () => {
-  const snapshot = snapshotOf()
-  const cases = [
-    ['32000', 32000],
-    ['32k', 32000],
-    ['32K', 32000],
-    ['1.5k', 1500],
-    ['1m', 1000000],
-    ['1.25M', 1250000],
-    [' 32k ', 32000],
-  ] as const
-  for (const [typed, value] of cases) {
+  for (const [typed, value, preview] of cases) {
     for (const field of ['contextWindow', 'summaryOutputTokens', 'manualCompactBufferTokens'] as const) {
       const outcome = applySettingsIntent(openState({ category: 'general', snapshot }), {
         kind: 'set-context-value', field, value: typed,
@@ -495,16 +462,19 @@ test('all manual token count settings accept K/M and save numeric counts', () =>
         { scope: 'general', kind: 'set-context-management', field, value },
       ], `${field}=${typed}`)
     }
-    const model = apply(editMain(snapshot), {
-      kind: 'model-row-field', rowId: 'saved-0', field: 'maxOutputTokens', value: typed,
-    })
-    assert.equal(providerForm(model).models[0]!.maxOutputTokens, typed)
-    const changes = draftToChanges(model.draft!, snapshot)
-    assert.ok(Array.isArray(changes), typed)
-    assert.deepEqual(changes, [
-      { scope: 'provider', kind: 'set-model', key: 'big', model: 'claude-big', endpoint: 'main', contextWindow: 200000, maxOutputTokens: value },
-    ], typed)
-    assert.equal(projectSnapshot(snapshot, pendingOf(...changes)).models[0]!.maxOutputTokens, value)
+    for (const field of ['contextWindow', 'maxOutputTokens'] as const) {
+      const model = apply(editMain(snapshot), { kind: 'model-row-field', rowId: 'saved-0', field, value: typed })
+      const row = providerForm(model).models[0]!
+      assert.equal(row[field], typed)
+      if (field === 'contextWindow') assert.equal(row.context, preview, typed)
+      const changes = draftToChanges(model.draft!, snapshot)
+      assert.ok(Array.isArray(changes), typed)
+      assert.deepEqual(changes, [{
+        scope: 'provider', kind: 'set-model', key: 'big', model: 'claude-big', endpoint: 'main',
+        contextWindow: 200000, [field]: value,
+      }], typed)
+      assert.equal(projectSnapshot(snapshot, pendingOf(...changes)).models[0]![field], value)
+    }
   }
 })
 

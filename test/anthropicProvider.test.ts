@@ -324,54 +324,56 @@ test('Anthropic stream timeout aborts after an idle interval', async () => {
   }
 })
 
-test('Anthropic provider retries streaming after stream idle timeout', async () => {
-  const streams = [new FakeAnthropicStream(), new FakeAnthropicStream()]
-  let streamCalls = 0
-  let createCalls = 0
-  const provider = new AnthropicProvider({
-    provider: 'anthropic',
-    model: 'claude-sonnet',
-    apiKey: 'test-key',
-  })
-  ;(provider as unknown as {
-    client: {
-      messages: {
-        stream: () => FakeAnthropicStream
-        create: (payload: Record<string, unknown>) => Promise<Message>
+for (const reason of ['Stream idle timeout', 'stream ended unexpectedly']) {
+  test(`Anthropic retries streaming after ${reason}`, async () => {
+    const streams = [new FakeAnthropicStream(), new FakeAnthropicStream()]
+    let streamCalls = 0
+    let createCalls = 0
+    const provider = new AnthropicProvider({
+      provider: 'anthropic',
+      model: 'claude-sonnet',
+      apiKey: 'test-key',
+    })
+    ;(provider as unknown as {
+      client: {
+        messages: {
+          stream: () => FakeAnthropicStream
+          create: (payload: Record<string, unknown>) => Promise<Message>
+        }
       }
+    }).client = {
+      messages: {
+        stream: () => {
+          const stream = streams[streamCalls]
+          streamCalls++
+          if (!stream) throw new Error('unexpected extra stream call')
+          return stream
+        },
+        create: async () => {
+          createCalls++
+          throw new Error('non-streaming fallback should not be called')
+        },
+      },
     }
-  }).client = {
-    messages: {
-      stream: () => {
-        const stream = streams[streamCalls]
-        streamCalls++
-        if (!stream) throw new Error('unexpected extra stream call')
-        return stream
-      },
-      create: async () => {
-        createCalls++
-        throw new Error('non-streaming fallback should not be called')
-      },
-    },
-  }
 
-  const responsePromise = provider.createMessage({
-    model: 'claude-sonnet',
-    messages: [],
-    tools: [],
-    cacheSource: 'agent:test',
-    retry: { maxRetries: 1 },
+    const responsePromise = provider.createMessage({
+      model: 'claude-sonnet',
+      messages: [],
+      tools: [],
+      cacheSource: 'agent:test',
+      retry: { maxRetries: 1 },
+    })
+
+    streams[0]!.fail(new Error(reason))
+    await waitFor(() => streamCalls === 2)
+
+    streams[1]!.finish('stream retry response')
+    const response = await responsePromise
+    assert.equal(streamCalls, 2)
+    assert.equal(createCalls, 0)
+    assert.equal(response.content, 'stream retry response')
   })
-
-  streams[0]!.fail(new Error('Stream idle timeout'))
-  await waitFor(() => streamCalls === 2)
-
-  streams[1]!.finish('stream retry response')
-  const response = await responsePromise
-  assert.equal(streamCalls, 2)
-  assert.equal(createCalls, 0)
-  assert.equal(response.content, 'stream retry response')
-})
+}
 
 test('Anthropic provider does not retry user aborts as idle timeouts', async () => {
   const stream = new FakeAnthropicStream()
@@ -416,55 +418,6 @@ test('Anthropic provider does not retry user aborts as idle timeouts', async () 
   assert.equal(stream.aborted, true)
   assert.equal(streamCalls, 1)
   assert.equal(createCalls, 0)
-})
-
-test('Anthropic provider keeps existing retry behavior for transient stream errors', async () => {
-  const streams = [new FakeAnthropicStream(), new FakeAnthropicStream()]
-  let streamCalls = 0
-  let createCalls = 0
-  const provider = new AnthropicProvider({
-    provider: 'anthropic',
-    model: 'claude-sonnet',
-    apiKey: 'test-key',
-  })
-  ;(provider as unknown as {
-    client: {
-      messages: {
-        stream: () => FakeAnthropicStream
-        create: (payload: Record<string, unknown>) => Promise<Message>
-      }
-    }
-  }).client = {
-    messages: {
-      stream: () => {
-        const stream = streams[streamCalls]
-        streamCalls++
-        if (!stream) throw new Error('unexpected extra stream call')
-        return stream
-      },
-      create: async () => {
-        createCalls++
-        throw new Error('non-streaming fallback should not be called')
-      },
-    },
-  }
-
-  const responsePromise = provider.createMessage({
-    model: 'claude-sonnet',
-    messages: [],
-    tools: [],
-    cacheSource: 'agent:test',
-    retry: { maxRetries: 1 },
-  })
-
-  streams[0]!.fail(new Error('stream ended unexpectedly'))
-  await waitFor(() => streamCalls === 2)
-
-  streams[1]!.finish('transient retry response')
-  const response = await responsePromise
-  assert.equal(streamCalls, 2)
-  assert.equal(createCalls, 0)
-  assert.equal(response.content, 'transient retry response')
 })
 
 test('Anthropic provider preserves final thinking blocks in the model response', async () => {

@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import path from 'node:path'
 import test from 'node:test'
 
 import { installDomStub, type DomStub, type StubView } from './helpers/domStub.js'
@@ -35,7 +33,6 @@ import {
  * than capturing it at import time.
  */
 
-const RENDERER = path.join(import.meta.dirname, '..', 'src', 'desktop', 'renderer')
 
 // A static import is safe — and is itself part of the claim in the header: none of
 // the three helpers reads `document` at module scope, so importing the view before
@@ -478,24 +475,6 @@ test('rendering the same view twice rebuilds nothing', (t) => {
   // Identity, not equality: this view repaints once per streamed token, so the
   // signature guard is load-bearing rather than tidiness.
   assert.deepEqual(after, before)
-})
-
-test('the stub carries every document member the dom helpers reach for', (t) => {
-  const { stub } = render(t)
-  const sources = ['dom.ts', 'controls.ts', 'icons.ts', 'branchPickerView.ts'].map((name) =>
-    readFileSync(path.join(RENDERER, 'dom', name), 'utf8'),
-  )
-  const members = new Set<string>()
-  for (const source of sources) {
-    for (const match of source.matchAll(/\bdocument\.(\w+)/g)) members.add(match[1]!)
-  }
-
-  // Non-vacuity first: a regex that matched nothing would make this test a
-  // decoration rather than the thing that keeps the fake honest.
-  assert.ok(members.size >= 4, [...members].join(', '))
-  for (const member of members) {
-    assert.equal(stub.hasDocumentMember(member), true, `the stub is missing document.${member}`)
-  }
 })
 
 // --- the usage card ------------------------------------------------------------

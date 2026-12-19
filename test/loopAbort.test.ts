@@ -322,130 +322,52 @@ describe('AgentLoop abort', () => {
     )
   })
 
-  it('injects and consumes interrupted turn context when the user resumes', async () => {
-    const records: SessionRecord[] = [{
-      id: 'interrupt-1',
-      type: 'turn_interruption',
-      userMessageId: 'user-old',
-      prompt: 'old prompt',
-      remainingTasks: [{
-        id: '1',
-        status: 'pending',
-        subject: 'Resume me',
-        description: 'Resume this task',
-      }],
-      recoverable: true,
-      createdAt: '2026-06-01T00:00:00.000Z',
-      turnId: 'old-turn',
-    }]
-    const provider = createMockProvider()
-    const permissionGate = new PermissionGate(noopPermission)
-    const toolRunner = new ToolRunner([], permissionGate, {
-      onRecord: async (record) => { records.push(record) },
+  for (const [text, reminder] of [
+    ['continue', /previous turn was interrupted/],
+    ['继续', /previous turn was interrupted/],
+    ['算了', /has been abandoned/],
+  ] as const) {
+    it(`consumes the interrupted turn and sends the right reminder for "${text}"`, async () => {
+      const records: SessionRecord[] = [{
+        id: 'interrupt-1',
+        type: 'turn_interruption',
+        userMessageId: 'user-old',
+        prompt: 'old prompt',
+        remainingTasks: [{
+          id: '1',
+          status: 'pending',
+          subject: 'Resume me',
+          description: 'Resume this task',
+        }],
+        recoverable: true,
+        createdAt: '2026-06-01T00:00:00.000Z',
+        turnId: 'old-turn',
+      }]
+      const provider = createMockProvider()
+      const permissionGate = new PermissionGate(noopPermission)
+      const toolRunner = new ToolRunner([], permissionGate, {
+        onRecord: async (record) => { records.push(record) },
+      })
+      const stream = recordStreamFor(records)
+      stream.update = async (recordId, update) => {
+        const index = records.findIndex((record) => record.id === recordId)
+        if (index >= 0 && records[index]) records[index] = update(records[index])
+      }
+      const testLoop = new AgentLoop({
+        provider,
+        model: 'mock-model',
+        tools: [],
+        contextBuilder: new ContextBuilder(),
+        toolRunner,
+        toolContext: { cwd: process.cwd(), sessionId: 'test', readFiles: new Set() },
+        recordStream: stream,
+      })
+
+      await testLoop.run({ text })
+      assert.match(JSON.stringify(provider.requests[0].contextItems), reminder)
+      const interruption = records.find(record => record.type === 'turn_interruption')
+      assert.equal(interruption?.recoverable, false)
+      assert.equal(typeof interruption?.consumedAt, 'string')
     })
-    const stream = recordStreamFor(records)
-    stream.update = async (recordId, update) => {
-      const index = records.findIndex((record) => record.id === recordId)
-      if (index >= 0 && records[index]) records[index] = update(records[index])
-    }
-    const testLoop = new AgentLoop({
-      provider,
-      model: 'mock-model',
-      tools: [],
-      contextBuilder: new ContextBuilder(),
-      toolRunner,
-      toolContext: { cwd: process.cwd(), sessionId: 'test', readFiles: new Set() },
-      recordStream: stream,
-    })
-
-    await testLoop.run({ text: 'continue' })
-
-    assert.match(JSON.stringify(provider.requests[0].contextItems), /previous turn was interrupted/)
-    const interruption = records.find((record) => record.type === 'turn_interruption')
-    assert.equal(interruption?.type, 'turn_interruption')
-    assert.equal(interruption?.recoverable, false)
-    assert.equal(typeof interruption?.consumedAt, 'string')
-  })
-
-  it('recognizes Chinese resume intent for interrupted turns', async () => {
-    const records: SessionRecord[] = [{
-      id: 'interrupt-1',
-      type: 'turn_interruption',
-      userMessageId: 'user-old',
-      prompt: 'old prompt',
-      remainingTasks: [{
-        id: '1',
-        status: 'pending',
-        subject: 'Resume me',
-        description: 'Resume this task',
-      }],
-      recoverable: true,
-      createdAt: '2026-06-01T00:00:00.000Z',
-      turnId: 'old-turn',
-    }]
-    const provider = createMockProvider()
-    const permissionGate = new PermissionGate(noopPermission)
-    const toolRunner = new ToolRunner([], permissionGate, {
-      onRecord: async (record) => { records.push(record) },
-    })
-    const stream = recordStreamFor(records)
-    stream.update = async (recordId, update) => {
-      const index = records.findIndex((record) => record.id === recordId)
-      if (index >= 0 && records[index]) records[index] = update(records[index])
-    }
-    const testLoop = new AgentLoop({
-      provider,
-      model: 'mock-model',
-      tools: [],
-      contextBuilder: new ContextBuilder(),
-      toolRunner,
-      toolContext: { cwd: process.cwd(), sessionId: 'test', readFiles: new Set() },
-      recordStream: stream,
-    })
-
-    await testLoop.run({ text: '继续' })
-
-    assert.match(JSON.stringify(provider.requests[0].contextItems), /previous turn was interrupted/)
-  })
-
-  it('recognizes Chinese abandon intent for interrupted turns', async () => {
-    const records: SessionRecord[] = [{
-      id: 'interrupt-1',
-      type: 'turn_interruption',
-      userMessageId: 'user-old',
-      prompt: 'old prompt',
-      remainingTasks: [{
-        id: '1',
-        status: 'pending',
-        subject: 'Resume me',
-        description: 'Resume this task',
-      }],
-      recoverable: true,
-      createdAt: '2026-06-01T00:00:00.000Z',
-      turnId: 'old-turn',
-    }]
-    const provider = createMockProvider()
-    const permissionGate = new PermissionGate(noopPermission)
-    const toolRunner = new ToolRunner([], permissionGate, {
-      onRecord: async (record) => { records.push(record) },
-    })
-    const stream = recordStreamFor(records)
-    stream.update = async (recordId, update) => {
-      const index = records.findIndex((record) => record.id === recordId)
-      if (index >= 0 && records[index]) records[index] = update(records[index])
-    }
-    const testLoop = new AgentLoop({
-      provider,
-      model: 'mock-model',
-      tools: [],
-      contextBuilder: new ContextBuilder(),
-      toolRunner,
-      toolContext: { cwd: process.cwd(), sessionId: 'test', readFiles: new Set() },
-      recordStream: stream,
-    })
-
-    await testLoop.run({ text: '算了' })
-
-    assert.match(JSON.stringify(provider.requests[0].contextItems), /has been abandoned/)
-  })
+  }
 })

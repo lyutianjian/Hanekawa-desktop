@@ -9,6 +9,7 @@ import { buildSkillCommandPrompt, buildSkillPrompt, registerSkillCommands } from
 import { SkillsService, withSkillDir } from '../src/services/skills/skillsService.js'
 import { importSkill } from '../src/services/skills/importSkill.js'
 import { removeSkill } from '../src/services/skills/removeSkill.js'
+import { getAllTools, getBuiltinTools } from '../src/tools/index.js'
 import { createSkillTool } from '../src/tools/SkillTool/SkillTool.js'
 import { loadMergedSettings, loadUserSettings, localSettingsPath, updateLocalSettings } from '../src/config/settings.js'
 import { getSharedSkillsDir } from '../src/utils/paths.js'
@@ -315,91 +316,31 @@ test('listAll() still reports the disabled skill, which is what the settings scr
   })
 })
 
-test('SkillsService skips skills with missing SKILL.md', async () => {
+test('SkillsService lists valid neighbours while skipping missing or invalid skill files', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-skills-'))
-  try {
-    const skillsDir = path.join(dir, '.hanekawa', 'skills')
-    await mkdir(path.join(skillsDir, 'valid'), { recursive: true })
-    await writeFile(
-      path.join(skillsDir, 'valid', 'SKILL.md'),
-      '---\nname: valid\ndescription: Valid skill\n---\n\nContent',
-      'utf8'
-    )
-
-    await mkdir(path.join(skillsDir, 'invalid'), { recursive: true })
-    // No SKILL.md in invalid directory
-
-    const service = new SkillsService(dir)
-    const skills = await service.list()
-
-    assert.equal(skills.length, 1)
-    assert.equal(skills[0].name, 'valid')
-  } finally {
-    await rm(dir, { recursive: true, force: true })
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const files = {
+    valid: '---\nname: valid\ndescription: Valid skill\n---\n\nContent',
+    missing: undefined,
+    broken: '---\nname: broken\ndescription: Broken\nmetadata:\n  values: [one, two\n---\n\nContent',
+    incomplete: '---\nname: incomplete\n---\n\nContent',
+    nofrontmatter: 'Just content without frontmatter',
   }
+  for (const [name, content] of Object.entries(files)) {
+    const folder = path.join(dir, '.hanekawa', 'skills', name)
+    await mkdir(folder, { recursive: true })
+    if (content) await writeFile(path.join(folder, 'SKILL.md'), content)
+  }
+  assert.deepEqual((await new SkillsService(dir).list()).map(skill => skill.name), ['valid'])
 })
 
-test('SkillsService throws on invalid YAML frontmatter', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-skills-'))
-  try {
-    const skillsDir = path.join(dir, '.hanekawa', 'skills')
-    await mkdir(path.join(skillsDir, 'broken'), { recursive: true })
-    await writeFile(
-      path.join(skillsDir, 'broken', 'SKILL.md'),
-      '---\nname: broken\ndescription: Broken\nmetadata:\n  values: [one, two\n---\n\nContent',
-      'utf8'
-    )
-
-    const service = new SkillsService(dir)
-    const skills = await service.list()
-
-    // Should skip broken skill
-    assert.equal(skills.length, 0)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('SkillsService throws on missing required fields', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-skills-'))
-  try {
-    const skillsDir = path.join(dir, '.hanekawa', 'skills')
-    await mkdir(path.join(skillsDir, 'incomplete'), { recursive: true })
-    await writeFile(
-      path.join(skillsDir, 'incomplete', 'SKILL.md'),
-      '---\nname: incomplete\n---\n\nContent',
-      'utf8'
-    )
-
-    const service = new SkillsService(dir)
-    const skills = await service.list()
-
-    // Should skip skill with missing description
-    assert.equal(skills.length, 0)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('SkillsService throws on missing frontmatter', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-skills-'))
-  try {
-    const skillsDir = path.join(dir, '.hanekawa', 'skills')
-    await mkdir(path.join(skillsDir, 'nofrontmatter'), { recursive: true })
-    await writeFile(
-      path.join(skillsDir, 'nofrontmatter', 'SKILL.md'),
-      'Just content without frontmatter',
-      'utf8'
-    )
-
-    const service = new SkillsService(dir)
-    const skills = await service.list()
-
-    // Should skip skill without frontmatter
-    assert.equal(skills.length, 0)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
+test('the registry exposes one generic Skill alongside all built-ins without name collisions', async () => {
+  const tools = await getAllTools()
+  const names = new Set(tools.map(tool => tool.name))
+  assert.equal(names.size, tools.length)
+  for (const builtin of getBuiltinTools()) assert.ok(names.has(builtin.name), builtin.name)
+  assert.equal(tools.find(tool => tool.name === 'Skill')?.riskLevel, 'safe')
+  assert.ok(!tools.some(tool => tool.name.startsWith('skill_')))
 })
 
 test('createSkillTool() generates Skill tool object', () => {
@@ -426,7 +367,7 @@ test('createSkillTool() generates Skill tool object', () => {
   })
 })
 
-test('createSkillTool() execute returns skill content', async () => {
+test('the registered Skill loads its base directory and records repeated invocations', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-skills-'))
   try {
     const skillsDir = path.join(dir, '.hanekawa', 'skills')
@@ -437,12 +378,14 @@ test('createSkillTool() execute returns skill content', async () => {
       'utf8'
     )
 
-    const tool = createSkillTool()
+    const tool = (await getAllTools()).find(tool => tool.name === 'Skill')
+    assert.ok(tool)
     const context = { cwd: dir, sessionId: 's1', readFiles: new Set<string>(), invokedSkills: new Map<string, { content: string; timestamp: number }>() }
     const result = await tool.execute({ skill: 'debugging' }, context)
 
     assert.equal(result.ok, true)
-    const expected = withSkillDir(path.join(skillsDir, 'debugging'), 'Debug workflow content')
+    const expected = `Base directory for this skill: ${path.join(skillsDir, 'debugging')}\n\nDebug workflow content`
+    assert.deepEqual(await tool.execute({ skill: 'debugging' }, context), result)
     assert.equal(result.content, expected)
     assert.equal(context.invokedSkills.get('debugging')?.content, expected)
     assert.equal(typeof context.invokedSkills.get('debugging')?.timestamp, 'number')
@@ -460,28 +403,9 @@ test('createSkillTool() rejects missing skill name', async () => {
   )
 })
 
-test('buildSkillPrompt replaces arguments placeholder', () => {
-  assert.equal(
-    buildSkillPrompt('Run this with $ARGUMENTS.', 'hello world'),
-    'Run this with hello world.',
-  )
-})
-
-test('buildSkillPrompt replaces multiple arguments placeholders', () => {
-  assert.equal(
-    buildSkillPrompt('$ARGUMENTS\nAgain: $ARGUMENTS', 'hello world'),
-    'hello world\nAgain: hello world',
-  )
-})
-
-test('buildSkillPrompt appends arguments when no placeholder exists', () => {
-  assert.equal(
-    buildSkillPrompt('Use this skill.', 'hello world'),
-    'Use this skill.\n\nArguments: hello world',
-  )
-})
-
-test('buildSkillPrompt does not append empty arguments', () => {
+test('skill arguments replace every placeholder or follow the prompt when present', () => {
+  assert.equal(buildSkillPrompt('Run $ARGUMENTS.\nAgain: $ARGUMENTS', 'hello'), 'Run hello.\nAgain: hello')
+  assert.equal(buildSkillPrompt('Use this skill.', 'hello'), 'Use this skill.\n\nArguments: hello')
   assert.equal(buildSkillPrompt('Use this skill.', ''), 'Use this skill.')
 })
 
@@ -821,7 +745,8 @@ test('registerSkillCommands replaces its own previous entries on reload', async 
   }
 })
 
-test('skill slash command reports missing query submission support', async () => {  const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-skill-command-submit-'))
+test('skill slash command reports missing query submission support', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-skill-command-submit-'))
   try {
     const skillsDir = path.join(dir, '.hanekawa', 'skills')
     await mkdir(path.join(skillsDir, 'slash-requires-submit'), { recursive: true })

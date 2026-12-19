@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { z } from 'zod/v3'
-import { AgentLoop } from '../src/harness/loop.js'
+import { AgentLoop, type AgentLoopOptions } from '../src/harness/loop.js'
 import { ContextBuilder } from '../src/harness/contextBuilder.js'
 import { PermissionGate } from '../src/harness/permissions.js'
 import { ToolRunner } from '../src/harness/toolRunner.js'
@@ -33,7 +33,7 @@ const noopTool: Tool = {
   },
 }
 
-function loopFor(provider: ModelProvider, records: SessionRecord[], options: Record<string, unknown> = {}) {
+function loopFor(provider: ModelProvider, records: SessionRecord[], options: Pick<AgentLoopOptions, 'maxTurns' | 'maxTurnsExceededBehavior'> = {}) {
   const tools = [noopTool]
   const runner = new ToolRunner(tools, new PermissionGate(async () => true), {
     onRecord: async (record) => { records.push(record) },
@@ -86,24 +86,28 @@ test('repeated max_tokens still stops at the recovery limit without a turn cap',
   assert.equal(response.stopReason, 'max_tokens')
 })
 
-test('sub-agent maxTurns still finishes partial at the limit', async () => {
-  const records: SessionRecord[] = []
-  let calls = 0
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      calls += 1
-      return { content: `turn ${calls}`, toolCalls: [{ id: `noop-${calls}`, name: 'noop', input: {} }] }
-    },
-  }
+for (const behavior of [undefined, 'partial'] as const) {
+  test(`maxTurns stops at the configured limit with ${behavior ?? 'default'} behavior`, async () => {
+    let calls = 0
+    const loop = loopFor({
+      name: 'fake',
+      async createMessage() {
+        calls++
+        return { content: `turn ${calls}`, toolCalls: [{ id: `noop-${calls}`, name: 'noop', input: {} }] }
+      },
+    }, [], { maxTurns: 3, maxTurnsExceededBehavior: behavior })
 
-  const response = await loopFor(provider, records, {
-    maxTurns: 3,
-    maxTurnsExceededBehavior: 'partial',
-  }).run({ text: 'hello' })
-
-  assert.equal(calls, 3)
-  assert.equal(response.stopReason, 'max_turns')
-  assert.match(response.content, /turn 3/)
-  assert.match(response.content, /reached max turns limit \(3\)/)
-})
+    const run = loop.run({ text: 'hello' })
+    if (behavior === 'partial') {
+      const response = await run
+      assert.equal(response.stopReason, 'max_turns')
+      assert.equal(response.truncated, true)
+      assert.deepEqual(response.segments, [response.content])
+      assert.match(response.content, /turn 3/)
+      assert.match(response.content, /Sub-agent output may be incomplete: reached max turns limit \(3\)/)
+    } else {
+      await assert.rejects(run, /Agent loop exceeded maximum tool iterations/)
+    }
+    assert.equal(calls, 3)
+  })
+}

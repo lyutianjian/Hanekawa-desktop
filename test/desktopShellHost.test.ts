@@ -1061,24 +1061,43 @@ test('open-session defaults to the first open project', async () => {
   assert.equal(result.pane.projectRoot, h.entry.root)
 })
 
-test('open-session with no project open fails', async () => {
-  const [mainTransport, rendererTransport] = createMemoryChannelPair()
-  const emptyDirectory = new ProjectDirectory<FakeProject, FakeWorkspace>()
-  const host = new ShellHost<FakeProject, FakePane, FakeWorkspace>({
-    mux: createLaneMux(mainTransport),
-    directory: emptyDirectory,
-    nextLaneKey: () => '1',
-    createOccupant: () => ({
-      dispose: () => {},
-      refreshAfterConfigChange: () => {},
-      refreshSessionMeta: () => {},
-      activeModelKey: () => undefined,
-    }),
+for (const canOpen of [false, true]) {
+  test(`open-session with an empty directory ${canOpen ? 'opens the global workspace' : 'fails without a project loader'}`, async () => {
+    const calls: string[] = []
+    const [mainTransport, rendererTransport] = createMemoryChannelPair()
+    const emptyDirectory = new ProjectDirectory<FakeProject, FakeWorkspace>()
+    new ShellHost<FakeProject, FakePane, FakeWorkspace>({
+      mux: createLaneMux(mainTransport),
+      directory: emptyDirectory,
+      nextLaneKey: () => '1',
+      createOccupant: () => ({
+        dispose: () => {},
+        refreshAfterConfigChange: () => {},
+        refreshSessionMeta: () => {},
+        activeModelKey: () => undefined,
+      }),
+      knownProjects: () => Promise.resolve([]),
+      ensureProject: canOpen ? (cwd) => {
+        calls.push(cwd)
+        const opened = createProject(emptyDirectory, cwd, [])
+        opened.project.store.sessions.set('g-new', sessionOf('g-new'))
+        return Promise.resolve(opened.entry)
+      } : undefined,
+    })
+    const client = new ShellClient(createLaneMux(rendererTransport).lane(SHELL_LANE))
+
+    const home = process.env.USERPROFILE!
+    if (!canOpen) {
+      await assert.rejects(client.openSession(), /No project is open/)
+      return
+    }
+    const result = await client.openSession()
+    await settle()
+
+    assert.deepEqual(calls, [home])
+    assert.equal(result.pane.projectRoot, projectRootKey(home))
   })
-  void host
-  const client = new ShellClient(createLaneMux(rendererTransport).lane(SHELL_LANE))
-  await assert.rejects(client.openSession(), /No project is open/)
-})
+}
 
 test('open-session reuses a session that already has a pane, and a pane that already has a lane', async () => {
   const h = createHarness()
@@ -1604,43 +1623,6 @@ test('open-session on the global root bootstraps the home workspace by name', as
   assert.equal(result.pane.projectRoot, projectRootKey(home))
 })
 
-test('open-session with nothing open falls back to the global workspace', async () => {
-  const calls: string[] = []
-  const [mainTransport, rendererTransport] = createMemoryChannelPair()
-  const emptyDirectory = new ProjectDirectory<FakeProject, FakeWorkspace>()
-  let ensure: ((cwd: string) => ProjectEntry<FakeProject, FakeWorkspace>) | undefined
-  const host = new ShellHost<FakeProject, FakePane, FakeWorkspace>({
-    mux: createLaneMux(mainTransport),
-    directory: emptyDirectory,
-    nextLaneKey: () => '1',
-    createOccupant: () => ({
-      dispose: () => {},
-      refreshAfterConfigChange: () => {},
-      refreshSessionMeta: () => {},
-      activeModelKey: () => undefined,
-    }),
-    knownProjects: () => Promise.resolve([]),
-    ensureProject: (cwd) => {
-      calls.push(cwd)
-      return Promise.resolve(ensure!(cwd))
-    },
-  })
-  void host
-  const client = new ShellClient(createLaneMux(rendererTransport).lane(SHELL_LANE))
-
-  const home = process.env.USERPROFILE!
-  ensure = (cwd) => {
-    const opened = createProject(emptyDirectory, cwd, [])
-    opened.project.store.sessions.set('g-new', sessionOf('g-new'))
-    return opened.entry
-  }
-  const result = await client.openSession()
-  await settle()
-
-  assert.deepEqual(calls, [home])
-  assert.equal(result.pane.projectRoot, projectRootKey(home))
-})
-
 test('delete-session and rename-session reach 最近 with the global runtime closed', async () => {
   // The bug this covers: `knownProjects` filters the home root out by design
   // (it is the implicit global workspace, never a registry member), so every
@@ -2066,8 +2048,9 @@ test('settings-change saves before reloading, or the reload would discard the ed
 test('a model save drops the retired 1M header switch and carries JSON-only fields', async () => {
   const h = createHarness()
   seedConfig(h.project)
-  h.project.config.config.models.big!.promptCaching = 'on'
-  Object.assign(h.project.config.config.models.big!, { longContext1m: true })
+  Object.assign(h.project.config.config.models.big!, {
+    longContext1m: true, promptCaching: 'on', supportsImageInput: false,
+  })
 
   await h.client.changeSettings(h.entry.root, {
     scope: 'provider',
@@ -2082,17 +2065,7 @@ test('a model save drops the retired 1M header switch and carries JSON-only fiel
   assert.equal('longContext1m' in saved, false)
   assert.equal(saved.contextWindow, 1_000_000)
   assert.equal(saved.promptCaching, 'on')
-})
-
-test('editing a model preserves its explicit image opt-out outside the settings form', async () => {
-  const h = createHarness()
-  seedConfig(h.project)
-  h.project.config.config.models.big = { model: 'claude-big', endpoint: 'main', supportsImageInput: false }
-  await h.client.changeSettings(h.entry.root, {
-    scope: 'provider', kind: 'set-model', key: 'big', model: 'claude-big', endpoint: 'main', contextWindow: 123000,
-  })
-  assert.equal(h.project.config.config.models.big.supportsImageInput, false)
-  assert.equal(h.project.config.config.models.big.contextWindow, 123000)
+  assert.equal(saved.supportsImageInput, false)
 })
 
 test('one edit reloads the project once and refreshes every lane of it', async () => {
@@ -2535,7 +2508,7 @@ test('a startup-mode edit reaches every open project, not just the one that edit
   })
 })
 
-test('coordination settings: local layer, inherit clears, strict validation', async () => {
+test('coordination settings are global, validate inputs and clear inherited overrides', async () => {
   await withSettingsDir({}, async (h, cwd) => {
     seedConfig(h.project)
     const defaults = (await h.client.getSettings(h.entry.root)).settings.coordination

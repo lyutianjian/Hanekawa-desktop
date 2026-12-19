@@ -1580,7 +1580,7 @@ test('Agent tool appends subagentStop hook failures and blocking errors to the r
   assert.match(result.content, /stop blocked/)
 })
 
-test('Agent tool honors maxTurns', async () => {
+test('explicit maxTurns overrides the agent default and marks the transcript as partial', async () => {
   let requests = 0
   const provider: ModelProvider = {
     name: 'fake',
@@ -2489,41 +2489,6 @@ test('an inherited runtime carries the parent model\'s effort limits', async () 
   assert.equal(result.ok, true)
   assert.equal(requests.at(-1)?.effort, 'low')
 })
-
-test('explicit maxTurns in input overrides per-type default', async () => {
-  let requests = 0
-  const provider: ModelProvider = {
-    name: 'fake',
-    async createMessage() {
-      requests += 1
-      return {
-        content: 'keep going',
-        toolCalls: [{ id: `call-${requests}`, name: 'noop', input: {} }],
-      }
-    },
-  }
-  const agentTool = createAgentTool({
-    provider,
-    model: 'fake-model',
-    tools: () => [readOnlyTool('noop')],
-    permissionPrompt: async () => true,
-    cwd: testCwd,
-  })
-
-  const result = await agentTool.execute({
-    task: 'loop',
-    subagent_type: 'general',
-    maxTurns: 2,
-  }, toolContext())
-
-  assert.equal(result.ok, true)
-  assert.equal(requests, 2)
-  assert.match(result.content, /Sub-agent output may be incomplete: reached max turns limit \(2\)/)
-})
-
-// ============================================================================
-// Phase 1: Expanded Tool Restrictions
-// ============================================================================
 
 test('ALL_AGENT_DISALLOWED_TOOLS contains expected tools', async () => {
   const { ALL_AGENT_DISALLOWED_TOOLS } = await import('../src/tools/AgentTool/AgentTool.js')

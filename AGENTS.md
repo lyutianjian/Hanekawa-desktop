@@ -130,10 +130,16 @@ desktop/ -> runtime/ + harness/ -> config/providers/
 
 ### Development
 
-Read the owning module, nearest tests, and relevant types before editing. Reuse existing helpers, registries, DTOs, and model functions. Preserve unrelated worktree changes and add focused regression coverage.
-
-Choose focused tests for the affected behavior and run `npm run typecheck` for shared or cross-layer changes. Reset module caches when tests change environment, project, or session scope.
+Read the owning module, nearest tests, and relevant types before editing. Reuse existing helpers, registries, DTOs, and model functions. Preserve unrelated worktree changes.
 
 - Use `.js` extensions for relative imports.
 - Import strict schemas from `zod/v3`.
 - `AGENTS.md` is the only guide this repo keeps. The runtime still reads `CLAUDE.md` from *other* projects; there is no second copy here to maintain.
+
+### Test maintenance
+
+- Do not add a test by default for every change. Before adding one, identify a concrete regression the existing suite would miss. For minor styling, wording, or behavior-preserving refactors, use existing checks or direct verification unless a specific risk warrants coverage.
+- Keep the smallest case that catches the regression. Prefer extending an existing assertion or table in the nearest suite. Create a new test file only for a separate responsibility or a real isolation requirement.
+- Test observable behavior through production code. Avoid reproducing implementation logic, pinning entire stylesheets or wording, or repeating the same assertion across layers unless each layer can fail independently.
+- When replacing or removing behavior, update or delete obsolete cases and unused fixtures in the same change. Consolidate overlapping cases while preserving distinct failure modes.
+- Run focused tests for the affected behavior and `npm run typecheck` for shared or cross-layer changes. Reset module caches when tests change environment, project, or session scope.

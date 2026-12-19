@@ -1,4 +1,4 @@
-import { mkdtemp, rm, readFile, writeFile, chmod, mkdir } from 'node:fs/promises'
+import { mkdtemp, rm, readFile, writeFile, mkdir } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -8,33 +8,11 @@ import type { SessionRecord } from '../src/harness/types.js'
 import { getSessionsDir } from '../src/utils/paths.js'
 import { parseJsonLines } from '../src/utils/json.js'
 
-/**
- * Unit tests for SessionStore extensions added in task 3.1:
- *   - truncateToMessage(sessionId, messageId)
- *   - getCheckpointMappings(sessionId)
- *   - addCheckpointMapping(sessionId, messageId, commitHash)
- *
- * Each test uses an isolated temp directory created with `mkdtemp` so tests
- * never interfere with the surrounding project or with each other. The temp
- * directory is passed as the `cwd` to `SessionStore`, which writes session
- * data under `<cwd>/.hanekawa/sessions/`.
- *
- * Validates: Requirements 6.1, 6.2, 6.4
- */
-
 async function makeTempCwd(): Promise<string> {
   return mkdtemp(path.join(os.tmpdir(), 'hanekawa-session-ext-'))
 }
 
 async function cleanup(dir: string): Promise<void> {
-  // Restore permissions on any files we made read-only so the temp dir can
-  // be removed cleanly on Linux/macOS.
-  try {
-    const sessionsDir = getSessionsDir(dir)
-    await chmod(sessionsDir, 0o700)
-  } catch {
-    // Ignore â€?directory may not exist
-  }
   await rm(dir, { recursive: true, force: true })
 }
 
@@ -48,100 +26,33 @@ function makeMessageRecord(id: string, content: string, role: 'user' | 'assistan
   }
 }
 
-test('truncateToMessage retains records up to and including the target message', async () => {
+test('truncateToMessage keeps the exact prefix on disk and counts only messages in the index', async () => {
   const cwd = await makeTempCwd()
   try {
     const store = new SessionStore(cwd)
     await store.init()
+    const createdAt = new Date().toISOString()
+    const records = [
+      makeMessageRecord('first', 'hello'),
+      { type: 'tool_use', id: 'call', tool: 'Read', input: { path: 'a.txt' }, riskLevel: 'safe', createdAt },
+      { type: 'tool_result', id: 'result', toolUseId: 'call', tool: 'Read', ok: true, content: 'a\nb', createdAt },
+      makeMessageRecord('reply', 'done', 'assistant'),
+      { type: 'compact_boundary', id: 'boundary', summary: 'summary', preTokens: 42, createdAt },
+      makeMessageRecord('last', 'next'),
+    ] satisfies SessionRecord[]
 
-    const session = await store.create('truncate test')
-
-    // Append 5 message records: msg-0, msg-1, msg-2, msg-3, msg-4
-    const records: SessionRecord[] = [
-      makeMessageRecord('msg-0', 'first', 'user'),
-      makeMessageRecord('msg-1', 'second', 'assistant'),
-      makeMessageRecord('msg-2', 'third', 'user'),
-      makeMessageRecord('msg-3', 'fourth', 'assistant'),
-      makeMessageRecord('msg-4', 'fifth', 'user'),
-    ]
-    for (const r of records) {
-      await store.appendRecord(session.id, r)
+    for (const [index, target] of records.entries()) {
+      const session = await store.create()
+      for (const record of records) await store.appendRecord(session.id, record)
+      const result = await store.truncateToMessage(session.id, target.id)
+      assert.equal(result.success, true, result.error)
+      const expected = records.slice(0, index + 1)
+      assert.deepEqual(await store.loadRecords(session.id), expected, target.id)
+      const jsonl = path.join(getSessionsDir(cwd), session.id + '.jsonl')
+      assert.deepEqual(parseJsonLines<SessionRecord>(await readFile(jsonl, 'utf8')), expected, target.id)
+      const meta = await store.load(session.id)
+      assert.equal(meta?.messageCount, expected.filter(record => record.type === 'message').length, target.id)
     }
-
-    // Sanity check before truncation
-    const before = await store.loadRecords(session.id)
-    assert.equal(before.length, 5)
-
-    // Truncate at msg-2 â€?should keep msg-0, msg-1, msg-2 (3 records)
-    const result = await store.truncateToMessage(session.id, 'msg-2')
-    assert.equal(result.success, true, `truncateToMessage should succeed, got error: ${result.error}`)
-    assert.equal(result.error, undefined)
-
-    const after = await store.loadRecords(session.id)
-    assert.equal(after.length, 3)
-    assert.deepEqual(
-      after.map((r) => ('id' in r ? r.id : null)),
-      ['msg-0', 'msg-1', 'msg-2'],
-    )
-
-    // Verify on-disk JSONL content matches expectations
-    const jsonlPath = path.join(getSessionsDir(cwd), `${session.id}.jsonl`)
-    const onDisk = await readFile(jsonlPath, 'utf8')
-    const parsed = parseJsonLines<SessionRecord>(onDisk)
-    assert.equal(parsed.length, 3)
-    assert.equal(parsed[2] && 'id' in parsed[2] ? parsed[2].id : null, 'msg-2')
-
-    // Index/messageCount should reflect truncation: 3 message records remain
-    const meta = await store.load(session.id)
-    assert.ok(meta)
-    assert.equal(meta!.messageCount, 3)
-  } finally {
-    await cleanup(cwd)
-  }
-})
-
-test('truncateToMessage retains only the first record when target is the first message', async () => {
-  const cwd = await makeTempCwd()
-  try {
-    const store = new SessionStore(cwd)
-    await store.init()
-
-    const session = await store.create()
-    await store.appendRecord(session.id, makeMessageRecord('only', 'first message'))
-    await store.appendRecord(session.id, makeMessageRecord('second', 'second message', 'assistant'))
-    await store.appendRecord(session.id, makeMessageRecord('third', 'third message'))
-
-    const result = await store.truncateToMessage(session.id, 'only')
-    assert.equal(result.success, true)
-
-    const records = await store.loadRecords(session.id)
-    assert.equal(records.length, 1)
-    assert.equal('id' in records[0]! ? records[0]!.id : null, 'only')
-  } finally {
-    await cleanup(cwd)
-  }
-})
-
-test('truncateToMessage keeps all records when the target is the last message', async () => {
-  const cwd = await makeTempCwd()
-  try {
-    const store = new SessionStore(cwd)
-    await store.init()
-
-    const session = await store.create()
-    await store.appendRecord(session.id, makeMessageRecord('a', 'a'))
-    await store.appendRecord(session.id, makeMessageRecord('b', 'b', 'assistant'))
-    await store.appendRecord(session.id, makeMessageRecord('c', 'c'))
-
-    const result = await store.truncateToMessage(session.id, 'c')
-    assert.equal(result.success, true)
-
-    const records = await store.loadRecords(session.id)
-    assert.equal(records.length, 3)
-    assert.deepEqual(
-      records.map((r) => ('id' in r ? r.id : null)),
-      ['a', 'b', 'c'],
-    )
   } finally {
     await cleanup(cwd)
   }
@@ -250,77 +161,21 @@ test('getCheckpointMappings returns an empty array when session metadata file is
   }
 })
 
-test('getCheckpointMappings reads stored checkpoint entries from session metadata', async () => {
+test('checkpoint mappings persist in insertion order across store instances', async () => {
   const cwd = await makeTempCwd()
   try {
     const store = new SessionStore(cwd)
     await store.init()
-
-    const session = await store.create('with-checkpoints test')
-
-    await store.addCheckpointMapping(session.id, 'msg-1', 'a1b2c3d4e5f6')
-    await store.addCheckpointMapping(session.id, 'msg-2', 'f6e5d4c3b2a1')
-
-    const mappings = await store.getCheckpointMappings(session.id)
-    assert.equal(mappings.length, 2)
-
-    const byId = new Map(mappings.map((m) => [m.messageId, m]))
-    assert.equal(byId.get('msg-1')?.commitHash, 'a1b2c3d4e5f6')
-    assert.equal(byId.get('msg-2')?.commitHash, 'f6e5d4c3b2a1')
-
-    // Each mapping should have a valid ISO 8601 createdAt timestamp.
-    for (const m of mappings) {
-      assert.ok(m.createdAt, 'createdAt should be set')
-      assert.ok(!Number.isNaN(Date.parse(m.createdAt)), 'createdAt should be parseable as a date')
-    }
-  } finally {
-    await cleanup(cwd)
-  }
-})
-
-test('addCheckpointMapping appends new entries without removing previous ones', async () => {
-  const cwd = await makeTempCwd()
-  try {
-    const store = new SessionStore(cwd)
-    await store.init()
-
-    const session = await store.create('append test')
-
-    // Add three checkpoints in order.
-    await store.addCheckpointMapping(session.id, 'msg-a', 'hash-a')
-    await store.addCheckpointMapping(session.id, 'msg-b', 'hash-b')
-    await store.addCheckpointMapping(session.id, 'msg-c', 'hash-c')
-
-    const mappings = await store.getCheckpointMappings(session.id)
-    assert.equal(mappings.length, 3)
-
-    // Order of insertion should be preserved (append semantics).
-    assert.equal(mappings[0]!.messageId, 'msg-a')
-    assert.equal(mappings[0]!.commitHash, 'hash-a')
-    assert.equal(mappings[1]!.messageId, 'msg-b')
-    assert.equal(mappings[1]!.commitHash, 'hash-b')
-    assert.equal(mappings[2]!.messageId, 'msg-c')
-    assert.equal(mappings[2]!.commitHash, 'hash-c')
-  } finally {
-    await cleanup(cwd)
-  }
-})
-
-test('addCheckpointMapping persists checkpoints to the session index on disk', async () => {
-  const cwd = await makeTempCwd()
-  try {
-    const store = new SessionStore(cwd)
-    await store.init()
-
     const session = await store.create()
-    await store.addCheckpointMapping(session.id, 'msg-1', 'commit-hash-xyz')
-
-    const indexed = await new SessionStore(cwd).load(session.id)
-
-    assert.ok(indexed?.checkpoints, 'checkpoints array should exist in index meta')
-    assert.equal(indexed.checkpoints!.length, 1)
-    assert.equal(indexed.checkpoints![0]!.messageId, 'msg-1')
-    assert.equal(indexed.checkpoints![0]!.commitHash, 'commit-hash-xyz')
+    const entries = [
+      { messageId: 'msg-1', commitHash: 'a1b2c3d4e5f6' },
+      { messageId: 'msg-2', commitHash: 'f6e5d4c3b2a1' },
+    ]
+    for (const entry of entries) await store.addCheckpointMapping(session.id, entry.messageId, entry.commitHash)
+    const mappings = await store.getCheckpointMappings(session.id)
+    assert.deepEqual(mappings.map(({ messageId, commitHash }) => ({ messageId, commitHash })), entries)
+    for (const mapping of mappings) assert.ok(Number.isFinite(Date.parse(mapping.createdAt)))
+    assert.deepEqual((await new SessionStore(cwd).load(session.id))?.checkpoints, mappings)
   } finally {
     await cleanup(cwd)
   }
@@ -515,7 +370,7 @@ test('truncateToMessage removes checkpoint mappings after the retained history',
   }
 })
 
-test('truncateToMessage returns an error when the file system rejects the write', async () => {
+test('truncateToMessage returns an error when the JSONL path is a directory', async () => {
   const cwd = await makeTempCwd()
   try {
     const store = new SessionStore(cwd)
@@ -525,22 +380,9 @@ test('truncateToMessage returns an error when the file system rejects the write'
     await store.appendRecord(session.id, makeMessageRecord('msg-1', 'hello'))
     await store.appendRecord(session.id, makeMessageRecord('msg-2', 'world', 'assistant'))
 
-    // Simulate a file-system error by replacing the JSONL file with a directory
-    // of the same name. `writeFile` will fail with EISDIR, which truncateToMessage
-    // catches and reports as an error result. This works on all platforms.
-    const sessionsDir = getSessionsDir(cwd)
-    const jsonlPath = path.join(sessionsDir, `${session.id}.jsonl`)
-
-    // Read the original content so we can put it back as a directory blocker.
-    const originalContent = await readFile(jsonlPath, 'utf8')
-
-    // Remove the original JSONL file and replace it with a directory at the same path.
-    await rm(jsonlPath, { force: true })
+    const jsonlPath = path.join(getSessionsDir(cwd), session.id + '.jsonl')
+    await rm(jsonlPath)
     await mkdir(jsonlPath)
-    // Place a dummy file inside the directory so the path looks like a real
-    // collision. `existsSync` returns true for both files and directories, so
-    // truncateToMessage will pass its existence check and then fail on read.
-    await writeFile(path.join(jsonlPath, 'placeholder.txt'), originalContent, 'utf8')
 
     const result = await store.truncateToMessage(session.id, 'msg-1')
     assert.equal(result.success, false)

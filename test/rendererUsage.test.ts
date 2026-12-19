@@ -27,9 +27,12 @@ test('cache write display distinguishes unreported writes from explicit zero', (
 })
 
 test('token abbreviation carries rounding across units and omits redundant decimals', () => {
-  for (const [count, expected] of [[0, '0'], [999, '999'], [1000, '1k'], [9999, '10k'], [10000, '10k'], [999499, '999k'], [999500, '1M'], [999999, '1M'], [1000000, '1M']] as const) {
-    assert.equal(formatTokens(count), expected)
-  }
+  const cases = [
+    [0, '0'], [999, '999'], [1_000, '1k'], [9_999, '10k'], [10_000, '10k'],
+    [16_400, '16k'], [950_000, '950k'], [999_499, '999k'], [999_500, '1M'],
+    [999_999, '1M'], [1_000_000, '1M'], [1_200_000, '1.2M'],
+  ] as const
+  for (const [count, expected] of cases) assert.equal(formatTokens(count), expected, String(count))
 })
 
 function runtime(overrides: Partial<WireReadyRuntimeSnapshot> = {}): WireReadyRuntimeSnapshot {
@@ -42,15 +45,6 @@ function runtime(overrides: Partial<WireReadyRuntimeSnapshot> = {}): WireReadyRu
     ...overrides,
   }
 }
-
-test('token counts abbreviate without losing the leading digits', () => {
-  assert.equal(formatTokens(0), '0')
-  assert.equal(formatTokens(999), '999')
-  assert.equal(formatTokens(1000), '1k')
-  assert.equal(formatTokens(16_400), '16k')
-  assert.equal(formatTokens(950_000), '950k')
-  assert.equal(formatTokens(1_200_000), '1.2M')
-})
 
 test('an untouched session leaves the status line empty', () => {
   for (const view of [statusUsageView(usage()), statusUsageView(undefined)]) {

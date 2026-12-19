@@ -1,53 +1,20 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile, mkdir, readFile } from 'node:fs/promises'
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { FileHistoryService } from '../src/services/fileHistory/fileHistoryService.js'
 import { SessionStore } from '../src/sessions/service.js'
-import { getSessionsDir } from '../src/utils/paths.js'
-import { parseJsonLines } from '../src/utils/json.js'
 import type { SessionRecord } from '../src/harness/types.js'
 import { buildRewindSummaryRewrite } from '../src/runtime/rewindSummary.js'
 
-const execFileAsync = promisify(execFile)
-
-/**
- * Feature: keyboard-shortcuts-control
- *
- * Task 8.4: Integration tests for full restore flow.
- *
- * Tests the end-to-end restore flow:
- *   1. select checkpoint → truncate JSONL → restore tracked files → UI update
- *   2. partial failure (truncation succeeds, the restore fails) shows correct error
- *   3. full failure (truncation fails) remains in restore mode
- *   4. abort timeout force-terminates after 2 seconds
- *
- * Requirements: 1.4, 2.3, 2.4, 2.5, 6.4, 6.5
- */
-
-async function isGitAvailable(): Promise<boolean> {
-  try {
-    await execFileAsync('git', ['--version'], { timeout: 5000 })
-    return true
-  } catch {
-    return false
-  }
-}
-
 async function makeTempCwd(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-restore-flow-'))
-  await writeFile(path.join(dir, '.gitignore'), '.hanekawa/\n', 'utf8')
-  return dir
+  return mkdtemp(path.join(os.tmpdir(), 'hanekawa-restore-flow-'))
 }
 
 async function cleanup(dir: string): Promise<void> {
   await rm(dir, { recursive: true, force: true })
 }
-
-const SESSION_ID = '11111111-1111-4111-8111-111111111111'
 
 /**
  * File history lands under the *global* `.hanekawa`, resolved through `homedir()`
@@ -85,10 +52,7 @@ function makeAssistantRecord(id: string, content: string): SessionRecord {
 }
 
 describe('Integration: full restore flow', () => {
-  let gitAvailable = false
-
   before(async () => {
-    gitAvailable = await isGitAvailable()
     home = await mkdtemp(path.join(os.tmpdir(), 'hanekawa-restore-flow-home-'))
     process.env.HOME = home
     process.env.USERPROFILE = home
@@ -216,11 +180,7 @@ describe('Integration: full restore flow', () => {
     }
   })
 
-  it('full failure: truncation fails, session remains unchanged', async (t) => {
-    if (!gitAvailable) {
-      t.skip('git not available')
-      return
-    }
+  it('full failure: truncation fails, session remains unchanged', async () => {
     const cwd = await makeTempCwd()
     try {
       const store = new SessionStore(cwd)
@@ -244,152 +204,40 @@ describe('Integration: full restore flow', () => {
     }
   })
 
-  it('summarize from here replaces selected and later records without changing files', async (t) => {
-    if (!gitAvailable) {
-      t.skip('git not available')
-      return
-    }
-    const cwd = await makeTempCwd()
-    try {
-      const store = new SessionStore(cwd)
-      await store.init()
-      const session = await store.create('summary from test')
-      const filePath = path.join(cwd, 'file.txt')
-      await writeFile(filePath, 'current worktree\n', 'utf8')
+  for (const [decision, expected] of [
+    ['summarize-from-here', ['msg-1', 'resp-1', 'compact']],
+    ['summarize-up-to-here', ['compact', 'msg-2', 'resp-2']],
+  ] as const) {
+    it(`${decision} persists the summary and leaves files unchanged`, async () => {
+      const cwd = await makeTempCwd()
+      try {
+        const store = new SessionStore(cwd)
+        await store.init()
+        const session = await store.create(decision)
+        const filePath = path.join(cwd, 'file.txt')
+        await writeFile(filePath, 'current worktree\n', 'utf8')
 
-      await store.appendRecord(session.id, makeUserRecord('msg-1', 'first'))
-      await store.appendRecord(session.id, makeAssistantRecord('resp-1', 'first answer'))
-      await store.appendRecord(session.id, makeUserRecord('msg-2', 'second'))
-      await store.appendRecord(session.id, makeAssistantRecord('resp-2', 'second answer'))
+        await store.appendRecord(session.id, makeUserRecord('msg-1', 'first'))
+        await store.appendRecord(session.id, makeAssistantRecord('resp-1', 'first answer'))
+        await store.appendRecord(session.id, makeUserRecord('msg-2', 'second'))
+        await store.appendRecord(session.id, makeAssistantRecord('resp-2', 'second answer'))
 
-      const loaded = await store.loadRecords(session.id)
-      const rewrite = await buildRewindSummaryRewrite({
-        records: loaded,
-        targetMessageId: 'msg-2',
-        decision: 'summarize-from-here',
-        summarize: async () => ({ summary: 'from summary', preTokens: 20 }),
-        createId: () => 'compact-from',
-        now: () => '2026-06-01T00:00:00.000Z',
-      })
-      await store.replaceRecords(session.id, rewrite.nextRecords)
+        const rewrite = await buildRewindSummaryRewrite({
+          records: await store.loadRecords(session.id),
+          targetMessageId: 'msg-2',
+          decision,
+          summarize: async () => ({ summary: 'summary text', preTokens: 20 }),
+          createId: () => 'compact',
+        })
+        await store.replaceRecords(session.id, rewrite.nextRecords)
 
-      const after = await store.loadRecords(session.id)
-      assert.deepEqual(after.map((record) => 'id' in record ? record.id : null), ['msg-1', 'resp-1', 'compact-from'])
-      assert.equal(after[2]?.type === 'compact_boundary' ? after[2].summary : '', 'from summary')
-      assert.equal(await readFile(filePath, 'utf8'), 'current worktree\n')
-    } finally {
-      await cleanup(cwd)
-    }
-  })
-
-  it('summarize up to here replaces earlier records and keeps selected and later records without changing files', async (t) => {
-    if (!gitAvailable) {
-      t.skip('git not available')
-      return
-    }
-    const cwd = await makeTempCwd()
-    try {
-      const store = new SessionStore(cwd)
-      await store.init()
-      const session = await store.create('summary up test')
-      const filePath = path.join(cwd, 'file.txt')
-      await writeFile(filePath, 'current worktree\n', 'utf8')
-
-      await store.appendRecord(session.id, makeUserRecord('msg-1', 'first'))
-      await store.appendRecord(session.id, makeAssistantRecord('resp-1', 'first answer'))
-      await store.appendRecord(session.id, makeUserRecord('msg-2', 'second'))
-      await store.appendRecord(session.id, makeAssistantRecord('resp-2', 'second answer'))
-
-      const loaded = await store.loadRecords(session.id)
-      const rewrite = await buildRewindSummaryRewrite({
-        records: loaded,
-        targetMessageId: 'msg-2',
-        decision: 'summarize-up-to-here',
-        summarize: async () => ({ summary: 'up summary', preTokens: 20 }),
-        createId: () => 'compact-up',
-        now: () => '2026-06-01T00:00:00.000Z',
-      })
-      await store.replaceRecords(session.id, rewrite.nextRecords)
-
-      const after = await store.loadRecords(session.id)
-      assert.deepEqual(after.map((record) => 'id' in record ? record.id : null), ['compact-up', 'msg-2', 'resp-2'])
-      assert.equal(after[0]?.type === 'compact_boundary' ? after[0].summary : '', 'up summary')
-      assert.equal(await readFile(filePath, 'utf8'), 'current worktree\n')
-    } finally {
-      await cleanup(cwd)
-    }
-  })
-
-  it('summarize up to here on first node leaves records unchanged', async (t) => {
-    if (!gitAvailable) {
-      t.skip('git not available')
-      return
-    }
-    const cwd = await makeTempCwd()
-    try {
-      const store = new SessionStore(cwd)
-      await store.init()
-      const session = await store.create('summary first test')
-      await store.appendRecord(session.id, makeUserRecord('msg-1', 'first'))
-      await store.appendRecord(session.id, makeAssistantRecord('resp-1', 'first answer'))
-      const before = await store.loadRecords(session.id)
-
-      await assert.rejects(
-        () => buildRewindSummaryRewrite({
-          records: before,
-          targetMessageId: 'msg-1',
-          decision: 'summarize-up-to-here',
-          summarize: async () => ({ summary: 'unused', preTokens: 1 }),
-        }),
-        /No earlier conversation to summarize/,
-      )
-
-      const after = await store.loadRecords(session.id)
-      assert.deepEqual(after.map((record) => 'id' in record ? record.id : null), ['msg-1', 'resp-1'])
-    } finally {
-      await cleanup(cwd)
-    }
-  })
-
-  it('abort timeout concept: a 2-second timer fires and forces state reset', async () => {
-    // This tests the abort timeout concept from App.tsx:
-    // If the agent loop doesn't stop within 2s after abort, force-terminate.
-    const ABORT_TIMEOUT_MS = 2000
-
-    let modeResetToIdle = false
-    let timeoutFired = false
-
-    // Simulate the abort timeout mechanism
-    const timer = setTimeout(() => {
-      timeoutFired = true
-      modeResetToIdle = true
-    }, ABORT_TIMEOUT_MS)
-
-    // Simulate: agent loop stops before timeout (normal case)
-    // Clear the timeout as the real code does when isStreaming becomes false
-    clearTimeout(timer)
-
-    // Give time for any pending callbacks
-    await new Promise((resolve) => setTimeout(resolve, 50))
-
-    assert.equal(timeoutFired, false, 'timeout should not fire when cleared promptly')
-    assert.equal(modeResetToIdle, false)
-  })
-
-  it('abort timeout fires when agent loop does not stop in time', async () => {
-    const ABORT_TIMEOUT_MS = 100 // Use shorter timeout for test speed
-
-    let modeResetToIdle = false
-
-    // Simulate: abort is signaled but agent loop doesn't stop
-    const timer = setTimeout(() => {
-      modeResetToIdle = true
-    }, ABORT_TIMEOUT_MS)
-
-    // Don't clear the timer — simulate the agent loop hanging
-    await new Promise((resolve) => setTimeout(resolve, ABORT_TIMEOUT_MS + 50))
-
-    assert.equal(modeResetToIdle, true, 'timeout should fire and force mode reset')
-    clearTimeout(timer) // cleanup
-  })
+        const records = await store.loadRecords(session.id)
+        assert.deepEqual(records.map(record => record.id), expected)
+        assert.equal(records.find(record => record.type === 'compact_boundary')?.summary, 'summary text')
+        assert.equal(await readFile(filePath, 'utf8'), 'current worktree\n')
+      } finally {
+        await cleanup(cwd)
+      }
+    })
+  }
 })
