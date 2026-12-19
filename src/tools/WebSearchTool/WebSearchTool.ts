@@ -240,13 +240,21 @@ function excludeDomains(hits: SearchHit[], blocked: string[] | undefined): Searc
   })
 }
 
-function formatResults(outcomes: QueryOutcome[]): { content: string; total: number } {
-  const result = (content: string) => ({
-    content,
-    total: outcomes.reduce((sum, outcome) => sum + outcome.hits.length, 0),
-  })
+function formatResults(outcomes: QueryOutcome[]) {
+  const omitted = new Map<QueryOutcome, string>()
+  const visible = () => outcomes.filter(outcome => !omitted.has(outcome))
+  const result = (content: string) => {
+    const shown = visible()
+    return {
+      content,
+      total: shown.reduce((sum, outcome) => sum + outcome.hits.length, 0),
+      engines: [...new Set(shown.flatMap(outcome => outcome.provider ? [outcome.provider] : []))],
+    }
+  }
+  const section = (outcome: QueryOutcome, limit: number) =>
+    outcome.hits.length ? formatOutcome(outcome, limit) : formatEmptyOutcome(outcome)
   const render = (limit: number) => outcomes.map(outcome =>
-    outcome.hits.length ? formatOutcome(outcome, limit) : formatEmptyOutcome(outcome),
+    omitted.get(outcome) ?? section(outcome, limit),
   ).join('\n\n')
   const full = render(Infinity)
   if (full.length <= MAX_RESULT_CHARS) return result(full)
@@ -260,7 +268,24 @@ function formatResults(outcomes: QueryOutcome[]): { content: string; total: numb
     outcomes = outcomes.map(outcome => ({ ...outcome, hits: outcome.hits.slice(0, ranks) }))
     base = render(0)
   }
-  const snippets = outcomes.flatMap(outcome => outcome.hits).filter(hit => hit.snippet)
+  // Even one URL can exceed the entire budget. Keep as many queries as possible,
+  // preferring earlier queries on ties, and leave a bounded notice in each gap.
+  if (base.length > MAX_RESULT_CHARS) {
+    const candidates = outcomes.map(outcome => {
+      const label = singleLine(outcome.spec.q, 120)
+      const notice = outcome.hits.length
+        ? `Results for "${label}" omitted due to the output limit.`
+        : `No results for "${label}".`
+      return { outcome, notice, saving: section(outcome, 0).length - notice.length }
+    })
+    candidates.sort((a, b) => a.saving - b.saving)
+    while (base.length > MAX_RESULT_CHARS && candidates.length) {
+      const { outcome, notice } = candidates.pop()!
+      omitted.set(outcome, notice)
+      base = render(0)
+    }
+  }
+  const snippets = visible().flatMap(outcome => outcome.hits).filter(hit => hit.snippet)
   if (!snippets.length) return result(base)
   // Each snippet adds at most a newline and three spaces.
   const limit = Math.floor((MAX_RESULT_CHARS - base.length) / snippets.length) - 4
@@ -365,8 +390,7 @@ export function createWebSearchTool(options: WebSearchToolOptions = {}): Tool {
         }
       }
 
-      const { content, total } = formatResults(outcomes)
-      const engines = [...new Set(answered.map((outcome) => outcome.provider).filter((name): name is string => name !== undefined))]
+      const { content, total, engines } = formatResults(outcomes)
       return {
         ok: true,
         content,

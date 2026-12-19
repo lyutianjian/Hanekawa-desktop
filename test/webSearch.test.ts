@@ -377,6 +377,35 @@ test('very long links keep the top ranks of each query and the displayed count',
   assert.match(result.metadata!.display!.summary!, /^16 results/)
 })
 
+test('first results that exceed the shared budget are omitted whole and excluded from the count', async () => {
+  const queries = ['alpha', 'bravo', 'delta', 'omega']
+  const url = (q: string) => `https://example.com/${q}/${'x'.repeat(13_000)}`
+  const tool = createWebSearchTool({
+    providers: [provider('exa', async ({ q }) => [hit(url(q), q)])],
+  })
+  const result = await tool.execute({ queries }, context())
+  assert.ok(result.content.length <= tool.maxResultSizeChars!)
+  for (const q of queries.slice(0, 3)) assert.ok(result.content.includes(url(q)))
+  assert.ok(!result.content.includes('https://example.com/omega'))
+  assert.match(result.content, /Results for "omega" omitted due to the output limit/)
+  assert.match(result.metadata!.display!.summary!, /^3 results from exa/)
+})
+
+test('an oversized first link leaves room for later queries and can be omitted alone', async () => {
+  const tool = createWebSearchTool({
+    providers: [provider('exa', async ({ q }) => [
+      hit(`https://example.com/${q}/${q === 'huge' ? 'x'.repeat(51_000) : 'doc'}`, q, 'snippet'),
+    ])],
+  })
+  const mixed = await tool.execute({ queries: ['huge', 'small'] }, context())
+  assert.ok(mixed.content.length <= tool.maxResultSizeChars!)
+  assert.ok(mixed.content.includes('https://example.com/small/doc'))
+  assert.match(mixed.metadata!.display!.summary!, /^1 result from exa/)
+  const alone = await tool.execute({ queries: ['huge'] }, context())
+  assert.match(alone.content, /^Results for "huge" omitted due to the output limit\.$/)
+  assert.match(alone.metadata!.display!.summary!, /^0 results \(/)
+})
+
 test('per-query filters reach the engine, and string queries take the call-wide ones', async () => {
   const specs: Array<{ q: string; recencyDays?: number; domains?: string[] }> = []
   const tool = createWebSearchTool({
