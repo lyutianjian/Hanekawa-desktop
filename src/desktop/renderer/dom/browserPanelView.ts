@@ -114,7 +114,7 @@ export function createBrowserPanelView(
   const takeOver = button(
     'browser-nav browser-takeover',
     '',
-    '接管此标签页，暂停 agent 的浏览器操作',
+    browserControlState(activeTab()).title,
     () => {
       const action = browserControlState(activeTab()).action
       if (action === 'take-over') withActive(handlers.onTakeOver)

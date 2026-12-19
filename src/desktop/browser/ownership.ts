@@ -10,10 +10,8 @@
  *   they like: nothing they do is a takeover, because there is nothing to stop.
  *   It does mean the page may no longer be the one the agent last read, so the
  *   host drops that tab's snapshot and refs (`userInput` answers `stale`).
- * - **agent** — a turn is running and has used the browser. A press or a real
- *   keystroke in one of its tabs, or the panel's「接管」button, is the person
- *   reaching in, and moves the session to `user`. A wheel is only looking, and
- *   a lone modifier is not a keystroke.
+ * - **agent** — the session shares its tabs with the person. Only the
+ *   panel's「接管」button moves the session to `user`.
  * - **user** — taken over. Every browser call the session makes is refused
  *   until the person hands control back (「交还」, or sending a message), which
  *   returns it to `agent`, or the turn ends, which returns it to `idle`.
@@ -50,17 +48,6 @@ export interface TurnObservation {
 
 /** Who is driving a session's tabs right now. */
 export type BrowserDriver = 'idle' | 'agent' | 'user'
-
-/**
- * What a person's input on a tab amounted to.
- *
- * - `takeover` — the owning session was mid-turn and is now blocked.
- * - `stale` — the owning session is idle; its reading of this page is no longer
- *   trustworthy and should be dropped.
- * - `ignored` — nothing to do: nobody owns the tab, it is already taken over,
- *   the agent is closing it, or the input was only looking.
- */
-export type UserInputOutcome = 'takeover' | 'stale' | 'ignored'
 
 export class BrowserOwnership {
   /** The session that last addressed a tab — the one a takeover blocks. */
@@ -162,37 +149,21 @@ export class BrowserOwnership {
     this.tabOwner.set(tabId, sessionId)
   }
 
-  /**
-   * The user took the tab. Returns whether it counted.
-   *
-   * It counts only while the tab's session is mid-turn (`agent`): an idle
-   * session has nothing to stop, a tab no session has driven has nobody to
-   * block, and a tab the agent is closing is firing its own teardown events.
-   */
-  takeOver(tabId: string): boolean {
-    if ((this.agentClosing.get(tabId) ?? 0) > 0) return false
+  /** Only the explicit control blocks a session. Redraw all its tabs together. */
+  takeOver(tabId: string): string[] {
+    if (this.agentClosing.has(tabId)) return []
     const owner = this.tabOwner.get(tabId)
-    if (owner === undefined || this.driver(owner) !== 'agent') return false
+    if (owner === undefined || this.driver(owner) !== 'agent') return []
     this.blocked.add(owner)
-    return true
+    return this.tabsOf(owner)
   }
 
-  /**
-   * The person used the page itself. `intent` is a press or a real keystroke;
-   * anything else (a wheel, a lone modifier) is only looking.
-   */
-  userInput(tabId: string, intent: boolean): UserInputOutcome {
-    if ((this.agentClosing.get(tabId) ?? 0) > 0) return 'ignored'
+  /** Shared input leaves active operations alone. Between turns, retire old refs. */
+  userInput(tabId: string): 'stale' | 'ignored' {
     const owner = this.tabOwner.get(tabId)
-    if (owner === undefined) return 'ignored'
-    switch (this.driver(owner)) {
-      case 'idle':
-        return 'stale'
-      case 'agent':
-        return intent && this.takeOver(tabId) ? 'takeover' : 'ignored'
-      case 'user':
-        return 'ignored'
-    }
+    return owner !== undefined && !this.agentClosing.has(tabId) && this.driver(owner) === 'idle'
+      ? 'stale'
+      : 'ignored'
   }
 
   /**

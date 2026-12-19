@@ -408,7 +408,7 @@ test('the control takes the tab over, then hands it back', (t) => {
 
   // And back: the same button, now saying the other thing. One control rather
   // than two, so「已接管」cannot sit beside a tab that is no longer taken.
-  r.paint({ tabs: [tab({ tabId: 't1', lane: '1', agentActive: true, takenOver: true })] })
+  r.paint({ tabs: [tab({ tabId: 't1', lane: '1', agentActive: false, takenOver: true })] })
   assert.match(control().attributes.get('aria-label') ?? '', /交还/)
   assert.equal(control().disabled, false)
   r.stub.click(control().node)
@@ -436,7 +436,7 @@ test('the banner shows while the agent drives the tab, and not once the user hol
 
   r.paint({ tabs: [tab({ tabId: 't1', lane: '1', agentActive: true })] })
   assert.equal(r.stub.inspect(r.nodes.banner).hidden, false)
-  assert.match(r.stub.inspect(r.nodes.banner).text, /agent 正在操作/)
+  assert.match(r.stub.inspect(r.nodes.banner).text, /agent 正在操作.*点击「接管」可暂停/)
 
   r.paint({ tabs: [tab({ tabId: 't1', lane: '1', agentActive: false, takenOver: true })] })
   assert.equal(r.stub.inspect(r.nodes.banner).hidden, true)

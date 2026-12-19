@@ -25,7 +25,7 @@ test('a takeover blocks the session that drove the tab, until its next turn', ()
   own.claim('tab-1', 's1')
   own.assertAllowed('s1', first.revision)
 
-  assert.equal(own.takeOver('tab-1'), true)
+  assert.deepEqual(own.takeOver('tab-1'), ['tab-1'])
   assert.equal(codeOf(() => own.assertAllowed('s1', first.revision)), 'BROWSER_USER_TAKEOVER')
   try {
     own.assertAllowed('s1', first.revision)
@@ -49,7 +49,7 @@ test('handing a tab back lifts the block now, without waiting for a turn', () =>
   const revision = own.observeTurn('s1', 'turn-1').revision
   own.claim('tab-1', 's1')
   own.claim('tab-2', 's1')
-  own.takeOver('tab-1')
+  assert.deepEqual(own.takeOver('tab-1'), ['tab-1', 'tab-2'])
 
   // Every tab the owner holds, not just the one pressed: the block is per
   // session, so a badge left on `tab-2` would outlive the state behind it.
@@ -85,7 +85,7 @@ test('a takeover reaches only the session that was driving', () => {
   own.assertAllowed('s2', b)
 
   // A tab nobody has driven has nobody to take it from.
-  assert.equal(own.takeOver('tab-3'), false)
+  assert.deepEqual(own.takeOver('tab-3'), [])
 })
 
 test('the agent closing its own tab is not the user taking it', () => {
@@ -95,14 +95,14 @@ test('the agent closing its own tab is not the user taking it', () => {
 
   const outer = own.expectAgentClose('tab-1')
   const inner = own.expectAgentClose('tab-1')
-  assert.equal(own.takeOver('tab-1'), false)
+  assert.deepEqual(own.takeOver('tab-1'), [])
   inner()
   // Still bracketed: the reference count is what keeps the first close finishing
   // from uncovering the second.
-  assert.equal(own.takeOver('tab-1'), false)
+  assert.deepEqual(own.takeOver('tab-1'), [])
   inner()
   outer()
-  assert.equal(own.takeOver('tab-1'), true)
+  assert.deepEqual(own.takeOver('tab-1'), ['tab-1'])
   assert.equal(codeOf(() => own.assertAllowed('s1', revision)), 'BROWSER_USER_TAKEOVER')
 })
 
@@ -114,7 +114,7 @@ test('a caller with no turn changes nothing, and dropping a tab keeps the block'
   assert.equal(own.observeTurn('s1').revision, first)
 
   own.claim('tab-1', 's1')
-  assert.equal(own.takeOver('tab-1'), true)
+  assert.deepEqual(own.takeOver('tab-1'), ['tab-1'])
   assert.equal(own.observeTurn('s1').revision, first)
   assert.equal(own.isBlocked('s1'), true)
   own.dropTab('tab-1')
@@ -165,32 +165,31 @@ test('input on an idle session\'s tab only makes its reading stale', () => {
   own.claim('tab-1', 's1')
   own.turnEnded('s1')
 
-  assert.equal(own.userInput('tab-1', true), 'stale')
-  assert.equal(own.userInput('tab-1', false), 'stale')
+  assert.equal(own.userInput('tab-1'), 'stale')
   // The button has nothing to stop between turns either.
-  assert.equal(own.takeOver('tab-1'), false)
+  assert.deepEqual(own.takeOver('tab-1'), [])
   assert.equal(own.driver('s1'), 'idle')
   assert.equal(own.isBlocked('s1'), false)
 
   // Nobody owns an untouched tab, so nothing about it is anyone's to forget.
-  assert.equal(own.userInput('tab-9', true), 'ignored')
+  assert.equal(own.userInput('tab-9'), 'ignored')
 })
 
-test('mid-turn, only a press or a keystroke takes over; a wheel is looking', () => {
+test('mid-turn, page input leaves the session shared until explicit takeover', () => {
   const own = new BrowserOwnership()
   const revision = own.observeTurn('s1', 't1').revision
   own.claim('tab-1', 's1')
 
-  assert.equal(own.userInput('tab-1', false), 'ignored')
+  assert.equal(own.userInput('tab-1'), 'ignored')
   assert.equal(own.driver('s1'), 'agent')
   own.assertAllowed('s1', revision)
 
-  assert.equal(own.userInput('tab-1', true), 'takeover')
+  assert.deepEqual(own.takeOver('tab-1'), ['tab-1'])
   assert.equal(own.driver('s1'), 'user')
   assert.equal(own.tabDriver('tab-1'), 'user')
   assert.equal(codeOf(() => own.assertAllowed('s1', revision)), 'BROWSER_USER_TAKEOVER')
   // Already held: more input changes nothing.
-  assert.equal(own.userInput('tab-1', true), 'ignored')
+  assert.equal(own.userInput('tab-1'), 'ignored')
 })
 
 test('handing back mid-turn returns to agent; the turn ending returns to idle', () => {
@@ -216,8 +215,9 @@ test('the agent closing its own tab is not input either', () => {
   const own = new BrowserOwnership()
   own.observeTurn('s1', 't1')
   own.claim('tab-1', 's1')
+  own.turnEnded('s1')
   const done = own.expectAgentClose('tab-1')
-  assert.equal(own.userInput('tab-1', true), 'ignored')
+  assert.equal(own.userInput('tab-1'), 'ignored')
   done()
-  assert.equal(own.userInput('tab-1', true), 'takeover')
+  assert.equal(own.userInput('tab-1'), 'stale')
 })

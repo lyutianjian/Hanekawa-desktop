@@ -1275,10 +1275,7 @@ async function createShell(): Promise<Shell> {
       interactionAttention.refresh()
     },
     createOccupant: (attach) => {
-      // A finished turn hands the session's browser tabs back to the user: the
-      // 「agent 正在操作」banner goes, and touching the page stops counting as
-      // a takeover. The id is read at the event, not captured here — the pane
-      // outlives any one session in it.
+      // Clear browser control for the session active at turn end. A pane can outlive its session.
       const controller = attach.pane.controller
       const offPowerSave = powerSave.watch(controller, {
         isActive: () => controller.isActive(), subscribe: controller.onActivityChange,

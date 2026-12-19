@@ -30,6 +30,54 @@ class FakeContents extends EventEmitter {
 
 const caller = { sessionId: 'browser-session', turnId: 'browser-turn' }
 
+test('page input stays shared and explicit takeover updates the whole session in one push', async () => {
+  type Listener = (tabId: string) => void
+  let input!: Listener
+  let takeOver!: Listener
+  let release!: Listener
+  const noop = () => {}
+  const updates: unknown[] = []
+  const rows: { lane: string; tabId: string }[] = []
+  const host = new DesktopBrowserHost({
+    laneForSession: () => 'lane',
+    tabs: {
+      onTakeOver(listener: Listener) { takeOver = listener; return noop },
+      onUserInput(listener: Listener) { input = listener; return noop },
+      onRelease(listener: Listener) { release = listener; return noop },
+      createTab(lane: string) {
+        const tabId = String(rows.length + 1)
+        rows.push({ lane, tabId })
+        return tabId
+      },
+      describe: () => rows,
+      takeConsoleErrors: () => [],
+      setDriver: (ids: readonly string[], driver: string) => updates.push([ids, driver]),
+    } as unknown as BrowserTabHost,
+  })
+  try {
+    await host.createTab(caller)
+    await host.createTab(caller)
+    updates.length = 0
+    input('1')
+    assert.deepEqual(updates, [])
+    await host.listTabs(caller)
+
+    updates.length = 0
+    takeOver('1')
+    assert.deepEqual(updates, [[['1', '2'], 'user']])
+    await assert.rejects(host.listTabs(caller), { code: 'BROWSER_USER_TAKEOVER' })
+
+    updates.length = 0
+    release('2')
+    assert.deepEqual(updates, [[['1', '2'], 'agent']])
+    await host.listTabs(caller)
+    host.turnEnded(caller.sessionId)
+    assert.deepEqual(updates.at(-1), [['1', '2'], 'idle'])
+  } finally {
+    host.dispose()
+  }
+})
+
 test('full-page capture scales the document before rasterizing and never substitutes a viewport', async () => {
   const contents = new FakeContents()
   const size = { x: 0, y: 0, width: 1400, height: 4000 }
@@ -52,7 +100,7 @@ test('full-page capture scales the document before rasterizing and never substit
       onTakeOver: () => noop, onUserInput: () => noop, onRelease: () => noop,
       describe: () => [{ tabId: 'tab', lane: 'lane', url: 'https://browser.test', loading: false }],
       pageFor: () => ({ tabId: 'tab', contents, generation: 1, domReady: true }),
-      setTakenOver: noop, setAgentActive: noop, takeConsoleErrors: () => [],
+      setDriver: noop, takeConsoleErrors: () => [],
     } as unknown as BrowserTabHost,
   })
   try {
@@ -88,7 +136,7 @@ test('input waits for a first frame once per document and retries after capture 
       onTakeOver: () => noop, onUserInput: () => noop, onRelease: () => noop,
       describe: () => [{ tabId: 'tab', lane: 'lane', url: 'https://browser.test', loading: false }],
       pageFor: () => ({ tabId: 'tab', contents, generation, domReady: true }),
-      setTakenOver: noop, setAgentActive: noop,
+      setDriver: noop,
     } as unknown as BrowserTabHost,
   })
   try {
@@ -131,7 +179,7 @@ test('the browser host propagates Stop through emulation and restoration before 
     tabs: {
       onTakeOver: () => noop, onUserInput: () => noop, onRelease: () => noop,
       describe: () => [{ tabId: 'tab', lane: 'lane', url: 'https://browser.test', loading: false }],
-      pageFor: () => ({ contents, generation: 1, domReady: true }), setTakenOver: noop, setAgentActive: noop,
+      pageFor: () => ({ contents, generation: 1, domReady: true }), setDriver: noop,
     } as unknown as BrowserTabHost,
   })
   let release = noop

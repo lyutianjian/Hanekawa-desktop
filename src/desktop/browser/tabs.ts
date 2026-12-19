@@ -36,16 +36,9 @@ import { AUTOMATION_WORLD_ID } from './limits.js'
 import { isInputActive } from './input.js'
 import { LocalFileServer } from './localServer.js'
 import { NetworkActivity, type NetworkState } from './network.js'
+import type { BrowserDriver } from './ownership.js'
 
 export { BrowserHostError }
-
-/**
- * Keys that are only ever half a chord: pressing one alone is not typing. DOM
- * `key` names, which is what `input-event` reports for a real keystroke — its
- * typed `keyCode` field is the accelerator name `sendInputEvent` takes, and
- * arrives empty.
- */
-const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'OS', 'Super', 'Hyper', 'Fn', 'FnLock', 'CapsLock'])
 
 /**
  * The browser's own storage, separate from the app renderer's.
@@ -98,9 +91,7 @@ interface TabEntry {
   errorUrl: string | undefined
   /** The site's icon as a data URL, read through `favicon.ts`. */
   favicon: string | undefined
-  takenOver: boolean
-  /** The tab's session is mid-turn, so a takeover has something to interrupt. */
-  agentActive: boolean
+  driver: BrowserDriver
   /**
    * The generation of an agent navigation (`navigate`, back, forward, reload) the page refused to leave for: its
    * `beforeunload` said no. Equal to `generation` only while nothing has
@@ -136,7 +127,7 @@ export class BrowserTabHost {
   private readonly listeners = new Set<(tabs: WireBrowserTabInfo[]) => void>()
   private readonly takeOverListeners = new Set<(tabId: string) => void>()
   private readonly releaseListeners = new Set<(tabId: string) => void>()
-  private readonly inputListeners = new Set<(tabId: string, intent: boolean) => void>()
+  private readonly inputListeners = new Set<(tabId: string) => void>()
   private window: BaseWindow | undefined
   /**
    * Where hidden tabs live: a window that is never shown. A view removed from
@@ -198,8 +189,7 @@ export class BrowserTabHost {
       error: undefined,
       errorUrl: undefined,
       favicon: undefined,
-      takenOver: false,
-      agentActive: false,
+      driver: 'idle',
       refusedUnload: undefined,
       agentGeneration: undefined,
       pendingFavicon: undefined,
@@ -282,51 +272,28 @@ export class BrowserTabHost {
     contents.reload()
   }
 
-  /**
-   * The user pressed「接管」on this tab. Touching the page itself is reported
-   * through `onUserInput` instead, because there only some input counts.
-   *
-   * It only *reports*. Whether a takeover has anyone to block, and therefore
-   * whether the tab should be drawn as taken over, is `ownership.ts`'s answer,
-   * and it comes back through `setTakenOver`. A tab whose session is not mid-turn
-   * is not a tab anyone is being taken away from.
-   */
+  /** Report the explicit「接管」button to the session owner. */
   takeOver(tabId: string): void {
     const entry = this.require(tabId)
     for (const listener of [...this.takeOverListeners]) listener(entry.tabId)
   }
 
-  /**
-   * The user handed the tab back — from 「交还」, or by sending the agent a
-   * message.
-   *
-   * It only *reports*, for the same reason `takeOver` does: who was driving,
-   * and therefore whose block this lifts, is `ownership.ts`'s answer, and it
-   * comes back through `setTakenOver`.
-   */
+  /** Hand control back from「交还」or a new message. */
   releaseTab(tabId: string): void {
     const entry = this.require(tabId)
     for (const listener of [...this.releaseListeners]) listener(entry.tabId)
   }
 
-  /** The flag the panel draws. Set once arbitration agrees, cleared on release. */
-  setTakenOver(tabId: string, takenOver: boolean): void {
-    const entry = this.tabs.get(tabId)
-    if (entry === undefined || entry.takenOver === takenOver) return
-    entry.takenOver = takenOver
-    this.emitChange()
-  }
-
-  /**
-   * The tab's session is mid-turn and driving the browser: the panel draws the
-   * 「agent 正在操作」banner and makes「接管」pressable. Cleared when the turn
-   * ends or the user takes the tab.
-   */
-  setAgentActive(tabId: string, active: boolean): void {
-    const entry = this.tabs.get(tabId)
-    if (entry === undefined || entry.agentActive === active) return
-    entry.agentActive = active
-    this.emitChange()
+  /** Publish a single panel snapshot for the whole session transition. */
+  setDriver(tabIds: readonly string[], driver: BrowserDriver): void {
+    let changed = false
+    for (const tabId of tabIds) {
+      const entry = this.tabs.get(tabId)
+      if (entry === undefined || entry.driver === driver) continue
+      entry.driver = driver
+      changed = true
+    }
+    if (changed) this.emitChange()
   }
 
   onTakeOver(listener: (tabId: string) => void): () => void {
@@ -336,12 +303,8 @@ export class BrowserTabHost {
     }
   }
 
-  /**
-   * The person used the page itself. `intent` is a press or a keystroke that is
-   * not a lone modifier; a wheel is reported too, as merely looking. What that
-   * amounts to depends on who is driving, which is `ownership.ts`'s answer.
-   */
-  onUserInput(listener: (tabId: string, intent: boolean) => void): () => void {
+  /** Page input can invalidate an idle snapshot. */
+  onUserInput(listener: (tabId: string) => void): () => void {
     this.inputListeners.add(listener)
     return () => {
       this.inputListeners.delete(listener)
@@ -399,8 +362,8 @@ export class BrowserTabHost {
       if (entry.error !== undefined) info.error = entry.error
       if (entry.errorUrl !== undefined) info.errorUrl = entry.errorUrl
       if (entry.favicon !== undefined) info.favicon = entry.favicon
-      if (entry.takenOver) info.takenOver = true
-      if (entry.agentActive) info.agentActive = true
+      if (entry.driver === 'user') info.takenOver = true
+      if (entry.driver === 'agent') info.agentActive = true
       if (entry.blockedDownloads.length > 0) info.blockedDownloads = [...entry.blockedDownloads]
       return info
     })
@@ -656,22 +619,12 @@ export class BrowserTabHost {
       return { action: 'deny' }
     })
 
-    // The person reached into the page. `input-event` sees everything the view
-    // receives, including what CDP dispatches, so the guard is what tells the
-    // two apart: a keystroke that arrives while the agent is mid-burst is the
-    // echo of our own typing, and reporting it would abort every automation
-    // sequence halfway through. Only presses, keystrokes and wheels are
-    // reported — a mouse merely crossing the page is nothing.
+    // Ignore CDP input echoed by the page.
     contents.on('input-event', (_event, input) => {
       if (!alive() || isInputActive(contents)) return
-      let intent: boolean
-      if (input.type === 'mouseDown') intent = true
-      else if (input.type === 'keyDown' || input.type === 'rawKeyDown') {
-        intent = !MODIFIER_KEYS.has((input as { key?: string }).key ?? '')
-      }
-      else if (input.type === 'mouseWheel') intent = false
-      else return
-      for (const listener of [...this.inputListeners]) listener(entry.tabId, intent)
+      if (input.type !== 'mouseDown' && input.type !== 'keyDown' &&
+          input.type !== 'rawKeyDown' && input.type !== 'mouseWheel') return
+      for (const listener of [...this.inputListeners]) listener(entry.tabId)
     })
 
     // No `preventDefault`: the page's refusal stands. A navigation the agent

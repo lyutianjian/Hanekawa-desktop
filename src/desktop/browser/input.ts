@@ -138,14 +138,7 @@ const BUTTON_MASK: Record<string, number> = { left: 1, right: 2, middle: 4 }
 const pending = new Map<object, Promise<void>>()
 const active = new Set<object>()
 
-/**
- * Whether the agent is mid-burst on this tab.
- *
- * Phase 5 reads it to decide whether a key event in the page is the user taking
- * over or the echo of our own typing: a keystroke that arrives while this is
- * true came from us, and treating it as a takeover would abort every automation
- * sequence halfway through.
- */
+/** The page echoes CDP events during an agent input burst. */
 export function isInputActive(key: object): boolean {
   return active.has(key)
 }

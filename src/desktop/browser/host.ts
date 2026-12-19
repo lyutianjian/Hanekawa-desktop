@@ -94,21 +94,15 @@ export class DesktopBrowserHost implements BrowserHost {
   private readonly unsubscribe: readonly (() => void)[]
 
   constructor(private readonly deps: DesktopBrowserHostDeps) {
-    // The tab host reports that the user touched a tab, or handed it back;
-    // whether either has anyone to affect — and so whether the panel should
-    // redraw — is this side's answer, because only this side knows who was
-    // driving.
     this.unsubscribe = [
       deps.tabs.onTakeOver((tabId) => {
-        if (this.ownership.takeOver(tabId)) this.paint([tabId], true)
+        deps.tabs.setDriver(this.ownership.takeOver(tabId), 'user')
       }),
-      deps.tabs.onUserInput((tabId, intent) => {
-        const outcome = this.ownership.userInput(tabId, intent)
-        if (outcome === 'takeover') this.paint([tabId], true)
-        else if (outcome === 'stale') this.forgetPage(tabId)
+      deps.tabs.onUserInput((tabId) => {
+        if (this.ownership.userInput(tabId) === 'stale') this.forgetPage(tabId)
       }),
       deps.tabs.onRelease((tabId) => {
-        this.paint(this.ownership.release(tabId))
+        deps.tabs.setDriver(this.ownership.release(tabId), 'agent')
       }),
     ]
   }
@@ -123,7 +117,7 @@ export class DesktopBrowserHost implements BrowserHost {
    * turn left running stops at its next checkpoint.
    */
   turnEnded(sessionId: string): void {
-    this.paint(this.ownership.turnEnded(sessionId))
+    this.deps.tabs.setDriver(this.ownership.turnEnded(sessionId), 'idle')
   }
 
   async listTabs(caller: BrowserCaller): Promise<BrowserTabState[]> {
@@ -483,25 +477,9 @@ export class DesktopBrowserHost implements BrowserHost {
    */
   private enter(caller: BrowserCaller): number {
     const { revision } = this.ownership.observeTurn(caller.sessionId, caller.turnId)
-    this.paint(this.ownership.tabsOf(caller.sessionId))
+    this.deps.tabs.setDriver(this.ownership.tabsOf(caller.sessionId), this.ownership.driver(caller.sessionId))
     this.ownership.assertAllowed(caller.sessionId, revision)
     return revision
-  }
-
-  /**
-   * Draws each tab as its session's state says: the banner while the agent is
-   * driving, the badge while the user holds it, neither while idle. Both setters
-   * skip a value that did not change, so painting too much costs nothing.
-   *
-   * `takenOver` is passed by the takeover paths, which already know the answer,
-   * so the badge lands in the same change as the banner leaving.
-   */
-  private paint(tabIds: readonly string[], takenOver?: boolean): void {
-    for (const tabId of tabIds) {
-      const driver = this.ownership.tabDriver(tabId)
-      this.deps.tabs.setTakenOver(tabId, takenOver ?? driver === 'user')
-      this.deps.tabs.setAgentActive(tabId, driver === 'agent')
-    }
   }
 
   /**
@@ -572,7 +550,7 @@ export class DesktopBrowserHost implements BrowserHost {
    */
   private claim(tabId: string, sessionId: string): void {
     this.ownership.claim(tabId, sessionId)
-    this.paint([tabId])
+    this.deps.tabs.setDriver([tabId], this.ownership.driver(sessionId))
   }
 
   private requirePage(caller: BrowserCaller, tabId: string): BrowserPage {
