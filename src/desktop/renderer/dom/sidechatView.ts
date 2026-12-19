@@ -3,7 +3,7 @@ import { SidechatThread, type SidechatClient, type SidechatTurn } from '../model
 import { button, confirmationButton, nameButton } from './controls.js'
 import { el, replace } from './dom.js'
 import { markdownNode } from './markdownView.js'
-import { deleteLastQuote, quoteNode } from './quoteView.js'
+import { quoteNode } from './quoteView.js'
 
 interface Actions {
   onOccupiedChanged?(): void
@@ -55,6 +55,7 @@ export function createSidechatView(parent: HTMLElement, sessionId: string, clien
   selections.setAttribute('role', 'list')
   const input = el('textarea', 'sidechat-input')
   input.rows = 1
+  input.placeholder = '在这里提问…'
   input.setAttribute('aria-label', '侧聊问题')
   const send = button('sidechat-send', '', '发送侧聊问题', submit, { icon: 'send' })
   const stop = button('sidechat-stop', '', '停止侧聊回答', () => void thread.control('stop'), { icon: 'stop' })
@@ -73,7 +74,6 @@ export function createSidechatView(parent: HTMLElement, sessionId: string, clien
     // Keep keys local while focus is in this independent editor.
     event.stopPropagation()
     if (event.isComposing || event.keyCode === 229) return
-    if (event.target === input && deleteLastQuote(event, input, thread.quotes.length, removeQuote)) return
     if (event.key === 'Escape') {
       event.preventDefault()
       if (!confirm.hidden) cancel.click()
@@ -147,7 +147,6 @@ export function createSidechatView(parent: HTMLElement, sessionId: string, clien
     if (input.value !== thread.draft) input.value = thread.draft
     if (thread.quotes !== paintedQuotes) {
       paintedQuotes = thread.quotes
-      input.placeholder = thread.quotes.length ? '' : '在这里提问…'
       replace(selections, ...thread.quotes.map((quote, index) => quoteNode(quote, { remove: () => removeQuote(index) })))
     }
     error.hidden = !thread.error

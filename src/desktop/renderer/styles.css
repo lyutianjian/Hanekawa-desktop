@@ -10964,7 +10964,7 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
 .quote-summary:focus-visible { outline-offset: -2px; }
 .quote-source, .quote-excerpt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quote-details:not([open]) .quote-source, .quote-details[open] .quote-excerpt,
-.selection-quote > .quote-details:not([open]) ~ button { display: none; }
+#composer-attachments > .selection-quote > .quote-details:not([open]) ~ button { display: none; }
 .quote-details[open] .quote-source { font-size: var(--type-meta); }
 .quote-summary:hover { background: var(--surface-active); }
 .quote-text {
@@ -11097,13 +11097,7 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
 .sidechat-editor:focus-within { border-color: var(--border-strong); box-shadow: var(--shadow-float); }
 .sidechat-selections { max-height: 22vh; overflow-y: auto; overflow-x: hidden; }
 .sidechat-selections .selection-quote { margin-bottom: var(--space-1); }
-.sidechat-editor:has(.selection-quote:only-child details:not([open])) {
-  display: grid;
-  grid-template-columns: fit-content(46%) minmax(0, 1fr);
-  align-items: center;
-  & .sidechat-selections, & .sidechat-entry { min-width: 0; }
-  & .selection-quote { margin-bottom: 0; }
-}
+.sidechat-selections .quote-details:not([open]) { flex: 0 1 auto; }
 .sidechat-entry { display: flex; align-items: flex-end; gap: var(--space-1); }
 .sidechat-input {
   flex: 1;

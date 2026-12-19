@@ -119,6 +119,7 @@ test('independent panel: lazy first fork, Enter, collapse, stop, retry, return q
   view.activate(true)
   view.open(quote)
   assert.equal(input, document.activeElement)
+  stub.dispatch(panel, 'keydown', { target: input, key: 'Backspace' })
   assert.equal(root.querySelector('.quote-text')?.textContent, 'unsaved')
   input.value = 'why'
   stub.dispatch(input, 'input')
