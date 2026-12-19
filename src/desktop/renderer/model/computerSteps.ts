@@ -5,6 +5,7 @@ export const COMPUTER_TOOL = 'Computer'
 export type { ComputerStep }
 
 export interface ComputerResult {
+  readonly appId?: string
   readonly app?: string
   readonly window?: string
   readonly delivery?: string
@@ -87,6 +88,7 @@ export function computerResultOf(content: string, failed: boolean, errorDetails?
     return [`${name}${app?.isRunning === true ? ' · 正在运行' : ''}`]
   }) : undefined
   return {
+    appId: computerText(data?.appId),
     app: computerText(data?.app),
     window: computerText(data?.windowTitle) ?? computerText(window?.title),
     delivery: displayValue(DELIVERY_LABELS, diagnostics?.delivery ?? action?.delivery ?? disposition?.delivery ?? batch?.delivery),

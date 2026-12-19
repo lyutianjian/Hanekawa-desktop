@@ -1594,9 +1594,9 @@ const grouped = new WeakMap<readonly TranscriptItem[], readonly TranscriptEntry[
 /**
  * Items to «loose item | activity run», in order.
  *
- * Thinking, tool calls, to-do writes and sub-agent runs that follow one another
- * make one run; anything else — a user message, prose, a notice, a thread card, the
- * turn's elapsed line — is a loose item and ends the run. A notice therefore cuts a
+ * Browser and Computer each form their own runs, including intervening thoughts.
+ * Other tools group until a thought or loose item. Loose items — a user message, prose, a notice, a thread card, the
+ * turn's elapsed line — end the run. A notice therefore cuts a
  * run in two, and an interruption marks the run it cut off as `aborted`.
  *
  * A turn that was replayed has no measured `duration` item, so one is made from the
@@ -1692,8 +1692,9 @@ function transcriptTurn(items: readonly TranscriptItem[], initialModel?: string)
   }
 }
 
-function isRunItem(item: TranscriptItem): boolean {
-  return item.kind === 'thinking' || item.kind === 'tool' || item.kind === 'subagent'
+function operationFamily(item: TranscriptItem | undefined): string | undefined {
+  if (item?.kind !== 'tool') return undefined
+  return item.toolName === BROWSER_TOOL || item.toolName === COMPUTER_TOOL ? item.toolName : undefined
 }
 
 function buildTranscriptEntries(input: readonly TranscriptItem[], initialModel?: string): TranscriptEntry[] {
@@ -1711,8 +1712,12 @@ function buildTranscriptEntriesWithModel(
   let turn: { id: string; first: number; last: number; settled: boolean } | undefined
   let activeModel: string | undefined = initialModel
 
+  // Keep a trailing thought independent until another call confirms it belongs in the group.
+  const thoughts: TranscriptItem[] = []
   const flush = (aborted: boolean): void => {
-    if (segment.length > 0) entries.push({ kind: 'run', run: makeRun(segment, aborted, interruptedTurns) })
+    if (segment.length > 0) entries.push({ kind: 'run', run: makeRun(segment, aborted && !thoughts.length, interruptedTurns) })
+    for (const thought of thoughts) entries.push({ kind: 'run', run: makeRun([thought], false, interruptedTurns) })
+    thoughts.length = 0
     segment = []
   }
   const closeTurn = (): void => {
@@ -1767,13 +1772,18 @@ function buildTranscriptEntriesWithModel(
       entries.push({ kind: 'item', item: receiptItem(item.id, item, asked) })
       continue
     }
-    // A thought is a line of its own, never a row of the work around it.
+    const family = operationFamily(segment[0])
     if (item.kind === 'thinking') {
-      flush(false)
-      entries.push({ kind: 'run', run: makeRun([item], false, interruptedTurns) })
+      if (!family) flush(false)
+      thoughts.push(item)
       continue
     }
-    if (isRunItem(item)) {
+    if (item.kind === 'tool' || item.kind === 'subagent') {
+      if (family !== operationFamily(item) || (!family && thoughts.length)) flush(false)
+      else if (thoughts.length) {
+        for (const thought of thoughts) segment.push(thought)
+        thoughts.length = 0
+      }
       segment.push(item)
       // The plan's row stays in the segment; its decision follows as a card.
       const decided = item.toolName === EXIT_PLAN_TOOL ? receiptOf(item) : undefined
@@ -1797,7 +1807,9 @@ function makeRun(items: readonly TranscriptItem[], cutByInterrupt: boolean, inte
   const pending = steps.some((step) => 'pending' in step && step.pending === true)
   // A notice can stand between the run and the interruption, so a run that is
   // still waiting on a call is aborted by an interruption anywhere in its turn.
-  const aborted = cutByInterrupt || (pending && interruptedTurns.has(turnId))
+  const aborted = cutByInterrupt || (pending
+    ? interruptedTurns.has(turnId)
+    : steps.some(step => 'status' in step && step.status === 'interrupted'))
   return {
     id: `run:${items[0]!.id}`,
     ...(turnId === undefined ? {} : { turnId }),
@@ -1805,9 +1817,7 @@ function makeRun(items: readonly TranscriptItem[], cutByInterrupt: boolean, inte
     // An interruption outranks a step still marked pending: the tool call the abort
     // cut off never gets a result, so "running" would be permanent.
     status: aborted ? 'aborted' : pending ? 'running' : 'done',
-    failedCount: steps.filter((step) => (
-      ('status' in step && step.status === 'failed') || ('failed' in step && step.failed === true)
-    )).length,
+    failedCount: steps.filter(step => 'status' in step && step.status === 'failed').length,
   }
 }
 

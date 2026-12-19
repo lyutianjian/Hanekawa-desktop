@@ -3174,6 +3174,74 @@ const shotRef: ImageAttachmentRef = {
   width: 1280, height: 800, byteLength: 2048,
 }
 
+test('browser calls fold intervening thoughts, count batch actions and keep failures visible', (t) => {
+  const view = mount(t)
+  const batch = browserCall({ operation: 'batch', input: { steps: [
+    { operation: 'page.snapshot' }, { operation: 'page.screenshot' },
+  ] } })
+  const thought: TranscriptItem = { id: 'think', kind: 'thinking', text: '检查结果', turnId: 't1' }
+  const next = { ...browserCall(), id: 'b2' }
+  view.render(transcript([batch, thought]))
+  assert.equal(view.items().length, 2)
+  view.render(transcript([batch, thought, { ...next, pending: true }]), new Map(),
+    { isStreaming: true, turnId: 't1', startedAt: Date.now() })
+  assert.equal(view.items().length, 1)
+  assert.equal(runOf(view).children[0]!.attributes.get('aria-label'), '正在操作浏览器 · 共 3 步')
+  const state = transcript([batch, thought, { ...next, failed: true }])
+  view.render(state)
+  assert.equal(runOf(view).children.length, 1)
+  assert.equal(runOf(view).children[0]!.attributes.get('aria-label'), '操作浏览器 · 共 3 步 · 1 个失败')
+  view.render(state, new Map([['run:b1', true]]))
+  const rows = runOf(view).children[1]!.children
+  assert.equal(rows.length, 3)
+  assert.equal(rows[1]!.children[0]!.attributes.get('aria-label'), '检查结果')
+})
+
+test('desktop summaries name the app and stop at prose and other tools', (t) => {
+  const view = mount(t)
+  const call = (id: string): TranscriptItem => ({
+    id, kind: 'tool', text: 'Computer', turnId: 't1', toolName: 'Computer',
+    tool: { displayName: 'Computer', useSummary: '', computer: { operation: 'bind', input: { app: '备忘录' } } },
+  })
+  view.render(transcript([
+    call('a'), { id: 'thought', kind: 'thinking', text: '观察', turnId: 't1' }, call('b'),
+    { id: 'reply', kind: 'assistant', text: '已经打开。', turnId: 't1' },
+    call('c'), browserCall(), call('d'),
+  ]))
+  assert.equal(view.items().length, 5)
+  assert.equal(view.items()[0]!.children[0]!.attributes.get('aria-label'), '已操作「备忘录」 · 共 2 步')
+})
+
+test('a live desktop group only reuses the resolved name for its own binding', (t) => {
+  const view = mount(t)
+  const appId = 'app-11111111-1111-4111-8111-111111111111'
+  const other = 'app-22222222-2222-4222-8222-222222222222'
+  const stamp = { turnId: 't1', createdAt: '2026-09-10T00:00:00.000Z', tool: 'Computer' }
+  const label = (nextId: string) => {
+    const state = createTranscriptState([
+      { ...stamp, type: 'tool_use', id: 'a', input: { operation: 'bind', app: 'Notes' }, riskLevel: 'confirm' },
+      { ...stamp, type: 'tool_result', id: 'r', toolUseId: 'a', ok: true,
+        content: JSON.stringify({ ok: true, data: { appId, app: '备忘录' } }) },
+      { ...stamp, type: 'tool_use', id: 'b', input: { operation: 'get_state', appId: nextId }, riskLevel: 'confirm' },
+    ])
+    view.render(state, new Map(), { isStreaming: true, turnId: 't1', startedAt: Date.now() })
+    return runOf(view).children[0]!.attributes.get('aria-label')
+  }
+  assert.equal(label(appId), '正在操作「备忘录」 · 共 2 步')
+  assert.equal(label(other), '正在操作电脑 · 共 2 步')
+})
+
+test('an interrupted browser call counts only earlier genuine failures', (t) => {
+  const view = mount(t)
+  const first = browserCall()
+  const stopped = { ...browserCall(), id: 'b2', failed: true, tool: { ...first.tool!, errorCode: 'aborted' as const } }
+  view.render(transcript([first, stopped]))
+  assert.equal(runOf(view).children[0]!.attributes.get('aria-label'), '操作浏览器 · 共 2 步 · 已中断')
+  view.render(transcript([{ ...first, failed: true }, stopped,
+    { id: 'stop', kind: 'notice', text: 'Interrupted.', interrupt: true }]))
+  assert.equal(view.items()[0]!.children[0]!.attributes.get('aria-label'), '操作浏览器 · 共 2 步 · 1 个失败 · 已中断')
+})
+
 test('a replayed desktop batch draws semantic steps, independently loaded screenshots and folded AX output', (t) => {
   const view = mount(t)
   let state = createTranscriptState()

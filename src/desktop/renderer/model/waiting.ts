@@ -8,7 +8,7 @@ import {
   type TurnPhase,
 } from './transcript.js'
 import { batchPhrase, callPhrase, type CallStep } from './toolPhrases.js'
-import { EDIT_TOOLS, runHasTools, thoughtParts } from './thinking.js'
+import { EDIT_TOOLS, operationSummary, runHasTools, thoughtParts } from './thinking.js'
 import { drawnSteps } from './memoryOps.js'
 import { markSpecFor, peekField, type MarkSpec } from './workingMark.js'
 import type { TaskCard } from './tasks.js'
@@ -107,6 +107,8 @@ export function replayActivity(state: TranscriptState, running: boolean, started
 
 function toolRow(run: ActivityRun, calls: CallStep[], input: WaitingInput): WaitingRow {
   const { startedAt, activity } = input
+  const operation = operationSummary(run, true)
+  if (operation) return { label: operation, startedAt }
   const label = callPhrase(calls.at(-1)!)
   if (activity?.kind !== 'batch') return { label, startedAt }
   const batch = run.steps.filter((step): step is CallStep =>

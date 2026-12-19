@@ -1,3 +1,6 @@
+import { computerText } from '../../../runtime/computerPresentation.js'
+import { BROWSER_TOOL } from './browserSteps.js'
+import { COMPUTER_TOOL } from './computerSteps.js'
 import { parseUnifiedPatch } from './diffRows.js'
 import type { ActivityRun, ActivityStep, TranscriptEntry } from './transcript.js'
 import { isMemoryIndex, memoryOp, memorySlug } from './memoryOps.js'
@@ -147,12 +150,48 @@ function categoryOf(step: ActivityStep): Category | undefined {
   return (step.toolName === undefined ? undefined : CATEGORY_OF[step.toolName]) ?? 'other'
 }
 
+/** A pending call often carries only an appId. Reuse a name only for the same binding. */
+function desktopTarget(run: ActivityRun): string {
+  let binding: string | undefined
+  let name: string | undefined
+  for (const step of run.steps) {
+    if (step.kind !== 'tool') continue
+    const { computer, computerResult } = step.tool
+    const id = computerText(computer?.input.appId) ?? computerResult?.appId
+    const app = computerResult?.app ?? computerText(computer?.input.app)
+    if (!id && !app) return '电脑'
+    if ((binding || name) && id !== binding) return '电脑'
+    if (name && app && app !== name) return '电脑'
+    binding = id
+    name ??= app
+  }
+  return name ? `「${name}」` : '电脑'
+}
+
+export function operationSummary(run: ActivityRun, live = false): string | undefined {
+  const first = run.steps[0]
+  if (first?.kind !== 'tool' || run.steps.length < 2) return undefined
+  if (first.toolName !== BROWSER_TOOL && first.toolName !== COMPUTER_TOOL) return undefined
+  let count = 0
+  for (const step of run.steps) {
+    if (step.kind !== 'tool') continue
+    const action = step.tool.browser ?? step.tool.computer
+    count += action?.operation === 'batch' && Array.isArray(action.input.steps) ? action.input.steps.length : 1
+  }
+  const target = first.toolName === BROWSER_TOOL ? '浏览器' : desktopTarget(run)
+  if (live) return `正在操作${target} · 共 ${count} 步`
+  const prefix = run.status === 'done' && !run.failedCount ? '已操作' : '操作'
+  return `${prefix}${target} · 共 ${count} 步`
+}
+
 /**
  * The line a run folds to. Counts are per category, in the order each category
  * first appears; a file edited five times is still one file. Thinking is not
  * counted. A failure or an interruption is appended by the view in its own colour.
  */
 export function summarizeRun(run: ActivityRun): RunSummary {
+  const operation = operationSummary(run)
+  if (operation) return { text: operation, failed: run.failedCount, aborted: run.status === 'aborted' }
   const counts = new Map<Category, Set<string>>()
   let added = 0
   let deleted = 0
