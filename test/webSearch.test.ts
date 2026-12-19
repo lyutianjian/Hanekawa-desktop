@@ -153,6 +153,39 @@ test('Exa HTTP and MCP rate limits skip Exa until cooldown, then accept JSON aga
   assert.equal(fetchMock.mock.callCount(), 3)
 })
 
+test('an in-flight Exa success cannot clear a concurrent rate limit', async t => {
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => pending)
+  const fallback = answers('bing', [hit('https://example.com/fallback')])
+  const tool = createWebSearchTool({ now: () => 0, providers: [defaultSearchProviders()[0]!, fallback] })
+  const first = tool.execute({ queries: ['first'] }, context())
+  fetchMock.mock.mockImplementation(async () => new Response(null, { status: 429 }))
+  await tool.execute({ queries: ['second'] }, context())
+  const text = 'Title: first\nURL: https://example.com/first\nHighlights:\nfirst'
+  finish(Response.json({ id: 1, result: { content: [{ type: 'text', text }] } }))
+  assert.match((await first).content, /from Exa/)
+  await tool.execute({ queries: ['third'] }, context())
+  assert.equal(fetchMock.mock.callCount(), 2)
+})
+
+test('Exa body timeouts trigger the network cooldown after headers arrive', async t => {
+  let clock = 0
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () =>
+    new Response(new ReadableStream({
+      start(controller) { controller.error(new DOMException('Timed out', 'TimeoutError')) },
+    })))
+  const tool = createWebSearchTool({
+    now: () => clock,
+    providers: [defaultSearchProviders()[0]!, answers('bing', [hit('https://example.com/fallback')])],
+  })
+  for (clock of [0, 119_999, 120_000]) {
+    const result = await tool.execute({ queries: ['fallback'] }, context())
+    assert.match(result.content, /from bing/)
+    assert.equal(fetchMock.mock.callCount(), clock < 120_000 ? 1 : 2)
+  }
+})
+
 test('Exa timeouts fall through and temporarily skip the unreachable endpoint', async t => {
   const hosts: string[] = []
   t.mock.method(globalThis, 'fetch', async (url: string) => {
@@ -313,6 +346,37 @@ test('several queries are answered in one call, each under its own heading', asy
   assert.deepEqual(seen.sort(), ['first query', 'second query'])
 })
 
+test('large batches shorten snippets while preserving all titles, links and dates', async () => {
+  const queries = ['alpha', 'beta', 'gamma', 'delta']
+  const tool = createWebSearchTool({
+    providers: [provider('exa', async ({ q }) => Array.from({ length: 20 }, (_, index) => ({
+      ...hit(`https://example.com/${q}/${index}`, `${q} result ${index}`, 'x'.repeat(800)),
+      published: '2026-01-02',
+    })))],
+  })
+  const result = await tool.execute({ queries, maxResults: 20 }, context())
+  assert.ok(result.content.length <= tool.maxResultSizeChars!)
+  for (const q of queries) {
+    for (let index = 0; index < 20; index++) {
+      assert.ok(result.content.includes(`${q} result ${index}\n   https://example.com/${q}/${index}\n`))
+    }
+  }
+  assert.equal(result.content.match(/x+… \(2026-01-02\)/g)?.length, 80)
+})
+
+test('very long links keep the top ranks of each query and the displayed count', async () => {
+  const path = 'x'.repeat(3000)
+  const tool = createWebSearchTool({
+    providers: [provider('exa', async ({ q }) => Array.from({ length: 20 }, (_, index) =>
+      hit(`https://example.com/${q}/${index}/${path}`, q)))],
+  })
+  const result = await tool.execute({ queries: ['alpha', 'beta'], maxResults: 20 }, context())
+  assert.ok(result.content.length <= tool.maxResultSizeChars!)
+  assert.equal(result.content.match(/8 results from exa/g)?.length, 2)
+  assert.equal(result.content.match(/x{3000}/g)?.length, 16)
+  assert.match(result.metadata!.display!.summary!, /^16 results/)
+})
+
 test('per-query filters reach the engine, and string queries take the call-wide ones', async () => {
   const specs: Array<{ q: string; recencyDays?: number; domains?: string[] }> = []
   const tool = createWebSearchTool({
@@ -459,7 +523,7 @@ test('a bot challenge is remembered too, and shorter than an unreachable host', 
   assert.equal(attempts, 2, 'the challenge window is shorter than the unreachable one')
 })
 
-test('an engine that answers clears its skip, even when the answer is judged irrelevant', async () => {
+test('an irrelevant answer after cooldown does not start another cooldown', async () => {
   let clock = 1_000
   let attempts = 0
   const tool = createWebSearchTool({

@@ -22,6 +22,7 @@ import { DESCRIPTION } from './prompt.js'
 const MAX_QUERIES = 4
 const DEFAULT_RESULTS = 8
 const MAX_RESULTS = 20
+const MAX_RESULT_CHARS = 50_000
 /** Ask each engine for more than we print, so domain filtering has spare rows. */
 const OVERFETCH_FACTOR = 2
 
@@ -95,7 +96,6 @@ const BLOCKED_SKIP_MS = 60_000
 interface ProviderHealth {
   skipReason(providerId: string): string | undefined
   recordFailure(providerId: string, error: unknown): void
-  recordSuccess(providerId: string): void
 }
 
 function createProviderHealth(now: () => number): ProviderHealth {
@@ -105,6 +105,7 @@ function createProviderHealth(now: () => number): ProviderHealth {
       const entry = skipUntil.get(providerId)
       if (!entry) return undefined
       if (entry.until > now()) return entry.reason
+      // Only expiry clears a cooldown. A concurrent success may predate the failure.
       skipUntil.delete(providerId)
       return undefined
     },
@@ -115,9 +116,6 @@ function createProviderHealth(now: () => number): ProviderHealth {
       } else if (kind === 'blocked') {
         skipUntil.set(providerId, { until: now() + BLOCKED_SKIP_MS, reason: 'blocked or rate limited a moment ago' })
       }
-    },
-    recordSuccess(providerId) {
-      skipUntil.delete(providerId)
     },
   }
 }
@@ -179,7 +177,6 @@ async function runQuery(
       failures.push(`${provider.label}: ${describeSearchFailure(error)}`)
       continue
     }
-    health.recordSuccess(provider.id)
 
     const kept = rankHits(
       dedupe(excludeDomains(keepDomains(hits, spec), spec.blockedDomains)),
@@ -243,7 +240,34 @@ function excludeDomains(hits: SearchHit[], blocked: string[] | undefined): Searc
   })
 }
 
-function formatOutcome(outcome: QueryOutcome): string {
+function formatResults(outcomes: QueryOutcome[]): { content: string; total: number } {
+  const result = (content: string) => ({
+    content,
+    total: outcomes.reduce((sum, outcome) => sum + outcome.hits.length, 0),
+  })
+  const render = (limit: number) => outcomes.map(outcome =>
+    outcome.hits.length ? formatOutcome(outcome, limit) : formatEmptyOutcome(outcome),
+  ).join('\n\n')
+  const full = render(Infinity)
+  if (full.length <= MAX_RESULT_CHARS) return result(full)
+
+  // Reserve headings, links, dates and failure details before budgeting snippets.
+  // If those alone exceed the budget, retain the top ranks across all queries.
+  let base = render(0)
+  let ranks = Math.max(...outcomes.map(outcome => outcome.hits.length))
+  while (base.length > MAX_RESULT_CHARS && ranks > 1) {
+    ranks -= 1
+    outcomes = outcomes.map(outcome => ({ ...outcome, hits: outcome.hits.slice(0, ranks) }))
+    base = render(0)
+  }
+  const snippets = outcomes.flatMap(outcome => outcome.hits).filter(hit => hit.snippet)
+  if (!snippets.length) return result(base)
+  // Each snippet adds at most a newline and three spaces.
+  const limit = Math.floor((MAX_RESULT_CHARS - base.length) / snippets.length) - 4
+  return result(limit > 0 ? render(limit) : base)
+}
+
+function formatOutcome(outcome: QueryOutcome, snippetLimit: number): string {
   const { spec, hits } = outcome
   const filters = [
     spec.domains && spec.domains.length > 0 ? `sites: ${spec.domains.join(', ')}` : undefined,
@@ -254,7 +278,10 @@ function formatOutcome(outcome: QueryOutcome): string {
   const body = hits.map((hit, index) => {
     const lines = [`${index + 1}. ${singleLine(hit.title, 200)}`.trimEnd()]
     lines.push(`   ${hit.url}`)
-    if (hit.snippet) lines.push(`   ${hit.snippet}${hit.published ? ` (${singleLine(hit.published, 40)})` : ''}`)
+    const snippet = snippetLimit > 0 && hit.snippet.length > snippetLimit
+      ? singleLine(hit.snippet, snippetLimit - 1)
+      : hit.snippet
+    if (snippetLimit && snippet) lines.push(`   ${snippet}${hit.published ? ` (${singleLine(hit.published, 40)})` : ''}`)
     else if (hit.published) lines.push(`   (${singleLine(hit.published, 40)})`)
     return lines.join('\n')
   }).join('\n\n')
@@ -294,7 +321,7 @@ export function createWebSearchTool(options: WebSearchToolOptions = {}): Tool {
     riskLevel: 'safe',
     isReadOnly: true,
     isConcurrencySafe: true,
-    maxResultSizeChars: 50_000,
+    maxResultSizeChars: MAX_RESULT_CHARS,
     shouldDefer: true,
     userFacingName: () => 'Web Search',
     getToolUseSummary(input) {
@@ -329,9 +356,7 @@ export function createWebSearchTool(options: WebSearchToolOptions = {}): Tool {
       const outcomes = await Promise.all(specs.map((spec) => runQuery(spec, providers, maxResults, context, health)))
       const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1)
       const answered = outcomes.filter((outcome) => outcome.hits.length > 0)
-      const total = answered.reduce((count, outcome) => count + outcome.hits.length, 0)
-
-      if (total === 0) {
+      if (answered.length === 0) {
         return {
           ok: false,
           content: formatTotalFailure(outcomes),
@@ -340,11 +365,11 @@ export function createWebSearchTool(options: WebSearchToolOptions = {}): Tool {
         }
       }
 
-      const parts = outcomes.map((outcome) => outcome.hits.length > 0 ? formatOutcome(outcome) : formatEmptyOutcome(outcome))
+      const { content, total } = formatResults(outcomes)
       const engines = [...new Set(answered.map((outcome) => outcome.provider).filter((name): name is string => name !== undefined))]
       return {
         ok: true,
-        content: parts.join('\n\n'),
+        content,
         metadata: {
           display: {
             summary: `${total} result${total === 1 ? '' : 's'}${engines.length > 0 ? ` from ${engines.join(', ')}` : ''} (${elapsed}s)`,

@@ -72,23 +72,31 @@ const ACCEPT_HTML = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q
 async function requestSearch(
   url: string,
   context: SearchRequestContext,
-  options: { accept?: string; body?: string } = {},
-): Promise<Response> {
+  options: { accept?: string; body?: string; challengeOn202?: boolean } = {},
+): Promise<string> {
   try {
-    return await fetch(url, {
+    const accept = options.accept ?? ACCEPT_HTML
+    const response = await fetch(url, {
       method: options.body ? 'POST' : 'GET',
       body: options.body,
       signal: timeoutSignal(context.signal, PROVIDER_TIMEOUT_MS),
       headers: {
         'user-agent': BROWSER_USER_AGENT,
-        'accept': options.accept ?? ACCEPT_HTML,
+        'accept': accept,
         'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
         ...(options.body && { 'content-type': 'application/json' }),
       },
       redirect: 'follow',
     })
+    if (response.status === 429) throw new SearchProviderError('blocked', 'rate limited (HTTP 429)')
+    if (options.challengeOn202 && response.status === 202) {
+      throw new SearchProviderError('blocked', 'answered with an anti-bot challenge (HTTP 202)')
+    }
+    requireOk(response, url)
+    // The engine timeout also covers the body, including streamed MCP replies.
+    return await (accept === ACCEPT_HTML ? bodyText(response) : response.text())
   } catch (error) {
-    if (context.signal?.aborted) throw error
+    if (context.signal?.aborted || error instanceof SearchProviderError) throw error
     const message = error instanceof Error ? error.message : String(error)
     throw new SearchProviderError('network', message)
   }
@@ -154,13 +162,11 @@ function exaProvider(): SearchProvider {
         },
       })
       const url = 'https://mcp.exa.ai/mcp'
-      const response = await requestSearch(url, context, {
+      const reply = await requestSearch(url, context, {
         body,
         accept: 'application/json, text/event-stream',
       })
-      if (response.status === 429) throw new SearchProviderError('blocked', 'rate limited (HTTP 429)')
-      requireOk(response, url)
-      return parseExaResponse(await response.text())
+      return parseExaResponse(reply)
     },
   }
 }
@@ -223,12 +229,7 @@ function duckDuckGoProvider(): SearchProvider {
       const params = new URLSearchParams({ q: spec.q, kl: 'wt-wt' })
       if (spec.recencyDays) params.set('df', ddgDateRange(spec.recencyDays))
       const url = `https://html.duckduckgo.com/html/?${params.toString()}`
-      const response = await requestSearch(url, context)
-      if (response.status === 202) {
-        throw new SearchProviderError('blocked', 'answered with an anti-bot challenge (HTTP 202)')
-      }
-      requireOk(response, url)
-      const html = await bodyText(response)
+      const html = await requestSearch(url, context, { challengeOn202: true })
       if (/anomaly-modal|bots use DuckDuckGo too|complete the following challenge/i.test(html)) {
         throw new SearchProviderError('blocked', 'answered with an anti-bot challenge')
       }
@@ -298,9 +299,7 @@ function bingProvider(): SearchProvider {
     async search(spec, context) {
       const params = new URLSearchParams({ q: scopedQuery(spec), count: String(Math.max(context.maxResults, 10)) })
       const url = `https://www.bing.com/search?${params.toString()}`
-      const response = await requestSearch(url, context)
-      requireOk(response, url)
-      const html = await bodyText(response)
+      const html = await requestSearch(url, context)
       const hits = parseBing(html)
       if (hits.length === 0 && /captcha|challenge|verify you are a human/i.test(html)) {
         throw new SearchProviderError('blocked', 'answered with a challenge page')
@@ -362,9 +361,7 @@ function baiduProvider(): SearchProvider {
     async search(spec, context) {
       const params = new URLSearchParams({ wd: spec.q, ie: 'utf-8', rn: '20' })
       const url = `https://www.baidu.com/s?${params.toString()}`
-      const response = await requestSearch(url, context)
-      requireOk(response, url)
-      const html = await bodyText(response)
+      const html = await requestSearch(url, context)
       const hits = parseBaidu(html)
       if (hits.length === 0) throw new SearchProviderError('parse', 'returned a page with no results in it')
       const limited = hits.slice(0, context.maxResults)
@@ -469,9 +466,8 @@ function wikipediaProvider(): SearchProvider {
       url.searchParams.set('srlimit', String(Math.min(context.maxResults, 20)))
       url.searchParams.set('srprop', 'snippet')
       url.searchParams.set('srsearch', spec.q)
-      const response = await requestSearch(url.href, context, { accept: 'application/json' })
-      requireOk(response, url.href)
-      const data = await response.json() as { query?: { search?: Array<{ title?: string; snippet?: string }> } }
+      const reply = await requestSearch(url.href, context, { accept: 'application/json' })
+      const data = JSON.parse(reply) as { query?: { search?: Array<{ title?: string; snippet?: string }> } }
       return (data.query?.search ?? [])
         .filter((result) => typeof result.title === 'string' && result.title !== '')
         .map((result) => ({
