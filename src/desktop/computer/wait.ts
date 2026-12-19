@@ -75,6 +75,24 @@ export async function sampleWebReadiness(first: ComputerObservation, reason: Web
   return { data, readiness }
 }
 
+/** An unknown result means clipped text could conceal a match. */
+export function matchElement(condition: Extract<ComputerWaitCondition, { kind: 'element' }>, node: ComputerNode) {
+  if (condition.role !== undefined && node.role !== condition.role) return false
+  // Never match across a clipped title and the description appended
+  // after it. Unknown suffixes cannot prove absence, but a definite
+  // mismatch on another field still rules out the whole node.
+  const { title, description, value } = node.clipped ?? {}
+  const label = condition.labelIncludes
+  const labelMatches = label === undefined || (title
+    ? node.label.slice(0, title.shown).includes(label) ||
+      node.label.slice(title.shown ? title.shown + 1 : 0).includes(label)
+    : node.label.includes(label))
+  const valueMatches = condition.valueIncludes === undefined || node.value.includes(condition.valueIncludes)
+  if (labelMatches && valueMatches) return true
+  if ((labelMatches || title || description) && (valueMatches || value)) return undefined
+  return false
+}
+
 export function checkCondition(condition: ComputerWaitCondition, sample: ObservationSample): 'matched' | 'unsupported' | undefined {
   let present: boolean
   if (condition.kind === 'window') {
@@ -88,20 +106,9 @@ export function checkCondition(condition: ComputerWaitCondition, sample: Observa
     }
     let uncertain = sample.observation.truncated
     present = sample.observation.nodes.some(node => {
-      if (condition.role !== undefined && node.role !== condition.role) return false
-      // Never match across a clipped title and the description appended
-      // after it. Unknown suffixes cannot prove absence, but a definite
-      // mismatch on another field still rules out the whole node.
-      const { title, description, value } = node.clipped ?? {}
-      const label = condition.labelIncludes
-      const labelMatches = label === undefined || (title
-        ? node.label.slice(0, title.shown).includes(label) ||
-          node.label.slice(title.shown ? title.shown + 1 : 0).includes(label)
-        : node.label.includes(label))
-      const valueMatches = condition.valueIncludes === undefined || node.value.includes(condition.valueIncludes)
-      if (labelMatches && valueMatches) return true
-      if ((labelMatches || title || description) && (valueMatches || value)) uncertain = true
-      return false
+      const match = matchElement(condition, node)
+      if (match === undefined) uncertain = true
+      return match
     })
     if (condition.state === 'absent' && uncertain) return 'unsupported'
     // Busy controls (including native lists) can hide a match too.
@@ -195,7 +202,7 @@ const realTime: PollClock = {
 // no AX data. An unrelated window's title isn't part of a narrow tree.
 function observationKey({ observation, windows, pendingWeb }: ObservationSample) {
   if (!observation) return JSON.stringify(windows)
-  const { revision: _, sampledAt: __, windows: catalogue, ...tree } = observation
+  const { revision: _, sampledAt: __, metrics: _metrics, probeReady: _probe, windows: catalogue, ...tree } = observation
   return JSON.stringify([pendingWeb, tree, observation.scope === 'application' ? catalogue :
     catalogue.filter(w => w.id === observation.windowId)])
 }
@@ -203,7 +210,8 @@ function observationKey({ observation, windows, pendingWeb }: ObservationSample)
 /** One local polling budget; native reads also share the request's hard deadline. */
 export async function pollObservation(read: () => Promise<ObservationSample>,
   check: (sample: ObservationSample, quietMs: number) => Exclude<WaitStatus, 'timed_out'> | undefined,
-  waitMs: number, signal: AbortSignal, busyBudgetMs?: number, clock: PollClock = realTime):
+  waitMs: number, signal: AbortSignal, busyBudgetMs?: number, clock: PollClock = realTime,
+  checkTarget?: (data: ComputerObservation) => Promise<boolean | undefined>):
   Promise<{ sample: ObservationSample; wait: { status: WaitStatus; elapsedMs: number } }> {
   const start = clock.now()
   let end = start + waitMs
@@ -256,6 +264,20 @@ export async function pollObservation(read: () => Promise<ObservationSample>,
     await clock.sleep(pause, signal)
     signal.throwIfAborted()
     if (clock.now() >= end) return result(sample, 'timed_out')
+
+    // Only the first post-action walk can arm a target check. It replaces
+    // the middle traversal, never the final full sample or its equality test.
+    if (sample.observation?.probeReady && checkTarget && !busy && end - unchangedSince > quietIntervalMs &&
+        clock.now() - unchangedSince < quietIntervalMs) {
+      const same = await checkTarget(sample.observation)
+      signal.throwIfAborted()
+      if (same) {
+        const gap = quietIntervalMs + 2 - (clock.now() - unchangedSince)
+        if (gap > 0) await clock.sleep(gap, signal)
+        signal.throwIfAborted()
+      } else if (same === false) previous = undefined
+      // Even if the probe ran late, only a fresh walk can publish refs.
+    }
   }
 }
 

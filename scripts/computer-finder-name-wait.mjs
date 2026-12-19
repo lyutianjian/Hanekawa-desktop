@@ -51,12 +51,14 @@ export function parseComputerDescription(description) {
   return { role, label, value, writable, focusable, windowId: metadata.match(/^ windowId=(w[1-9]\d*)(?: |$)/)?.[1] }
 }
 
+export const snapshotIdPattern = /^s(?:[a-f0-9]{16}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/
+
 // Shared real-app harness parser: only published rows, with owning-window metadata.
 export function computerRows(state) {
-  const snapshotId = state.text?.match(/^snapshotId=(s[a-f0-9-]{36});/)?.[1]
-  if (!snapshotId) return []
+  const snapshotId = state.text?.match(/^snapshotId=(s[a-f0-9-]+);/)?.[1]
+  if (!snapshotId || !snapshotIdPattern.test(snapshotId)) return []
   return state.text.split('\n').flatMap(line => {
-    const match = line.match(/^[+~]?\s*(e\d+)(?: \(from s[a-f0-9-]{36}:e\d+\))? (.+)$/s)
+    const match = line.match(/^[+~]?\s*(e\d+)(?: \(from s[a-f0-9-]+:e\d+\))? (.+)$/s)
     if (!match) return []
     const parsed = parseComputerDescription(match[2])
     return parsed ? [{ ref: snapshotId + ':' + match[1], ...parsed, line }] : []

@@ -944,7 +944,7 @@ app.whenReady().then(async () => {
     assert.ok(process.argv.slice(2).length <= 1 && process.argv.slice(2).every(arg => ['--sheet', '--hover', '--electron-drag', '--turn-focus', '--pip'].includes(arg)))
     const native = connect()
     const permissions = await native('status')
-    assert.equal(permissions.protocol, 'hanekawa-computer/26')
+    assert.equal(permissions.protocol, 'hanekawa-computer/28')
     for (const name of ['accessibility', 'postEvent', ...(!sheetOnly && !hoverOnly ? ['screenRecording'] : [])]) {
       if (!permissions[name]) {
         report.blocked = `Real-window test requires ${name} permission`

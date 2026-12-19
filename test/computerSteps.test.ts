@@ -18,6 +18,7 @@ test('Computer names every action in words, with compact coordinates, keys, text
     ['wait_for', {}, '等待界面就绪', 'Safari浏览器'],
     ['screenshot', {}, '截取窗口', 'Safari浏览器'],
     ['click', { ref }, '点击', 'Safari浏览器 · #e12'],
+    ['click', { target: { role: 'AXButton', label: '打开', rowText: '发票' } }, '点击', 'Safari浏览器 · “发票” · “打开”'],
     ['click_at', { x: 320, y: 180 }, '点击坐标', '(320, 180)'],
     ['click_at', { x: 320, y: 180, button: 'right' }, '右键点击', '(320, 180)'],
     ['click_at', { x: 320, y: 180, clickCount: 2 }, '双击', '(320, 180)'],

@@ -150,6 +150,28 @@ const frame = (...nodes: NonNullable<ObservationSample['observation']>['nodes'])
   ({ windows, observation: { ...sample.observation!, nodes } })
 const spinner = frame({ ...button, role: 'AXBusyIndicator', value: '1' })
 
+test('target checks never publish the first walk or conceal a late change or cancellation', async () => {
+  const first: ObservationSample = { ...sample, observation: { ...sample.observation!, probeReady: true } }
+  const changed = frame({ ...button, label: 'Late change' })
+  const clock = simulatedClock()
+  const settled = await pollObservation(clock.read((_, n) => n === 1 ? first : changed),
+    stableObservation, 1000, signal(), 2500, clock, async () => true)
+  assert.deepEqual(clock.requests, [40, 242, 322, 444])
+  assert.equal(settled.sample.observation?.nodes[0]?.label, 'Late change')
+  assert.equal(settled.wait.status, 'settled')
+
+  const late = simulatedClock()
+  const timeout = await pollObservation(late.read((_, n) => n === 1 ? first : sample),
+    stableObservation, 1000, signal(), 2500, late, async () => { late.advance(900); return true })
+  assert.equal(timeout.wait.status, 'timed_out')
+  assert.equal(timeout.sample.observation?.revision, 2)
+
+  const aborted = simulatedClock()
+  await assert.rejects(pollObservation(aborted.read(() => first), stableObservation, 1000,
+    aborted.controller.signal, 2500, aborted, async () => { aborted.controller.abort(); return true }), { name: 'AbortError' })
+  assert.deepEqual(aborted.requests, [40])
+})
+
 test('adaptive quiet uses three samples, resets for late footer and grid edits, never compares owners', async () => {
   const quiet = simulatedClock()
   const result = await pollObservation(quiet.read(() => sample), stableObservation, 1000, signal(), 2500, quiet)

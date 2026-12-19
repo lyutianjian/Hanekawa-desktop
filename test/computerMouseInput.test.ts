@@ -21,7 +21,7 @@ macTest('native helper verifies mouse dispatch and projects synthetic AX values 
   // initialization. No events are posted, windows opened or targets activated.
   const { stdout } = await run(join(scratch, 'desktop/computer/native/hanekawa-computer'), ['--self-test'], { timeout: 15_000 })
   const { observationSamples, ...checks } = JSON.parse(stdout)
-  assert.deepEqual(checks, { passed: true, protocol: 'hanekawa-computer/26',
+  assert.deepEqual(checks, { passed: true, protocol: 'hanekawa-computer/28',
     scope: 'protocol helpers only; no GUI access', mouseInputChecks: 8 })
   const nodes = nodeSchema.array().length(23).parse(observationSamples)
   assert.deepEqual(nodes.filter(n => n.exactState).map(n => [n.index, n.role, n.value]), [

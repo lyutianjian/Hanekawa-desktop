@@ -7,6 +7,7 @@ import type { RiskContext, RiskTier } from './risk/types.js'
 import type { SessionMetricInput } from './metrics.js'
 import type { RetryErrorCategory } from '../config/retry.js'
 import type { ModelReferenceField } from '../config/service.js'
+import type { ComputerDiagnostics } from '../runtime/protocol/computerHost.js'
 import type { ImageAttachmentMetadata, ImageAttachmentRef, ImageInputErrorReason, ImageMimeType } from '../media/types.js'
 
 export type RiskLevel = 'safe' | 'confirm' | 'dangerous'
@@ -843,6 +844,8 @@ export interface ToolResultDisplay {
   headerSuffix?: string
   detail?: string
   taskSnapshot?: TaskDisplaySnapshot
+  /** Computer host timings and input route, kept out of the model's receipt. */
+  computerDiagnostics?: ComputerDiagnostics
   /** `AskUserQuestion`: the user's answers, keyed by question text. */
   answers?: Record<string, string>
 }

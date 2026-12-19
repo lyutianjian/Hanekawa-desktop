@@ -1199,7 +1199,9 @@ function recordItems(record: SessionRecord, toolDisplays?: ToolDisplayLookup): T
         record.ok ? undefined : record.errorCode,
         record.images,
       )
-      const computerResult = record.tool === COMPUTER_TOOL ? computerResultOf(record.content, !record.ok, record.errorDetails) : undefined
+      const computerResult = record.tool === COMPUTER_TOOL
+        ? computerResultOf(record.content, !record.ok, record.errorDetails, record.display?.computerDiagnostics?.delivery)
+        : undefined
       const tool = computerResult === undefined ? detail : { ...detail, computerResult }
       return [{
         id: record.toolUseId,

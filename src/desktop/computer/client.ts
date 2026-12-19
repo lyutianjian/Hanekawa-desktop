@@ -5,7 +5,7 @@ import { deliverySchema, listedAppSchema, nativeEventSchema, type ComputerNative
 
 const LIMIT = 24 * 1024 * 1024
 const errorSchema = z.object({
-  code: z.enum(['PERMISSION_REQUIRED', 'PROCESS_CHANGED', 'WINDOW_CHANGED', 'APP_NOT_FOUND', 'AMBIGUOUS_APP', 'STALE_SNAPSHOT', 'UNSUPPORTED', 'INVALID_INPUT', 'INPUT_BUDGET', 'OUTPUT_BUDGET', 'NATIVE_ERROR', 'USER_TAKEOVER']),
+  code: z.enum(['PERMISSION_REQUIRED', 'PROCESS_CHANGED', 'WINDOW_CHANGED', 'APP_NOT_FOUND', 'AMBIGUOUS_APP', 'STALE_SNAPSHOT', 'TARGET_UNVERIFIED', 'UNSUPPORTED', 'INVALID_INPUT', 'INPUT_BUDGET', 'OUTPUT_BUDGET', 'NATIVE_ERROR', 'USER_TAKEOVER']),
   message: z.string().max(2000), delivery: deliverySchema,
   candidates: z.array(listedAppSchema).max(5).optional(),
 }).strict()

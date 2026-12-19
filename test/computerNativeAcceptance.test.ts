@@ -3,7 +3,7 @@ import test from 'node:test'
 import { parseComputerReceipt, assertCompleteFull, restoreCompleteDiff, assertRestoredDiff, refFromCompleteDiff, assertTruncatedFull, fixtureBusinessWindows } from '../scripts/computer-native-observation.mjs'
 import type { NativeObservation } from '../scripts/computer-native-observation.mjs'
 
-const first = 's11111111-1111-4111-8111-111111111111'
+const first = 's123456789abcdef0'
 const next = 's22222222-2222-4222-8222-222222222222'
 const fresh = 's33333333-3333-4333-8333-333333333333'
 const a = 'AXButton "A" press'

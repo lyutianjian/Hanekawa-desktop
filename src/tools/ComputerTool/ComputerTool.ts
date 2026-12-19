@@ -131,6 +131,7 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
     ABORTED: 'aborted', ETIMEDOUT: 'timeout', INPUT_BUDGET: 'precondition_failed', OUTPUT_BUDGET: 'precondition_failed', INVALID_INPUT: 'invalid_input',
     PERMISSION_REQUIRED: 'permission_denied', APP_ACCESS_DENIED: 'permission_denied',
     STALE_SNAPSHOT: 'not_found', WINDOW_CHANGED: 'not_found', PROCESS_CHANGED: 'not_found', APP_NOT_FOUND: 'not_found',
+    TARGET_AMBIGUOUS: 'precondition_failed', TARGET_NOT_FOUND: 'not_found', TARGET_UNVERIFIED: 'precondition_failed',
     AMBIGUOUS_APP: 'invalid_input', APP_NOT_RUNNING: 'precondition_failed',
     UNSUPPORTED: 'precondition_failed', TARGET_BUSY: 'precondition_failed', SESSION_CLOSED: 'precondition_failed',
     DESKTOP_UNAVAILABLE: 'precondition_failed', DESKTOP_LOCKED_PAUSED: 'precondition_failed',
@@ -141,6 +142,9 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
     PERMISSION_REQUIRED: 'Use status to check OS permissions and System Settings links; the user must grant the missing permission, then bind again.',
     APP_ACCESS_DENIED: 'Do not retry binding this application unless the user explicitly asks to allow it.',
     STALE_SNAPSHOT: 'Call get_state with the same appId and use its new snapshot/ref.',
+    TARGET_AMBIGUOUS: 'Do not replay the batch. Use get_state to distinguish matching buttons by row before choosing a fresh ref.',
+    TARGET_NOT_FOUND: 'Do not replay the batch. Use get_state to check whether the intended button is present.',
+    TARGET_UNVERIFIED: 'Do not replay the batch. Use get_state to verify the button and its context before deciding how to continue.',
     WINDOW_CHANGED: 'Call get_state with the same appId to refresh windows and refs.',
     PROCESS_CHANGED: 'Bind the live app again to obtain a new appId.',
     APP_NOT_FOUND: 'Pass the intended candidate’s bundleId, or use list_apps with includeLaunchable:true.',
@@ -157,8 +161,12 @@ function failed(code: string, message: string, delivery: string, diagnostics?: C
   const next = recovery[code] ?? 'Bind again and observe the live UI before deciding whether to repeat an action.'
   const suggestions = candidates?.length ? '\nCandidates\n' + candidates.map(candidate =>
     `- ${candidate.name} (${candidate.bundleId}, ${candidate.isRunning ? 'running' : 'installed'})${candidate.appPath ? ` — ${candidate.appPath}` : ''}`).join('\n') : ''
+  const retry = delivery === 'not_delivered' && ![
+    'DESKTOP_LOCKED_PAUSED', 'INPUT_BUDGET', 'OUTPUT_BUDGET', 'ATTACHMENT_FAILED',
+    'TARGET_AMBIGUOUS', 'TARGET_NOT_FOUND', 'TARGET_UNVERIFIED',
+  ].includes(code) ? 'safe' : 'unsafe'
   return { ok: false, content: `${message}${suggestions}\nDelivery: ${delivery}. ${next}${delivery === 'not_delivered' ? '' : ' The action may already have happened; do not blindly repeat it.'}`,
-    errorCode: codes[code] ?? 'execution_failed', errorDetails: { code, ...(candidates?.length ? { candidates } : {}), ...(diagnostics ? { diagnostics } : {}), disposition: { delivery, retry: delivery === 'not_delivered' && !['DESKTOP_LOCKED_PAUSED', 'INPUT_BUDGET', 'OUTPUT_BUDGET', 'ATTACHMENT_FAILED'].includes(code) ? 'safe' : 'unsafe' } } }
+    errorCode: codes[code] ?? 'execution_failed', errorDetails: { code, ...(candidates?.length ? { candidates } : {}), ...(diagnostics ? { diagnostics } : {}), disposition: { delivery, retry } } }
 }
 function computerSummary(input: ComputerInput): string {
   const { operation, ...fields } = input
@@ -198,7 +206,9 @@ function renderResponse(response: ComputerResponse, input: ComputerInput, attach
   } else if (error) {
     result = failed('ATTACHMENT_FAILED', error, typeof batch?.delivery === 'string' ? batch.delivery : 'not_delivered', diagnostics)
   } else {
-    result = { ok: true, content: '', metadata: { display: { summary: computerSummary(input) } } }
+    result = { ok: true, content: '', metadata: { display: {
+      summary: computerSummary(input), ...(diagnostics ? { computerDiagnostics: diagnostics } : {}),
+    } } }
   }
   const observation = data ? { ...data, attachedSizeInPixels, batch: result.ok ? batch : undefined } : envelope.data
   if (!result.ok && observation && response.image) {
@@ -216,7 +226,7 @@ function renderResponse(response: ComputerResponse, input: ComputerInput, attach
     receipt.nextRead = 'Refresh the same AX scope before using refs or reading omitted rows.'
   }
   if (result.ok) {
-    result.content = serializeReceipt({ ...envelope, data: observation, diagnostics }, budget)
+    result.content = serializeReceipt({ ...envelope, data: observation }, budget)
   } else if (batch || error) {
     result.errorDetails = { ...computerObject(result.errorDetails), ...batch, ...(error ? { attachmentError: error } : {}) }
     result.content += '\n' + serializeReceipt({ ok: false, batch, data: observation }, budget - result.content.length - 1)

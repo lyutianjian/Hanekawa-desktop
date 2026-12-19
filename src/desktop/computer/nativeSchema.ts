@@ -4,8 +4,13 @@ export const windowSchema = z.object({ id: z.string().regex(/^w[1-9][0-9]*$/), t
 export const appSchema = z.object({ bundleId: z.string().min(1).max(1024), name: z.string().max(500), processId: z.number().int().positive() }).strict()
 export const listedAppSchema = appSchema.extend({ processId: z.number().int().positive().optional(), isRunning: z.boolean(),
   bundleName: z.string().min(1).max(1024).optional(), appPath: z.string().min(1).optional() }).strict()
-const protocolSchema = z.literal('hanekawa-computer/26', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
+const protocolSchema = z.literal('hanekawa-computer/28', { errorMap: () => ({ message: 'Incompatible Computer helper. Run npm run build:desktop and restart Hanekawa.' }) })
 export const launchTargetSchema = appSchema.omit({ processId: true }).extend({ protocol: protocolSchema, appPath: z.string().min(1) }).strict()
+export const targetProbeSchema = z.discriminatedUnion('available', [
+  z.object({ available: z.literal(false) }).strict(),
+  z.object({ available: z.literal(true), revision: z.number().int().positive(), index: z.number().int().min(0).max(2099),
+    processId: appSchema.shape.processId, windowId: windowSchema.shape.id, windows: z.array(windowSchema).max(100) }).strict(),
+])
 export const actionSchema = z.object({ performed: z.literal(true), observeRequired: z.literal(true),
   delivery: z.enum(['ax_semantic', 'bg_post_to_pid', 'bg_synthetic_focus', 'fg_physical']),
 }).strict()
@@ -151,10 +156,16 @@ export function validCaptureBudget(data: ComputerObservation, adaptive: boolean,
     (!data.nativeReasons?.includes('node_limit') || data.nodes.length === 1500 || data.nodes.length === ceiling)
 }
 
+const durationMs = z.number().finite().nonnegative()
 const nativeReason = z.enum(['node_limit', 'depth_limit', 'time_limit', 'payload_limit', 'native_unknown', 'unsafe_read', 'row_limit', 'virtualized'])
 export const observationSchema = z.object({ revision: z.number().int().positive(), processId: z.number().int().positive(), scope: z.enum(['window', 'application', 'web', 'focused', 'selection']), sampledAt: z.number().finite().nonnegative(), windowId: z.string().regex(/^w[1-9][0-9]*$/).optional(), windows: z.array(windowSchema).max(100), bounds: boundsSchema.optional(), nodes: z.array(nodeSchema).max(2100), truncated: z.boolean(),
+  metrics: z.object({
+    elapsedMs: durationMs, initialWindowsMs: durationMs, finalWindowsMs: durationMs,
+    traversalMs: durationMs, visitedNodes: z.number().int().nonnegative(), screenshotMs: durationMs.optional(),
+  }).strict().optional(),
   nativeReasons: nativeReason.array().min(1).max(nativeReason.options.length).optional(),
   localGuard: z.literal(true).optional(),
+  probeReady: z.literal(true).optional(),
   webShell: z.enum(['ax_wake', 'web_shell']).optional(),
   scopeIssue: z.enum(['unavailable', 'no_web_area', 'no_selection']).optional(),
   scopeSubtree: z.literal(true).optional(),

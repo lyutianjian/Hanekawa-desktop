@@ -10,7 +10,7 @@ import {
 
 export { BROWSER_TOOL_NAME }
 
-export const DESCRIPTION = `Drive a real browser: open tabs, navigate, and read pages as text the way a person sees them.
+export const DESCRIPTION = `Use Hanekawa’s built-in browser for web tasks. Open tabs, navigate and read rendered pages. For a specific external browser, existing external login or desktop window, use Computer on that target.
 
 Unlike WebFetch, this runs a full browser: JavaScript executes, logins persist between calls, and what you read is the rendered page rather than its HTML source. The user sees the same tabs in a side panel and can take a tab back at any time.
 

@@ -39,7 +39,7 @@ function consistentRange({ selectedTextRange: range, value }: ComputerNode) {
   return end <= value.length && !/[\uDC00-\uDFFF]/.test(value.charAt(range.start) + value.charAt(end))
 }
 
-function safeSource(source: ComputerObservation, target: ComputerNode) {
+export function guardedWindow(source: ComputerObservation) {
   const { nodes, windows, windowId, scope } = source
   const owner = windows.find(w => w.id === windowId)
   // Keep a pinned background window eligible, but never omit a sheet,
@@ -47,16 +47,20 @@ function safeSource(source: ComputerObservation, target: ComputerNode) {
   if (!source.localGuard || !owner || !isDeepStrictEqual(owner.bounds, source.bounds) ||
       windows.some(w => w.role !== 'AXWindow') || windows.filter(w => w.current).length > 1 ||
       new Set(windows.map(w => w.id)).size !== windows.length || scope !== 'window' ||
-      source.truncated || source.webShell || source.scopeSubtree || !target.enabled || target.windowId !== windowId ||
+      source.truncated || source.webShell || source.scopeSubtree ||
       nodes[0]?.role !== 'AXWindow') return false
 
-  const label = normalize(target.label)
   // AXWindow may not supply AXWindow on itself. Never guess a child owner.
   return !nodes.some(node => node.clipped || node.hostedBy || node.secure || busyNode(node) || !consistentRange(node) ||
     (node.index !== 0 && !node.depth) || ((node.index !== 0 || node.windowId !== undefined) && node.windowId !== windowId) ||
-    (node.index !== target.index && node.role === target.role && normalize(node.label) === label) ||
     ['AXSheet', 'AXDialog', 'AXSystemDialog', 'AXMenu', 'AXPopover', 'AXAlert'].includes(node.role) ||
     ((node.role === 'AXWebArea' || node.role === 'AXDocument') && !node.hints?.url))
+}
+
+function safeSource(source: ComputerObservation, target: ComputerNode) {
+  if (!target.enabled || target.windowId !== source.windowId || !guardedWindow(source)) return false
+  const label = normalize(target.label)
+  return !source.nodes.some(node => node.index !== target.index && node.role === target.role && normalize(node.label) === label)
 }
 
 function publicTarget(data: ComputerObservation, index: number, peer?: ComputerNode) {
@@ -159,6 +163,10 @@ export function trackLocalAction(source: ComputerObservation, index: number, inp
     }
   }
   return {
+    // Only prepare the intermediate read for exact native controls. Web
+    // documents require a full walk to establish their current identity.
+    probeIndex: compact && !source.nodes.some(n => n.role === 'AXWebArea' || n.role === 'AXDocument') ? index : undefined,
+    invalidate() { eligible = false },
     // list_windows can briefly see a popup before the AX walk returns.
     windows(windows: ComputerWindow[]) {
       if (!isDeepStrictEqual(source.windows, windows)) eligible = false

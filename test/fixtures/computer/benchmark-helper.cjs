@@ -1,10 +1,10 @@
 // Synthetic stdio provider. The runner gives it a private directory and
 // a fixed scenario. Dispatch is by native index, never the driver's labels.
-const { readFileSync, writeFileSync } = require('node:fs')
+const { readFileSync, renameSync, writeFileSync } = require('node:fs')
 const { dirname, join } = require('node:path')
 const { createInterface } = require('node:readline')
 const root = dirname(process.argv[1])
-const { scenario, bundleId, processId } = JSON.parse(readFileSync(join(root, 'config.json')))
+const { scenario, condition, bundleId, processId } = JSON.parse(readFileSync(join(root, 'config.json')))
 const bounds = { x: 0, y: 0, width: 800, height: 600 }
 const native = scenario === 'appkit'
 const windows = (native ? ['A', 'B'] : ['Page']).map((name, i) => ({
@@ -14,7 +14,15 @@ const windows = (native ? ['A', 'B'] : ['Page']).map((name, i) => ({
 const panel = () => ({ count: 0, text: '', selection: { start: 0, length: 0 },
   items: ['item-0', 'item-1', 'item-2', 'item-3'], selectedRow: -1 })
 const state = native ? { A: panel(), B: panel() } : { values: ['', ''], clicks: [0, 0], expanded: false }
-const save = () => writeFileSync(join(root, 'state.json'), JSON.stringify(state))
+if (condition) {
+  state.expanded = condition === 'preexisting'
+  state.writes = [0, 0]
+}
+// The delayed expansion can race the driver's independent state check.
+function save() {
+  writeFileSync(join(root, 'state.tmp'), JSON.stringify(state))
+  renameSync(join(root, 'state.tmp'), join(root, 'state.json'))
+}
 let revision = 0
 let handlers = new Map()
 function observe(windowId) {
@@ -64,16 +72,22 @@ function observe(windowId) {
     return result
   }
   if (scenario === 'web-cold' && revision === 1) return { ...result, webShell: 'ax_wake' }
-  add(1, 'AXWebArea')
+  if (condition) result.localGuard = true
+  add(1, 'AXWebArea', '', condition ? { hints: { url: 'example.org/…' } } : {})
   if (scenario === 'article') {
     for (let i = 0; i < 180; i++) add(2, 'AXStaticText', '', { value: 'P' + i + ':' + '文'.repeat(190) })
     return result
   }
+  if (condition === 'noisy') add(2, 'AXStaticText', 'Tick ' + revision)
   for (const [i, name] of ['Origin', 'Destination'].entries()) {
     add(2, 'AXComboBox', name, { value: state.values[i], settable: true, exactState: true,
       writableAttributes: ['AXValue'], hints: { expanded: i === 1 && state.expanded } }, q => {
+      if (condition) state.writes[i]++
+      if (condition === 'preexisting') return
       state.values[i] = q.value
-      if (i === 1) state.expanded = true
+      if (i !== 1 || condition === 'never') return
+      if (condition === 'delayed') setTimeout(() => { state.expanded = true; save() }, 350)
+      else state.expanded = true
     })
   }
   if (state.expanded) {
@@ -98,10 +112,11 @@ createInterface({ input: process.stdin }).on('line', line => {
   const send = result => process.stdout.write(JSON.stringify({ id: q.id, result }) + '\n')
   if (q.method === 'bind') {
     save()
-    send({ protocol: 'hanekawa-computer/26', bundleId, processId, launchTimeMs: 17, name: 'Synthetic', windows })
+    send({ protocol: 'hanekawa-computer/28', bundleId, processId, launchTimeMs: 17, name: 'Synthetic', windows })
   } else if (q.method === 'list_windows') send(windows)
   else if (q.method === 'set_target_window') send({ ok: true, windowNumber: 9 })
   else if (q.method === 'end_turn') send({ ok: true })
+  else if (q.method === 'observe' && condition === 'slow') setTimeout(() => send(observe(q.windowId)), 300)
   else if (q.method === 'observe') send(observe(q.windowId))
   else if (q.method === 'verify_page') send({ revision, processId, windowId: 'w1', scope: 'window', windows: [{ id: 'w1', bounds }] })
   else if (q.method === 'observe_with_screenshot' && scenario === 'canvas') {

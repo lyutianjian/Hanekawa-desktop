@@ -277,13 +277,7 @@ struct NodeAttributes {
         return staticFingerprint + [text(kAXValueAttribute), webLoading ? "loading" : ""] + states.map { (self[$0] as? NSNumber)?.stringValue ?? "" }
     }
     var bounds: CGRect? {
-        var point = CGPoint.zero, size = CGSize.zero
-        let p = self[kAXPositionAttribute], s = self[kAXSizeAttribute]
-        guard CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
-              AXValueGetValue(unsafeBitCast(p, to: AXValue.self), .cgPoint, &point),
-              AXValueGetValue(unsafeBitCast(s, to: AXValue.self), .cgSize, &size),
-              size.width > 0, size.height > 0 else { return nil }
-        return CGRect(origin: point, size: size)
+        axRect(position: self[kAXPositionAttribute], size: self[kAXSizeAttribute])
     }
 }
 
@@ -546,6 +540,13 @@ private func canGuardLocalAction(scope: String, subtree: Bool) -> Bool {
 }
 
 func testObservationLimits() {
+    var origin = CGPoint(x: -120, y: 50), size = CGSize(width: 360, height: 180)
+    let position = AXValueCreate(.cgPoint, &origin)!, dimensions = AXValueCreate(.cgSize, &size)!
+    precondition(axRect(position: position, size: dimensions) == CGRect(origin: origin, size: size))
+    precondition(axRect(position: dimensions, size: position) == nil)
+    size.width = .infinity
+    precondition(axRect(position: position, size: AXValueCreate(.cgSize, &size)!) == nil)
+
     testCollectionBudget()
     precondition(canGuardLocalAction(scope: "window", subtree: false))
     precondition(!canGuardLocalAction(scope: "window", subtree: true))
@@ -614,7 +615,7 @@ func testObservationLimits() {
 }
 
 @MainActor extension AppSession {
-    func observe(_ input: [String: Any]) async throws -> [String: Any] {
+    func observe(_ input: [String: Any], screenshotMs: Double? = nil) async throws -> [String: Any] {
         let resample = integer(input["resampleMs"])
         if input["resampleMs"] != nil {
             guard let resample, (1...1500).contains(resample), input["rootIndex"] == nil,
@@ -648,6 +649,7 @@ func testObservationLimits() {
         var bounds: CGRect?
         var root = appRoot
         let id = input["windowId"] as? String
+        let initialWindowsStart = ProcessInfo.processInfo.systemUptime
         if scope != "application" {
             guard let id else { throw failure("INVALID_INPUT", "windowId is required.") }
             let window = try self.window(id)
@@ -657,6 +659,7 @@ func testObservationLimits() {
             guard id == nil else { throw failure("INVALID_INPUT", "Application scope does not select a window.") }
             _ = try listWindows()
         }
+        let initialWindowsMs = (ProcessInfo.processInfo.systemUptime - initialWindowsStart) * 1000
         let end = resampleDeadline ?? (ProcessInfo.processInfo.systemUptime + 3)
         let probe = narrow == nil ? nil : selected.map { ScopeProbe.live(pid: pid, window: $0, deadline: end) }
         // Leave a small part of this same budget for final scope validation.
@@ -702,6 +705,9 @@ func testObservationLimits() {
         var seen = Set<AXUIElement>()
         var foreignOwners: [pid_t: Bool] = [:]
         var web = WebEvidence()
+        let probeIndex = integer(input["probeIndex"])
+        let retainClickPath = input["retainClickPath"] as? Bool == true
+        var targetState: TargetState?
         var localGuard = canGuardLocalAction(scope: scope, subtree: rootIndex != nil)
         var textParents = TextAncestorCache()
         var expired: Bool { ProcessInfo.processInfo.systemUptime >= deadline }
@@ -810,7 +816,10 @@ func testObservationLimits() {
                 "actions": actions ?? [], "settable": writable.contains(kAXValueAttribute), "writableAttributes": writable,
                 "enabled": (attrs[kAXEnabledAttribute] as? Bool) ?? true]
             if password { node["secure"] = true }
-            if localGuard, attrs.exactControlState(content) { node["exactState"] = true }
+            if localGuard, attrs.exactControlState(content) {
+                node["exactState"] = true
+                if probeIndex == index { targetState = TargetState(attrs) }
+            }
             if !content.clipped.isEmpty {
                 node["clipped"] = content.clipped
                 if let ancestors, !content.sources.isEmpty {
@@ -889,10 +898,11 @@ func testObservationLimits() {
                 }
             }
             var directRows = 0
-            for child in children {
+            for (offset, child) in children.enumerated() {
                 let start = nodes.count
                 if !visit(child, depth + 1, identity, length: extraLengths[child] ?? length + 1, sheet: attachedSheet, from: element,
                           inWeb: inWeb || role == "AXWebArea") { break }
+                if retainClickPath, localGuard, start < nodes.count { observedEdges[start] = (index, offset) }
                 if list != nil, start < nodes.count, nodes[start]["secure"] == nil, nodes[start]["hostedBy"] == nil,
                    let role = nodes[start]["role"] as? String, role == "AXRow" || role == "AXListItem" { directRows += 1 }
             }
@@ -909,6 +919,7 @@ func testObservationLimits() {
                 }
             }
         }
+        let traversalStart = ProcessInfo.processInfo.systemUptime
         if expired { limits.insert(.time) }
         else if rootIndex == nil, let roots = scopedRoots {
             for handle in roots.roots {
@@ -916,6 +927,7 @@ func testObservationLimits() {
                 if !visit(handle, 0, nil, length: path.count + 1, sheet: nil) { break }
             }
         } else { _ = visit(root, 0, nil, length: rootLength, sheet: rootIndex.flatMap { priorSheets[$0] }) }
+        let traversalMs = (ProcessInfo.processInfo.systemUptime - traversalStart) * 1000
         if let roots = scopedRoots, roots.issue == nil, nodes.isEmpty, roots.text == nil {
             scopedRoots?.issue = "unavailable"
         }
@@ -940,7 +952,9 @@ func testObservationLimits() {
         // complete non-Web native windows; Web/Electron and complex targets use
         // turn-scoped synthetic focus in ComputerBridge.
         directKeyboardEligible = scope == "window" && selected != nil && rootIndex == nil && !truncated && !budget.expanded && !web.hasWebArea && webShell == nil && !webWake.attempted
+        let finalWindowsStart = ProcessInfo.processInfo.systemUptime
         let liveWindows = try listWindows()
+        let finalWindowsMs = (ProcessInfo.processInfo.systemUptime - finalWindowsStart) * 1000
         if let selected, let initial = bounds, let id {
             guard let live = windows.first(where: { $0.0 == id })?.1, CFEqual(selected, live),
                   let frame = rect(live), sameRect(initial, frame) || stringAttribute(live, kAXRoleAttribute) == kAXTextFieldRole else { throw failure("WINDOW_CHANGED", "Window changed during AX sampling.") }
@@ -960,13 +974,28 @@ func testObservationLimits() {
             "sampledAt": Date().timeIntervalSince1970 * 1000, "windows": liveWindows, "nodes": nodes, "truncated": truncated]
         if truncated { result["nativeReasons"] = ObservationLimit.allCases.filter(limits.contains).map(\.rawValue) }
         if let webShell { result["webShell"] = webShell }
-        if localGuard, !truncated, webShell == nil, !nodes.isEmpty { result["localGuard"] = true }
+        if localGuard, !truncated, webShell == nil, !nodes.isEmpty {
+            result["localGuard"] = true
+            if let probeIndex, let targetState, let selected, !web.hasWebArea {
+                targetProbe = TargetProbe(index: probeIndex, state: targetState, app: appRoot, window: selected,
+                                          nodes: nodes, elements: elements)
+                if targetProbe != nil { result["probeReady"] = true }
+            }
+        }
         if let roots = scopedRoots {
             if let issue = roots.issue { result["scopeIssue"] = issue }
             if let text = roots.text { result["selectedText"] = text.json }
             if rootIndex != nil { result["scopeSubtree"] = true }
         }
         if let id, let bounds { result["windowId"] = id; result["bounds"] = jsonRect(bounds) }
+        // elapsedMs covers AX sampling only. A combined capture precedes this read.
+        var metrics: [String: Any] = [
+            "elapsedMs": (ProcessInfo.processInfo.systemUptime - start) * 1000,
+            "initialWindowsMs": initialWindowsMs, "finalWindowsMs": finalWindowsMs,
+            "traversalMs": traversalMs, "visitedNodes": seen.count,
+        ]
+        if let screenshotMs { metrics["screenshotMs"] = screenshotMs }
+        result["metrics"] = metrics
         return result
     }
 
@@ -977,11 +1006,13 @@ func testObservationLimits() {
         // Separate public API samples, deliberately not advertised as atomic.
         var published = false
         defer { if !published { invalidate() } }
+        let screenshotStart = ProcessInfo.processInfo.systemUptime
         let shot = try await screenshot(input)
+        let screenshotMs = (ProcessInfo.processInfo.systemUptime - screenshotStart) * 1000
         guard let selected = observedWindow, let bounds = observedBounds, let capturedWindowID = observedCGWindowID else {
             throw failure("WINDOW_CHANGED", "Captured window is unavailable.")
         }
-        let observation = try await observe(input)
+        let observation = try await observe(input, screenshotMs: screenshotMs)
         guard let current = observedWindow, CFEqual(current, selected), let id = observedWindowID, observedBounds == bounds else {
             throw failure("WINDOW_CHANGED", "Window changed between screenshot and AX sampling.")
         }

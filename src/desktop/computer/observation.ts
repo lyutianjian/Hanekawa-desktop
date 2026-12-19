@@ -441,6 +441,9 @@ export function renderObservation(snapshotId: string, revision: number, nodes: C
   const rows = project(nodes, webRoot, nativeTruncated || webPending)
   const header = `snapshotId=${snapshotId}; revision=${revision}; ref=<snapshotId>:e<index>; `
   const fieldTruncated = nodes.some(node => node.clipped)
+  const fullTitle = (shown: Row[], omitted = false) => header + legend(shown) + (webPending || nativeTruncated || omitted ? 'Partial AX tree.' : fieldTruncated ? 'AX tree with clipped text.' : 'Full AX tree.')
+  const title = fullTitle(rows)
+  const fullLength = rows.reduce((sum, row) => sum + row.line.length + 1, title.length)
   const diff = previous && !nativeTruncated && !webPending && !fieldTruncated ? changes(rows, previous) : undefined
   if (previous && diff) {
     const { shown, lines, shifted } = diff
@@ -448,12 +451,10 @@ export function renderObservation(snapshotId: string, revision: number, nodes: C
     const text = [header + legend(shown) + `Diff: baseRevision=${previous.revision}. ` + note + 'Use the new prefix for surviving indices.', ...lines].join('\n')
     // Surviving rows include unchanged published refs, not the folded
     // native nodes beneath them. Never recover grants by parsing AX text.
-    if (text.length <= budget) return { text, truncated: false, fieldTruncated, mode: 'diff' as const, baseRevision: previous.revision,
+    if (text.length <= budget && text.length < fullLength) return { text, truncated: false, fieldTruncated, mode: 'diff' as const, baseRevision: previous.revision,
       visibleIndices: new Set(rows.map(row => row.node.index)) }
   }
-  const fullTitle = (shown: Row[], omitted = false) => header + legend(shown) + (webPending || nativeTruncated || omitted ? 'Partial AX tree.' : fieldTruncated ? 'AX tree with clipped text.' : 'Full AX tree.')
-  const title = fullTitle(rows)
-  const truncated = rows.reduce((sum, row) => sum + row.line.length + 1, title.length) > budget
+  const truncated = fullLength > budget
   const { text, shown, omittedRoots } = truncated ? limited(rows, shown => fullTitle(shown, true)) : { text: [title, ...rows.map(row => row.line)].join('\n'), shown: rows, omittedRoots: undefined }
   const textIndices = fieldTruncated ? new Set(shown.filter(row => row.node.clipped).map(row => row.node.index)) : undefined
   const visibleIndices = new Set(shown.map(row => row.node.index))

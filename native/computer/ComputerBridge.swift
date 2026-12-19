@@ -5,7 +5,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-let protocolVersion = "hanekawa-computer/26"
+let protocolVersion = "hanekawa-computer/28"
 
 private enum ActionDelivery: String {
     case axSemantic = "ax_semantic"
@@ -88,9 +88,13 @@ func stringAttribute(_ element: AXUIElement, _ name: String, limit: Int = 200) -
     // Keep the UTF-16 length within the TS protocol's string budget too.
     return boundedText(attributeText(element, name), limit: limit)
 }
+private let geometryAttributes = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
 func rect(_ element: AXUIElement) -> CGRect? {
-    guard let p = attribute(element, kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID(),
-          let s = attribute(element, kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+    guard let pair = try? readAttributes(element, geometryAttributes) else { return nil }
+    return axRect(position: pair[0], size: pair[1])
+}
+func axRect(position p: CFTypeRef, size s: CFTypeRef) -> CGRect? {
+    guard CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
     var point = CGPoint.zero; var size = CGSize.zero
     guard AXValueGetValue(unsafeBitCast(p, to: AXValue.self), .cgPoint, &point),
           AXValueGetValue(unsafeBitCast(s, to: AXValue.self), .cgSize, &size),
@@ -127,6 +131,8 @@ func requireAX() throws {
     var fingerprints: [[String]] = []
     var elementWindows: [AXUIElement?] = []
     var elementBounds: [CGRect?] = []
+    var targetProbe: TargetProbe?
+    var observedEdges: [Int: (parent: Int, offset: Int)] = [:]
     var observedScope: String?
     var scopedRoots: ScopedRoots?
     var scopedPaths: [AXUIElement: [AXUIElement]] = [:]
@@ -149,6 +155,7 @@ func requireAX() throws {
         finishElectronDrag()
         syntheticFocus.deactivate()
         targetTakenOver = false
+        targetProbe = nil
         if immediately { virtualCursor.hide() }
         else { virtualCursor.fadeOut() }
     }
@@ -164,6 +171,7 @@ func requireAX() throws {
     }
 
     func invalidate() {
+        targetProbe = nil
         retainedForBatch = false
         directKeyboardEligible = false
         readableText.removeAll()
@@ -171,6 +179,7 @@ func requireAX() throws {
         staticFingerprints.removeAll()
         elements.removeAll()
         ancestryLengths.removeAll()
+        observedEdges.removeAll()
         fingerprints.removeAll()
         elementWindows.removeAll()
         elementBounds.removeAll()
@@ -353,7 +362,9 @@ func requireAX() throws {
         }
     }
 
-    func listWindows() throws -> [[String: Any]] {
+    // Resolving a pinned handle needs live ownership and geometry, but no
+    // window titles, roles or focus. Only catalogue callers need those.
+    private func refreshWindowHandles() throws -> AXUIElement {
         try requireAX()
         let pid = try app().processIdentifier
         let root = AXUIElementCreateApplication(pid)
@@ -363,7 +374,7 @@ func requireAX() throws {
         _ = try app()
         if status == .noValue || status == .attributeUnsupported {
             windows = []
-            return []
+            return root
         }
         guard status == .success, let live = value as? [AXUIElement] else {
             throw failure("NATIVE_ERROR", "Application did not expose its AX windows.")
@@ -379,10 +390,14 @@ func requireAX() throws {
             else { current.append(("w\(nextWindow)", element)); nextWindow += 1 }
         }
         windows = current
-        let active = current.count > 1
+        return root
+    }
+    func listWindows() throws -> [[String: Any]] {
+        let root = try refreshWindowHandles()
+        let active = windows.count > 1
             ? attribute(root, kAXFocusedWindowAttribute) ?? attribute(root, kAXMainWindowAttribute)
             : nil
-        return current.compactMap { id, element -> [String: Any]? in
+        return windows.compactMap { id, element -> [String: Any]? in
             guard let bounds = rect(element) else { return nil }
             let role = stringAttribute(element, kAXRoleAttribute, limit: 100)
             var info: [String: Any] = ["id": id, "title": stringAttribute(element, kAXTitleAttribute), "role": role, "bounds": jsonRect(bounds)]
@@ -391,7 +406,7 @@ func requireAX() throws {
         }
     }
     func window(_ id: String) throws -> AXUIElement {
-        _ = try listWindows()
+        _ = try refreshWindowHandles()
         guard let selected = windows.first(where: { $0.0 == id })?.1 else { throw failure("WINDOW_CHANGED", "Selected window closed. Read get_state and choose a current window.") }
         return selected
     }
@@ -482,6 +497,23 @@ func requireAX() throws {
         let cachedID = observedWindow.map { CFEqual($0, window) } == true ? observedCGWindowID : nil
         showPointer(in: window, bounds: bounds, point: CGPoint(x: frame.midX, y: frame.midY), cue: cue, windowID: cachedID)
     }
+    func probeTarget(_ input: [String: Any]) throws -> [String: Any] {
+        let unavailable = ["available": false]
+        guard !targetTakenOver else { throw failure("USER_TAKEOVER", "The user activated the target application.") }
+        guard let targetProbe, integer(input["revision"]) == revision, integer(input["index"]) == targetProbe.index,
+              let id = observedWindowID, id == selectedWindowId, input["windowId"] as? String == id,
+              let window = observedWindow, let bounds = observedBounds else { return unavailable }
+        let listed = try listWindows()
+        let pid = try app().processIdentifier
+        let probe = ScopeProbe.live(pid: pid, window: window, deadline: ProcessInfo.processInfo.systemUptime + 0.25)
+        guard windows.contains(where: { $0.0 == id && $0.1 == window }), rect(window) == bounds,
+              targetProbe.matches(probe, fingerprint: fingerprints[targetProbe.index]), rect(window) == bounds
+        else { return unavailable }
+        _ = try app()
+        return ["available": true, "processId": pid, "revision": revision, "windowId": id,
+                "index": targetProbe.index, "windows": listed]
+    }
+
     func checkedSnapshot(_ input: [String: Any]) throws -> (AXUIElement?, CGRect?, AXUIElement?) {
         let result = try validateSnapshot(input, forText: false)
         return (result.window, result.bounds, result.element)
@@ -680,8 +712,33 @@ func requireAX() throws {
             guard let element else { throw failure("INVALID_INPUT", "An element ref is required.") }
             let action = method == "click" ? kAXPressAction : input["action"] as? String ?? ""
             guard actionNames(element)?.contains(action) == true else { throw failure("UNSUPPORTED", "Element does not expose the requested AX action. Read its actions list.") }
-            showElement(element, cue: .click)
-            status = AXUIElementPerformAction(element, action as CFString)
+            if let raw = input["targetGuard"] {
+                // Keep cursor geometry reads out of the gap between the final
+                // context check and AXPress. The button may disappear on success.
+                let frame = rect(element)
+                guard method == "click", let window, let bounds, rect(window) == bounds,
+                      let button = integer(input["index"]),
+                      let evidence = raw as? [String: Any],
+                      matchesClickTarget(evidence, button: button, elements: elements, edges: observedEdges,
+                                         fingerprints: fingerprints, probe: ScopeProbe.live(
+                                            pid: try app().processIdentifier, window: window,
+                                            deadline: ProcessInfo.processInfo.systemUptime + 1)) else {
+                    throw failure("TARGET_UNVERIFIED", "The button or its AX context changed before pressing.")
+                }
+                guard !monitor.hasTakenOver, !targetTakenOver else {
+                    throw failure("USER_TAKEOVER", "The user activated the target application.")
+                }
+                // ScopeProbe uses a shorter timeout for reads.
+                AXUIElementSetMessagingTimeout(element, 1.0)
+                status = AXUIElementPerformAction(element, action as CFString)
+                if status == .success, let visible = frame?.intersection(bounds), !visible.isEmpty {
+                    showPointer(in: window, bounds: bounds, point: CGPoint(x: visible.midX, y: visible.midY),
+                                cue: .click, windowID: observedCGWindowID)
+                }
+            } else {
+                showElement(element, cue: .click)
+                status = AXUIElementPerformAction(element, action as CFString)
+            }
         case "focus", "select_text":
             guard let element else { throw failure("INVALID_INPUT", "An element ref is required.") }
             let name = method == "focus" ? kAXFocusedAttribute : kAXSelectedTextRangeAttribute
@@ -1151,6 +1208,7 @@ struct Main {
         testWebAccessibility()
         testObservationLimits()
         testObservationScopes()
+        testTargetProbe()
         AppResolver.selfTest()
         testProcessIdentity()
         testApplicationBinding()
@@ -1242,6 +1300,7 @@ struct Main {
             case "set_preview": result = try await session.setPreview(input)
             case "preview_activity": result = try session.updatePreviewActivity(input)
             case "observe": result = try await session.observe(input)
+            case "probe_target": result = try session.probeTarget(input)
             case "verify_page": result = try session.verifyPage(input)
             case "read_text": result = try session.readText(input)
             case "observe_with_screenshot": result = try await session.observeWithScreenshot(input)

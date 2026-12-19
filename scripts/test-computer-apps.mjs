@@ -67,7 +67,7 @@ app.whenReady().then(async () => {
       const payload = result.ok ? parseComputerReceipt(result.content) : undefined
       if (current) {
         current.calls ??= []
-        current.calls.push({ operation: input.operation, ok: result.ok, diagnostics: payload?.diagnostics ?? result.errorDetails?.diagnostics,
+        current.calls.push({ operation: input.operation, ok: result.ok, diagnostics: result.metadata?.display?.computerDiagnostics ?? result.errorDetails?.diagnostics,
           ...(result.ok ? {} : { error: result.errorDetails }) })
       }
       if (expectedError) {

@@ -1,3 +1,5 @@
+import { z } from 'zod/v3'
+
 /** Electron-free contract. Bindings and snapshots belong to the calling chat. */
 export const computerObservationScopes = ['window', 'application', 'web', 'focused', 'selection'] as const
 export type ComputerObservationScope = typeof computerObservationScopes[number]
@@ -9,6 +11,12 @@ export function isNarrowScope(scope: ComputerObservationScope | undefined) {
 export type ComputerWaitCondition =
   | { kind: 'element'; state: 'present' | 'absent'; role?: string; labelIncludes?: string; valueIncludes?: string }
   | ({ kind: 'window'; state: 'present' | 'absent' } & ({ windowId: string; titleIncludes?: never } | { titleIncludes: string; windowId?: never }))
+
+// The random token identifies one observation on its owning binding. Keep legacy UUIDs readable.
+export const snapshotTokenBytes = 8
+const snapshotSource = `s(?:[a-f0-9]{${snapshotTokenBytes * 2}}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})`
+export const snapshotIdPattern = new RegExp(`^${snapshotSource}$`)
+export const elementRefPattern = new RegExp(`^${snapshotSource}:e(?:0|[1-9][0-9]{0,2}|1[0-9]{3}|20[0-9]{2})$`)
 
 export const pageCursorPattern = /^p[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 export const maxFindQuery = 200
@@ -54,7 +62,14 @@ export type ComputerOperation =
   | { operation: 'batch'; appId: string; windowId?: string; snapshotId?: string; steps: ComputerBatchStep[] }
   | { operation: 'release'; appId: string }
 
-export type ComputerBatchStep = Exclude<ComputerOperation, { operation: 'batch' | 'read_content' | 'find' | 'read_page' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
+const targetText = z.string().refine(validFindQuery, `Use visible literal text up to ${maxFindQuery} characters.`)
+export const computerBatchTargetClick = z.object({
+  operation: z.literal('click'),
+  appId: z.string(),
+  target: z.object({ role: z.literal('AXButton'), label: targetText, rowText: targetText.optional() }).strict(),
+}).strict()
+export type ComputerBatchTargetClick = z.infer<typeof computerBatchTargetClick>
+export type ComputerBatchStep = ComputerBatchTargetClick | Exclude<ComputerOperation, { operation: 'batch' | 'read_content' | 'find' | 'read_page' | 'read_text' | 'release' | 'launch' | 'bind' | 'status' | 'list_apps' }>
 
 /** A post-action AX comparison, not a delivery acknowledgement or proof of business success. */
 export type ComputerActionEffect =
@@ -67,14 +82,25 @@ export const computerWindowInputOperations: ReadonlySet<string> = new Set(['clic
 
 export const computerObservationOperations: ReadonlySet<string> = new Set(['get_state', 'wait_for', 'screenshot'])
 
-/** A batch contains literal refs, not variables bound to intermediate observations.
- * Both model validation and direct host callers must reject these plans up front. */
-export function computerBatchSnapshotIssue(steps: readonly ComputerBatchStep[], snapshotId?: string) {
-  let observed = false
+/** Only a final semantic click may depend on a fresh observation.
+ * Reject invalid dependencies before any earlier action can be delivered. */
+export function computerBatchSnapshotIssue(steps: readonly ComputerBatchStep[], snapshotId?: string, windowId?: string) {
+  let observations = 0
   for (const [index, step] of steps.entries()) {
+    if ('target' in step) {
+      const wait = steps[index - 1]
+      if (index !== steps.length - 1 || observations !== 1 || wait?.operation !== 'wait_for' ||
+          (wait.scope ?? 'window') !== 'window' || wait.condition.kind !== 'element' || wait.condition.state !== 'present')
+        return { index, code: 'INVALID_INPUT', message: 'A target click must end the batch immediately after its only observation: window wait_for element present.' }
+      if (windowId && wait.windowId && wait.windowId !== windowId)
+        return { index: index - 1, code: 'INVALID_INPUT', message: 'The wait and target click must stay in the batch window.' }
+      if (!computerBatchTargetClick.safeParse(step).success)
+        return { index, code: 'INVALID_INPUT', message: 'Use only an exact AXButton label and optional rowText for the target click.' }
+      continue
+    }
     const observation = computerObservationOperations.has(step.operation)
     const ref = 'ref' in step ? step.ref : 'rootRef' in step ? step.rootRef : undefined
-    if (observed && (!observation || ref !== undefined)) {
+    if (observations && (!observation || ref !== undefined)) {
       return { index, code: 'INVALID_INPUT', message: 'Observations replace the snapshot. Use a separate call for subsequent actions or rootRef.' }
     }
     for (const source of ['snapshotId' in step ? step.snapshotId : undefined, ref?.split(':')[0]]) {
@@ -82,7 +108,7 @@ export function computerBatchSnapshotIssue(steps: readonly ComputerBatchStep[], 
       snapshotId ??= source
       if (source !== snapshotId) return { index, code: 'STALE_SNAPSHOT', message: 'Batch steps must use the same current snapshot.' }
     }
-    observed ||= observation
+    if (observation) observations++
   }
 }
 
@@ -114,6 +140,12 @@ export interface ComputerDiagnostics {
   requestId: string; sessionId: string; operation: string; appId?: string; snapshotId?: string
   queueMs: number; hostElapsedMs: number; nativeRequests: number; observations: number
   stages: Record<string, { count: number; elapsedMs: number }>
+  /** Totals for measured AX replies only. Window selection and traversal are
+   * included in elapsedMs. A combined screenshot is timed separately. */
+  nativeSampling?: {
+    count: number; elapsedMs: number; initialWindowsMs: number; finalWindowsMs: number
+    traversalMs: number; visitedNodes: number; emittedNodes: number; screenshotMs?: number
+  }
   textChars?: number; imageBytes?: number; mode?: 'full' | 'diff' | 'find' | 'page' | 'content' | 'local'
   errorCode?: string; delivery?: ComputerDelivery; verified?: boolean
 }

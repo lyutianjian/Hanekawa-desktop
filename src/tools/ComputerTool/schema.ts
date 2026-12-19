@@ -1,13 +1,13 @@
 import { z } from 'zod/v3'
 import { mergeField } from '../mergeSchemaField.js'
-import { pageCursorPattern, findRolePattern, maxFindQuery, validFindQuery, computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerObservationOperations, computerWindowInputOperations, type ComputerBatchStep, type ComputerOperation } from '../../runtime/protocol/computerHost.js'
+import { snapshotIdPattern, elementRefPattern, pageCursorPattern, findRolePattern, maxFindQuery, validFindQuery, computerObservationScopes, isNarrowScope, computerTextFields, maxTextSource, maxTextPage, computerBatchSnapshotIssue, computerBatchTargetClick, computerObservationOperations, computerWindowInputOperations, type ComputerBatchStep, type ComputerOperation } from '../../runtime/protocol/computerHost.js'
 import type { JsonSchema } from '../../harness/toolValidation.js'
 
 const text = (max = 4096, min = 0) => z.string().min(min).max(max).refine(s => !s.includes('\0'), 'NUL is not allowed')
 const appId = z.string().regex(/^app-[a-f0-9-]{36}$/).describe('Persistent app binding returned by bind; owned by this chat.')
 const windowId = z.string().regex(/^w[1-9][0-9]*$/).describe('Window handle from bind/get_state. Required to select among multiple windows.')
-const snapshotId = z.string().regex(/^s[a-f0-9-]{36}$/).describe('Latest AX or screenshot snapshotId, invalid after any attempted action.')
-const ref = z.string().regex(/^s[a-f0-9-]{36}:e(?:0|[1-9][0-9]{0,2}|1[0-9]{3}|20[0-9]{2})$/).describe('Element ref from the latest AX observation, including its snapshot prefix.')
+const snapshotId = z.string().regex(snapshotIdPattern).describe('Latest AX or screenshot snapshotId, invalid after any attempted action.')
+const ref = z.string().regex(elementRefPattern).describe('Element ref from the latest AX observation, including its snapshot prefix.')
 const timeoutMs = z.number().int().min(100).max(120_000).default(30_000).describe('Total deadline including queueing, in milliseconds; default 30000.')
 const scope = z.enum(computerObservationScopes).describe('AX scope: window (default), application (menus/popups), web (outer web areas), focused (focused control), selection (selected rows or exact text). Only window authorizes physical input.')
 const common = { appId, timeoutMs }
@@ -115,11 +115,17 @@ export const computerInputSchema = z.discriminatedUnion('operation', [...compute
     }
     if ('timeoutMs' in raw) ctx.addIssue({ code: 'custom', path: [...path, 'timeoutMs'], message: 'Use the batch deadline.' })
     const op = String(raw.operation)
-    const result = singleInput.safeParse({ appId: input.appId,
-      ...(computerWindowInputOperations.has(op) && input.snapshotId ? { snapshotId: input.snapshotId } : {}),
-      ...(computerObservationOperations.has(op) && input.windowId ? { windowId: input.windowId } : {}), ...raw })
+    const result = 'target' in raw
+      ? computerBatchTargetClick.safeParse({ appId: input.appId, ...raw })
+      : singleInput.safeParse({ appId: input.appId,
+        ...(computerWindowInputOperations.has(op) && input.snapshotId ? { snapshotId: input.snapshotId } : {}),
+        ...(computerObservationOperations.has(op) && input.windowId ? { windowId: input.windowId } : {}), ...raw })
     if (!result.success) {
       for (const issue of result.error.issues) ctx.addIssue({ ...issue, path: [...path, ...issue.path] })
+      continue
+    }
+    if ('target' in result.data) {
+      steps.push(result.data)
       continue
     }
     const { timeoutMs: _, ...step } = result.data
@@ -132,16 +138,16 @@ export const computerInputSchema = z.discriminatedUnion('operation', [...compute
     }
   }
   if (steps.length === input.steps.length) {
-    const issue = computerBatchSnapshotIssue(steps, input.snapshotId)
+    const issue = computerBatchSnapshotIssue(steps, input.snapshotId, input.windowId)
     if (issue) ctx.addIssue({ code: 'custom', path: ['steps', issue.index], message: issue.message })
   }
   return { ...input, steps }
 })
 export type ComputerInput = z.infer<typeof computerInputSchema>
-export function isComputerRead(input: ComputerOperation): boolean {
+export function isComputerRead(input: ComputerOperation | ComputerBatchStep): boolean {
   return input.operation === 'batch' ? input.steps.every(isComputerRead) : reads.has(input.operation)
 }
-export function requiresComputerInputApproval(input: ComputerOperation): boolean {
+export function requiresComputerInputApproval(input: ComputerOperation | ComputerBatchStep): boolean {
   if (input.operation === 'batch') return input.steps.some(requiresComputerInputApproval)
   return input.operation === 'launch' || ('foreground' in input && input.foreground === true) ||
     (input.operation === 'press_key' && isReservedShortcut(input.key))
@@ -161,7 +167,7 @@ function isReservedShortcut(key: string): boolean {
   return (option && ['esc', 'escape', 'd'].includes(code)) || (shift && ['3', '4', '5'].includes(code))
 }
 
-export function usesOnlyBackgroundWindowInput(input: ComputerOperation): boolean {
+export function usesOnlyBackgroundWindowInput(input: ComputerOperation | ComputerBatchStep): boolean {
   if (input.operation === 'batch') {
     return input.steps.some(step => computerWindowInputOperations.has(step.operation)) &&
       input.steps.every(step => isComputerRead(step) || usesOnlyBackgroundWindowInput(step))

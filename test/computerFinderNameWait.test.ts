@@ -116,7 +116,7 @@ test('Finder evidence counts only the generated name in each actual field and re
 })
 
 type StateInput = Extract<ComputerOperation, { operation: 'get_state' }>
-const windowSnapshot = 's22222222-2222-4222-8222-222222222222'
+const windowSnapshot = 's123456789abcdef0'
 const subtreeSnapshot = 's33333333-3333-4333-8333-333333333333'
 const oldSnapshot = 's44444444-4444-4444-8444-444444444444'
 const privateText = 'PRIVATE_USER_WINDOW_PATH_OR_INPUT'
@@ -264,9 +264,11 @@ test('Finder shared parser reads window ownership only from metadata, never labe
 })
 
 test('real-app evidence reads current refs for moved and hosted nodes without mistaking the old ref for the target', () => {
+  const root = finderNode(0, { depth: 0, identity: 'n1', role: 'AXDocument', value: 'Folder contents. '.repeat(10) })
   const node = finderNode(7, { hostedBy: 'open_save_panel' })
-  const diff = renderObservation(windowSnapshot, 2, [node],
-    { snapshotId: oldSnapshot, revision: 1, nodes: [{ ...node, index: 2 }] })
+  const diff = renderObservation(windowSnapshot, 2, [root, node],
+    { snapshotId: oldSnapshot, revision: 1, nodes: [root, { ...node, index: 2 }] })
+  assert.ok(diff.text.includes(`e7 (from ${oldSnapshot}:e2)`))
   const rows = computerRows(diff)
   assert.equal(rows.length, 1)
   assert.equal(rows[0]?.ref, windowSnapshot + ':e7')

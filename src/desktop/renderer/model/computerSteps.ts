@@ -1,4 +1,5 @@
 import type { ImageAttachmentRef } from '../../../media/types.js'
+import type { ComputerDelivery } from '../../../runtime/protocol/computerHost.js'
 import { computerActionLabel, computerObject, computerText, readComputerStep, type ComputerStep } from '../../../runtime/computerPresentation.js'
 
 export const COMPUTER_TOOL = 'Computer'
@@ -60,7 +61,7 @@ function parseJson(text: string): unknown {
 }
 
 /** Successful receipts start with a JSON line. Failed batches put it after the recovery text. */
-export function computerResultOf(content: string, failed: boolean, errorDetails?: unknown): ComputerResult {
+export function computerResultOf(content: string, failed: boolean, errorDetails?: unknown, deliveryMethod?: ComputerDelivery): ComputerResult {
   const lines = content.split('\n')
   const receiptIndex = lines.findIndex(line => line.trimStart().startsWith('{'))
   const plainJson = receiptIndex === 0 && lines.length > 1 ? parseJson(content) : undefined
@@ -69,7 +70,8 @@ export function computerResultOf(content: string, failed: boolean, errorDetails?
   const details = computerObject(errorDetails)
   const failure = computerObject(envelope?.error)
   const batch = computerObject(data?.batch ?? envelope?.batch) ?? (Array.isArray(details?.steps) ? details : undefined)
-  const diagnostics = computerObject(envelope?.diagnostics ?? details?.diagnostics)
+  // Older successes carried diagnostics in the JSON receipt.
+  const route = deliveryMethod ?? computerObject(details?.diagnostics ?? envelope?.diagnostics)?.delivery
   const action = computerObject(data?.action)
   const effect = !failed && !batch && envelope?.ok === true ? computerObject(action?.effect) : undefined
   const field = displayValue({ value: '内容', selection: '选区', checked: '勾选状态' }, effect?.field)
@@ -91,7 +93,7 @@ export function computerResultOf(content: string, failed: boolean, errorDetails?
     appId: computerText(data?.appId),
     app: computerText(data?.app),
     window: computerText(data?.windowTitle) ?? computerText(window?.title),
-    delivery: displayValue(DELIVERY_LABELS, diagnostics?.delivery ?? action?.delivery ?? disposition?.delivery ?? batch?.delivery),
+    delivery: displayValue(DELIVERY_LABELS, route ?? action?.delivery ?? disposition?.delivery ?? batch?.delivery),
     effect: status && field && action?.verified === (effect?.status === 'matched') ? field + ' · ' + status
       : effect?.status === 'unobservable' ? status : undefined,
     axText: typeof data?.axTextLines === 'number'

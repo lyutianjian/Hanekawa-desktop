@@ -5,21 +5,23 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import sharp from 'sharp'
 import { DesktopComputerHost } from '../src/desktop/computer/host.ts'
+import { createComputerTool } from '../src/tools/ComputerTool/ComputerTool.ts'
 import { computerRows } from './computer-finder-name-wait.mjs'
-import { assertCompleteFull } from './computer-native-observation.mjs'
+import { assertCompleteFull, parseComputerReceipt } from './computer-native-observation.mjs'
 import { createTestEnvironment } from './test-environment.mjs'
 
 const fixtures = fileURLToPath(new URL('../test/fixtures/computer/', import.meta.url))
 const syntheticCases = ['web-cold', 'web-warm', 'appkit', 'settings', 'chat', 'article', 'canvas']
+const taskConditions = ['immediate', 'delayed', 'never', 'noisy', 'slow', 'preexisting']
 const liveCases = ['electron', 'chromium', 'appkit']
 
-async function syntheticFixture(root, scenario) {
+async function syntheticFixture(root, scenario, condition) {
   const processId = 4269, bundleId = 'fixture.synthetic'
   const executable = join(root, 'helper')
   assert.ok(!/[\r\n\s]/.test(process.execPath), 'Node shebang requires a simple path')
   writeFileSync(executable, '#!' + process.execPath + '\n' +
     readFileSync(join(fixtures, 'benchmark-helper.cjs'), 'utf8'), { mode: 0o700 })
-  writeFileSync(join(root, 'config.json'), JSON.stringify({ scenario, processId, bundleId }))
+  writeFileSync(join(root, 'config.json'), JSON.stringify({ scenario, processId, bundleId, condition }))
   if (scenario === 'canvas') {
     await sharp({ create: { width: 8, height: 6, channels: 3, background: 'white' } }).png().toFile(join(root, 'blank.png'))
   }
@@ -38,10 +40,8 @@ function control(state, role, name) {
 
 // Rebuild ancestry from public indentation, not protocol indices or a
 // hard-coded DOM position. A second matching cell/button fails closed.
-function tableRows(state) {
-  assertCompleteFull(state)
-  const rows = computerRows(state)
-  const depth = row => row.line.match(/^\t*/)[0].length
+function tableRows(rows) {
+  const depth = row => row.line.match(/^(?:[+~] )?(\t*)/)[1].length
   const table = one(rows.filter(row => ['AXTable', 'AXGrid'].includes(row.role)))
   const children = (parent) => {
     const start = rows.indexOf(parent) + 1
@@ -60,6 +60,15 @@ function tableRows(state) {
     const has = (text, column = first) => column.some(cell => cell.label === text || cell.value === text)
     return { row, second, has }
   })
+}
+
+function choiceButtons(state) {
+  const rows = tableRows(computerRows(state))
+  assert.equal(rows.length, 2)
+  const choose = city => one(one(rows.filter(r => r.has(city))).second.filter(c => c.role === 'AXButton' && c.label === 'Choose'))
+  const wrong = choose('Lima'), right = choose('Lyon')
+  assert.notEqual(wrong.ref, right.ref)
+  return { wrong, right }
 }
 
 async function web({ bound, read, full, action, stale, stats, fixture }) {
@@ -90,12 +99,8 @@ async function web({ bound, read, full, action, stale, stats, fixture }) {
   const opened = { ...initial, values: ['', 'L'], expanded: true }
   await action({ operation: 'set_value', ref: target, value: 'L' }, async () => assert.deepEqual(await read(), opened))
   const grid = await full()
-  const rows = tableRows(grid)
-  assert.equal(rows.length, 2)
-  const choose = city => one(one(rows.filter(r => r.has(city))).second.filter(c => c.role === 'AXButton' && c.label === 'Choose'))
-  const wrong = choose('Lima')
-  const right = choose('Lyon')
-  assert.notEqual(wrong.ref, right.ref)
+  assertCompleteFull(grid)
+  const { wrong, right } = choiceButtons(grid)
   const check = async () => assert.deepEqual(await read(), { values: ['', 'Lyon'], clicks: [0, 1], expanded: false })
   await action({ operation: 'click', ref: right.ref }, check)
   await stale(wrong.ref, check)
@@ -139,7 +144,7 @@ async function appkit({ bound, read, full, action, stale, stats }) {
   const afterA = { ...before.A, count: 1, items: reversed, selectedRow: 1 }
   await action({ operation: 'click', ref: control(await panel(a), 'AXButton', 'Reverse rows') },
     async () => assert.deepEqual(await read(), { A: afterA, B: before.B }))
-  const table = tableRows(await panel(a))
+  const table = tableRows(computerRows(await panel(a)))
   assert.equal(table.length, 4)
   for (const [i, row] of table.entries()) {
     assert.ok(row.has(reversed[i]) && row.has('cost-' + reversed[i].at(-1), row.second))
@@ -204,6 +209,13 @@ async function observations({ bound, call, full, stats }) {
   }
 }
 
+// Stages overlap (e.g. observe inside stability_wait). Keep wall time separate.
+function callMetrics(diag) {
+  if (!diag) return {}
+  const { hostElapsedMs: ms, queueMs, nativeRequests, observations, textChars: chars, stages, nativeSampling } = diag
+  return { ms, queueMs, nativeRequests, observations, chars, stages, nativeSampling: nativeSampling ?? null }
+}
+
 async function measure(fixture, stats) {
   const host = new DesktopComputerHost({ executable: fixture.executable, platform: 'darwin' })
   const sessionId = randomUUID()
@@ -214,7 +226,10 @@ async function measure(fixture, stats) {
     assert.ok(fixture.alive())
     const response = await host.run({ sessionId, input: appId ? { ...input, appId } : input, timeoutMs: 8000,
       approveApp: async target => ++approved === 1 && fixture.alive() &&
-        target.bundleId === fixture.bundleId && target.processId === fixture.processId })
+        target.bundleId === fixture.bundleId && target.processId === fixture.processId }).catch(error => {
+      Object.assign(entry, callMetrics(error.diagnostics))
+      throw error
+    })
     assert.equal(response.envelope.ok, true)
     const data = response.envelope.data
     const diag = response.diagnostics
@@ -226,8 +241,7 @@ async function measure(fixture, stats) {
     if (appId) assert.equal(data.appId, appId)
     const rows = computerRows(data)
     const descriptions = rows.map(r => r.line.replace(/^\s*e\d+ /, ''))
-    Object.assign(entry, { ms: diag.hostElapsedMs, observations: diag.observations,
-      chars: diag.textChars, mode: data.mode, complete: data.complete, reasons: data.truncationReasons,
+    Object.assign(entry, callMetrics(diag), { mode: data.mode, complete: data.complete, reasons: data.truncationReasons,
       readiness: data.readiness, effect: data.action?.effect.status, visual: data.visual?.ax,
       ...(data.mode === 'full' && { rows: rows.length, duplicateDescriptions: rows.length - new Set(descriptions).size }) })
     if (data.action) {
@@ -266,11 +280,117 @@ async function measure(fixture, stats) {
   } finally { await host.dispose() }
 }
 
+// Use the actual model-facing receipt for all decisions. The fixture's
+// private state is only an oracle, never a source of targets or timing.
+async function measureTask(fixture, stats) {
+  const host = new DesktopComputerHost({ executable: fixture.executable, platform: 'darwin' })
+  const tool = createComputerTool(host)
+  const sessionId = randomUUID()
+  const started = performance.now()
+  let appId
+  async function call(input) {
+    let publish
+    const result = await tool.execute({ ...input, ...(appId && { appId }), timeoutMs: 8000 },
+      { sessionId, afterResultRecorded: commit => { publish = commit } })
+    const diag = result.metadata?.display?.computerDiagnostics ?? result.errorDetails?.diagnostics
+    const entry = { operation: input.operation, receiptChars: result.content.length, ...callMetrics(diag) }
+    stats.calls.push(entry)
+    assert.ok(result.ok && diag && entry.receiptChars <= tool.maxResultSizeChars)
+    const { data, diagnostics } = parseComputerReceipt(result.content)
+    assert.equal(diagnostics, undefined)
+    assert.equal(data.complete, true)
+    assert.equal(data.truncated, false)
+    if (appId) assert.equal(data.appId, appId)
+    Object.assign(entry, { mode: data.mode, wait: data.wait?.status, effect: data.action?.effect.status,
+      verified: data.action?.verified ?? data.batch?.verified, delivery: diag.delivery })
+    publish()
+    return data
+  }
+  const destination = state => computerRows(state).filter(row => row.role === 'AXComboBox' && row.label === 'Destination')
+  const choices = state => computerRows(state).some(row => row.role === 'AXTable' && row.label === 'Choices')
+  try {
+    const bound = await call({ operation: 'bind', app: fixture.app, launchIfNeeded: false })
+    appId = bound.appId
+    assertCompleteFull(bound)
+    const field = one(destination(bound))
+    assert.equal(field.value, '')
+    assert.equal(choices(bound), stats.condition === 'preexisting')
+    const set = { operation: 'set_value', ref: field.ref, value: 'L' }
+    const wait = { operation: 'wait_for', waitMs: 1000,
+      condition: { kind: 'element', role: 'AXTable', labelIncludes: 'Choices', state: 'present' } }
+    const actionStart = performance.now()
+    stats.firstUsableMs = Math.round(actionStart - started)
+    let selected
+    if (stats.strategy === 'target') {
+      const click = { operation: 'click', target: { role: 'AXButton', label: 'Choose', rowText: 'Lyon' } }
+      selected = await call({ operation: 'batch', steps: [set, wait, click] })
+      assert.equal(selected.batch.completedSteps, 3)
+      assert.equal(selected.batch.steps[1].wait.status, 'matched')
+      assert.equal(selected.batch.verified, false)
+      stats.decision = 'choose'
+    } else {
+      const batch = stats.strategy === 'batch'
+      let state = await call(batch ? { operation: 'batch', steps: [set, wait] } : set)
+      if (batch) {
+        assert.equal(state.batch.completedSteps, 2)
+        assert.equal(state.batch.verified, false)
+      } else assert.equal(state.action.performed, true)
+
+      // An unchanged diff can omit a pre-existing table and an unchanged
+      // field. A quiet window alone cannot establish that choices arrived.
+      let conditionMatched = !batch || state.wait.status === 'matched'
+      if (!destination(state).length || (!batch && state.wait.status !== 'settled')) {
+        state = await call({ operation: 'get_state', disableDiffing: true })
+      }
+      let value = one(destination(state)).value
+      if (!batch && value === 'L' && !choices(state)) {
+        state = await call(wait)
+        conditionMatched = state.wait.status === 'matched'
+        if (destination(state).length) value = one(destination(state)).value
+      }
+      const canChoose = conditionMatched && value === 'L' && choices(state)
+      const target = canChoose ? choiceButtons(state).right : undefined
+      stats.decisionMs = Math.round(performance.now() - actionStart)
+      stats.decision = target ? 'choose' : value !== 'L' ? 'field_mismatch' : 'no_choices'
+      const beforeClick = fixture.read()
+      assert.deepEqual(beforeClick, { values: ['', value], writes: [0, 1], clicks: [0, 0], expanded: choices(state) })
+      if (target) selected = await call({ operation: 'click', ref: target.ref })
+    }
+    if (selected) {
+      assertCompleteFull(selected)
+      assert.equal(one(destination(selected)).value, 'Lyon')
+      assert.equal(choices(selected), false)
+    }
+    const ignored = stats.condition === 'preexisting'
+    const expected = !ignored && stats.condition !== 'never'
+    const expectedValue = expected ? 'Lyon' : ignored ? '' : 'L'
+    const final = fixture.read()
+    stats.final = { fieldMatchesExpected: final.values[1] === expectedValue, originUntouched: final.values[0] === '',
+      clicks: final.clicks, writes: final.writes, expanded: final.expanded }
+    assert.equal(Boolean(selected), expected)
+    assert.deepEqual(final, { values: ['', expectedValue],
+      clicks: [0, Number(expected)], writes: [0, 1], expanded: ignored })
+  } finally {
+    stats.totalMs = Math.round(performance.now() - started)
+    stats.toolCalls = stats.calls.length
+    stats.receiptChars = stats.calls.reduce((sum, call) => sum + call.receiptChars, 0)
+    await host.dispose()
+  }
+}
+
+function recordFailure(stats, error) {
+  // Never dump raw AX/DOM data, paths, secrets, titles or binary output.
+  stats.status = error.blocked ? 'blocked' : 'failed'
+  stats.code = /^[A-Z_]+$/.test(error.code) ? error.code : 'BENCHMARK_ERROR'
+  stats.line = error.stack?.match(/computer-benchmark(?:-live)?\.mjs:(\d+)/)?.[1]
+  process.exitCode = error.blocked ? 77 : 1
+}
+
 const args = process.argv.slice(2)
 const live = liveCases.find(name => args.length === 1 && args[0] === '--live=' + name)
 const report = { version: 1, node: process.version, platform: process.platform, arch: process.arch,
   evidence: live ? 'macOS AX fixture' : 'synthetic stdio (no AX IPC)', modelTokens: null, codex: null,
-  skippedLive: liveCases.filter(name => name !== live), results: [] }
+  skippedLive: liveCases.filter(name => name !== live), results: [], tasks: [], modelTurns: null }
 if (args.length && !live) throw new Error('Only --live=appkit, --live=electron or --live=chromium is accepted')
 if ((live && process.platform !== 'darwin') || process.platform === 'win32') {
   report.blocked = 'Unsupported platform'
@@ -293,13 +413,26 @@ if ((live && process.platform !== 'darwin') || process.platform === 'win32') {
         }
         stats.status = 'passed'
       } catch (error) {
-        // Never dump raw AX/DOM data, paths, secrets, titles or binary output.
-        stats.status = error.blocked ? 'blocked' : 'failed'
-        stats.code = /^[A-Z_]+$/.test(error.code) ? error.code : 'BENCHMARK_ERROR'
-        stats.line = error.stack?.match(/computer-benchmark(?:-live)?\.mjs:(\d+)/)?.[1]
-        process.exitCode = error.blocked ? 77 : 1
+        recordFailure(stats, error)
         break
       }
+    }
+    if (!live) {
+      for (const condition of taskConditions) {
+        const strategies = ['standalone', 'batch']
+        if (condition === 'immediate' || condition === 'delayed') strategies.push('target')
+        for (const strategy of strategies) {
+          const stats = { condition, strategy, calls: [] }
+          report.tasks.push(stats)
+          const root = join(env.root, condition + '-' + strategy)
+          mkdirSync(root)
+          try {
+            await measureTask(await syntheticFixture(root, 'web-warm', condition), stats)
+            stats.status = 'passed'
+          } catch (error) { recordFailure(stats, error) }
+        }
+      }
+      report.taskErrorRate = report.tasks.filter(t => t.status !== 'passed').length / report.tasks.length
     }
   } finally { if (env.cleanup()) process.exitCode = 2 }
 }

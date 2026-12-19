@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { parseComputerDescription } from './computer-finder-name-wait.mjs'
+import { parseComputerDescription, snapshotIdPattern } from './computer-finder-name-wait.mjs'
 
 // Large escaped trees arrive as a JSON header followed by the AX lines.
 // Image captions, if present, are outside that line count.
@@ -29,7 +29,7 @@ function assertComplete(observation) {
   assert.ok(observation.text.length <= 28_000, 'Native observation exceeds the product output budget')
   assert.ok(Number.isInteger(observation.revision) && observation.revision > 0)
   assert.ok(observation.text.startsWith('snapshotId=' + observation.snapshotId + ';'), 'Rows must publish fresh snapshot refs')
-  assert.match(observation.snapshotId, /^s[a-f0-9-]{36}$/)
+  assert.match(observation.snapshotId, snapshotIdPattern)
 }
 
 function axIndex(token) {
@@ -42,7 +42,7 @@ function rows(observation) {
   const result = new Map()
   for (const line of observation.text.split('\n').slice(1)) {
     if (observation.mode === 'diff' && (line === 'No AX tree changes.' || line.startsWith('- ') || line.startsWith('shift '))) continue
-    const row = line.match(/^([+~] )?(\t*)e(\d+)(?: \(from (s[a-f0-9-]{36}):e(\d+)\))? (.+)$/s)
+    const row = line.match(/^([+~] )?(\t*)e(\d+)(?: \(from (s[a-f0-9-]+):e(\d+)\))? (.+)$/s)
     assert.ok(row, `Unrecognized native AX row: ${line}`)
     assert.ok(parseComputerDescription(row[6]), 'Missing native AX role')
     assert.equal(Boolean(row[1]), observation.mode === 'diff')
@@ -77,7 +77,7 @@ export function restoreCompleteDiff(before, diff) {
   assert.ok(lines.length && (lines.length === 1 || !lines.includes('No AX tree changes.')), 'Missing or contradictory AX diff')
   for (const line of lines) {
     if (line.startsWith('shift ')) {
-      const match = line.match(/^shift (s[a-f0-9-]{36}):e(\d{1,4})\.\.e(\d{1,4}) -> e(\d{1,4})\.\.e(\d{1,4})$/)
+      const match = line.match(/^shift (s[a-f0-9-]+):e(\d{1,4})\.\.e(\d{1,4}) -> e(\d{1,4})\.\.e(\d{1,4})$/)
       assert.ok(match, 'Malformed AX shift')
       assert.equal(match[1], before.snapshotId, 'Shift must reference the old snapshot')
       const [from, end, to, last] = match.slice(2).map(axIndex)
@@ -91,7 +91,7 @@ export function restoreCompleteDiff(before, diff) {
       }
       continue
     }
-    const old = line.match(/^- (s[a-f0-9-]{36}):e(\d+)$/) ?? line.match(/^~ \s*e\d+ \(from (s[a-f0-9-]{36}):e(\d+)\)/)
+    const old = line.match(/^- (s[a-f0-9-]+):e(\d+)$/) ?? line.match(/^~ \s*e\d+ \(from (s[a-f0-9-]+):e(\d+)\)/)
     if (!old) {
       assert.equal(line.startsWith('- '), false, 'Malformed baseline removal')
       continue

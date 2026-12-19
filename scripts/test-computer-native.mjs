@@ -96,9 +96,10 @@ app.whenReady().then(async () => {
       if (!result.ok) report.failedCall = { operation: input.operation, errorDetails: result.errorDetails }
       assert.equal(result.ok, true, result.content)
       const envelope = parseComputerReceipt(result.content)
-      if (input.operation === 'press_key') report.lastKeyAction = envelope.diagnostics
+      const diagnostics = result.metadata.display.computerDiagnostics
+      if (input.operation === 'press_key') report.lastKeyAction = diagnostics
       if (['click', 'click_at', 'press_key', 'type_text', 'set_value', 'select_text', 'perform_action', 'scroll'].includes(input.operation)) {
-        report.lastAction = envelope.diagnostics
+        report.lastAction = diagnostics
       }
       return envelope.data
     }
@@ -227,8 +228,11 @@ app.whenReady().then(async () => {
       const after = await call({ operation: 'click', appId, ref: ref(current, label, 'AXButton') })
       assert.ok(after.revision > current.revision)
       if (current.complete && after.complete) {
-        assert.equal(after.mode, 'diff')
-        assert.equal(after.baseRevision, current.revision)
+        if (after.mode === 'full') assertCompleteFull(after)
+        else {
+          assert.equal(after.mode, 'diff')
+          assert.equal(after.baseRevision, current.revision)
+        }
       }
       return after
     }
@@ -269,14 +273,20 @@ app.whenReady().then(async () => {
       const before = await observeComplete()
       const after = await call({ operation: 'click', appId, ref: ref(before, label, 'AXButton') })
       await until(state, predicate, label)
-      assertRestoredDiff(before, after, await observeComplete())
+      const fresh = await observeComplete()
+      if (after.mode === 'full') {
+        assert.ok(before.revision < after.revision && after.revision < fresh.revision)
+        assert.notEqual(before.snapshotId, after.snapshotId)
+        assert.notEqual(after.snapshotId, fresh.snapshotId)
+        assert.deepEqual(assertCompleteFull(after), assertCompleteFull(fresh))
+      } else assertRestoredDiff(before, after, fresh)
       const actual = await state()
       assert.deepEqual(actual.windows.A.items, expected)
       assert.deepEqual(actual.windows.B.items, compactItems)
       assert.equal(actual.windows.B.count, 0)
       assert.equal(actual.windows.B.generation, 0)
       await rejectOldRef(ref(before, staleLabel, 'AXButton'))
-      passed(`${label}: complete diff reconstructs fresh full and old ref is refused`)
+      passed(`${label}: complete observation matches fresh full and old ref is refused`)
     }
     const insertedItems = ['inserted-1', ...compactItems]
     await verifyChange('Insert row', insertedItems, s => s.windows.A.items[0] === 'inserted-1')
@@ -285,7 +295,7 @@ app.whenReady().then(async () => {
     await verifyChange('Replace control', reversedItems, s => s.windows.A.generation === 1, 'Increment')
     await verifyChange('Increment', reversedItems, s => s.windows.A.count === 2)
 
-    // Keep the original 80-row stress case separate from mandatory complete diffs.
+    // Keep the original 80-row stress case separate from complete observations.
     const beforeLongList = await observeComplete()
     await call({ operation: 'click', appId, ref: ref(beforeLongList, 'Long list', 'AXButton') })
     const expanded = await until(state, s => s.windows.A.items.length === 80, 'long list')

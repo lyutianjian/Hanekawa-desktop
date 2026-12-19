@@ -30,6 +30,20 @@ test('Computer passes structured input and caller identity; summaries omit typed
   assert.equal(computerApiInputSchema.additionalProperties, false)
   assert.ok(computerApiInputSchema.properties?.snapshotId)
 })
+test('Computer accepts short and legacy snapshot prefixes without inferring a snapshot from the row', () => {
+  const { tool } = fixture()
+  for (const id of ['s123456789abcdef0', snapshotId]) {
+    const click = { operation: 'click', appId, ref: id + ':e2099' }
+    assert.equal(tool.validateInput?.(click).ok, true)
+    assert.equal(tool.validateInput?.({ operation: 'press_key', appId, snapshotId: id, key: 'escape' }).ok, true)
+    assert.equal(tool.validateInput?.({ operation: 'batch', appId, snapshotId: 'sabcdef0123456789',
+      steps: [{ operation: 'click', ref: click.ref }] }).ok, false)
+    for (const invalid of ['e1', id.slice(0, -1) + ':e1', id + ':e01', id + ':e2100']) {
+      assert.equal(tool.validateInput?.({ ...click, ref: invalid }).ok, false, invalid)
+    }
+  }
+})
+
 test('legacy CLI commands, incomplete targets and unknown fields fail before host access or approval', async () => {
   const { tool, calls, context } = fixture()
   for (const input of [
@@ -240,6 +254,54 @@ test('batch validates each inherited step before approval and grades the stronge
   assert.equal(calls[0]?.turnId, 'turn')
   assert.deepEqual(calls[0]?.input, { ...run([]), steps: [{ ...click, appId }, { operation: 'press_key', key: 'Return', appId, snapshotId }] })
 })
+test('only the last batch click can resolve an exact button after one window element wait', async () => {
+  const { tool, calls, context } = fixture()
+  const condition = { kind: 'element', state: 'present', role: 'AXButton' }
+  const wait = { operation: 'wait_for', condition }
+  const target = { role: 'AXButton', label: 'Open', rowText: 'Invoice' }
+  const click = { operation: 'click', target }
+  const batch = (...steps: unknown[]) => ({ operation: 'batch', appId, windowId: 'w1', steps })
+  const invalid = [
+    { ...click, appId }, batch(click), batch(wait, click, click), batch(wait, click, wait),
+    batch(wait, wait, click), batch({ operation: 'get_state' }, wait, click),
+    batch({ ...wait, scope: 'web' }, click), batch({ ...wait, windowId: 'w2' }, click),
+    batch({ ...wait, condition: { ...condition, state: 'absent' } }, click),
+    batch({ ...wait, condition: { kind: 'window', state: 'present', windowId: 'w1' } }, click),
+    ...[{ ref }, { snapshotId }, { x: 1, y: 2 }, { foreground: true }, { operation: 'focus' }]
+      .map(fields => batch(wait, { ...click, ...fields })),
+    ...[{ role: 'AXRow' }, { label: ' ' }, { label: 'x'.repeat(201) }, { rowText: '' }, { ref }]
+      .map(fields => batch(wait, { ...click, target: { ...target, ...fields } })),
+  ]
+  for (const input of invalid) {
+    assert.equal(tool.validateInput?.(input).ok, false, JSON.stringify(input))
+    assert.equal((await tool.execute(input, context)).errorCode, 'invalid_input')
+  }
+  assert.equal(calls.length, 0)
+  const risk = { cwd: '/scratch', home: '/scratch', workspaceRoots: [], configFiles: [], tempRoots: [] }
+  const plan = batch(wait, click)
+  assert.equal(tool.isReadOnlyInput?.(plan), false)
+  assert.equal(tool.classifyRisk?.(plan, risk), 'normal')
+  const mixed = batch({ operation: 'press_key', snapshotId, key: 'Return' }, wait, click)
+  const approved = createComputerTool({ hasApprovedBinding: () => true, run: async () => ({ envelope: { ok: true } }) })
+  assert.equal(approved.hasDefaultApproval?.(mixed, context.sessionId), false)
+  assert.equal(tool.classifyRisk?.(batch({ operation: 'press_key', snapshotId, key: 'Return', foreground: true }, wait, click), risk), 'risky')
+  assert.equal((await tool.execute(plan, context)).ok, true)
+  assert.deepEqual(calls[0]?.input, batch({ ...wait, waitMs: 5000, appId, windowId: 'w1' }, { ...click, appId }))
+})
+
+test('unresolved batch buttons require a fresh observation even when nothing was delivered', async () => {
+  for (const code of ['TARGET_NOT_FOUND', 'TARGET_UNVERIFIED', 'TARGET_AMBIGUOUS']) {
+    const { tool, context } = fixture({ envelope: { ok: false, error: { code, message: code, disposition: { delivery: 'not_delivered' } } } })
+    const result = await tool.execute({ operation: 'batch', appId, steps: [
+      { operation: 'wait_for', condition: { kind: 'element', state: 'present', role: 'AXButton' } },
+      { operation: 'click', target: { role: 'AXButton', label: 'Open' } },
+    ] }, context)
+    assert.equal(result.errorCode, code === 'TARGET_NOT_FOUND' ? 'not_found' : 'precondition_failed')
+    assert.match(result.content, /Do not replay the batch.*get_state/)
+    assert.deepEqual(result.errorDetails, { code, disposition: { delivery: 'not_delivered', retry: 'unsafe' } })
+  }
+})
+
 test('batch refuses stale dependencies before dispatch, including inherited coordinates and subtree reads', async () => {
   const { tool, calls, context } = fixture()
   const run = (steps: unknown[]) => ({ operation: 'batch', appId, snapshotId, steps })

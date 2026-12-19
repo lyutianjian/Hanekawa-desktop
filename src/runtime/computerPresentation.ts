@@ -34,7 +34,10 @@ export function computerActionLabel({ operation, input }: ComputerStep, resolved
     case 'read_text': return label('续读文本', [app, ref].filter(Boolean).join(' · '))
     case 'screenshot': return label('截取窗口', app)
     case 'wait_for': return label('等待界面就绪', app)
-    case 'click': return label('点击', [app, ref].filter(Boolean).join(' · '))
+    case 'click': {
+      const target = computerObject(input.target)
+      return label('点击', [app, excerpt(target?.rowText), excerpt(target?.label) ?? ref].filter(Boolean).join(' · '))
+    }
     case 'click_at': {
       let verb = '点击坐标'
       if (input.button === 'right') verb = '右键点击'

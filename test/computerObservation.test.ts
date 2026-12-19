@@ -1,9 +1,10 @@
 import { computerRows } from '../scripts/computer-finder-name-wait.mjs'
-import { assertRestoredDiff, refFromCompleteDiff } from '../scripts/computer-native-observation.mjs'
+import { assertRestoredDiff, refFromCompleteDiff, restoreCompleteDiff } from '../scripts/computer-native-observation.mjs'
 import { forumNodes } from './helpers/computerForum.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { project, renderObservation, renderPage } from '../src/desktop/computer/observation.js'
+import { ComputerTrace } from '../src/desktop/computer/diagnostics.js'
 import { nodeSchema, observationSchema, validCaptureBudget, type ComputerNode } from '../src/desktop/computer/nativeSchema.js'
 
 const first = 's11111111-1111-4111-8111-111111111111'
@@ -19,15 +20,11 @@ function rows(text: string): Map<number, string> {
   }
   return result
 }
-function restore(before: ComputerNode[], text: string): Map<number, string> {
-  const result = rows(renderObservation(first, 1, before).text)
-  // All removals/move sources refer to the OLD baseline, never newly written rows.
-  for (const line of text.split('\n')) {
-    const old = line.match(/^- (s[a-f0-9-]+):e(\d+)$/) ?? line.match(/\(from (s[a-f0-9-]+):e(\d+)\)/)
-    if (old) { assert.equal(old[1], first); result.delete(Number(old[2])) }
-  }
-  for (const [index, row] of rows(text)) result.set(index, row)
-  return result
+
+// Keep a stable document at e0 so even small edits exercise diff replay.
+function replayWithDocument(before: ComputerNode[], after: ComputerNode[]) {
+  const document = { ...make('n900', 0, 'Document'), role: 'AXDocument', value: 'Existing text. '.repeat(32), actions: [] }
+  return replay(renumber([document, ...before]), renumber([document, ...after]))
 }
 
 test('identity-based diffs reconstruct insertion, deletion, reorder and replacement without index aliasing', () => {
@@ -38,34 +35,67 @@ test('identity-based diffs reconstruct insertion, deletion, reorder and replacem
     { before: [make('n1', 0, 'Same')], after: [make('n2', 0, 'Same')] },
     { before: [make('n1', 0)], after: [{ ...make('n2', 0), value: 'changed content' }] },
   ]
-  for (const { before, after } of cases) {
-    const result = renderObservation(next, 7, after, { snapshotId: first, revision: 1, nodes: before })
-    assert.equal(result.mode, 'diff')
-    assert.equal(result.baseRevision, 1)
-    assert.equal(result.truncated, false)
-    assert.deepEqual([...restore(before, result.text)].sort(([a], [b]) => a - b), [...rows(renderObservation(next, 7, after).text)])
-  }
+  for (const { before, after } of cases) replayWithDocument(before, after)
 })
 
 test('same-label identities remain distinct and moved nodes explicitly identify their previous refs', () => {
   const before = [make('n1', 0, 'Same'), make('n2', 1, 'Same')]
-  const result = renderObservation(next, 2, [make('n2', 0, 'Same'), make('n1', 1, 'Same')], { snapshotId: first, revision: 1, nodes: before })
-  assert.ok(result.text.includes(`e0 (from ${first}:e1)`))
-  assert.ok(result.text.includes(`e1 (from ${first}:e0)`))
-  const replaced = renderObservation(next, 2, [make('n3', 0, 'Same')], { snapshotId: first, revision: 1, nodes: before })
-  assert.ok(replaced.text.includes(`+ e0`))
-  assert.ok(replaced.text.includes(`- ${first}:e0`))
+  const result = replayWithDocument(before, [make('n2', 0, 'Same'), make('n1', 1, 'Same')]).diff
+  assert.ok(result.text.includes(`e1 (from ${first}:e2)`))
+  assert.ok(result.text.includes(`e2 (from ${first}:e1)`))
+  const replaced = replayWithDocument(before, [make('n3', 0, 'Same')]).diff
+  assert.ok(replaced.text.includes(`+ e1`))
+  assert.ok(replaced.text.includes(`- ${first}:e1`))
   assert.doesNotMatch(replaced.text, /identity=/, 'internal identities are not model action handles')
 })
 
 test('full reads declare no baseline, while unchanged diffs declare the published revision', () => {
-  const nodes = [make('n1', 0)]
+  const nodes = [make('n1', 0, 'Save document'), make('n2', 1, 'Discard changes')]
   const full = renderObservation(next, 8, nodes)
   assert.equal(full.mode, 'full')
   assert.equal(full.baseRevision, null)
   const diff = renderObservation(next, 8, nodes, { snapshotId: first, revision: 3, nodes })
   assert.equal(diff.baseRevision, 3)
   assert.match(diff.text, /No AX tree changes/)
+})
+
+test('collapsed lists and small reorders publish the shorter full tree with only current visible refs', () => {
+  const form = tree([0, 'AXWindow', 'Travel'], [1, 'AXTextField', 'Destination', { value: 'L' }], [1, 'AXButton', 'Go'])
+  const list = [...form, { ...make('n4', 3, 'Choices'), depth: 1, role: 'AXTable', actions: [] },
+    ...Array.from({ length: 60 }, (_, i) => ({ ...make('n' + (i + 5), i + 4), role: 'AXRow', depth: 2 }))]
+  const collapsed = [form[0]!, { ...form[1]!, value: 'Lyon' }, form[2]!]
+  const reordered = renumber([form[0]!, form[2]!, form[1]!])
+  for (const [before, after] of [[list, collapsed], [form, reordered]] as const) {
+    const result = renderObservation(next, 2, after, { snapshotId: first, revision: 1, nodes: before })
+    assert.deepEqual(result, renderObservation(next, 2, after))
+    assert.deepEqual(result.visibleIndices, new Set([0, 1, 2]))
+  }
+})
+
+test('equal lengths favor full, including the diff header and no-change notice', () => {
+  const unchanged = (length: number) => {
+    const nodes = tree([0, 'AXStaticText', 'x'.repeat(length)])
+    return { full: renderObservation(next, 2, nodes),
+      chosen: renderObservation(next, 2, nodes, { snapshotId: first, revision: 1, nodes }) }
+  }
+  const long = unchanged(100)
+  assert.equal(long.chosen.mode, 'diff')
+  const tie = 100 - (long.full.text.length - long.chosen.text.length)
+  const equal = unchanged(tie)
+  assert.equal(equal.full.text.length, long.chosen.text.length)
+  assert.deepEqual(equal.chosen, equal.full)
+  assert.equal(unchanged(tie + 1).chosen.mode, 'diff')
+})
+
+test('a complete diff beats a paginated full tree and grants surviving as well as new rows', () => {
+  const nodes = Array.from({ length: 100 }, (_, i) => ({ ...make('n' + (i + 1), i), role: 'AXStaticText', value: 'x'.repeat(240) }))
+  const before = { snapshotId: first, revision: 1, complete: true, ...renderObservation(first, 1, nodes) }
+  const after = [...nodes, ...nodes.slice(0, 20).map((node, i) => ({ ...node, index: i + 100, identity: 'n' + (i + 101) }))]
+  assert.ok(renderObservation(next, 2, after).omittedRows?.length)
+  const diff = { snapshotId: next, revision: 2, complete: true, ...renderObservation(next, 2, after, { ...before, nodes }) }
+  assert.equal(diff.omittedRows, undefined)
+  assert.deepEqual(diff.visibleIndices, new Set(after.map(node => node.index)))
+  assert.deepEqual(restoreCompleteDiff(before, diff), rows(project(after).map(row => row.line).join('\n')))
 })
 
 test('long list descendants cannot hide later shallow controls or subtree entry refs', () => {
@@ -90,7 +120,7 @@ test('long list descendants cannot hide later shallow controls or subtree entry 
 
 test('a value change on a hosted panel node keeps its identity and yields one modification', () => {
   const initial = { ...make('n1', 0), hostedBy: 'open_save_panel' as const }
-  const result = renderObservation(next, 2, [{ ...initial, value: 'updated' }], { snapshotId: first, revision: 1, nodes: [initial] })
+  const result = replayWithDocument([initial], [{ ...initial, value: 'updated' }]).diff
   assert.match(result.text, /^~ .*updated.*hostedBy=open_save_panel|^~ .*hostedBy=open_save_panel.*updated/m)
   assert.doesNotMatch(result.text, /^[+-] /m)
   assert.equal(result.truncated, false)
@@ -115,10 +145,8 @@ test('folding changes and duplicate leaves reconstruct the displayed depth, orde
   assert.deepEqual([...rows(renderObservation(first, 1, folded).text)], [[0, 'webArea "n1"'], [2, '\ttext "正文"']])
   assert.deepEqual([...rows(renderObservation(first, 1, duplicate).text).keys()], [0, 1])
   assert.match(renderObservation(first, 1, interactive).text, /e1 group press/)
-  for (const [before, after] of [[folded, named], [named, duplicate], [duplicate, interactive], [interactive, folded]] as const) {
-    const diff = renderObservation(next, 2, after, { snapshotId: first, revision: 1, nodes: before })
-    assert.deepEqual([...restore(before, diff.text)].sort(([a], [b]) => a - b), [...rows(renderObservation(next, 2, after).text)])
-  }
+  for (const [before, after] of [[folded, named], [named, duplicate], [duplicate, interactive], [interactive, folded]] as const)
+    replayWithDocument(before, after)
 })
 
 test('WebKit wrappers and duplicate link descendants collapse without losing native link refs or distinct content', () => {
@@ -152,10 +180,8 @@ test('WebKit wrappers and duplicate link descendants collapse without losing nat
   ]) {
     const changed = [...nodes]
     changed[6] = child
-    const diff = renderObservation(next, 2, changed, { snapshotId: first, revision: 1, nodes })
-    assert.ok(restore(nodes, diff.text).has(6))
-    const collapsed = renderObservation(next, 3, nodes, { snapshotId: first, revision: 2, nodes: changed })
-    assert.equal(restore(changed, collapsed.text).has(6), false)
+    assert.ok(replayWithDocument(nodes, changed).diff.visibleIndices.has(7))
+    assert.equal(replayWithDocument(changed, nodes).diff.visibleIndices.has(7), false)
   }
 })
 
@@ -180,9 +206,8 @@ test('composite web descriptions fold by meaning across roles and nesting, prese
       { ...parts[4]!, selectedTextRange: { start: 0, length: 1 } },
     ]) {
       const changed = [...nodes.slice(0, -1), leaf]
-      const diff = renderObservation(next, 2, changed, { snapshotId: first, revision: 1, nodes })
-      assert.deepEqual([...restore(nodes, diff.text)], [...rows(renderObservation(next, 2, changed).text)])
-      assert.ok(rows(diff.text).has(6))
+      const { diff } = replayWithDocument(nodes, changed)
+      assert.ok(rows(diff.text).has(7))
     }
   }
 })
@@ -272,19 +297,16 @@ test('capability-only changes stay visible in compact full and diff rows without
     .map((role, i) => ({ ...make('n' + (i + 1), i, '控件' + i), role, actions: ['AXShowMenu', 'AXPress', 'AXScrollToVisible'] }))
   const original = structuredClone(nodes)
   const after = nodes.map((n, i) => ({ ...n, actions: i ? ['AXShowMenu', 'AXScrollToVisible'] : ['AXPress'] }))
-  const fresh = 's33333333-3333-4333-8333-333333333333'
-  const before = { snapshotId: first, revision: 1, complete: true, ...renderObservation(first, 1, nodes) }
-  const diff = { snapshotId: next, revision: 2, complete: true, ...renderObservation(next, 2, after, { ...before, nodes }) }
-  const full = { snapshotId: fresh, revision: 3, complete: true, ...renderObservation(fresh, 3, after) }
+  const before = renderObservation(first, 1, nodes)
+  const { full, diff } = replayWithDocument(nodes, after)
   assert.deepEqual(nodes, original)
   assert.deepEqual(computerRows(before).map(row => row.role), nodes.map(node => node.role))
   assert.match(before.text, /implicit on .*button.*link.*menuItem.* unless no-press.*\*=menu\+scroll/)
   assert.equal(rows(before.text).get(0), 'button* "控件0"')
-  assert.equal(rows(diff.text).get(0), 'button "控件0"')
+  assert.equal(rows(diff.text).get(1), 'button "控件0"')
   assert.equal(rows(diff.text).size, nodes.length)
   for (const row of computerRows(diff).slice(1)) assert.match(row.line, /\* "控件\d" no-press$/)
-  assertRestoredDiff(before, diff, full)
-  assert.equal(refFromCompleteDiff(before, diff, '控件0', 'AXButton'), next + ':e0')
+  assert.equal(refFromCompleteDiff(full, diff, '控件0', 'AXButton'), next + ':e1')
 })
 
 test('all quoted AX fields preserve Unicode and escaped controls without forging visual rows', () => {
@@ -351,9 +373,8 @@ test('stateful wrappers survive folding, update by identity and cannot forge a w
   const after = [web, { ...group, hints: { busy: true, expanded: false, selected: true } }, button].map(n => nodeSchema.parse(n))
   const base = renderObservation(first, 1, before)
   assert.deepEqual([...rows(base.text).keys()], [0, 2])
-  const diff = renderObservation(next, 2, after, { snapshotId: first, revision: 1, nodes: before })
-  assert.match(diff.text, /\+ \te1 group selected collapsed busy/)
-  assert.deepEqual([...restore(before, diff.text)].sort(([a], [b]) => a - b), [...rows(renderObservation(next, 2, after).text)])
+  const { diff } = replayWithDocument(before, after)
+  assert.match(diff.text, /\+ \te2 group selected collapsed busy/)
   assert.equal(computerRows(base).some(n => n.writable), false)
   assert.match(base.text, /e2 button help="Not \\" focus \\" here" no-press/)
   const editor = { ...make('n4', 3, ''), role: 'AXButton', windowId: 'w2', hints: { identifier: 'saveButton' } }
@@ -543,11 +564,8 @@ test('same-title icon echoes fold only as complete passive captions; transitions
     for (const variant of variants) {
       const changed = [...nodes.slice(0, 3), { ...nodes[3]!, ...variant }]
       assert.equal(rows(renderObservation(first, 1, changed).text).size, 4, JSON.stringify(variant))
-      for (const [before, after] of [[nodes, changed], [changed, nodes]] as const) {
-        const diff = renderObservation(next, 2, after, { snapshotId: first, revision: 1, nodes: before })
-        assert.equal(diff.mode, 'diff')
-        assert.deepEqual([...restore(before, diff.text)], [...rows(renderObservation(next, 2, after).text)])
-      }
+      replayWithDocument(nodes, changed)
+      replayWithDocument(changed, nodes)
     }
     const clipped = nodes.map(n => ({ ...n, label: 'x'.repeat(100) }))
     assert.equal(rows(renderObservation(first, 1, clipped).text).size, 4)
@@ -817,6 +835,7 @@ function replay(before: ComputerNode[], after: ComputerNode[]) {
   const id = 's33333333-3333-4333-8333-333333333333'
   const fresh = { snapshotId: id, revision: 3, complete: true, ...renderObservation(id, 3, after) }
   assertRestoredDiff(full, diff, fresh)
+  assert.ok(diff.text.length < fresh.text.length)
   assert.deepEqual(diff.visibleIndices, fresh.visibleIndices)
   return { full, diff, fresh }
 }
@@ -842,14 +861,14 @@ test('a shifted editor keeps changes to state, text, target location and action 
   updated[13]!.enabled = false
   updated[14]!.actions = []
   updated.splice(1, 0, { ...make('n30', 1, 'Conflict'), role: 'AXSheet', depth: 1, windowId: 'w1', actions: [] })
-  const { diff } = replay(base, renumber(updated))
-  assert.deepEqual(diff.text.split('\n').filter(line => line.startsWith('shift ')), ['shift ' + first + ':e3..e6 -> e4..e7'])
+  const { diff } = replayWithDocument(base, updated)
+  assert.deepEqual(diff.text.split('\n').filter(line => line.startsWith('shift ')), ['shift ' + first + ':e4..e7 -> e5..e8'])
   const changed = rows(diff.text)
-  assert.match(changed.get(3)!, /bounds=.*"y":17/)
-  assert.match(changed.get(8)!, /value="heLLo".*selectedTextRange=\{"start":1,"length":2\}/)
-  for (const [index, flag] of [[10, 'expanded'], [11, 'selected'], [12, 'unchecked'], [13, '15:32'], [14, 'disabled'], [15, 'no-press']] as const)
+  assert.match(changed.get(4)!, /bounds=.*"y":17/)
+  assert.match(changed.get(9)!, /value="heLLo".*selectedTextRange=\{"start":1,"length":2\}/)
+  for (const [index, flag] of [[11, 'expanded'], [12, 'selected'], [13, 'unchecked'], [14, '15:32'], [15, 'disabled'], [16, 'no-press']] as const)
     assert.ok(changed.get(index)!.includes(flag))
-  replay(renumber(updated), base)
+  replayWithDocument(updated, base)
 })
 
 test('web insertions and folded captions leave no holes in shift ranges, even across base/destination overlap', () => {
@@ -883,16 +902,17 @@ test('same-title windows never share a shift; ownership loss, replacement, reord
     'shift ' + first + ':e1..e4 -> e2..e5', 'shift ' + first + ':e5..e8 -> e6..e9',
   ])
   const swapped = renumber([...after.slice(0, 4), after[5]!, after[4]!, ...after.slice(6)])
-  const moves = replay(base, swapped).diff.text
+  const moves = replayWithDocument(base, swapped).diff.text
   assert.doesNotMatch(moves, /^shift /m)
-  assert.ok(!moves.includes('e4 (from ' + first + ':e4)'))
-  assert.ok(moves.includes('e5 (from ' + first + ':e3)'))
-  const replacement = replay(base, after.map(n => n.index === 4 ? { ...n, identity: 'n21' } : n)).diff.text
-  assert.ok(replacement.includes('- ' + first + ':e3'))
-  assert.match(replacement, /^\+ \t+e4 button "Save" windowId=w1/m)
+  assert.ok(!moves.includes('e5 (from ' + first + ':e5)'))
+  assert.ok(moves.includes('e6 (from ' + first + ':e4)'))
+  const replacement = replayWithDocument(base, after.map(n => n.index === 4 ? { ...n, identity: 'n21' } : n)).diff.text
+  assert.ok(replacement.includes('- ' + first + ':e4'))
+  assert.match(replacement, /^\+ \t+e5 button "Save" windowId=w1/m)
   const reparented = renumber([...after.slice(0, 4), { ...insert, identity: 'n22', depth: 2 }, ...after.slice(4)])
-  assert.doesNotMatch(replay(base, reparented).diff.text, /^shift /m)
-  const web = tree([0, 'AXWebArea'], [1, 'AXLink', 'Save'])
+  assert.doesNotMatch(replayWithDocument(base, reparented).diff.text, /^shift /m)
+  const web = tree([0, 'AXWebArea', 'Drafts and published articles for the current project'], [1, 'AXLink', 'Save'])
+  replay(web, web)
   for (const windowId of ['w2', undefined]) {
     const changed = renderObservation(next, 2, [web[0]!, { ...web[1]!, windowId }], { snapshotId: first, revision: 1, nodes: web })
     assert.equal(changed.mode, 'full')
@@ -915,4 +935,19 @@ test('native table shifts split at each changed row, including several independe
   assert.match(diff.text, /e62 .*selected/)
   assert.equal(diff.text.match(/^- /gm)?.length, 12)
   replay(after, base)
+})
+
+test('native sampling aggregates measured replies without retaining node content or folding screenshots into AX time', () => {
+  const trace = new ComputerTrace({ sessionId: 'test', input: { operation: 'status' }, timeoutMs: 1000 })
+  const raw = { revision: 1, processId: 1, sampledAt: 1, scope: 'application', windows: [], truncated: false,
+    nodes: [make('n1', 0, 'private')] }
+  trace.sample(observationSchema.parse(raw))
+  assert.equal(trace.data.nativeSampling, undefined)
+  const metrics = { elapsedMs: 10, initialWindowsMs: 0.25, finalWindowsMs: 0.5, traversalMs: 8, visitedNodes: 2 }
+  trace.sample(observationSchema.parse({ ...raw, metrics }))
+  trace.sample(observationSchema.parse({ ...raw, metrics: { ...metrics, screenshotMs: 20 } }))
+  assert.deepEqual(trace.data.nativeSampling, { count: 2, elapsedMs: 20, initialWindowsMs: 0.5,
+    finalWindowsMs: 1, traversalMs: 16, visitedNodes: 4, emittedNodes: 2, screenshotMs: 20 })
+  for (const invalid of [{ elapsedMs: -1 }, { visitedNodes: 1.2 }, { label: 'private' }])
+    assert.equal(observationSchema.safeParse({ ...raw, metrics: { ...metrics, ...invalid } }).success, false)
 })
