@@ -87,6 +87,7 @@
      was the one colour on screen from outside the palette. Strong enough to
      find a selection in the transcript, faint enough to read through. */
   --selection-bg: color-mix(in srgb, var(--accent-brand) 32%, transparent);
+  --quote-strength: 100%;
   /* The colour cleared to sit *on* a brand fill. Not `--surface-knob`: the knob
      is white in both themes, while this flips — white on clay in light, the
      canvas's own near-black in dark. */
@@ -3048,6 +3049,7 @@ body.resizing #browser-resizer::after { opacity: 1; }
   margin-left: auto;
 }
 .transcript .item.user .user-bubble {
+  max-width: 100%;
   padding: 7px 13px;
   background: var(--surface-card);
   border-radius: var(--radius-md);
@@ -10920,16 +10922,6 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   cursor: default;
 }
 
-/* A single collapsed quote sits beside the caret but outside the editable
-   document, so it never becomes part of an IME composition or a text undo. */
-#composer:has(> #composer-attachments > .selection-quote:only-child details:not([open])) {
-  grid-template-columns: auto fit-content(46%) minmax(0, 1fr) auto;
-  & > #composer-attachments { grid-area: 1 / 2; min-width: 0; padding: 0; }
-  & > #composer-attach { grid-row: 1; }
-  & > #composer-editor { grid-area: 1 / 3; margin: 0; }
-  & > :is(#submit, #stop) { grid-column: 4; }
-  & #input:empty::before { content: none; }
-}
 .selection-quote {
   display: flex;
   align-items: flex-start;
@@ -10939,9 +10931,24 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   font-size: var(--type-meta);
   color: var(--text-secondary);
 }
-#composer-attachments > .selection-quote { flex: 1 1 100%; }
-.quote-details { flex: 1; min-width: 0; }
+:is(#input, .user-text) > .selection-quote {
+  display: inline-flex;
+  vertical-align: middle;
+  padding-inline: 0.12em;
+  line-height: var(--leading-section);
+}
+@property --quote-strength {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 100%;
+}
+::highlight(quote-target), .cm-quote-target {
+  background-color: color-mix(in srgb, var(--selection-bg) var(--quote-strength), transparent);
+}
 .quote-summary {
+  border: 0;
+  min-width: 0;
+  font: inherit;
   display: flex;
   width: fit-content;
   max-width: 100%;
@@ -10955,7 +10962,6 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   font-weight: 600;
   cursor: pointer;
 }
-.quote-summary::-webkit-details-marker { display: none; }
 .quote-summary::before {
   content: '“';
   font: 600 var(--type-title)/1 var(--font-ui);
@@ -10967,15 +10973,7 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
 #composer-attachments > .selection-quote > .quote-details:not([open]) ~ button { display: none; }
 .quote-details[open] .quote-source { font-size: var(--type-meta); }
 .quote-summary:hover { background: var(--surface-active); }
-.quote-text {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  user-select: text;
-  max-height: 18vh;
-  overflow-y: auto;
-  padding-block: var(--space-1);
-}
-.selection-bar button, .selection-quote button, .sidechat-actions button, .sidechat-entry button {
+.selection-bar button, .quote-remove, .sidechat-confirm button, .sidechat-quote, .sidechat-entry button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -10988,8 +10986,8 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   border-radius: var(--radius-sm);
   transition: color var(--motion-micro) var(--ease-out), background-color var(--motion-micro) var(--ease-out);
 }
-.quote-remove, .quote-reveal { padding: var(--space-1); border-radius: var(--radius-sm); }
-.quote-remove:hover, .quote-reveal:hover { background: var(--surface-active); color: var(--text-primary); }
+.quote-remove { padding: var(--space-1); border-radius: var(--radius-sm); }
+.quote-remove:hover { background: var(--surface-active); color: var(--text-primary); }
 
 .selection-bar {
   position: fixed;
@@ -11011,7 +11009,7 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
 .selection-bar button:hover { background: var(--surface-hover); color: var(--text-primary); }
 .selection-ask { margin-left: var(--space-1); }
 /* Chromium can put overflowing text containers in the Tab order. */
-.transcript:focus-visible, .sidechat-log:focus-visible, .quote-text:focus-visible,
+.transcript:focus-visible,
 .md-code pre:focus-visible, .step-terminal:focus-visible, .bt-command:focus-visible,
 .file-markdown:focus-visible, .diff:focus-visible, #composer-request:focus-visible,
 #composer-request :is(.request-block, .block, .request-source):focus-visible { outline: none; }
@@ -11031,68 +11029,65 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 0 34px 0 var(--space-3);
+  padding: 0 36px 0 var(--space-4);
 }
-.sidechat-header h2 { flex: none; }
-.sidechat-confirm { padding: var(--space-2) var(--space-3); }
-.sidechat-confirm .sidechat-delete { color: var(--accent-warn); }
-.sidechat-stamp {
-  flex: 1;
-  color: var(--text-tertiary);
+.sidechat-header h2 { flex: 1; color: var(--text-primary); }
+.sidechat-confirm {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-row);
+  background: var(--surface-hover);
   font-size: var(--type-meta);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
+.sidechat-confirm button { padding: var(--space-1) var(--space-2); }
+.sidechat-confirm button:hover { background: var(--surface-active); }
+.sidechat-cancel { margin-left: auto; }
+.sidechat-confirm .sidechat-delete { color: var(--accent-warn); }
 .sidechat-clear:disabled { visibility: hidden; opacity: var(--opacity-disabled); cursor: default; }
-.sidechat-log {
+.sidechat-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
-  overflow-y: auto; overflow-x: hidden;
+  container-type: inline-size;
+}
+.sidechat-log {
+  min-height: 0;
+  margin-top: 0;
   overscroll-behavior: contain;
   padding: var(--space-4);
   user-select: text;
 }
-.sidechat-log:has(.sidechat-intro:only-child) { display: grid; place-items: center; }
+/* The side panel already uses the card surface of the main chat's bubbles. */
+.sidechat-log .item.user .user-bubble { background: var(--surface-hover); }
 .sidechat-intro {
-  margin: var(--space-3) auto;
-  text-align: center;
-  font-size: var(--type-meta);
-  color: var(--text-tertiary);
-}
-.sidechat-turn + .sidechat-turn { margin-top: var(--space-5); }
-.sidechat-question {
-  margin: var(--space-1) 0 var(--space-4) auto;
-  padding: 7px 13px;
-  width: fit-content;
-  max-width: 92%;
-  border-radius: var(--radius-md);
-  background: var(--surface-hover);
-  white-space: pre-wrap;
-}
-.sidechat-answer { white-space: pre-wrap; }
-.sidechat-answer .md { white-space: normal; font-size: inherit; }
-.sidechat-actions {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  flex-wrap: wrap;
   gap: var(--space-1);
-  font-size: var(--type-meta);
+  margin: auto;
+  padding: var(--space-4);
+  text-align: center;
   color: var(--text-secondary);
+  font-size: var(--type-meta);
 }
-.sidechat-panel > .sidechat-actions { padding: var(--space-1) var(--space-3); }
-.sidechat-turn .sidechat-actions { margin-top: var(--space-2); margin-left: calc(-1 * var(--space-1)); }
-.sidechat-delete, .sidechat-cancel, .sidechat-sync, .sidechat-retry, .sidechat-quote { padding: var(--space-1); }
-.sidechat-actions button:hover:enabled { color: var(--text-primary); background: var(--surface-hover); }
-.sidechat-actions .sidechat-sync { color: var(--accent-brand-text); }
-.sidechat-notice { padding-left: var(--space-1); }
+.sidechat-intro .icon { width: 26px; height: 26px; margin-bottom: var(--space-2); color: var(--text-tertiary); }
+.sidechat-prompt { font-size: var(--type-body); color: var(--text-primary); }
+.sidechat-quote { padding: 0 var(--space-1); white-space: nowrap; }
+.sidechat-quote .icon { width: 13px; height: 13px; }
+.sidechat-quote:hover, .sidechat-quote:focus-visible { color: var(--text-primary); background: var(--surface-hover); }
 .sidechat-error { margin: 0 var(--space-3); color: var(--accent-warn); font-size: var(--type-meta); max-height: 20%; overflow-y: auto; overflow-x: hidden; }
 .sidechat-editor {
-  margin: var(--space-3);
-  padding: 6px var(--space-2);
+  margin: var(--space-2) var(--space-3) var(--space-3);
+  padding: var(--space-2);
   border: 1px solid var(--border-subtle);
+  background: var(--surface-canvas);
   border-radius: var(--radius-lg);
-  transition: border-color var(--motion-micro) var(--ease-out), box-shadow var(--motion-micro) var(--ease-out);
+  transition: border-color var(--motion-micro) var(--ease-out);
 }
 .sidechat-editor:focus-within { border-color: var(--border-strong); box-shadow: var(--shadow-float); }
 .sidechat-selections { max-height: 22vh; overflow-y: auto; overflow-x: hidden; }
@@ -11104,7 +11099,7 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   min-width: 0;
   field-sizing: content;
   max-height: 6lh;
-  padding: var(--space-1);
+  padding: var(--space-1) var(--space-2);
   color: inherit;
   font: inherit;
   background: transparent;
@@ -11112,8 +11107,14 @@ textarea.st-input { height: 128px; line-height: var(--leading-ui); overflow-y: a
   resize: none;
   outline: none;
 }
-.sidechat-send, .sidechat-stop { width: var(--control-md); height: var(--control-md); border-radius: var(--radius-row); }
-.sidechat-entry .sidechat-send:enabled { background: var(--text-primary); color: var(--surface-card); }
-.sidechat-entry .icon { width: 16px; height: 16px; }
-.sidechat-panel button:disabled { opacity: var(--opacity-disabled); cursor: default; }
-.sidechat-stop:hover { background: var(--surface-hover); }
+.sidechat-entry .sidechat-send {
+  flex: none;
+  width: var(--control-md);
+  height: var(--control-md);
+  border-radius: 50%;
+  background: var(--text-primary);
+  color: var(--surface-canvas);
+}
+.sidechat-entry .sidechat-send:hover:enabled { background: var(--text-secondary); }
+.sidechat-entry .sidechat-send:disabled { opacity: var(--opacity-disabled); cursor: default; }
+.sidechat-send .icon { width: 16px; height: 16px; transform: rotate(180deg); }

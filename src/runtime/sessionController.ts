@@ -294,9 +294,9 @@ export class SessionController {
     this.session = deps.session
     this.titlePlaceholderMs = deps.titlePlaceholderMs ?? TITLE_PLACEHOLDER_MS
     this.ledger = new SessionRecordLedger(deps.existingRecords)
-    this.sidechat = new SidechatSession(deps.cwd, this.ledger)
+    this.sidechat = new SidechatSession(deps.cwd)
     this.sidechat.subscribe(event => {
-      if (event.kind === 'start' || event.kind === 'done' || event.kind === 'stopped'
+      if (event.kind === 'start' || event.kind === 'done'
           || event.kind === 'failed' || event.kind === 'cleared') this.publishActivity()
     })
     this.taskSnapshot = findLatestTaskSnapshot(deps.existingRecords)
@@ -984,7 +984,6 @@ export class SessionController {
     // so a turn that reads ten files shows it while the tools are still running.
     if (this.ledger.track(record)) {
       this.publish()
-      this.sidechat.noteRecord(record)
     }
 
     this.noteDerivedTitle(record)

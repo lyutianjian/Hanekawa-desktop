@@ -1,3 +1,4 @@
+import type { SelectionQuote } from '../../media/selectionQuotes.js'
 import { createSidechatView } from './dom/sidechatView.js'
 import { FileExplorerPanel } from './dom/fileExplorerView.js'
 import { parseSessionReferences, sessionReferenceMarkdown } from '../../runtime/sessionReferenceText.js'
@@ -41,7 +42,7 @@ import { SESSION_REFERENCE_MIME } from './model/sessionReferenceTransfer.js'
 
 import { createBridgeChannel } from './bridgeChannel.js'
 import { installSelectionBar } from './dom/selectionBar.js'
-import { createPaneSession, type PaneSession } from './paneSession.js'
+import { createPaneSession, type PaneSession, type PaneSessionDeps } from './paneSession.js'
 import { ShellClient } from './shellClient.js'
 import { SHELL_LANE } from '../shellProtocol.js'
 import { DEFAULT_PANE_LIMIT, selectEvictions, type PaneBudgetEntry } from '../paneBudget.js'
@@ -312,6 +313,25 @@ const status = createStatusView({
 const fullAccessConfirm = createFullAccessConfirmView(required('permission-confirm'), {
   onLearnMore: () => runSettingsIntent({ kind: 'open', category: 'permissions' }),
 })
+function revealQuote({ source, text }: SelectionQuote): void {
+  const pane = activePane()
+  const sessionId = pane?.client.getSession()?.id
+  if (pane && sessionId) {
+    if (source.kind === 'file') {
+      filesPanel.open({ sessionId, client: pane.client }, {
+        path: source.path, line: source.startLine, column: source.startColumn,
+      }, () => showSideTab('files'), {
+        kind: 'quote',
+        expectedText: text, textOffset: source.textOffset,
+      })
+      return
+    }
+    if (source.kind === 'sidechat' && sessionId === source.sessionId && activeSidechat()?.reveal(source.messageId, text, source.textOffset)) return
+    if (source.kind === 'message' && sessionId === source.sessionId && pane.revealMessage(source.messageId, text, source.textOffset)) return
+  }
+  toastHost.push('error', '引用来源已失效，无法跳转。')
+}
+
 const composer = createComposerView({
   editor: required('composer-editor'),
   input: required<HTMLTextAreaElement>('input'),
@@ -351,26 +371,7 @@ const composer = createComposerView({
   // whichever conversation the composer is currently speaking for.
   onPickImages: () => void activePane()?.pickImages(),
   onRemoveAttachment: (draftId) => void activePane()?.removeDraftImage(draftId),
-  onRemoveQuote: (index) => activePane()?.removeDraftQuote(index),
-  onRevealQuote: ({ source, text }) => {
-    const pane = activePane()
-    const sessionId = pane?.client.getSession()?.id
-    if (pane && sessionId) {
-      if (source.kind === 'file') {
-        filesPanel.open({ sessionId, client: pane.client }, {
-          path: source.path, line: source.startLine, column: source.startColumn,
-        }, () => showSideTab('files'), {
-          kind: 'quote',
-          // Markdown preview text is rendered, not necessarily a literal source substring.
-          expectedText: source.startColumn !== undefined ? text : undefined,
-        })
-        return
-      }
-      if (source.kind === 'sidechat' && sessionId === source.sessionId && activeSidechat()?.reveal(source.messageId)) return
-      if (source.kind === 'message' && sessionId === source.sessionId && pane.revealMessage(source.messageId)) return
-    }
-    toastHost.push('error', '引用来源已失效，仍可展开查看原文。')
-  },
+  onRevealQuote: revealQuote,
   onRemovePath: (path) => activePane()?.removeDraftPath(path),
   onRetryAttachment: (draftId) => activePane()?.retryDraftImage(draftId),
   onOpenAttachment: (draftId) => void activePane()?.openDraftImage(draftId),
@@ -471,6 +472,10 @@ function activePane(): PaneSession | undefined {
 function attachPaneSession(lane: string): void {
   if (paneSessions.has(lane)) return
   hadPane = true
+  const openFile: NonNullable<PaneSessionDeps['onOpenFile']> = (sessionId, reference, menu) => {
+    if (activeLane !== lane || activePane() !== session || session.client.getSession()?.id !== sessionId) return
+    filesPanel.open({ sessionId, client: session.client }, reference, () => showSideTab('files'), menu ? 'menu' : 'open')
+  }
   const session = createPaneSession({
     lane,
     platform,
@@ -489,6 +494,7 @@ function attachPaneSession(lane: string): void {
     composer,
     imageViewer,
     sessionSuggestions: (query, root, sessionId) => shellClient.sessionSuggestions(query, root, sessionId),
+    onRevealQuote: revealQuote,
     onOpenSessionReference: (ref) => void openSessionReference(ref),
     onResolveSessionReference: (ref) => shellClient.resolveSessionReference(ref).then((source) => ({ title: source.title, projectName: source.projectIsGlobal ? '最近' : source.projectName })),
     loadUsage: () => modelNamesLoaded.then(() => shellClient.usageStats()).then((result) => result.days),
@@ -513,10 +519,7 @@ function attachPaneSession(lane: string): void {
     // Any pane, not just the active one: a background session asking for
     // permission is exactly the one the user is not looking at.
     onAttentionNeeded: () => shellClient.requestAttention(),
-    onOpenFile: (sessionId, reference, menu) => {
-      if (activeLane !== lane || activePane() !== session || session.client.getSession()?.id !== sessionId) return
-      filesPanel.open({ sessionId, client: session.client }, reference, () => showSideTab('files'), menu ? 'menu' : 'open')
-    },
+    onOpenFile: openFile,
     onOpenSubagent: (id) => openSubagent(id),
     onViewEdits: (edits, path) => viewEdits(lane, edits, path),
     onOpenTasks: () => showSideTab('running'),
@@ -624,6 +627,8 @@ function attachPaneSession(lane: string): void {
     sidechats.delete(lane)
     if (!id) return
     const view = createSidechatView(sidePanel, id, session.client, {
+      revealQuote,
+      onFileReference: (reference, menu) => openFile(id, reference, menu),
       quote: quote => {
         if (session === activePane() && session.client.getSession()?.id === id && session.addDraftQuote(quote)) {
           if (!session.shellState().hasOverlay) composer.focus()
@@ -2605,6 +2610,7 @@ function syncMotion(): void {
   sidebar.finishMotion()
   permissionRequest.finishMotion()
   for (const pane of paneSessions.values()) pane.syncMotion()
+  activeSidechat()?.syncMotion()
   if (motionQuery.matches || document.hidden) {
     // Changing transition-duration does not retime an already-running CSS
     // transition when its target value is unchanged. Apply the settled style

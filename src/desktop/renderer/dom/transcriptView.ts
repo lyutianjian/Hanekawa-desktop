@@ -1,3 +1,4 @@
+import { flashQuote } from './quoteHighlight.js'
 import { fileButton, type OpenReference } from './fileLink.js'
 import { openTranscriptFind } from './transcriptFind.js'
 import { TranscriptWindow } from './transcriptWindow.js'
@@ -33,7 +34,7 @@ import { absoluteTime, footerFacts, relativeTime, splitTurnFooters, type TurnFoo
 import { collectTurnEdits, type TurnEdits } from '../model/turnEdits.js'
 import { anchorPadding, anchorTopGap, readingCandidate, TRANSCRIPT_PAD_VARIABLE, viewportPolicy } from '../model/transcriptAnchor.js'
 import { splitUserMessage, type UserMessageSegment } from '../model/userMessage.js'
-import { splitMessage } from '../../../media/selectionQuotes.js'
+import { quoteToken, splitMessage, type SelectionQuote } from '../../../media/selectionQuotes.js'
 import { quoteNode } from './quoteView.js'
 import { pathTileNode } from './pathTile.js'
 import { AGENT_TOOL, agentDescription } from '../model/subagentPanel.js'
@@ -123,7 +124,7 @@ export interface TranscriptView {
    * The next `render` starts it again from the same `startedAt`.
    */
   stopClock(): void
-  revealMessage(id: string): boolean
+  revealMessage(id: string, text?: string, offset?: number): boolean
   /**
    * `true` while the pane or the window is out of sight: the live mark stops
    * where it is (and the clock with it). `false` resumes the mark from that
@@ -137,6 +138,8 @@ export interface TranscriptView {
 }
 
 export interface TranscriptHandlers {
+  /** Optional action beside the copy button on a settled answer. */
+  assistantAction?(item: TranscriptItem): HTMLElement
   onVisibleTurns?(turns: readonly TranscriptTurn[]): void
   onHistoryChanged?(turns: readonly TranscriptTurn[]): void
   /** `expanded` is what the row shows now, so the first click always inverts it. */
@@ -153,6 +156,7 @@ export interface TranscriptHandlers {
   /** Bring the pending approval or question card back into keyboard focus. */
   onFocusRequest?(kind: 'permission' | 'ask-user-question'): void
   onResolveSessionReference?(ref: string): Promise<{ title: string; projectName: string } | undefined>
+  onRevealQuote?(quote: SelectionQuote): void
   onOpenSessionReference?(ref: string): void
   /** Search rows keep their original callback for detached thread views. */
   onOpenPath(path: string, line: number | undefined): void
@@ -742,10 +746,24 @@ export function createTranscriptView(
   }
 
   const view: TranscriptView = {
-    revealMessage(id) {
+    revealMessage(id, text, offset) {
       for (const turn of currentTurns) {
         const item = turn.items.find(item => (item.kind === 'user' || item.kind === 'assistant') && (item.messageId ?? item.id) === id)
-        if (item) return revealEntry(turn.id, item.id) !== undefined
+        if (!item) continue
+        const entry = revealEntry(turn.id, item.id)
+        if (!entry || !text) return !!entry
+        const clamped = entry.querySelector<HTMLElement>('.user-bubble.clamped .user-text')
+        if (clamped && clamped.scrollHeight > clamped.clientHeight + 1) handlers.onToggle(item.id, false)
+        const node = entryNodes.get(item.id)!
+        const root = node.querySelector<HTMLElement>('.user-text') ?? node
+        // A whole-answer quote carries Markdown source, while a selection carries rendered text.
+        const whole = item.kind === 'assistant' && text === item.text && offset === undefined
+        const meta = whole ? root.querySelector('.item-meta') : null
+        const excerpt = whole ? root.textContent!.slice(0, root.textContent!.length - (meta?.textContent?.length ?? 0)) : text
+        flashQuote(root, scrollHost, excerpt, offset)
+        readingPosition = readingReference()
+        syncJump()
+        return true
       }
       return false
     },
@@ -1250,6 +1268,7 @@ function createPainter(
     onOpenBackgroundTasks: handlers.onOpenBackgroundTasks,
     onFocusRequest: handlers.onFocusRequest,
     onResolveSessionReference: handlers.onResolveSessionReference,
+    onRevealQuote: handlers.onRevealQuote,
     onOpenSessionReference: handlers.onOpenSessionReference,
     onOpenPath: handlers.onOpenPath,
     onFileReference: handlers.onFileReference,
@@ -1259,6 +1278,7 @@ function createPainter(
     commands: handlers.commands,
     cwd: handlers.cwd,
     onCopy: handlers.onCopy,
+    assistantAction: handlers.assistantAction,
     onRewind: handlers.onRewind,
     onEditPending: handlers.onEditPending,
     onOpenThread: handlers.onOpenThread,
@@ -2316,7 +2336,7 @@ function itemNode(painter: Painter, item: TranscriptItem, footer: TurnFooter | u
     const message = painter.node(key, `${classes.join(' ')} md`, [item.text, item.createdAt, footer?.durationMs, footer?.tokens, footer && relativeTime(item.createdAt, Date.now()), card], (node) => [
       ...markdownChildren(item.text, node, painter.onFileReference),
       card,
-      inTurn && footer === undefined ? undefined : metaRow(painter, item, footer),
+      inTurn && !footer && !painter.assistantAction ? undefined : metaRow(painter, item, footer),
     ])
     message.dataset.quoteMessage = item.messageId ?? item.id
     return message
@@ -2372,17 +2392,16 @@ function itemNode(painter: Painter, item: TranscriptItem, footer: TurnFooter | u
       classes.join(' '),
       [item.text, item.createdAt, item.delivery, item.images, stagedImages, thumbs, expanded, commands],
       () => {
-        const { text, paths, quotes } = splitMessage(item.text)
+        const { text, paths } = splitMessage(item.text, quoteToken)
         const images = stagedImages === undefined
           ? item.images?.map((image, index) => imageTileNode(painter, image, index))
           : stagedImages.map((image, index) => image.kind === 'ready'
             ? imageTileNode(painter, image.ref, index)
             : pendingImageTile(image, index))
         return [
-          ...quotes.map((quote) => quoteNode(quote)),
           paths.length > 0 ? el('div', 'user-paths', ...paths.map(pathTileNode)) : undefined,
           images !== undefined && images.length > 0 ? el('div', 'user-images', ...images) : undefined,
-          text.trim().length > 0 || (paths.length === 0 && quotes.length === 0) ? userBubble(painter, item.id, text, expanded, commands) : undefined,
+          text.trim().length > 0 || paths.length === 0 ? userBubble(painter, item.id, text, expanded, commands) : undefined,
           metaRow(painter, item),
         ]
       },
@@ -2493,7 +2512,7 @@ function threadNoteCard(painter: Painter, card: ThreadNoteCard): HTMLElement {
  * it elsewhere would paste markup the user never saw.
  */
 function itemCopyButton(painter: Painter, item: TranscriptItem): HTMLButtonElement {
-  const text = item.kind === 'user' ? splitMessage(item.text).text : item.text
+  const text = item.kind === 'user' ? splitMessage(item.text, quote => '“' + quote.text + '”').text : item.text
   return copyButton('item-copy', '复制', () => painter.onCopy(text))
 }
 
@@ -2537,6 +2556,7 @@ function metaRow(painter: Painter, item: TranscriptItem, footer?: TurnFooter): H
     'div',
     'item-meta',
     copy,
+    painter.assistantAction?.(item),
     timeLabel,
     ...(footer ? footerFacts(footer).map((fact) => quiet('item-fact', fact)) : []),
   )
@@ -2617,7 +2637,7 @@ function userBubble(
   expanded: boolean,
   commands: readonly WireCommandInfo[] | undefined,
 ): HTMLElement {
-  const text = el('div', 'user-text', ...userParts(source, commands, painter.onOpenSessionReference, painter.onResolveSessionReference))
+  const text = el('div', 'user-text', ...userParts(source, commands, painter))
   const label = expanded ? '收起' : '显示更多'
   text.dataset.quoteMessage = id
   const more = button('user-more', label, label, () => painter.onToggle(id, expanded))
@@ -2638,9 +2658,12 @@ function userBubble(
  * nothing is a worse lie than plain text (the same call 5c made for the context
  * pills).
  */
-function userParts(text: string, commands: readonly WireCommandInfo[] | undefined, onOpen?: (ref: string) => void, resolve?: TranscriptHandlers['onResolveSessionReference']): Child[] {
+function userParts(text: string, commands: readonly WireCommandInfo[] | undefined, handlers: TranscriptHandlers): Child[] {
+  const { onOpenSessionReference: onOpen, onResolveSessionReference: resolve, onRevealQuote } = handlers
   return splitUserMessage(text, commands ?? []).map((segment) => {
     switch (segment.kind) {
+      case 'quote':
+        return quoteNode(segment.quote, onRevealQuote)
       case 'text':
         return segment.text
       case 'session-reference': {

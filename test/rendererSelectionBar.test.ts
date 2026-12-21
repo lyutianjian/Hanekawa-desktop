@@ -1,3 +1,4 @@
+import { quoteSpan } from '../src/desktop/renderer/dom/quoteHighlight.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { installDomStub } from './helpers/domStub.js'
@@ -136,13 +137,23 @@ test('a selected passage of a side answer only offers to quote back to the main 
   const quotes: SelectionQuote[] = []
   installSelectionBar({ session: () => 's', add: q => quotes.push(q), ask: () => assert.fail(), stale: () => assert.fail() })
   const answer = document.createElement('div')
-  answer.className = 'sidechat-answer'
+  answer.className = 'item assistant md'
   answer.setAttribute('data-quote-message', 'request')
   answer.dataset.quoteMessage = 'request'
-  document.body.appendChild(answer)
+  const log = document.createElement('div')
+  log.className = 'transcript sidechat-log'
+  log.appendChild(answer)
+  document.body.appendChild(log)
   window.getSelection = () => range(answer, answer, 'one sentence')
   stub.dispatchDocument('pointerup', { target: answer })
   assert.ok(document.body.querySelector<HTMLElement>('.selection-ask')?.hidden)
   stub.click(document.body.querySelector('.selection-add'))
   assert.deepEqual(quotes, [{ text: 'one sentence', source: { kind: 'sidechat', sessionId: 's', messageId: 'request' } }])
+})
+
+test('quote navigation follows the selected occurrence across Markdown breaks and avoids ambiguous matches', () => {
+  assert.deepEqual(quoteSpan('重复。重复。', '重复', 3), { from: 3, to: 5 })
+  assert.equal(quoteSpan('重复。重复。', '重复'), undefined)
+  assert.deepEqual(quoteSpan('标题第一段第二段', '第一段\n\n第二段', 2), { from: 2, to: 8 })
+  assert.equal(quoteSpan('新内容', '旧内容', 0), undefined)
 })

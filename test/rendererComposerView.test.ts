@@ -1,3 +1,4 @@
+import { quoteToken } from '../src/media/selectionQuotes.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
@@ -162,7 +163,7 @@ function input(r: Rendered): { value: string } {
   return r.els.input as unknown as { value: string }
 }
 
-function render(t: { after(fn: () => void): void }, removedQuotes: number[] = []): Rendered {
+function render(t: { after(fn: () => void): void }): Rendered {
   const stub = installDomStub()
   t.after(() => stub.uninstall())
 
@@ -222,7 +223,6 @@ function render(t: { after(fn: () => void): void }, removedQuotes: number[] = []
       onAttach: () => attaches.push(1),
       onPickImages: () => pickedImages.push(1),
       onRemoveAttachment: (draftId) => removedDrafts.push(draftId),
-      onRemoveQuote: (index) => removedQuotes.push(index),
       onRemovePath: () => {},
       onRetryAttachment: (draftId) => retriedDrafts.push(draftId),
       onOpenAttachment: (draftId) => openedDrafts.push(draftId),
@@ -1852,40 +1852,23 @@ test('waiting for models is cancellable before the popover exists, including unf
   assert.equal(r.stub.activeElement(), slider)
 })
 
-test('quote strip keeps draft, files and images; expansion survives a repaint and removal targets one row', (t) => {
-  const removed: number[] = []
-  const r = render(t, removed)
-  r.composer.setValue('draft')
-  const quotes = [
-    { text: '  <img src="no">\nsecond line', source: { kind: 'file', path: 'src/a.ts', startLine: 3, endLine: 4 } },
-    { text: '聊天', source: { kind: 'message', sessionId: 's', messageId: 'm' } },
-  ] as const
-  const paths = [{ kind: 'file', path: '/tmp/a' }] as const
-  const view = stripView()
-  r.composer.renderAttachments(view, paths, quotes)
-  assert.equal(r.attachmentRows().length, view.rows.length + 3)
-  const details = r.els.attachStrip.querySelector('details')!
-  assert.ok(details)
-  details.setAttribute('open', '')
-  r.composer.renderAttachments(view, paths, quotes)
-  assert.equal(r.els.attachStrip.querySelector('details'), details)
-  assert.equal(r.stub.inspect(details.querySelector('.quote-text')!).text, quotes[0].text)
-  r.stub.click((r.attachmentRows()[1]!.node as HTMLElement).querySelector('.quote-remove')!)
-  assert.deepEqual(removed, [1])
-  assert.equal(r.composer.value(), 'draft')
-})
-
-test('quote deletion requires a fresh Backspace in an empty draft, outside composition', t => {
-  const removed: number[] = []
-  const r = render(t, removed)
-  const quote = { text: '引用', source: { kind: 'message', sessionId: 's', messageId: 'm' } } as const
-  r.composer.renderAttachments(stripView(), [], [quote, quote])
-  const backspace = (flags = {}) => r.stub.dispatch(r.els.input, 'keydown', { key: 'Backspace', ...flags })
-  r.composer.setValue('正文')
-  backspace()
-  r.composer.setValue('')
-  for (const flags of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { shiftKey: true }]) backspace(flags)
-  assert.deepEqual(removed, [])
-  assert.ok(backspace().defaultPrevented)
-  assert.deepEqual(removed, [1])
+test('inline quotes stay between editable words and keep the full unrendered selection', t => {
+  const stub = installDomStub()
+  t.after(() => stub.uninstall())
+  const input = stub.createContainer() as HTMLTextAreaElement
+  input.setAttribute('contenteditable', 'true')
+  const revealed: unknown[] = []
+  installComposerEditor(input, { onRevealQuote: quote => revealed.push(quote) })
+  const quote = { text: '  <img src="no">\nsecond line', source: { kind: 'file', path: 'src/a.ts', startLine: 3, endLine: 4 } } as const
+  const value = '前文' + quoteToken(quote) + '后文'
+  input.value = value
+  assert.equal(input.value, value)
+  const atom = input.querySelector<HTMLElement>('.selection-quote')!
+  assert.equal(atom.contentEditable, 'false')
+  assert.equal(atom.querySelector('details'), null)
+  stub.click(atom.querySelector('.quote-summary')!)
+  assert.deepEqual(revealed, [quote])
+  assert.equal(input.value, value)
+  assert.equal(atom.querySelector('img'), null)
+  assert.equal(input.childNodes[1], atom)
 })

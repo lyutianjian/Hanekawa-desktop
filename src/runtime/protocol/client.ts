@@ -1,4 +1,4 @@
-import type { SidechatAction, SidechatEvent, SidechatRequest, SidechatResult, SidechatTarget } from './sidechat.js'
+import type { SidechatAction, SidechatEvent, SidechatResult, SidechatTarget } from './sidechat.js'
 import type { WorkspaceApplications, WorkspaceAction, WorkspaceFilesChanged, WorkspaceListing, WorkspaceFile, WorkspaceTarget, WorkspaceSaveResult, WorkspaceSearchResult, PdfResourceKind } from './workspaceFiles.js'
 import { randomUUID } from 'node:crypto'
 import type { SessionRecord, TaskDisplaySnapshot, UsageCost } from '../../harness/types.js'
@@ -105,19 +105,6 @@ export class SessionClient {
     const { sessionId, branchId, text, quotes } = input
     return this.send({ type: 'sidechat', id: randomUUID(),
       action: { kind: 'send', sessionId, branchId, text, quotes } }) as Promise<SidechatResult>
-  }
-
-  retrySidechat({ sessionId, branchId, requestId }: SidechatRequest): Promise<SidechatResult> {
-    return this.send({ type: 'sidechat', id: randomUUID(),
-      action: { kind: 'retry', sessionId, branchId, requestId } }) as Promise<SidechatResult>
-  }
-
-  async stopSidechat({ sessionId, branchId, requestId }: SidechatRequest): Promise<void> {
-    await this.send({ type: 'sidechat', id: randomUUID(), action: { kind: 'stop', sessionId, branchId, requestId } })
-  }
-
-  async syncSidechat({ sessionId, branchId }: SidechatTarget, kind: 'sync' | 'restart' = 'sync'): Promise<void> {
-    await this.send({ type: 'sidechat', id: randomUUID(), action: { kind, sessionId, branchId } })
   }
 
   async clearSidechat({ sessionId, branchId }: SidechatTarget): Promise<void> {

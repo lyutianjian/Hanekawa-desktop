@@ -4,9 +4,8 @@ import type { AgentLoop } from './loop.js'
 import { requestModel } from './requestUsage.js'
 import { inheritedUnits, selectSidechatContext, sidechatImages, type SidechatUnit } from './sidechatContext.js'
 import { SidechatSourceChanged, type SidechatSnapshot } from './sidechatSnapshot.js'
-import { sidechatDelta, syncMaterial, type SidechatProgress } from './sidechatSync.js'
 import { SidechatTransport } from './sidechatTransport.js'
-import type { ContextChatMessage, ModelRequest, SessionRecord } from './types.js'
+import type { ContextChatMessage, ModelRequest } from './types.js'
 
 type Parent = Pick<AgentLoop, 'sidechatSnapshot' | 'resolveSidechatModel' | 'getContextBudget' | 'readSidechatImage'>
 
@@ -38,8 +37,6 @@ export class SidechatBranch {
   #history: SidechatUnit[]
   #active?: AbortController
   #first = true
-  #cursor?: string
-  #staged?: { material: ContextChatMessage; through?: string }
 
   static async open(parent: Parent, projectRoot?: string, signal?: AbortSignal, target?: { sessionId: string; branchId: string }): Promise<SidechatBranch> {
     const snapshot = await parent.sidechatSnapshot(signal)
@@ -50,7 +47,6 @@ export class SidechatBranch {
 
   private constructor(snapshot: SidechatSnapshot, projectRoot?: string, branchId?: string) {
     this.#snapshot = snapshot
-    this.#cursor = snapshot.lastRecordId
     this.#transport = new SidechatTransport(snapshot, projectRoot, branchId)
     const rule = message('user', '这是只读侧聊。只能依据已有材料回答当前问题，不继续执行主任务，不使用工具。材料不足时说明限制，建议转到主对话。')
     const boundary = message('user', '以上是继承的主对话历史。以下是独立的侧聊问答。')
@@ -61,38 +57,23 @@ export class SidechatBranch {
   get id() { return this.#transport.id }
   get closed() { return this.#transport.closed }
 
-  progress(log: readonly SessionRecord[], stage = false): SidechatProgress {
-    if (this.#staged) return 'staged'
-    if (!this.#snapshot) return 'disconnected'
-    const delta = sidechatDelta(log, this.#snapshot.boundaryId, this.#cursor)
-    if (!delta) return 'disconnected'
-    if (!delta.entries.length) return 'current'
-    if (!stage || this.#active) return 'available'
-    this.#staged = { material: message('user', syncMaterial(delta)), through: delta.through }
-    return 'staged'
-  }
-
   cancel(): void { this.#active?.abort() }
 
   close(): void {
     this.cancel()
     this.#transport.close()
     this.#snapshot = undefined
-    this.#staged = undefined
     this.#history = []
   }
 
   async ask(parent: Parent, question: SidechatQuestion, options: SidechatOptions = {}): Promise<SidechatReply> {
     const snapshot = this.#snapshot
     if (!snapshot || this.closed) throw new Error('侧聊已关闭。')
-    if (this.#active) throw new Error('请等待本次侧聊回复或先停止。')
+    if (this.#active) throw new Error('请等待本次侧聊回复。')
     if (!question.text.trim()) throw new Error('请输入侧聊问题。')
     const quotes = question.quotes ?? []
     const user = message('user', composeMessage(question.text, [], quotes))
     user.pinned = quotes.length > 0
-    // The reference and the next question share a single budget/commit unit.
-    const staged = this.#staged
-    const input = staged ? [{ ...staged.material, pinned: user.pinned }, user] : [user]
     const active = new AbortController()
     this.#active = active
     const signal = options.signal ? AbortSignal.any([active.signal, options.signal]) : active.signal
@@ -103,7 +84,7 @@ export class SidechatBranch {
       const budget = parent.getContextBudget()
       const output = runtime.provider.resolveOutputTokens?.({ thinking: snapshot.thinking }) ?? 0
       const usable = Math.min(budget.usableContextWindow, budget.contextWindow - output)
-      const { selected, trimmed } = selectSidechatContext(snapshot, [...this.#history, input], usable)
+      const { selected, trimmed } = selectSidechatContext(snapshot, [...this.#history, [user]], usable)
       const images = await sidechatImages(parent, runtime.provider, snapshot, selected, signal)
       signal.throwIfAborted()
       const rebuilt = trimmed || images.trimmed
@@ -144,11 +125,7 @@ export class SidechatBranch {
         reasoningContent, thinkingBlocks, thinkingSource, reasoningDetails, responseItems, responseSource }
       // Commit the pair and its budget cut together. Cancellation/retry sees the last successful prefix.
       // Historical images omitted on the wire must not reappear inside a later cache prefix.
-      this.#history = [...images.units.slice(0, -1), [...input, answer]]
-      if (staged) {
-        this.#cursor = staged.through
-        this.#staged = undefined
-      }
+      this.#history = [...images.units.slice(0, -1), [user, answer]]
       this.#first = false
       return result
     } catch (error) {

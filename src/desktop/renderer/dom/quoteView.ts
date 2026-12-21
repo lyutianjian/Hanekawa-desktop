@@ -12,22 +12,14 @@ export function deleteLastQuote(event: KeyboardEvent, input: HTMLTextAreaElement
   return true
 }
 
-/** Plain, selectable text in both places. Never treat a quotation as live Markdown. */
-export function quoteNode(quote: SelectionQuote, actions?: { remove(): void; reveal?: () => void }): HTMLElement {
+export function quoteNode(quote: SelectionQuote, reveal?: (quote: SelectionQuote) => void, remove?: () => void): HTMLElement {
   const label = quoteLabel(quote.source)
-  const shortLabel = quote.source.kind === 'file' ? label.split(/[\\/]/).at(-1)! : label
-  const source = el('span', 'quote-source', shortLabel)
-  source.title = label
-  const summary = el('summary', 'quote-summary', source, el('span', 'quote-excerpt', quote.text.trim().slice(0, 120).replace(/\s+/g, ' ')))
-  summary.title = label
-  const text = el('div', 'quote-text', quote.text)
-  text.tabIndex = -1
-  const details = el('details', 'quote-details', summary, text)
-  const row = el('div', 'selection-quote', details)
-  if (actions) {
+  const summary = button('quote-summary', '', '回到引用来源：' + label, () => reveal?.(quote))
+  summary.appendChild(el('span', 'quote-excerpt', quote.text.trim().slice(0, 120).replace(/\s+/g, ' ')))
+  const row = el('span', 'selection-quote', summary)
+  if (remove) {
     row.setAttribute('role', 'listitem')
-    if (actions.reveal) row.appendChild(button('quote-reveal', '', '回到引用来源', actions.reveal, { icon: 'external' }))
-    row.appendChild(button('quote-remove', '', '移除引用：' + label, actions.remove, { icon: 'close' }))
+    row.appendChild(button('quote-remove', '', '移除引用：' + label, remove, { icon: 'close' }))
   }
   return row
 }

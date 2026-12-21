@@ -32,10 +32,6 @@ function representative(group: SidechatUnit): ContextChatMessage {
     ? { ...first, pinned: true } : first
 }
 
-export class SidechatBudgetError extends Error {
-  constructor() { super('侧聊上下文容量不足，请缩短问题或引用，或从最新上下文新开侧聊。') }
-}
-
 export function selectSidechatContext(snapshot: SidechatSnapshot, units: SidechatUnit[], usableTokens: number) {
   const strategy = resolveImageTokenStrategy(snapshot.source.providerName)
   const overhead = requestOverhead({
@@ -51,7 +47,7 @@ export function selectSidechatContext(snapshot: SidechatSnapshot, units: Sidecha
   const plan = planContextItems(representatives, { contextWindow: usableTokens, summaryOutputTokens: 0 },
     undefined, undefined, strategy, undefined, { overhead, costs })
   if (plan.overflowTokens > 0 || plan.availableTokens <= 0) {
-    throw new SidechatBudgetError()
+    throw new Error('侧聊上下文容量不足，请缩短问题或引用，或清空侧聊后重新提问。')
   }
   const kept = new Set(plan.items)
   const reads = new Set<string>()

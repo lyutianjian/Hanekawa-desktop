@@ -64,16 +64,24 @@ export function captureDOM(selection: Selection, sessionId: string): Capture | u
   const rects = range.getClientRects()
   const backwards = selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset
   const anchor = rects[backwards ? 0 : rects.length - 1] ?? range.getBoundingClientRect()
-  const messageId = root.dataset.quoteMessage
-  if (messageId && root.classList.contains('sidechat-answer')) {
-    return { quote: { text, source: { kind: 'sidechat', sessionId, messageId } }, anchor }
+  // Count DOM text, including inline formatting and repeated passages.
+  const location: { textOffset?: number } = {}
+  if (root.textContent) {
+    const prefix = range.cloneRange()
+    prefix.selectNodeContents(root)
+    prefix.setEnd(range.startContainer, range.startOffset)
+    location.textOffset = prefix.toString().length
   }
-  if (messageId && root.closest('.pane')) return { quote: { text, source: { kind: 'message', sessionId, messageId } }, anchor }
+  const messageId = root.dataset.quoteMessage
+  if (messageId && root.closest('.sidechat-log')) {
+    return { quote: { text, source: { kind: 'sidechat', sessionId, messageId, ...location } }, anchor }
+  }
+  if (messageId && root.closest('.pane')) return { quote: { text, source: { kind: 'message', sessionId, messageId, ...location } }, anchor }
   const path = root.dataset.quotePath
   if (!path) return
   const startLine = previewLine(range.startContainer, range.startOffset, false)
   const endLine = previewLine(range.endContainer, range.endOffset, true)
-  if (startLine && endLine) return { quote: { text, source: { kind: 'file', path, startLine, endLine } }, anchor }
+  if (startLine && endLine) return { quote: { text, source: { kind: 'file', path, startLine, endLine, ...location } }, anchor }
 }
 
 export function barPosition(rect: Anchor, width: number, height: number, viewportWidth: number, viewportHeight: number) {

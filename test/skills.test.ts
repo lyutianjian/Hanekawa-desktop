@@ -1,3 +1,4 @@
+import { quoteToken, splitMessage } from '../src/media/selectionQuotes.js'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -520,6 +521,16 @@ test('registerSkillCommands registers disk skills as slash commands', async () =
         displayInput: '/slash-runner hello world',
       },
     }])
+
+    const token = quoteToken({ text: '@private.png', source: { kind: 'message', sessionId: 's1', messageId: 'm' } })
+    await command.run('前' + token + '后', {
+      cwd: dir, sessionId: 's1', writeLine: () => {}, clearMessages: () => {},
+      submitQuery: async (prompt, options) => {
+        assert.ok(splitMessage(prompt, quoteToken).text.endsWith('Prompt: 前' + token + '后'))
+        assert.equal(splitMessage(options!.displayInput!, quoteToken).text, '/slash-runner 前' + token + '后')
+        assert.doesNotMatch(prompt, /【摘录:/)
+      },
+    })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

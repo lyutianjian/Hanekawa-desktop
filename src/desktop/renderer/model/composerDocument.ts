@@ -1,3 +1,4 @@
+import { inlineQuotes } from '../../../media/selectionQuotes.js'
 import { parseSessionReferences } from '../../../runtime/sessionReferenceText.js'
 
 export type ComposerFragment =
@@ -22,6 +23,6 @@ export function serializeComposerDocument(fragments: readonly ComposerFragment[]
 
 /** A serialized URI is one caret stop, even though its visible title is shorter. */
 export function composerAtomicOffset(text: string, offset: number, direction: 'before' | 'after'): number {
-  const span = parseSessionReferences(text).find((entry) => entry.start < offset && offset < entry.end)
+  const span = [...inlineQuotes(text), ...parseSessionReferences(text)].find((entry) => entry.start < offset && offset < entry.end)
   return span ? direction === 'before' ? span.start : span.end : Math.max(0, Math.min(text.length, offset))
 }

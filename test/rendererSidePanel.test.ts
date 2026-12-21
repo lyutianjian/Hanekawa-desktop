@@ -278,6 +278,7 @@ test('returning to a quote always targets local source, never an external app or
   for (const path of ['example.html', 'readme.md', 'unknown.xyz']) {
     await navigation.open(source, { path, line: 3, column: 7 }, actions, intent)
   }
+  await navigation.open(source, { path: 'readme.md', line: 4 }, actions, { ...intent, textOffset: 12 })
   await assert.rejects(navigation.open(source, { path: 'gone/' }, actions, intent), /目录/)
-  assert.deepEqual(calls, ['editor:example.html:3:7', 'editor:readme.md:3:7', 'editor:unknown.xyz:3:7'])
+  assert.deepEqual(calls, ['editor:example.html:3:7', 'editor:readme.md:3:7', 'editor:unknown.xyz:3:7', 'preview:readme.md:4:'])
 })

@@ -1,32 +1,51 @@
 import type { SessionClient } from '../../../runtime/protocol/client.js'
 import type { SidechatEvent, SidechatRequest } from '../../../runtime/protocol/sidechat.js'
-import { quoteLimit, snapshotQuote, type SelectionQuote } from '../../../media/selectionQuotes.js'
+import { createTranscriptState, type TranscriptItem } from './transcript.js'
+import type { WaitingInput } from './waiting.js'
+import { composeMessage, quoteLimit, snapshotQuote, type SelectionQuote } from '../../../media/selectionQuotes.js'
 
-export type SidechatClient = Pick<SessionClient, 'onSidechat' | 'sendSidechat' | 'retrySidechat' | 'stopSidechat' | 'clearSidechat' | 'syncSidechat'>
+export type SidechatClient = Pick<SessionClient, 'onSidechat' | 'sendSidechat' | 'clearSidechat'>
 
-export interface SidechatTurn {
-  request: SidechatRequest
-  question: string
-  quotes: SelectionQuote[]
-  answer: string
-  status: 'running' | 'done' | 'failed' | 'stopped'
-  notice?: string
+class SidechatTurn {
+  readonly startedAt = Date.now()
+  readonly user: TranscriptItem
+  assistant?: TranscriptItem
+  lastTextAt?: number
+  status: 'running' | 'done' | 'failed' = 'running'
+  notice?: TranscriptItem
+
+  constructor(readonly request: SidechatRequest, question: string, quotes: SelectionQuote[]) {
+    const turnId = request.requestId
+    this.user = { id: 'question:' + turnId, turnId, kind: 'user', text: composeMessage(question, [], quotes),
+      createdAt: new Date(this.startedAt).toISOString() }
+  }
+
+  get answer() { return this.assistant?.text ?? '' }
+
+  stream(text: string): void {
+    const id = this.request.requestId
+    this.lastTextAt = text ? Date.now() : undefined
+    this.assistant = text ? { id, turnId: id, kind: 'assistant', text, pending: true } : undefined
+  }
+
+  finish(status: 'done' | 'failed', notice: string, text = this.answer): void {
+    this.status = status
+    const id = this.request.requestId
+    if (notice) this.notice = { id: 'notice:' + id, turnId: id, kind: status === 'failed' ? 'error' : 'notice', text: notice }
+    this.assistant = text.trim() ? { id, turnId: id, kind: 'assistant', text, createdAt: new Date().toISOString() } : undefined
+  }
 }
 
 /** One temporary conversation per live session. Events are authoritative: the
- * RPC may reject after a stop, a clear, or even the next request starting. */
+ * RPC may reject after a clear or even the next request starting. */
 export class SidechatThread {
   readonly turns: SidechatTurn[] = []
   draft = ''
   quotes: SelectionQuote[] = []
-  inherited?: string
   branchId?: string
-  progress: Extract<SidechatEvent, { kind: 'progress' }>['state'] = 'current'
-  syncing = false
   error?: string
   clearing = false
-  stopping = false
-  private pending?: { question: string; quotes: SelectionQuote[]; retry?: SidechatTurn; started?: SidechatTurn }
+  private pending?: { question: string; quotes: SelectionQuote[]; started?: SidechatTurn }
   private readonly unsubscribe: () => void
 
   constructor(readonly sessionId: string, private readonly client: SidechatClient, private readonly changed: () => void) {
@@ -37,6 +56,26 @@ export class SidechatThread {
   get starting() { return !!this.pending }
   get busy() { return this.starting || this.last?.status === 'running' }
   get occupied() { return !!(this.last || this.starting || this.draft || this.quotes.length) }
+
+  transcript() {
+    const last = this.last
+    const running = last?.status === 'running'
+    const activity: WaitingInput = {
+      isStreaming: this.busy,
+      startedAt: running ? last.startedAt : undefined,
+      turnId: running ? last.request.requestId : undefined,
+      activity: running && last.lastTextAt !== undefined
+        ? { kind: 'responding', lastTextAt: last.lastTextAt } : { kind: 'requesting' },
+    }
+    const items: TranscriptItem[] = []
+    for (const turn of this.turns) {
+      items.push(turn.user)
+      if (turn.assistant) items.push(turn.assistant)
+      if (turn.notice) items.push(turn.notice)
+    }
+    const state = { ...createTranscriptState(), items }
+    return { state, activity }
+  }
 
   dispose(): void {
     this.unsubscribe()
@@ -52,10 +91,8 @@ export class SidechatThread {
   private resetBranch(): void {
     this.turns.length = 0
     this.branchId = undefined
-    this.progress = 'current'
-    this.syncing = false
-    this.pending = this.inherited = this.error = undefined
-    this.clearing = this.stopping = false
+    this.pending = this.error = undefined
+    this.clearing = false
   }
 
   add(quote: SelectionQuote): void {
@@ -69,41 +106,15 @@ export class SidechatThread {
     this.changed()
   }
 
-  async sync(): Promise<void> {
-    const branchId = this.branchId
-    if (!branchId || this.syncing || this.busy || this.clearing) return
-    if (this.progress === 'staged' || this.progress === 'current') return
-    this.syncing = true
-    this.error = undefined
-    this.changed()
-    try {
-      await this.client.syncSidechat({ sessionId: this.sessionId, branchId },
-        this.progress === 'available' ? 'sync' : 'restart')
-    } catch (error) {
-      if (this.branchId === branchId) this.error = describe(error)
-    } finally {
-      if (this.branchId === branchId) {
-        this.syncing = false
-        this.changed()
-      }
-    }
-  }
-
-  async send(retry = false): Promise<void> {
-    if (this.busy || this.clearing || this.syncing) return
-    const previous = retry ? this.last : undefined
-    if (retry && previous?.status !== 'failed' && previous?.status !== 'stopped') return
-    if (previous && previous.request.branchId !== this.branchId) return
-    const question = previous?.question ?? this.draft
-    if (!question.trim()) return
-    const pending: NonNullable<typeof this.pending> = { question, quotes: previous?.quotes ?? this.quotes, retry: previous }
+  async send(): Promise<void> {
+    if (this.busy || this.clearing || !this.draft.trim()) return
+    const pending: NonNullable<typeof this.pending> = { question: this.draft, quotes: this.quotes }
     this.pending = pending
     this.error = undefined
     this.changed()
     try {
-      if (previous) await this.client.retrySidechat(previous.request)
-      else await this.client.sendSidechat({ sessionId: this.sessionId, branchId: this.branchId,
-        text: question, quotes: pending.quotes })
+      await this.client.sendSidechat({ sessionId: this.sessionId, branchId: this.branchId,
+        text: pending.question, quotes: pending.quotes })
     } catch (error) {
       if (this.pending === pending) {
         // No branch took ownership yet. Keep the draft.
@@ -111,33 +122,27 @@ export class SidechatThread {
         this.error = describe(error)
       } else if (pending.started?.status === 'running' && this.last === pending.started) {
         // A transport failure can end an RPC without a terminal event.
-        pending.started.status = 'failed'
-        pending.started.notice = describe(error)
-        this.stopping = false
+        pending.started.finish('failed', describe(error))
       } else return
       this.changed()
     }
   }
 
-  async control(kind: 'clear' | 'stop'): Promise<void> {
-    if (this.clearing || this.starting || this.syncing) return
-    const last = this.last
-    if (!last) {
-      if (kind === 'clear') { this.reset(); this.changed() }
+  async clear(): Promise<void> {
+    if (this.clearing || this.starting) return
+    const branchId = this.branchId
+    if (!branchId) {
+      this.reset()
+      this.changed()
       return
     }
-    if (kind === 'stop') {
-      if (last.status !== 'running' || this.stopping) return
-      this.stopping = true
-    } else this.clearing = true
+    this.clearing = true
     this.changed()
     try {
-      if (kind === 'stop') await this.client.stopSidechat(last.request)
-      else await this.client.clearSidechat({ sessionId: this.sessionId, branchId: this.branchId! })
+      await this.client.clearSidechat({ sessionId: this.sessionId, branchId })
     } catch (error) {
-      if (this.last !== last || (kind === 'stop' && last.status !== 'running')) return
-      if (kind === 'stop') this.stopping = false
-      else this.clearing = false
+      if (this.branchId !== branchId) return
+      this.clearing = false
       this.error = describe(error)
       this.changed()
     }
@@ -146,20 +151,7 @@ export class SidechatThread {
   private receive(event: SidechatEvent): void {
     const last = this.last
     if (event.sessionId !== this.sessionId || (this.branchId && this.branchId !== event.branchId)) return
-    if (event.kind === 'progress') {
-      if (!this.branchId) return
-      this.progress = event.state
-    } else if (event.kind === 'restarted') {
-      if (!this.branchId) return
-      if (this.progress === 'oversized' && last?.status === 'failed' && !this.draft && !this.quotes.length) {
-        this.draft = last.question
-        this.quotes = [...last.quotes]
-      }
-      this.branchId = event.nextBranchId
-      this.progress = 'current'
-      this.syncing = false
-      this.inherited = undefined
-    } else if (event.kind === 'cleared') {
+    if (event.kind === 'cleared') {
       if (!last) return
       if (event.reason === 'source') {
         this.resetBranch()
@@ -167,34 +159,25 @@ export class SidechatThread {
       } else this.reset()
     } else if (event.kind === 'start') {
       const pending = this.pending
-      if (!pending || pending.retry?.request.requestId !== event.retryOf) return
+      if (!pending) return
       this.pending = undefined
-      if (pending.retry) this.turns.pop()
-      else {
-        this.draft = ''
-        this.quotes = this.quotes.filter(q => !pending.quotes.includes(q))
-      }
+      this.draft = ''
+      this.quotes = this.quotes.filter(q => !pending.quotes.includes(q))
       const { sessionId, branchId, requestId } = event
       this.branchId = branchId
-      pending.started = { request: { sessionId, branchId, requestId }, question: pending.question,
-        quotes: pending.quotes, answer: '', status: 'running' }
+      pending.started = new SidechatTurn({ sessionId, branchId, requestId }, pending.question, pending.quotes)
       this.turns.push(pending.started)
     } else {
       if (last?.status !== 'running' || last.request.requestId !== event.requestId) return
       switch (event.kind) {
-        case 'inherited': this.inherited = event.at; break
-        case 'reset-text': last.answer = ''; break
-        case 'delta': last.answer += event.text; break
+        case 'reset-text': last.stream(''); break
+        case 'delta': last.stream(last.answer + event.text); break
         case 'done':
-          last.status = 'done'
-          last.answer = event.reply.content
-          last.notice = [event.reply.trimmed && '上下文已裁剪，请求前缀有变化。', event.reply.toolNotice,
-            event.reply.stopReason === 'max_tokens' && '已达到输出长度上限。'].filter(Boolean).join(' ')
+          last.finish('done', [event.reply.trimmed && '已省略较早的对话。', event.reply.toolNotice,
+            event.reply.stopReason === 'max_tokens' && '已达到输出长度上限。'].filter(Boolean).join(' '), event.reply.content)
           break
-        case 'stopped': last.status = 'stopped'; last.notice = '已停止'; break
-        case 'failed': last.status = 'failed'; last.notice = event.message; break
+        case 'failed': last.finish('failed', event.message); break
       }
-      if (last.status !== 'running') this.stopping = false
     }
     this.changed()
   }

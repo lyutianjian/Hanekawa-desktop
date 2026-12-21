@@ -256,6 +256,8 @@ export interface TranscriptItem {
   readonly toolName?: string
   /** The turn this item belongs to. Absent = outside every turn. */
   readonly turnId?: string
+  /** On a user message: the latest retry starts a new timing span without changing the message time. */
+  readonly retryStartedAt?: string
   /** The originating record's timestamp; the fallback source of a group's duration. */
   readonly createdAt?: string
   /**
@@ -431,10 +433,9 @@ export function createTranscriptState(
   records: readonly SessionRecord[] = [],
   toolDisplays?: ToolDisplayLookup,
 ): TranscriptState {
-  const retried = new Set(records.flatMap((record) => (record.type === 'turn_retry' ? [record.failureId] : [])))
-  let items: readonly TranscriptItem[] = collapseById(records
-    .filter((record) => !retried.has(record.id))
-    .flatMap((record) => recordItems(record, toolDisplays)))
+  const retries = records.filter(record => record.type === 'turn_retry')
+  const visible = collapseById(records.flatMap(record => recordItems(record, toolDisplays)))
+  let items = applyRetries(visible, retries)
   for (const record of records) {
     if (record.type === 'subagent_task') items = applySubagentTask(items, record)
   }
@@ -579,6 +580,19 @@ export function withFailureActions(state: TranscriptState): TranscriptState {
   }
 }
 
+function applyRetries(
+  items: readonly TranscriptItem[],
+  retries: readonly { failureId: string; userMessageId: string; createdAt: string }[],
+): readonly TranscriptItem[] {
+  if (retries.length === 0) return items
+  const failures = new Set(retries.map(retry => retry.failureId))
+  const starts = new Map(retries.map(retry => [retry.userMessageId, retry.createdAt]))
+  return items.filter(item => !failures.has(item.id)).map(item => {
+    const retryStartedAt = starts.get(item.id)
+    return retryStartedAt === undefined ? item : { ...item, retryStartedAt }
+  })
+}
+
 export function applySessionEvent(
   state: TranscriptState,
   event: SessionEvent,
@@ -590,7 +604,10 @@ export function applySessionEvent(
     case 'turn-start':
       // A retry runs on the message already on screen; the failure it retries goes.
       if (event.retryOf !== undefined) {
-        return { state: { ...state, items: state.items.filter((item) => item.id !== event.retryOf), isThinking: false } }
+        const items = applyRetries(state.items, [{
+          failureId: event.retryOf, userMessageId: event.messageId, createdAt: event.createdAt,
+        }])
+        return { state: { ...state, items, isThinking: false } }
       }
       // A wake turn's input is reminders for the model, hidden on replay too.
       if (isSystemReminderBlock(event.displayInput)) return { state: { ...state, isThinking: false } }
@@ -691,12 +708,7 @@ export function applySessionEvent(
       // it would sit there looking like it was still arriving. Thinking is *not*
       // dropped: it is this turn's reasoning, and it stays as steps.
       //
-      // The measured elapsed time rides on a `duration` item stamped with the
-      // turn, which `groupTranscript` folds into the group head rather than
-      // drawing as a row (§5.3). It is minted unconditionally now — before T3 a
-      // turn that thought suppressed it and handed the total to the last thinking
-      // block instead, which under §4.2's segmentation would pin a whole turn's
-      // time to whichever request happened to reason last.
+      // Only a completed attempt contributes to the reply footer. Retries reuse the turn id.
       const items = closeThinkingSegments(state.items.filter((item) => item.id !== DRAFT_ID))
       const summary = formatTurnSummary(event)
       return {
@@ -728,12 +740,8 @@ export function applySessionEvent(
   return assertNever(event)
 }
 
-/**
- * `aborted` is the signal's state, not "did it throw" — a *failed* turn is not
- * aborted and still gets its duration line, matching the TUI.
- */
 export function formatTurnSummary(event: Extract<SessionEvent, { type: 'turn-end' }>): string | undefined {
-  if (event.aborted) return undefined
+  if (event.aborted || event.failed) return undefined
   return `已处理 ${formatWorkedDuration(event.durationMs)}`
 }
 
@@ -1014,7 +1022,8 @@ function applyRecord(
   const turnId = recordStamp(record).turnId ?? state.turnId
 
   if (record.type === 'turn_retry') {
-    return { ...state, turnId, items: state.items.filter((item) => item.id !== record.failureId) }
+    const items = applyRetries(state.items, [record])
+    return { ...state, turnId, items }
   }
 
   const produced = recordItems(record, toolDisplays)
@@ -1711,7 +1720,7 @@ function buildTranscriptEntriesWithModel(
   const entries: TranscriptEntry[] = []
   const interruptedTurns = new Set(items.filter((item) => item.interrupt === true).map((item) => item.turnId))
   let segment: TranscriptItem[] = []
-  let turn: { id: string; first: number; last: number; settled: boolean } | undefined
+  let turn: { id: string; first: number; last: number; settled: boolean; retryStart?: number } | undefined
   let activeModel: string | undefined = initialModel
 
   // Keep a trailing thought independent until another call confirms it belongs in the group.
@@ -1723,8 +1732,9 @@ function buildTranscriptEntriesWithModel(
     segment = []
   }
   const closeTurn = (): void => {
-    if (turn && !turn.settled && turn.last > turn.first) {
-      const durationMs = turn.last - turn.first
+    if (!turn) return
+    const durationMs = turn.last - (turn.retryStart ?? turn.first)
+    if (!turn.settled && durationMs > 0) {
       entries.push({
         kind: 'item',
         item: { id: `duration-span-${turn.id}`, kind: 'duration', text: `已处理 ${formatWorkedDuration(durationMs)}`, durationMs, turnId: turn.id },
@@ -1740,13 +1750,14 @@ function buildTranscriptEntriesWithModel(
       turn = { id: item.turnId, first: Infinity, last: -Infinity, settled: false }
     }
     if (turn && item.turnId !== undefined) {
+      if (item.retryStartedAt !== undefined) turn.retryStart = Date.parse(item.retryStartedAt)
       const stamp = item.createdAt === undefined ? NaN : Date.parse(item.createdAt)
       if (Number.isFinite(stamp)) {
         turn.first = Math.min(turn.first, stamp)
         turn.last = Math.max(turn.last, stamp)
       }
     }
-    if (turn && (item.kind === 'duration' || item.interrupt === true)) turn.settled = true
+    if (turn && (item.kind === 'duration' || item.kind === 'turn-failure' || item.interrupt === true)) turn.settled = true
     if (item.model !== undefined) {
       if (activeModel !== undefined && activeModel !== item.model) {
         flush(false)

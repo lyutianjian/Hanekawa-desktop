@@ -1,3 +1,5 @@
+import { quoteNode } from './quoteView.js'
+import { replaceInlineQuotes, type SelectionQuote } from '../../../media/selectionQuotes.js'
 import { sessionReferenceMarkdown } from '../../../runtime/sessionReferenceText.js'
 import { composerAtomicOffset } from '../model/composerDocument.js'
 import { splitUserMessage } from '../model/userMessage.js'
@@ -7,6 +9,7 @@ import { icon } from './icons.js'
 
 interface EditState { text: string; start: number; end: number }
 export interface ComposerEditor {
+  focus(): void
   render(commands: readonly WireCommandInfo[]): void
   insertText(text: string): void
   editValue(text: string, cursorPos: number): void
@@ -15,6 +18,7 @@ export interface ComposerEditor {
 
 /** Installs the existing string/caret interface on the local contenteditable. */
 export function installComposerEditor(input: HTMLTextAreaElement, actions: {
+  onRevealQuote?: (quote: SelectionQuote) => void
   onOpenSessionReference?: (ref: string) => void
   onResolveSessionReference?: (ref: string) => Promise<{ title: string; projectName: string } | undefined>
 } = {}): ComposerEditor | undefined {
@@ -116,7 +120,17 @@ export function installComposerEditor(input: HTMLTextAreaElement, actions: {
     return { text: text(), start, end }
   }
   function paint(value: string, start: number, end: number): void {
+    let cursor = 0
     const nodes = splitUserMessage(value, commands).map((segment): Node => {
+      const position = cursor
+      cursor += segment.text.length
+      if (segment.kind === 'quote') {
+        const node = quoteNode(segment.quote, actions.onRevealQuote)
+        node.addEventListener('mousedown', event => event.preventDefault())
+        node.contentEditable = 'false'
+        node.dataset.composerSource = segment.text
+        return node
+      }
       if (segment.kind === 'session-reference') {
         const node = el('span', 'session-reference', icon('message-circle'), segment.label)
         node.contentEditable = 'false'
@@ -142,8 +156,6 @@ export function installComposerEditor(input: HTMLTextAreaElement, actions: {
               }
               node.title = `${resolved.title} · ${resolved.projectName}`
               if (segment.text !== segment.uri) return
-              const position = value.indexOf(segment.text)
-              if (position < 0) return
               const current = state()
               const markdown = sessionReferenceMarkdown({ sessionId: segment.sessionId, title: resolved.title })
               const end = position + segment.text.length
@@ -260,7 +272,7 @@ export function installComposerEditor(input: HTMLTextAreaElement, actions: {
     paint(current.text, current.start, current.end)
   })
   host.addEventListener('keydown', (event) => {
-    if (composing || event.isComposing) return
+    if (composing || event.isComposing || event.keyCode === 229 || event.target !== host) return
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
       event.preventDefault(); history(!event.shiftKey); return
     }
@@ -269,13 +281,14 @@ export function installComposerEditor(input: HTMLTextAreaElement, actions: {
     }
     // Let Chromium extend selections and move by word/line around atomic nodes.
     if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return
+    if (!['Backspace', 'ArrowLeft', 'Delete', 'ArrowRight'].includes(event.key)) return
     const current = state()
     if (current.start !== current.end) return
     const segments = splitUserMessage(current.text, commands)
     let at = 0
     for (const segment of segments) {
       const end = at + segment.text.length
-      if (segment.kind === 'session-reference' || segment.kind === 'command') {
+      if (segment.kind === 'quote' || segment.kind === 'session-reference' || segment.kind === 'command') {
         const backward = event.key === 'Backspace' || event.key === 'ArrowLeft'
         const forward = event.key === 'Delete' || event.key === 'ArrowRight'
         if (backward && current.start === end || forward && current.start === at) {
@@ -291,17 +304,21 @@ export function installComposerEditor(input: HTMLTextAreaElement, actions: {
       at = end
     }
   })
+  const draftFormat = 'application/x-hanekawa-draft'
   for (const type of ['copy', 'cut'] as const) host.addEventListener(type, (event) => {
     const current = state()
     if (current.start === current.end || !event.clipboardData) return
     event.preventDefault()
-    event.clipboardData.setData('text/plain', current.text.slice(current.start, current.end))
+    const selected = current.text.slice(current.start, current.end)
+    const plain = replaceInlineQuotes(selected, quote => '“' + quote.text + '”')
+    if (plain !== selected) event.clipboardData.setData(draftFormat, selected)
+    event.clipboardData.setData('text/plain', plain)
     if (type === 'cut') insertText('')
   })
   host.addEventListener('paste', (event) => {
     if (!event.clipboardData || Array.from(event.clipboardData.files).some((file) => file.type.startsWith('image/'))) return
     event.preventDefault()
-    insertText(event.clipboardData.getData('text/plain'))
+    insertText(event.clipboardData.getData(draftFormat) || event.clipboardData.getData('text/plain'))
   })
   host.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-session-uri]') : null
@@ -311,6 +328,12 @@ export function installComposerEditor(input: HTMLTextAreaElement, actions: {
   host.contentEditable = 'true'
   host.setAttribute('data-placeholder', placeholder)
   return {
+    focus() {
+      if (document.activeElement === host) return
+      host.focus()
+      // Chromium places the caret at the start after dispatching focus.
+      setSelection(savedStart, savedEnd)
+    },
     editValue,
     insertText,
     placeCaretAtPoint(x, y) {

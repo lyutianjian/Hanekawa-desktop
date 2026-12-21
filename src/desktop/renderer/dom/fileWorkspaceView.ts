@@ -251,10 +251,10 @@ export class FileWorkspace {
     this.paintTabs()
     if (destination?.line !== undefined) {
       if (!editor) this.report(new Error(path + ' 已不是可定位的文本文件'))
-      else if (!editor.rendered && !editor.locate(destination.line, destination.column)) {
-        this.report(new Error(path + ' 已打开，但第 ' + destination.line + ' 行不存在'))
-      } else if (destination.expectedText && !editor.originalAtCursor(destination.expectedText)) {
-        this.report(new Error('此处内容已更改，已定位到原行号。引用仍保留原文。'))
+      else {
+        const result = editor.locate(destination.line, destination.column, destination.expectedText, destination.textOffset)
+        if (result === 'missing') this.report(new Error(path + ' 已打开，但第 ' + destination.line + ' 行不存在'))
+        if (result === 'changed') this.report(new Error('此处内容已更改，已定位到原行号。引用仍保留原文。'))
       }
     }
     this.updateWatch()

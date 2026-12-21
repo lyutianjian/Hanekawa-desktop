@@ -18,15 +18,15 @@ import { button } from './controls.js'
 import { openFileFind } from './fileFind.js'
 import { editorQuote } from '../model/editorSelection.js'
 import { registerEditorSelection } from './selectionBar.js'
+import { animateQuote, flashQuote } from './quoteHighlight.js'
 import { fileMarkdownNode } from './markdownView.js'
 
-const flashLine = StateEffect.define<number | undefined>()
-const lineFlash = StateField.define<DecorationSet>({
+const flashTarget = StateEffect.define<DecorationSet>()
+const targetFlash = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(value, transaction) {
     for (const effect of transaction.effects) {
-      if (effect.is(flashLine)) return effect.value === undefined ? Decoration.none
-        : Decoration.set([Decoration.line({ class: 'cm-file-target' }).range(effect.value)])
+      if (effect.is(flashTarget)) return effect.value
     }
     return transaction.docChanged || transaction.selection ? Decoration.none : value
   },
@@ -75,7 +75,7 @@ export class FileEditorView {
   private readonly difference = el('pre', 'file-difference')
   private readonly editor: EditorView
   readonly markdown: boolean
-  private flashTimer?: ReturnType<typeof setTimeout>
+  private cancelFlash?: () => void
   private findBar?: ReturnType<typeof openFileFind>
   private previewing: boolean
   private updating = false
@@ -89,7 +89,7 @@ export class FileEditorView {
     this.preview.tabIndex = 0
     this.buffer = new FileEditorBuffer(file, save, () => { this.render(); changed() })
     this.editor = new EditorView({ parent: this.code, state: EditorState.create({ doc: file.content, extensions: [
-      theme, lineFlash, lineNumbers(), drawSelection(), highlightActiveLine(), history(), bracketMatching(),
+      theme, targetFlash, lineNumbers(), drawSelection(), highlightActiveLine(), history(), bracketMatching(),
       search(), highlightSelectionMatches(), syntaxHighlighting(highlighting), language(file.path),
       keymap.of([
         { key: 'Mod-s', run: () => { void this.buffer.flush(); return true } },
@@ -168,24 +168,35 @@ export class FileEditorView {
     this.findBar = openFileFind(this.findHost, this.previewing ? this.preview : this.editor, () => { this.findBar = undefined })
   }
 
-  originalAtCursor(text: string): boolean {
-    const { doc, selection } = this.editor.state
-    const start = selection.main.head
-    return start + text.length <= doc.length && doc.sliceString(start, start + text.length) === text
-  }
-
-  locate(line: number, column?: number): boolean {
-    const position = filePosition(this.editor.state.doc, line, column)
-    clearTimeout(this.flashTimer)
-    const clear = () => this.editor.dispatch({ effects: flashLine.of(undefined) })
-    if (!position) { clear(); return false }
+  locate(line: number, column?: number, expectedText?: string, textOffset?: number): 'found' | 'missing' | 'changed' {
+    if (this.previewing) {
+      if (!expectedText || flashQuote(this.preview, this.preview, expectedText, textOffset)) return 'found'
+      const block = Array.from(this.preview.querySelectorAll<HTMLElement>('[data-start-line]'))
+        .find(node => Number(node.dataset.startLine) <= line && Number(node.dataset.endLine) >= line)
+      block?.scrollIntoView({ block: 'center' })
+      return block ? 'changed' : 'missing'
+    }
+    const { doc } = this.editor.state
+    const position = filePosition(doc, line, column)
+    this.cancelFlash?.()
+    const clear = () => this.editor.dispatch({ effects: flashTarget.of(Decoration.none) })
+    if (!position) { clear(); return 'missing' }
     const { from, anchor } = position
+    const end = anchor + (expectedText?.length ?? 0)
+    const matches = expectedText && end <= doc.length && doc.sliceString(anchor, end) === expectedText
+    const target = matches
+      ? Decoration.mark({ class: 'cm-quote-target' }).range(anchor, end)
+      : Decoration.line({ class: 'cm-file-target' }).range(from)
     this.editor.dispatch({
       selection: { anchor },
-      effects: [EditorView.scrollIntoView(anchor, { y: 'center' }), flashLine.of(from)],
+      effects: [EditorView.scrollIntoView(anchor, { y: 'center' }), flashTarget.of(Decoration.set([target]))],
     })
-    this.flashTimer = setTimeout(clear, 1500)
-    return true
+    if (matches) this.cancelFlash = animateQuote(this.editor.contentDOM, clear)
+    else {
+      const timer = setTimeout(clear, 1500)
+      this.cancelFlash = () => clearTimeout(timer)
+    }
+    return expectedText && !matches ? 'changed' : 'found'
   }
 
   blur(): void { this.findBar?.close() }
@@ -193,5 +204,5 @@ export class FileEditorView {
     if (this.previewing) this.preview.focus({ preventScroll: true })
     else { this.editor.focus(); this.editor.requestMeasure() }
   }
-  dispose(): void { clearTimeout(this.flashTimer); this.blur(); this.disposed = true; this.buffer.dispose(); this.editor.destroy(); this.element.remove() }
+  dispose(): void { this.cancelFlash?.(); this.blur(); this.disposed = true; this.buffer.dispose(); this.editor.destroy(); this.element.remove() }
 }

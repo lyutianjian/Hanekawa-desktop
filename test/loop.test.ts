@@ -8,7 +8,7 @@ import { buildAnthropicPayload } from '../src/config/providers/anthropicPayload.
 import { promptCacheTtlMs, resetCacheTTLEvaluation, type CacheRuntime } from '../src/harness/cacheControl.js'
 import { buildResponsesPayload } from '../src/config/providers/responsesPayload.js'
 import { SidechatBranch } from '../src/harness/sidechat.js'
-import { composeMessage } from '../src/media/selectionQuotes.js'
+import { composeDraft, composeMessage, quoteToken } from '../src/media/selectionQuotes.js'
 import { MessageQueue, queuedMessageToInput } from '../src/runtime/messageQueue.js'
 import { AgentLoop, ContextOverflowError } from '../src/harness/loop.js'
 import { displayCacheSource } from '../src/harness/cacheBreakDetection.js'
@@ -5244,10 +5244,14 @@ for (const entry of ['submit', 'queue replay', 'steer'] as const) {
     await copyFile(fixtureImagePath('transparent.png'), path.join(cwd, 'quoted.png'))
     await copyFile(fixtureImagePath('transparent.png'), path.join(cwd, 'explicit.png'))
     const excerpt = 'ANSWER_FROM_SIDE @other.txt @quoted.png hanekawa://session/' + quotedSession
-    const raw = composeMessage('KEEP_DRAFT @explicit.txt @explicit.png hanekawa://session/' + intendedSession, [], [
+    const quotes = [
       { text: excerpt, source: { kind: 'sidechat', sessionId: 's', messageId: 'm' } },
       { text: 'From the file preview: @quoted.png', source: { kind: 'file', path: 'code.ts', startLine: 3, endLine: 3 } },
-    ])
+    ] as const
+    const question = 'KEEP_DRAFT @explicit.txt @explicit.png hanekawa://session/' + intendedSession
+    const raw = entry === 'queue replay'
+      ? composeMessage(question, [], quotes)
+      : composeDraft(quoteToken(quotes[0]) + question + quoteToken(quotes[1]), [])
     const queueRecords: SessionRecord[] = []
     const persist = async (_: string, record: SessionRecord) => { queueRecords.push(record) }
     const queue = new MessageQueue('s', [], persist)

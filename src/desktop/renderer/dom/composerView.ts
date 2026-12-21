@@ -9,7 +9,6 @@ import {
 } from '../model/composer.js'
 import type { AttachmentStripView } from '../model/composerAttachments.js'
 import { matchInputCommand } from '../model/commandRouting.js'
-import { deleteLastQuote, quoteNode } from './quoteView.js'
 import type { SelectionQuote } from '../../../media/selectionQuotes.js'
 import type { AttachedPath } from '../../../media/attachedPaths.js'
 import {
@@ -123,7 +122,7 @@ export interface ComposerView {
    * not a popover. Only the active pane may call this; a background pane
    * passes an empty view to clear the paint.
    */
-  renderAttachments(view: AttachmentStripView, paths?: readonly AttachedPath[], quotes?: readonly SelectionQuote[]): void
+  renderAttachments(view: AttachmentStripView, paths?: readonly AttachedPath[]): void
   /**
    * Why the send button cannot send right now, when it has a say: pending or
    * failed attachments, or an unconfigured model.
@@ -184,7 +183,6 @@ export function createComposerView(els: {
   /** A draft's ✕. The pane releases the host-side hold for ready drafts. */
   onRemoveAttachment: (draftId: string) => void
   /** Quote operations affect only the current draft, never submit it. */
-  onRemoveQuote?: (index: number) => void
   onRevealQuote?: (quote: SelectionQuote) => void
   /** A dropped file or folder's ✕. */
   onRemovePath: (path: string) => void
@@ -298,7 +296,6 @@ export function createComposerView(els: {
   let attachPresence: Presence | undefined
   let attachItems: HTMLButtonElement[] = []
   /** What the strip was last drawn from; repaints are signed, like the pill's. */
-  let paintedQuotes: readonly SelectionQuote[] = []
   let attachSignature: string | undefined
   /** The send button's explanatory note, applied to title/aria-label. */
   let sendBlockNote: string | undefined
@@ -392,34 +389,26 @@ export function createComposerView(els: {
    * and rebuilding a tile the pointer is on at that rate is what the signature
    * guards exist to stop.
    */
-  function renderAttachments(view: AttachmentStripView, paths: readonly AttachedPath[] = [], quotes: readonly SelectionQuote[] = []): void {
+  function renderAttachments(view: AttachmentStripView, paths: readonly AttachedPath[] = []): void {
     const signature = [
-      ...(quotes.length ? ['quotes'] : []),
       ...paths.map((entry) => `${entry.kind}:${entry.path}`),
       ...view.rows.map((row) => `${row.draftId}:${row.state}:${row.label}:${row.detail ?? ''}:${row.thumbUrl ?? ''}`),
     ].join('|')
-    if (signature === attachSignature && quotes.length === paintedQuotes.length && quotes.every((quote, i) => quote === paintedQuotes[i])) {
+    if (signature === attachSignature) {
       setSendBlockNote(view.sendBlockNote)
       return
     }
-    paintedQuotes = quotes
     attachSignature = signature
     sendBlockNote = view.sendBlockNote
     applySubmitState()
 
     replace(els.attachStrip)
-    if (view.rows.length === 0 && paths.length === 0 && quotes.length === 0) {
+    if (view.rows.length === 0 && paths.length === 0) {
       els.attachStrip.removeAttribute('aria-label')
       return
     }
     els.attachStrip.setAttribute('role', 'list')
     els.attachStrip.setAttribute('aria-label', '待发送附件')
-    quotes.forEach((quote, index) => {
-      els.attachStrip.appendChild(quoteNode(quote, {
-        remove: () => actions.onRemoveQuote?.(index),
-        ...(actions.onRevealQuote ? { reveal: () => actions.onRevealQuote?.(quote) } : {}),
-      }))
-    })
     for (const entry of paths) {
       const tile = pathTileNode(entry)
       tile.appendChild(button('attachment-remove', '', `移除 ${entry.path}`, () => actions.onRemovePath(entry.path), { icon: 'close' }))
@@ -1035,7 +1024,6 @@ export function createComposerView(els: {
   els.input.addEventListener('compositionend', () => renderInput())
   els.input.addEventListener('keydown', (event) => {
     if (event.key !== 'Backspace' || event.isComposing) return
-    if (actions.onRemoveQuote && deleteLastQuote(event, els.input, paintedQuotes.length, actions.onRemoveQuote)) return
     const match = matchInputCommand(els.input.value, commands)
     const cursor = els.input.selectionStart
     if (!match?.command.isSkill || cursor !== els.input.selectionEnd || cursor <= match.start) return
@@ -1118,7 +1106,8 @@ export function createComposerView(els: {
       applySubmitState()
     },
     focus() {
-      els.input.focus()
+      if (richEditor) richEditor.focus()
+      else els.input.focus()
     },
     setLocked(reason) {
       if (locked === (reason !== undefined) && (reason ?? defaultPlaceholder) === els.input.placeholder) return

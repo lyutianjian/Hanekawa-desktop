@@ -1,3 +1,4 @@
+import { composeDraft } from '../media/selectionQuotes.js'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { TextDecoder } from 'node:util'
@@ -175,14 +176,14 @@ function createSkillCommand(cwd: string, skillName: string, description: string)
       const prompt = await buildSkillCommandPrompt(skill, args, {
         runShellCommand: context.runShellCommand,
       })
-      await context.submitQuery(prompt, {
+      await context.submitQuery(composeDraft(prompt, []), {
         ...(skill.allowedTools ? { allowedTools: skill.allowedTools } : {}),
         ...(skill.model ? { model: skill.model } : {}),
         ...(skill.effort ? { effort: skill.effort } : {}),
         ...(skill.hooks ? { hooks: skill.hooks } : {}),
         skillName: skill.name,
-        skillArgs: args.trim(),
-        displayInput: formatSkillDisplayInput(skill.name, args),
+        skillArgs: composeDraft(args.trim(), []),
+        displayInput: composeDraft(formatSkillDisplayInput(skill.name, args), []),
       })
     },
   }

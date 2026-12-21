@@ -321,3 +321,12 @@ test('open-with accepts only app IDs, never commands or application paths', () =
   }
   assert.equal(parseHostCommand({ ...sample, command: 'open' }).ok, false)
 })
+
+test('sidechat accepts send and clear only', () => {
+  const target = { sessionId: 's', branchId: 'b' }
+  const accepts = (action: object) => parseHostCommand({ type: 'sidechat', id: '1', action }).ok
+  assert.ok(accepts({ kind: 'send', ...target, text: 'follow up' }))
+  assert.ok(accepts({ kind: 'clear', ...target }))
+  for (const kind of ['sync', 'restart']) assert.equal(accepts({ kind, ...target }), false)
+  for (const kind of ['stop', 'retry']) assert.equal(accepts({ kind, ...target, requestId: 'r' }), false)
+})

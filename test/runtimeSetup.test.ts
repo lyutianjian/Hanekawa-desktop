@@ -224,7 +224,7 @@ test('sidechat streams separately from a foreground turn, settles attempts once 
   assert.equal(store.loadSessionUsage(sessionId)!.total.inputTokens, after.total.inputTokens)
 })
 
-test('sidechat stops independently, retries only the failed request, and ignores invalidated streams', async t => {
+test('clearing a sidechat leaves the main turn running and a failed question does not block the next one', async t => {
   const gate = delayGate()
   const main = delayGate()
   const requests: ModelRequest[] = []
@@ -241,20 +241,20 @@ test('sidechat stops independently, retries only the failed request, and ignores
   })
   const turn = client.submit('main')
   await until(() => client.getSnapshot().isStreaming)
-  const pending = client.sendSidechat({ sessionId, text: 'retry me' })
+  const pending = client.sendSidechat({ sessionId, text: 'first question' })
   await until(() => requests.length === 1)
   const first = events.find(e => e.kind === 'start')!
-  await client.stopSidechat(first)
+  await client.clearSidechat(first)
   assert.equal(requests[0]!.retry!.signal!.aborted, true)
   assert.equal(client.getSnapshot().isStreaming, true)
   gate.release()
   await assert.rejects(pending, /已停止/)
-  await assert.rejects(client.retrySidechat(first), /429 offline/)
+  await assert.rejects(client.sendSidechat({ sessionId, text: 'failed question' }), /429 offline/)
   const failed = events.find(e => e.kind === 'failed')!
-  await assert.rejects(client.retrySidechat(first), /无法重试/)
-  const ok = await client.retrySidechat(failed)
-  assert.deepEqual(requests.map(req => req.messages.at(-1)!.content), ['retry me', 'retry me', 'retry me'])
-  assert.equal(ok.branchId, first.branchId)
+  const ok = await client.sendSidechat({ ...failed, text: 'new question' })
+  assert.notEqual(failed.branchId, first.branchId)
+  assert.equal(ok.branchId, failed.branchId)
+  assert.doesNotMatch(JSON.stringify(requests[2]!.messages), /failed question/)
   await client.clearSidechat(ok)
   assert.equal(requests[0]!.sidechat!.transport.closed, true)
   const next = await client.sendSidechat({ sessionId, text: 'new conversation' })
@@ -381,45 +381,25 @@ test('an active sidechat neither blocks the main queue nor receives a main-only 
   assert.equal((await pending).content, response.content)
 })
 
-test('manual sync: opposite decisions, retry, then /compact requires an explicit fresh fork', async t => {
+test('a sidechat retains its starting context until cleared, then inherits the current conversation', async t => {
   const side: ModelRequest[] = []
-  const { client, sessionId, events } = await sidechatSetup(t, async req => {
-    if (!req.sidechat) return { ...response, content: 'settled main decision' }
-    side.push(req)
-    if (side.length === 3) throw new Error('offline failure')
-    const updated = req.messages.some(m => m.content.includes('change to blue'))
-    return { ...response, content: updated ? 'blue' : 'red' }
+  const { client, sessionId } = await sidechatSetup(t, async req => {
+    if (req.sidechat) side.push(req)
+    return response
   })
   await client.submit('Use red')
   const first = await client.sendSidechat({ sessionId, text: 'what color?' })
   await client.submit('Correction: change to blue')
-  assert.ok(events.some(e => e.kind === 'progress' && e.state === 'available'))
-  assert.equal((await client.sendSidechat({ ...first, text: 'still red?' })).content, 'red')
-  await client.syncSidechat(first)
-  await client.syncSidechat(first)
-  assert.equal(events.filter(e => e.kind === 'progress' && e.state === 'staged').length, 1)
-  await assert.rejects(client.sendSidechat({ ...first, text: 'updated color?' }), /offline failure/)
-  const failure = events.find(e => e.kind === 'failed')!
-  await client.syncSidechat(first)
-  assert.equal((await client.retrySidechat(failure)).content, 'blue')
-  assert.deepEqual(side[2]!.messages.at(-2), side[3]!.messages.at(-2))
-  assert.equal(JSON.stringify(side[3]!.messages).match(/change to blue/g)?.length, 1)
-  await client.syncSidechat(first)
-  assert.equal(side.length, 4)
-  await client.runCommand('/compact')
-  assert.ok(events.some(e => e.kind === 'progress' && e.state === 'disconnected'))
-  await client.syncSidechat(first, 'restart')
-  const restart = events.find(e => e.kind === 'restarted')!
-  assert.notEqual(restart.nextBranchId, first.branchId)
+  await client.sendSidechat({ ...first, text: 'still red?' })
+  assert.doesNotMatch(JSON.stringify(side[1]!.messages), /change to blue/)
+  await client.clearSidechat(first)
+  await client.sendSidechat({ sessionId, text: 'fresh question' })
   assert.ok(side[0]!.sidechat!.transport.closed)
-  assert.equal(side.length, 4)
-  await assert.rejects(client.syncSidechat(first), /已变化/)
-  await client.sendSidechat({ sessionId, branchId: restart.nextBranchId, text: 'fresh question' })
-  assert.doesNotMatch(JSON.stringify(side.at(-1)!.messages), /updated color|still red|what color/)
-  assert.match(JSON.stringify(side.at(-1)!.messages), /settled main decision.*fresh question/)
+  assert.doesNotMatch(JSON.stringify(side[2]!.messages), /still red|what color/)
+  assert.match(JSON.stringify(side[2]!.messages), /change to blue.*fresh question/)
 })
 
-test('oversized staged input cannot silently drop the new decision or trap the branch', async t => {
+test('an oversized question does not trap the branch', async t => {
   const requests: ModelRequest[] = []
   const { client, sessionId, pane, events } = await sidechatSetup(t, async req => {
     if (req.sidechat) requests.push(req)
@@ -428,16 +408,14 @@ test('oversized staged input cannot silently drop the new decision or trap the b
   await client.submit('Decision A')
   const first = await client.sendSidechat({ sessionId, text: 'first question' })
   await client.submit('Decision B')
-  await client.syncSidechat(first)
   const loop = pane.runtimeSlot.requireCurrent().loop
   const budget = loop.getContextBudget()
   const override = t.mock.method(loop, 'getContextBudget', () => ({ ...budget, usableContextWindow: 1 }))
   await assert.rejects(client.sendSidechat({ ...first, text: 'latest?' }), /容量不足/)
-  assert.ok(events.some(e => e.kind === 'progress' && e.state === 'oversized'))
+  assert.ok(events.some(e => e.kind === 'failed' && e.message.includes('容量不足')))
   assert.equal(requests.length, 1)
   override.mock.restore()
-  await client.syncSidechat(first, 'restart')
-  const restart = events.find(e => e.kind === 'restarted')!
-  await client.sendSidechat({ sessionId, branchId: restart.nextBranchId, text: 'latest?' })
-  assert.match(JSON.stringify(requests[1]!.messages), /Decision B.*只读侧聊.*latest/)
+  await client.sendSidechat({ ...first, text: 'short question' })
+  assert.match(JSON.stringify(requests[1]!.messages), /Decision A.*只读侧聊.*short question/)
+  assert.doesNotMatch(JSON.stringify(requests[1]!.messages), /Decision B|latest/)
 })

@@ -893,7 +893,7 @@ export class SessionHost implements CoordinationLaneControl {
   private async execute(command: Exclude<HostCommand, { type: 'ui-response' }>): Promise<unknown> {
     switch (command.type) {
       case 'sidechat':
-        if (this.queuePauseDepth > 0 && command.action.kind !== 'stop' && command.action.kind !== 'clear') {
+        if (this.queuePauseDepth > 0 && command.action.kind === 'send') {
           throw new Error('正在回退，请稍后再试。')
         }
         return this.controller.runSidechat(command.action)

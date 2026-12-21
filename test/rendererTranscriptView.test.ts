@@ -3681,6 +3681,39 @@ test('prose between tool calls carries no meta row; only the settled turn\'s ans
   assert.deepEqual(assistants.map(meta), [false, true])
 })
 
+test('retrying a failed reply shows only the successful attempt’s duration, live and on replay', (t) => {
+  const { render, items } = mount(t)
+  const at = (seconds: number) => new Date(2026, 0, 1, 0, 0, seconds).toISOString()
+  const user = { type: 'message', role: 'user', id: 'u', content: 'go', turnId: 't1', createdAt: at(0) } as const
+  const failure = { type: 'turn_failure', id: 'f', userMessageId: 'u', error: 'Request timed out.', createdAt: at(43) } as const
+  const retry = { type: 'turn_retry', id: 'r', userMessageId: 'u', failureId: 'f', turnId: 't1', createdAt: at(60) } as const
+  const answer = { type: 'message', role: 'assistant', id: 'a', content: 'done', turnId: 't1', createdAt: at(65) } as const
+  let state = createTranscriptState()
+  const apply = (event: SessionEvent) => { state = applySessionEvent(state, event).state }
+  const check = (activity: WaitingInput, expected: string[]) => {
+    render(state, NO_DISCLOSURE, activity)
+    assert.deepEqual(items().flatMap(factsOf), expected)
+  }
+
+  apply({ type: 'record', record: user })
+  apply({ type: 'record', record: failure })
+  apply({ type: 'turn-end', failed: true, aborted: false, rolledBack: false, durationMs: 43_000 })
+  check(IDLE_ACTIVITY, [])
+  assert.ok(items().some(item => item.classes.includes('turn-failure')))
+  apply({ type: 'turn-start', messageId: 'u', displayInput: '', createdAt: at(60), retryOf: 'f' })
+  apply({ type: 'record', record: retry })
+  apply({ type: 'record', record: answer })
+  check(RUNNING_T1, [])
+  apply({ type: 'turn-end', aborted: false, rolledBack: false, durationMs: 5_000 })
+  check(IDLE_ACTIVITY, ['用时 5 秒'])
+
+  const partial = { ...answer, id: 'partial', content: 'looking first', createdAt: at(12) }
+  state = createTranscriptState([user, partial, failure])
+  check(IDLE_ACTIVITY, [])
+  state = createTranscriptState([user, partial, failure, retry, answer])
+  check(IDLE_ACTIVITY, ['用时 5 秒'])
+})
+
 test('a turn with no answer hangs its footer under its last entry; side views draw none', (t) => {
   const { render, items } = mount(t)
   const turn: TranscriptItem[] = [

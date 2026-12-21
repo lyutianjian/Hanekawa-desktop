@@ -1,13 +1,19 @@
 import type { SelectionQuote } from '../../../media/selectionQuotes.js'
-import { SidechatThread, type SidechatClient, type SidechatTurn } from '../model/sidechat.js'
-import { button, confirmationButton, nameButton } from './controls.js'
+import { SidechatThread, type SidechatClient } from '../model/sidechat.js'
+import { createRepaint } from '../frame.js'
+import { copyText } from './clipboard.js'
+import { button, confirmationButton } from './controls.js'
+import { icon } from './icons.js'
 import { el, replace } from './dom.js'
-import { markdownNode } from './markdownView.js'
+import type { OpenReference } from './fileLink.js'
+import { createTranscriptView, type TranscriptView } from './transcriptView.js'
 import { quoteNode } from './quoteView.js'
 
 interface Actions {
+  onFileReference?: OpenReference
   onOccupiedChanged?(): void
   quote(quote: SelectionQuote): void
+  revealQuote?(quote: SelectionQuote): void
   open(): void
   close(): void
   onBusyChanged?(): void
@@ -16,9 +22,7 @@ interface Actions {
 export function createSidechatView(parent: HTMLElement, sessionId: string, client: SidechatClient, actions: Actions) {
   const thread = new SidechatThread(sessionId, client, paint)
   let active = false
-  let follow = true
   let busy = false
-  const stamp = el('span', 'sidechat-stamp')
   const clear = button('sidechat-clear side-action', '', '清空侧聊历史和草稿', () => {
     confirm.hidden = false
     cancel.focus()
@@ -29,26 +33,19 @@ export function createSidechatView(parent: HTMLElement, sessionId: string, clien
   })
   const remove = confirmationButton('sidechat-delete', '清空', '清空侧聊历史和草稿', () => {
     confirm.hidden = true
-    void thread.control('clear')
+    void thread.clear()
     input.focus()
   })
-  const confirm = el('div', 'sidechat-actions sidechat-confirm', '清空问答和草稿？', cancel, remove)
+  const confirm = el('div', 'sidechat-confirm', '清空问答和草稿？', cancel, remove)
   confirm.hidden = true
-  const header = el('div', 'sidechat-header', el('h2', 'tasks-title', '侧边聊天'), stamp, clear)
-  const progress = el('span')
-  progress.setAttribute('role', 'status')
-  const sync = button('sidechat-sync', '', '同步最新上下文', () => {
-    void thread.sync()
-    input.focus()
-  })
-  const updates = el('div', 'sidechat-actions', progress, sync)
-  const intro = el('div', 'sidechat-intro', '沿用主对话的上下文，单独问个问题。')
-  const log = el('div', 'sidechat-log', intro)
+  const header = el('div', 'sidechat-header', el('h2', 'tasks-title', '侧边聊天'), clear)
+  const intro = el('div', 'sidechat-intro', icon('message-circle'),
+    el('span', 'sidechat-prompt', '顺便问一句'), el('span', '', '沿用主对话上下文，不打断当前任务'))
+  const log = el('div', 'transcript sidechat-log')
   log.setAttribute('aria-label', '侧聊记录')
+  log.setAttribute('aria-live', 'polite')
   log.tabIndex = -1
-  log.addEventListener('scroll', () => {
-    if (!panel.hidden) follow = log.scrollHeight - log.scrollTop - log.clientHeight < 32
-  })
+  const body = el('div', 'sidechat-body', intro, log)
   const error = el('div', 'sidechat-error')
   error.setAttribute('role', 'alert')
   const selections = el('div', 'sidechat-selections')
@@ -57,17 +54,15 @@ export function createSidechatView(parent: HTMLElement, sessionId: string, clien
   input.rows = 1
   input.placeholder = '在这里提问…'
   input.setAttribute('aria-label', '侧聊问题')
-  const send = button('sidechat-send', '', '发送侧聊问题', submit, { icon: 'send' })
-  const stop = button('sidechat-stop', '', '停止侧聊回答', () => void thread.control('stop'), { icon: 'stop' })
+  const send = button('sidechat-send', '', '发送侧聊问题', submit, { icon: 'arrow-down' })
   const panel = el('section', 'sidechat-panel')
   panel.setAttribute('aria-label', '侧边聊天')
   panel.hidden = true
   panel.appendChild(header)
   panel.appendChild(confirm)
-  panel.appendChild(log)
-  panel.appendChild(updates)
+  panel.appendChild(body)
   panel.appendChild(error)
-  panel.appendChild(el('div', 'sidechat-editor', selections, el('div', 'sidechat-entry', input, send, stop)))
+  panel.appendChild(el('div', 'sidechat-editor', selections, el('div', 'sidechat-entry', input, send)))
   parent.appendChild(panel)
   panel.addEventListener('keydown', event => {
     // The global shell keymap also owns Escape, Enter and permission replies.
@@ -87,7 +82,6 @@ export function createSidechatView(parent: HTMLElement, sessionId: string, clien
 
   function submit(): void {
     if (!active || panel.hidden || thread.busy || !thread.draft.trim()) return
-    follow = true
     void thread.send()
     input.focus()
   }
@@ -107,33 +101,51 @@ export function createSidechatView(parent: HTMLElement, sessionId: string, clien
       occupied = next
       actions.onOccupiedChanged?.()
     }
-    clear.disabled = !thread.occupied || thread.starting || thread.clearing || thread.syncing
+    clear.disabled = !thread.occupied || thread.starting || thread.clearing
     if (clear.disabled) confirm.hidden = true
-    sync.disabled = thread.busy || thread.clearing || thread.syncing
     input.readOnly = thread.starting || thread.clearing
-    send.hidden = thread.busy
-    send.disabled = !thread.draft.trim() || thread.clearing || thread.syncing
-    stop.hidden = !thread.busy
-    stop.disabled = thread.stopping || thread.starting || thread.clearing
+    send.disabled = thread.busy || !thread.draft.trim() || thread.clearing
     if (busy !== thread.busy) {
       busy = thread.busy
       actions.onBusyChanged?.()
     }
   }
 
-  function row(turn: SidechatTurn) {
-    const answer = el('div', 'sidechat-answer')
-    const footer = el('div', 'sidechat-actions')
-    const previous = thread.turns.at(-2)
-    const separator = previous && previous.request.branchId !== turn.request.branchId
-      ? el('div', 'sidechat-intro', '新侧聊 · 不含上方旧问答') : undefined
-    const node = el('article', 'sidechat-turn', separator, ...turn.quotes.map(q => quoteNode(q)),
-      el('div', 'sidechat-question', turn.question), answer, footer)
-    log.appendChild(node)
-    return { turn, node, answer, footer, finished: false }
+  let transcript: TranscriptView | undefined
+  const disclosure = new Map<string, boolean>()
+  const repaint = createRepaint(renderTranscript)
+
+  function renderTranscript(): void {
+    if (!active || document.hidden) return
+    transcript ??= createTranscriptView(log, body, {
+      onToggle(id, expanded) {
+        disclosure.set(id, !expanded)
+        renderTranscript()
+      },
+      onRevealQuote: actions.revealQuote,
+      onOpenPath: (path, line) => actions.onFileReference?.({ path, line }),
+      onFileReference: actions.onFileReference,
+      onViewImage() {},
+      imageThumbUrl: () => undefined,
+      imageViewUrl: () => undefined,
+      onCopy: copyText,
+      assistantAction: item => button('sidechat-quote', '引用到主对话', '添加到主对话草稿', () => {
+        if (active && thread.turns.some(turn => turn.assistant === item)) {
+          actions.quote({ text: item.text, source: { kind: 'sidechat', sessionId, messageId: item.id } })
+        }
+      }, { icon: 'arrow-left' }),
+    })
+    const { state, activity } = thread.transcript()
+    transcript.render(state, disclosure, activity)
   }
 
-  const rows: ReturnType<typeof row>[] = []
+  function syncMotion(): void {
+    const hidden = !active || document.hidden
+    repaint.cancel()
+    if (!hidden) renderTranscript()
+    transcript?.syncMotion(hidden)
+  }
+
   let paintedQuotes: SelectionQuote[] | undefined
   function removeQuote(index: number): void {
     thread.quotes = thread.quotes.filter((_, i) => i !== index)
@@ -147,61 +159,24 @@ export function createSidechatView(parent: HTMLElement, sessionId: string, clien
     if (input.value !== thread.draft) input.value = thread.draft
     if (thread.quotes !== paintedQuotes) {
       paintedQuotes = thread.quotes
-      replace(selections, ...thread.quotes.map((quote, index) => quoteNode(quote, { remove: () => removeQuote(index) })))
+      replace(selections, ...thread.quotes.map((quote, index) => quoteNode(quote, actions.revealQuote, () => removeQuote(index))))
     }
     error.hidden = !thread.error
     error.textContent = thread.error ?? ''
     const last = thread.last
-    intro.hidden = !!last
-    const fresh = last && last.request.branchId !== thread.branchId
-    updates.hidden = thread.progress === 'current' && !fresh
-    const restart = thread.progress === 'disconnected' || thread.progress === 'oversized'
-    const detail = fresh ? '下次提问时重新继承，旧问答仅供查看。'
-      : thread.progress === 'oversized' ? '侧聊容量不足，可缩短问题或重新开始。'
-      : restart ? '主对话上下文已变化，无法增量衔接。'
-      : thread.progress === 'staged' ? '已暂存新进展，下次提问时带入。' : '主对话有新进展'
-    if (progress.textContent !== detail) progress.textContent = detail
-    sync.hidden = thread.progress !== 'available' && !restart
-    const label = restart ? '从最新上下文新开侧聊' : '同步最新上下文'
-    if (sync.textContent !== label) {
-      sync.textContent = label
-      nameButton(sync, label, label)
-    }
-    if (fresh) rows.at(-1)?.footer.querySelector('.sidechat-retry')?.remove()
-    const time = thread.inherited ? new Date(thread.inherited).toTimeString().slice(0, 5) : ''
-    const status = [time && '继承于 ' + time, thread.busy && '回答中…'].filter(Boolean).join(' · ')
-    if (stamp.textContent !== status) stamp.textContent = stamp.title = status
-    // Only the tail changes. Preserve expanded quotes and earlier answer DOM.
-    while (rows.length && rows.at(-1)?.turn !== thread.turns[rows.length - 1]) rows.pop()?.node.remove()
-    if (!last) { follow = true; return }
-    if (rows.length < thread.turns.length) {
-      rows.at(-1)?.footer.querySelector('.sidechat-retry')?.remove()
-      rows.push(row(last))
-    }
-    const tail = rows.at(-1)!
-    if (tail.finished) return
-    if (last.status === 'running') tail.answer.textContent = last.answer || '…'
+    intro.hidden = !!last || thread.busy
+    log.hidden = !intro.hidden
+    if (!last) disclosure.clear()
+    if (!active || document.hidden) return
+    if (last?.status === 'running' && last.answer) repaint.request()
     else {
-      tail.finished = true
-      replace(tail.answer, last.answer && markdownNode(last.answer))
-      if (last.answer) tail.answer.dataset.quoteMessage = last.request.requestId
-      if (last.notice) tail.footer.appendChild(el('span', 'sidechat-notice', last.notice))
-      if (last.status !== 'done') tail.footer.appendChild(button('sidechat-retry', '重试', '重试这个问题', () => {
-        follow = true
-        void thread.send(true)
-        input.focus()
-      }))
-      const text = last.answer.trim() ? last.answer : last.notice && last.status === 'done' ? last.question : ''
-      if (text) tail.footer.appendChild(button('sidechat-quote', '引用到主对话', '只添加引用，不发送', () => {
-        if (active && thread.turns.includes(last)) actions.quote({ text,
-          source: { kind: 'sidechat', sessionId, messageId: last.request.requestId } })
-      }, { icon: 'arrow-left' }))
+      repaint.cancel()
+      renderTranscript()
     }
-    if (!panel.hidden && follow) log.scrollTop = log.scrollHeight
   }
   paint()
   return {
-    sessionId, open,
+    sessionId, open, syncMotion,
     occupied: () => thread.occupied,
     busy: () => busy,
     activate(value: boolean) {
@@ -209,16 +184,20 @@ export function createSidechatView(parent: HTMLElement, sessionId: string, clien
       active = value
       panel.hidden = !active
       if (!active) confirm.hidden = true
-      if (active && follow) log.scrollTop = log.scrollHeight
+      syncMotion()
     },
-    reveal(id: string) {
-      const found = rows.find(r => r.turn.request.requestId === id)
-      if (!found) return false
+    reveal(id: string, text?: string, offset?: number) {
+      const turn = thread.turns.find(turn => turn.request.requestId === id || turn.user.id === id)
+      if (!turn) return false
       actions.open()
-      follow = false
-      found.node.scrollIntoView({ block: 'center' })
-      return true
+      return transcript?.revealMessage(turn.answer ? id : turn.user.id, text, offset) ?? false
     },
-    dispose() { active = false; thread.dispose(); panel.remove() },
+    dispose() {
+      active = false
+      repaint.cancel()
+      transcript?.dispose()
+      thread.dispose()
+      panel.remove()
+    },
   }
 }

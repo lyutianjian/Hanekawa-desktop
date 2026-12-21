@@ -91,7 +91,7 @@ for (const route of ['codex', 'openai', 'anthropic'] as const) {
         const index = calls.push({ body, headers }) - 1
         if (index === 1) started.release()
         if (index === 1 && state === 'streaming') await gate.wait
-        return reply(route, parent.model, [firstAnswer, answer, sideAnswer, 'Done', 'Now use A instead.', 'Still B.', 'Now A.'][index]!, headers.get('thread-id'))
+        return reply(route, parent.model, [firstAnswer, answer, sideAnswer, 'Done', 'Now use A instead.', 'Still B.'][index]!, headers.get('thread-id'))
       })
       const { project, client, save, store } = await protocolSetup(t, false, {
         getAuthorization: async () => ({ accessToken: 'fixture-token', workspaceId: 'fixture-workspace' }),
@@ -150,26 +150,11 @@ for (const route of ['codex', 'openai', 'anthropic'] as const) {
       assert.ok(JSON.stringify(q.items[end]).includes(sideAnswer))
       assert.ok(JSON.stringify(q.items[end + 1]).includes(follow))
       await client.submit('Reverse that decision: choose A, not B.')
-      const beforeSync = await client.sendSidechat({ ...first, text: 'Which decision?' })
-      assert.equal(beforeSync.content, 'Still B.')
+      const followAnswer = await client.sendSidechat({ ...first, text: 'Which decision?' })
+      assert.equal(followAnswer.content, 'Still B.')
       const before = inspect(calls[5]!, route, sessionId, first.branchId)
       assert.doesNotMatch(JSON.stringify(before.items), /Reverse that decision|Now use A/)
-      await client.syncSidechat(first)
-      await client.syncSidechat(first)
       assert.equal(calls.length, 6)
-      const afterSync = await client.sendSidechat({ ...first, text: 'Which decision now?' })
-      assert.equal(afterSync.content, 'Now A.')
-      const after = inspect(calls[6]!, route, sessionId, first.branchId)
-      const prefix = before.items.slice(0, before.items.length - Number(route !== 'codex'))
-      assert.deepEqual(after.staticFields, before.staticFields)
-      assert.deepEqual(after.items.slice(0, prefix.length), prefix)
-      const appended = after.items.slice(prefix.length)
-      assert.equal(appended[1]?.role, 'user')
-      assert.match(JSON.stringify(appended), /Still B.*main-reference.*Reverse that decision.*Now use A.*Which decision now/)
-      assert.equal(JSON.stringify(appended).match(/Reverse that decision/g)?.length, 1)
-      assert.doesNotMatch(JSON.stringify(appended), /只读侧聊|developer|tool_use/)
-      await client.syncSidechat(first)
-      assert.equal(calls.length, 7)
 
       if (route === 'anthropic') {
         assert.deepEqual(p.anchors, [0, boundary - 1])
@@ -180,7 +165,7 @@ for (const route of ['codex', 'openai', 'anthropic'] as const) {
   }
 }
 
-test('stopped main stream stays in the transcript but never reaches fresh or synced sidechat SDK payloads', { timeout: 10000 }, async t => {
+test('stopped main stream stays in the transcript but never reaches fresh or existing sidechat SDK payloads', { timeout: 10000 }, async t => {
   const streamed = delayGate()
   const laterMain = delayGate()
   const releaseFinal = delayGate()
@@ -232,8 +217,7 @@ test('stopped main stream stays in the transcript but never reaches fresh or syn
     assert.ok(sources.has(text))
     assert.equal(sources.get(text), records.find(r => r.type === 'message' && r.content === text)?.id)
   }
-  await client.syncSidechat(first)
-  await client.sendSidechat({ ...first, text: 'sync after stop' })
+  await client.sendSidechat({ ...first, text: 'follow after stop' })
   await client.clearSidechat(first)
   const fresh = await client.sendSidechat({ sessionId, text: 'fresh after stop' })
   await client.clearSidechat(fresh)
@@ -249,14 +233,14 @@ test('stopped main stream stays in the transcript but never reaches fresh or syn
     await running
   }
   await client.sendSidechat({ sessionId, text: 'fresh after next main' })
-  for (const question of ['sync after stop', 'fresh after stop', 'fresh during next main', 'fresh after next main']) {
+  for (const question of ['fresh after stop', 'fresh during next main', 'fresh after next main']) {
     assert.ok(sent.has(question))
     const wire = JSON.stringify(sent.get(question))
     assert.doesNotMatch(wire, /PARTIAL_MAIN/, question)
     assert.match(wire, /main to stop/, question)
     assert.match(wire, /FINAL_BEFORE/, question)
   }
-  assert.match(JSON.stringify(sent.get('sync after stop')), /main-reference/)
+  assert.doesNotMatch(JSON.stringify(sent.get('follow after stop')), /PARTIAL_MAIN|main to stop/)
   assert.match(JSON.stringify(sent.get('fresh after next main')), /FINAL_AFTER/)
 })
 
@@ -290,10 +274,11 @@ test('sidechat holds desktop activity independently and discards buffered output
   assert.deepEqual(edges, [true])
   const start = events.find(event => event.kind === 'start')
   assert.ok(start)
-  await client.stopSidechat(start)
+  await client.clearSidechat(start)
   const before = events.length
   release.release()
   await rejection
-  assert.deepEqual(events.slice(before).map(event => event.kind), ['stopped'])
+  assert.equal(events.at(-1)?.kind, 'cleared')
+  assert.equal(events.length, before)
   assert.deepEqual(edges, [true, false])
 })

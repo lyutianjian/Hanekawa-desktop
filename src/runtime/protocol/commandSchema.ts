@@ -110,18 +110,14 @@ const quote = z.object({
   text: z.string().min(1).max(MAX_QUOTE_CHARS),
   source: z.union([
     z.object({ kind: z.literal('file'), path: identity, startLine: line, endLine: line,
-      startColumn: line.optional(), endColumn: line.optional() }).strict(),
-    z.object({ kind: z.enum(['message', 'sidechat']), sessionId: identity, messageId: identity }).strict(),
+      startColumn: line.optional(), endColumn: line.optional(), textOffset: z.number().int().nonnegative().optional() }).strict(),
+    z.object({ kind: z.enum(['message', 'sidechat']), sessionId: identity, messageId: identity, textOffset: z.number().int().nonnegative().optional() }).strict(),
   ]),
 }).strict()
 const target = { sessionId: identity, branchId: identity }
 const sidechatAction = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('send'), sessionId: identity, branchId: identity.optional(),
     text: z.string(), quotes: z.array(quote).max(16).optional() }).strict(),
-  z.object({ kind: z.literal('sync'), ...target }).strict(),
-  z.object({ kind: z.literal('restart'), ...target }).strict(),
-  z.object({ kind: z.literal('stop'), ...target, requestId: identity }).strict(),
-  z.object({ kind: z.literal('retry'), ...target, requestId: identity }).strict(),
   z.object({ kind: z.literal('clear'), ...target }).strict(),
 ])
 

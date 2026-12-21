@@ -565,7 +565,8 @@ test('the subagent summary appended for the model draws nothing', () => {
   assert.deepEqual(createTranscriptState([message('s1', 'assistant', '<subagent-summary type="general" />')]).items, [])
 })
 
-test('a failed turn still gets its duration line; an aborted one does not', () => {
+test('only successful attempts contribute a duration to the reply', () => {
+  assert.equal(formatTurnSummary({ type: 'turn-end', failed: true, aborted: false, rolledBack: false, durationMs: 1250 }), undefined)
   assert.equal(formatTurnSummary({ type: 'turn-end', aborted: false, rolledBack: false, durationMs: 1250 }), '已处理 1 秒')
   assert.equal(formatTurnSummary({ type: 'turn-end', aborted: true, rolledBack: false, durationMs: 1250 }), undefined)
 })

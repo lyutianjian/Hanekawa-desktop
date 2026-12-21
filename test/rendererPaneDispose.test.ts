@@ -1,3 +1,4 @@
+import { quoteToken } from '../src/media/selectionQuotes.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
@@ -74,6 +75,7 @@ function deliveryPane(t: { after(fn: () => void): void }) {
   const errors: string[] = []
   let text = ''
   let attachments: Parameters<ComposerView['renderAttachments']>[0] | undefined
+  views.composer.insertText = (value) => { text += value }
   views.composer.value = () => text
   views.composer.setValue = (value) => { text = value }
   views.composer.clear = () => { text = '' }
@@ -157,8 +159,7 @@ test('a staged image send can return to editing and a late import never sends it
   assert.equal(text(), '')
   draft('正在输入')
   stub.click(pane.paneEl.querySelector('.item-retract')!)
-  assert.equal(text(), '正在输入\n\n看这张图')
-  assert.deepEqual(pane.draftInput().quotes, [quote])
+  assert.equal(text(), '正在输入\n\n看这张图' + quoteToken(quote))
   assert.equal(attachments()?.rows[0]?.state, 'importing')
   remote.deliver({ type: 'reply', id: command.id, result: { ok: true, attachment: { ref: makeImageAttachmentRef({ ownerSessionId: 's' }) } } })
   await importing
@@ -728,7 +729,11 @@ test('quotes stay with the owning pane on failed send, interruption, queue withd
   draft('explain')
   const before = remote.posted.length
   assert.equal(pane.addDraftQuote(a), true)
+  draft(text() + '回答一')
   assert.equal(pane.addDraftQuote(b), true)
+  draft(text() + '回答二')
+  const expected = 'explain' + quoteToken(a) + '回答一' + quoteToken(b) + '回答二'
+  assert.equal(text(), expected)
   assert.equal(pane.addDraftQuote({ ...b, text: 'x'.repeat(32001) }), false)
   assert.match(errors[0]!, /缩小/)
   assert.equal(remote.posted.length, before)
@@ -736,15 +741,15 @@ test('quotes stay with the owning pane on failed send, interruption, queue withd
   const submit = remote.posted.find(e => e.type === 'submit')!
   const content = String(submit.input)
   assert.equal(content.split('unique-code').length, 2)
-  assert.equal(pane.draftInput().quotes, undefined)
+  assert.equal(text(), '')
+  assert.ok(content.endsWith('explain【引用1】回答一【引用2】回答二'))
   pane.deactivate()
   draft('other pane')
   remote.deliver({ type: 'fail', id: submit.id, message: 'refused' })
   await send
   assert.equal(text(), 'other pane')
   pane.activate()
-  assert.equal(text(), 'explain')
-  assert.deepEqual(pane.draftInput().quotes, [a, b])
+  assert.equal(text(), expected)
   const queued = pane.queueMessage()
   const request = remote.posted.find(e => e.type === 'enqueue-message')!
   assert.equal(request.content, content)
@@ -757,16 +762,15 @@ test('quotes stay with the owning pane on failed send, interruption, queue withd
   remote.deliver({ type: 'queued-messages', messages: [] })
   remote.deliver({ type: 'reply', id: retract.id, result: { message } })
   await tick()
-  assert.deepEqual(pane.draftInput().quotes, [a, b])
-  pane.removeDraftQuote(1)
-  pane.removeDraftQuote(0)
+  assert.equal(text(), expected)
   draft('')
   remote.deliver({ type: 'session-event', event: { type: 'restore-input', text: content } })
-  assert.deepEqual(pane.draftInput().quotes, [a, b])
-  assert.equal(text(), 'explain')
+  assert.equal(text(), expected)
   const records = [{ type: 'message', id: 'u', role: 'user', content, createdAt: new Date().toISOString() }]
   remote.deliver({ type: 'session-event', event: { type: 'transcript-reset', records, systemMessages: [], bumpGeneration: true } })
-  assert.equal(stub.inspect(pane.paneEl.querySelector('.quote-text')!).text, a.text)
+  const bubble = pane.paneEl.querySelector('.user-text')!
+  assert.equal(stub.inspect(bubble.querySelector('.quote-excerpt')!).text, a.text.trim())
+  assert.match(stub.inspect(bubble).text, /explain.*unique-code.*回答一.*chat excerpt.*回答二/s)
   assert.doesNotMatch(stub.inspect(pane.paneEl).text, /引用材料（仅供参考/)
 })
 
@@ -802,9 +806,8 @@ test('an empty pane stops being portable as soon as it owns a quote, even after 
   pane.deactivate()
   draft('project A')
   pane.activate()
-  assert.equal(pane.draftInput().text, 'ask about script')
-  assert.deepEqual(pane.draftInput().quotes, [quote])
-  pane.removeDraftQuote(0)
+  assert.equal(pane.draftInput().text, 'ask about script' + quoteToken(quote))
+  draft('ask about script')
   assert.deepEqual(plan(), { kind: 'open', carryFrom: pane.lane })
 })
 
@@ -820,7 +823,7 @@ test('background main drafts pin only while they contain unsent work', t => {
 
   pane.addDraftQuote({ text: 'selection', source: { kind: 'file', path: 'a.ts', startLine: 1, endLine: 1 } })
   assert.ok(pane.hasUnsentDraft(), 'a quote without a prompt counts')
-  pane.removeDraftQuote(0)
+  pane.restoreDraftText('')
   assert.ok(!pane.hasUnsentDraft())
 
   pane.restoreDraft({ text: '', paths: [{ path: '/tmp/example.txt', kind: 'file' }], images: [] })

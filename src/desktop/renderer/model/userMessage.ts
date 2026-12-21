@@ -1,3 +1,4 @@
+import { inlineQuotes, type SelectionQuote } from '../../../media/selectionQuotes.js'
 import { parseSessionReferences } from '../../../runtime/sessionReferenceText.js'
 import { extractAtMentions } from '../../../runtime/suggestions/atToken.js'
 import type { WireCommandInfo } from '../../../runtime/protocol/wire.js'
@@ -29,6 +30,7 @@ import { matchInputCommand } from './commandRouting.js'
  */
 
 export type UserMessageSegment =
+  | { readonly kind: 'quote'; readonly text: string; readonly quote: SelectionQuote }
   | { readonly kind: 'session-reference'; readonly text: string; readonly label: string; readonly uri: string; readonly sessionId: string }
   | { readonly kind: 'text'; readonly text: string }
   /** `text` is the source substring; `label` is what the pill shows. */
@@ -46,6 +48,17 @@ export function splitUserMessage(
   input: string,
   commands: readonly WireCommandInfo[] = [],
 ): UserMessageSegment[] {
+  const parts: UserMessageSegment[] = []
+  let cursor = 0
+  for (const { start, end, quote } of inlineQuotes(input)) {
+    parts.push(...splitWords(input.slice(cursor, start), cursor ? [] : commands))
+    parts.push({ kind: 'quote', text: input.slice(start, end), quote })
+    cursor = end
+  }
+  return parts.concat(splitWords(input.slice(cursor), cursor ? [] : commands))
+}
+
+function splitWords(input: string, commands: readonly WireCommandInfo[]): UserMessageSegment[] {
   const head = matchInputCommand(input, commands)
   if (!head) return mentionSegments(input, 0)
 

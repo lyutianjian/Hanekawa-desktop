@@ -7,6 +7,7 @@ import { fileRoute, type FileReference } from './fileReference.js'
 export interface FileDestination extends FileReference {
   preview: boolean
   expectedText?: string
+  textOffset?: number
   current(): boolean
 }
 
@@ -26,7 +27,7 @@ interface FileNavigationActions {
   confirmReveal(path: string): boolean
 }
 
-export type FileIntent = 'open' | 'menu' | 'external' | { kind: 'quote'; expectedText?: string }
+export type FileIntent = 'open' | 'menu' | 'external' | { kind: 'quote'; expectedText: string; textOffset?: number }
 
 /** A second click or a lane change (including A → B → A) supersedes the
  * entire request, including a pending module import or document read. */
@@ -68,7 +69,7 @@ export class FileNavigation {
       // preferred external app must never turn a quote into a launch request.
       if (typeof intent === 'object' && intent.kind === 'quote') {
         if (route.kind === 'finder') throw new Error('引用来源已变为目录')
-        return await actions.show({ ...reference, path, preview: false, current, expectedText: intent.expectedText })
+        return await actions.show({ ...reference, path, preview: reference.column === undefined, current, expectedText: intent.expectedText, textOffset: intent.textOffset })
       }
       if (route.kind === 'finder') {
         const choice = intent === 'menu'
